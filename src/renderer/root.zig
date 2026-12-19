@@ -1,0 +1,21 @@
+//! Pure-Zig GPU renderer built on `src/spirv/`, `src/gpu/`, and `src/scene/`,
+//! plus the Linux Vulkan runtime bootstrap (`vulkan.zig`).
+pub const abi = @import("abi.zig");
+pub const uniform_ring = @import("uniform_ring.zig");
+pub const atlas = @import("atlas.zig");
+pub const material = @import("material.zig");
+pub const pipeline_cache = @import("pipeline_cache.zig");
+pub const gpu_renderer = @import("gpu_renderer.zig");
+pub const frame_driver = @import("frame_driver.zig");
+pub const vulkan = @import("vulkan.zig");
+
+pub const FoilParams = abi.FoilParams;
+pub const UniformRing = uniform_ring.UniformRing;
+pub const TextureAtlas = atlas.TextureAtlas;
+pub const MaterialRegistry = material.MaterialRegistry;
+pub const PipelineCache = pipeline_cache.PipelineCache;
+pub const GpuRenderer = gpu_renderer.GpuRenderer;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

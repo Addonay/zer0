@@ -1,0 +1,117 @@
+//! Reactive property bridge wiring `zer0.reactive` cells/memos directly to
+//! `MountTree` property slots so updating a color or number cell patches only
+//! that mount's dirty mask without rebuilding sibling components.
+const std = @import("std");
+const core = @import("../core/root.zig");
+const reactive = @import("../reactive/root.zig");
+const ids = @import("ids.zig");
+const props_mod = @import("props.zig");
+const tree_mod = @import("tree.zig");
+const invalidation = @import("invalidation.zig");
+
+/// Attach a reactive binding to `mount`'s `prop` backed by `source_node`.
+/// Returns the created `BindingId` owned by `mount`.
+pub fn attachPropBinding(
+    tree: *tree_mod.MountTree,
+    mount: ids.MountId,
+    prop: props_mod.PropTag,
+    source_node: reactive.ids.NodeId,
+) !reactive.ids.BindingId {
+    if (!tree.isAlive(mount)) return error.StaleMount;
+    const np = tree.getProps(mount) orelse return error.StaleMount;
+
+    const State = struct {
+        tree: *tree_mod.MountTree,
+        mount: ids.MountId,
+        prop: props_mod.PropTag,
+        source: reactive.ids.NodeId,
+        fn apply(g: *reactive.Graph, _: reactive.ids.NodeId, raw: ?*anyopaque, collector: *reactive.graph.ReadCollector) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(raw.?));
+            const rec = g.resolveNodeConst(s.source) orelse return;
+            try collector.record(s.source, rec.value_rev);
+            if (!s.tree.isAlive(s.mount)) return;
+            const mask = s.prop.dirtyMask();
+            invalidation.markDirty(s.tree, s.mount, mask);
+            if (s.prop == .number_value) {
+                if (rec.value.asConstPtr(i64)) |val_ptr| {
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = .number_value, .value = .{ .int_val = val_ptr.* } });
+                }
+            } else if (s.prop == .foreground_color or s.prop == .background_color) {
+                if (rec.value.asConstPtr(core.color.Rgba)) |col_ptr| {
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = s.prop, .value = .{ .color = col_ptr.* } });
+                }
+            } else if (s.prop == .checked) {
+                if (rec.value.asConstPtr(bool)) |b_ptr| {
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = .checked, .value = .{ .bool_val = b_ptr.* } });
+                }
+            }
+        }
+    };
+
+    const payload = try tree.graph.allocator.create(State);
+    payload.* = .{ .tree = tree, .mount = mount, .prop = prop, .source = source_node };
+    errdefer tree.graph.allocator.destroy(payload);
+
+    const target_phase: reactive.Phase = if (prop.affectsLayout()) .layout else .paint;
+    const binding_id = try tree.graph.createBinding(
+        payload,
+        struct {
+            fn destroy(alloc: std.mem.Allocator, raw: *anyopaque) void {
+                alloc.destroy(@as(*State, @ptrCast(@alignCast(raw))));
+            }
+        }.destroy,
+        State.apply,
+        target_phase,
+        prop.dirtyMask(),
+    );
+    errdefer tree.graph.disposeNode(reactive.ids.toNodeId(binding_id));
+
+    try np.bindings.append(tree.allocator, binding_id);
+
+    // Connect initial edge so the very first cell write notifies this binding.
+    if (tree.graph.resolveNodeConst(source_node)) |src_rec| {
+        const res = try tree.graph.edges.connect(
+            reactive.ids.NodeRef.fromId(source_node),
+            reactive.ids.NodeRef.fromId(reactive.ids.toNodeId(binding_id)),
+            src_rec.value_rev,
+        );
+        if (res.created) tree.graph.stats.edges_added += 1;
+        if (tree.graph.resolveNode(reactive.ids.toNodeId(binding_id))) |brec| {
+            brec.state = .clean;
+        }
+    }
+    return binding_id;
+}
+
+/// Insert or replace a concrete property entry on `mount`.
+pub fn upsertMountProp(tree: *tree_mod.MountTree, mount: ids.MountId, entry: props_mod.PropEntry) !void {
+    const np = tree.getProps(mount) orelse return error.StaleMount;
+    for (np.items.items) |*existing| {
+        if (existing.tag == entry.tag) {
+            existing.value = entry.value;
+            return;
+        }
+    }
+    try np.items.append(tree.allocator, entry);
+}
+
+test "reactive bridge updates bound mount property without rebuilding tree" {
+    var g = reactive.Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var scopes = reactive.ScopeTree.init(&g);
+    defer scopes.deinit();
+    var tree = try tree_mod.MountTree.init(std.testing.allocator, 1, &g, &scopes);
+    defer tree.deinit();
+
+    const num_cell = try reactive.Cell(i64).create(&g, 10);
+    const num_mount = try tree.allocMount(.number, ids.Key.name("val"), .none);
+    try tree.appendChild(tree.root_id, num_mount);
+    _ = try attachPropBinding(&tree, num_mount, .number_value, num_cell.nodeId());
+
+    invalidation.clearAll(&tree);
+    _ = try reactive.batch.setAndFlush(&g, num_cell, 42);
+
+    try std.testing.expect(tree.resolveConst(num_mount).?.dirtySet().contains(.text));
+    const np = tree.getPropsConst(num_mount).?;
+    try std.testing.expectEqual(@as(i64, 42), np.items.items[0].value.int_val);
+}

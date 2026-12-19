@@ -1,0 +1,34 @@
+.{
+    .name = .zer0_wio,
+    .fingerprint = 0xcd15e839458b9ed8,
+    .version = "0.0.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .win32 = .{
+            .url = "git+https://github.com/ypsvlq/win32#578e848e1fa819efcb5f3cd8dc4d0b4ef34059a1",
+            .hash = "win32-0.0.0-4XUubThn_gLDgVDUGb53BqqZ1GRgPAEacB4MrGeuxWW_",
+            .lazy = true,
+        },
+        .wio_unix_headers = .{
+            .url = "git+https://github.com/ypsvlq/wio-unix-headers#779f0441362aa6e860dd182f658df9f271299ff5",
+            .hash = "wio_unix_headers-0.0.0-seffXMQzQgA4LzxSC2seoGVn7nfVwIIHqYhVsm_Kes-2",
+            .lazy = true,
+        },
+        .rc = .{
+            .url = "git+https://codeberg.org/ziglang/rc?ref=zig-0.17.x#a8a3b3cebbe6e414fa12d6ad028c56a3a349c75e",
+            .hash = "rc-0.0.0-rMftL71EAAAxhe4swpM5rrfcmC9k_j7ApwJJPRssBiDL",
+            .lazy = true,
+        },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#02ff0c523fb92a38939b04d0145c4a9602a74d56",
+            .hash = "translate_c-2.0.0-Q_BUWltOBwBYABF84EUL208pIFeUIwbBs29FmVBaafN5",
+            .lazy = true,
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE.txt",
+    },
+}

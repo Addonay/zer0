@@ -1,0 +1,18 @@
+.{
+    .name = .zer0,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .cozmic = .{
+            .url = "git+https://github.com/Addonay/cozmic.git#60f33b6259c4f76bcae2ea9335afb3835c8fc17d",
+            .hash = "cozmic-0.3.0-wv6CLbh_KQCkqYgSyzeZSvg9vsqXwjSRRRc85HkUYyaQ",
+        },
+        .zafi = .{
+            .url = "git+https://github.com/Addonay/zafi.git#fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be",
+            .hash = "zafi-0.5.1-gvFdNkVSGAAdRGMif_-lDCinaFZ3tORaQscl5lsMA8-o",
+        },
+        .wio = .{ .path = "vendor/wio" },
+    },
+    .paths = .{ "src", "vendor", "SOURCES.md", "build.zig", "build.zig.zon" },
+    .fingerprint = 0x500abdf7e61233cc,
+}

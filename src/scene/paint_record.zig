@@ -1,0 +1,157 @@
+//! Immutable local paint command stream referencing transform, clip, and
+//! effect property-tree nodes, local bounds, and conservative ink bounds
+//! (spec/13-scene.md).
+const std = @import("std");
+const ids = @import("ids.zig");
+const color_space = @import("color_space.zig");
+const geometry = @import("geometry.zig");
+
+pub const EdgeMode = enum(u8) { clamp, repeat, mirror };
+pub const SampleMode = enum(u8) { nearest, linear };
+
+pub const OpKind = enum(u8) {
+    rect,
+    rounded_rect,
+    border,
+    shadow,
+    glyph_run,
+    image,
+    path_fill,
+    path_stroke,
+    material,
+    backdrop_blur,
+    group_push,
+    group_pop,
+    particle_batch,
+};
+
+pub const PaintOp = struct {
+    kind: OpKind,
+    transform: ids.TransformId,
+    clip: ids.ClipId,
+    effect: ids.EffectId,
+    local_bounds: geometry.Rect,
+    ink_bounds: geometry.InkBounds,
+    radii: geometry.CornerRadii = .zero,
+    border_width: f32 = 0,
+    color: color_space.LinearPremul = color_space.LinearPremul.transparent,
+    blend_mode: color_space.BlendMode = .source_over,
+    texture_id: u32 = 0,
+    pipeline_id: u16 = 0,
+    sample_mode: SampleMode = .linear,
+    edge_mode: EdgeMode = .clamp,
+    source_uv: geometry.Rect = geometry.Rect.init(0, 0, 1, 1),
+    group_opacity: f32 = 1.0,
+    blur_sigma: f64 = 0.0,
+    /// Stable monotonic z-tiebreak slot inside the emitting context.
+    insertion_order: u32 = 0,
+    /// Logical mount that produced this op (for debugging & picking).
+    mount: ids.MountId = ids.MountId.invalid(),
+
+    pub fn readsBackdrop(self: PaintOp) bool {
+        return self.kind == .backdrop_blur or self.blend_mode.readsBackdrop();
+    }
+};
+
+/// Append-only paint record builder producing an immutable slice per context.
+pub const PaintRecord = struct {
+    allocator: std.mem.Allocator,
+    ops: std.ArrayList(PaintOp) = .empty,
+    total_ink: geometry.InkBounds = .{ .rect = geometry.Rect.zero },
+    has_unknown_ink: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator) PaintRecord {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *PaintRecord) void {
+        self.ops.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn clear(self: *PaintRecord) void {
+        self.ops.clearRetainingCapacity();
+        self.total_ink = .{ .rect = geometry.Rect.zero };
+        self.has_unknown_ink = false;
+    }
+
+    pub fn emit(self: *PaintRecord, raw_op: PaintOp) !void {
+        var op = raw_op;
+        op.insertion_order = @intCast(self.ops.items.len);
+        try self.ops.append(self.allocator, op);
+        if (op.ink_bounds.unknown) {
+            self.has_unknown_ink = true;
+            self.total_ink = geometry.InkBounds.unknown_bounds;
+        } else if (!self.has_unknown_ink) {
+            self.total_ink = self.total_ink.unionWith(op.ink_bounds);
+        }
+    }
+
+    pub fn emitSolidRect(
+        self: *PaintRecord,
+        transform: ids.TransformId,
+        clip: ids.ClipId,
+        effect: ids.EffectId,
+        rect: geometry.Rect,
+        color: color_space.LinearPremul,
+        mount: ids.MountId,
+    ) !void {
+        try self.emit(.{
+            .kind = .rect,
+            .transform = transform,
+            .clip = clip,
+            .effect = effect,
+            .local_bounds = rect,
+            .ink_bounds = geometry.InkBounds.fromRect(rect).expand(1.0), // AA outset
+            .color = color,
+            .pipeline_id = 1,
+            .mount = mount,
+        });
+    }
+
+    pub fn emitRoundedRect(
+        self: *PaintRecord,
+        transform: ids.TransformId,
+        clip: ids.ClipId,
+        effect: ids.EffectId,
+        rrect: geometry.RoundedRect,
+        color: color_space.LinearPremul,
+        mount: ids.MountId,
+    ) !void {
+        const n = rrect.normalized();
+        try self.emit(.{
+            .kind = .rounded_rect,
+            .transform = transform,
+            .clip = clip,
+            .effect = effect,
+            .local_bounds = n.rect,
+            .ink_bounds = geometry.InkBounds.fromRect(n.rect).expand(1.0),
+            .radii = n.radii,
+            .color = color,
+            .pipeline_id = 2,
+            .mount = mount,
+        });
+    }
+};
+
+test "paint record accumulates conservative ink bounds and flags unknown ink" {
+    var rec = PaintRecord.init(std.testing.allocator);
+    defer rec.deinit();
+    const tid = ids.TransformId.init(0, 1);
+    const cid = ids.ClipId.init(0, 1);
+    const eid = ids.EffectId.init(0, 1);
+
+    try rec.emitSolidRect(tid, cid, eid, geometry.Rect.init(10, 20, 100, 50), color_space.LinearPremul.white_opaque, ids.MountId.invalid());
+    try std.testing.expect(!rec.has_unknown_ink);
+    try std.testing.expectApproxEqAbs(@as(f32, 9), rec.total_ink.rect.origin.x, 1e-4);
+
+    try rec.emit(.{
+        .kind = .material,
+        .transform = tid,
+        .clip = cid,
+        .effect = eid,
+        .local_bounds = geometry.Rect.init(0, 0, 10, 10),
+        .ink_bounds = geometry.InkBounds.unknown_bounds,
+    });
+    try std.testing.expect(rec.has_unknown_ink);
+}

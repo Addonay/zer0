@@ -1,0 +1,154 @@
+//! Property tree for hierarchical 2D/3D transforms (spec/13-scene.md):
+//! stores parent, local matrix, lazy world matrix, inverse homography validity,
+//! singular flag (invisible to picking), and revision stamps.
+const std = @import("std");
+const ids = @import("ids.zig");
+const errors = @import("errors.zig");
+const geometry = @import("geometry.zig");
+
+pub const TransformNode = struct {
+    generation: u32 = 1,
+    parent: ?ids.TransformId = null,
+    local: geometry.Mat4 = geometry.Mat4.identity,
+    world: geometry.Mat4 = geometry.Mat4.identity,
+    inv_homography: ?[9]f64 = null,
+    revision: u64 = 1,
+    parent_revision_seen: u64 = 0,
+    dirty: bool = true,
+    singular: bool = false,
+};
+
+pub const TransformTree = struct {
+    allocator: std.mem.Allocator,
+    nodes: std.ArrayList(TransformNode) = .empty,
+    root_id: ids.TransformId = ids.TransformId.invalid(),
+    next_rev: u64 = 1,
+
+    pub fn init(allocator: std.mem.Allocator) !TransformTree {
+        var tree: TransformTree = .{ .allocator = allocator };
+        errdefer tree.deinit();
+        tree.root_id = try tree.add(null, geometry.Mat4.identity);
+        return tree;
+    }
+
+    pub fn deinit(self: *TransformTree) void {
+        self.nodes.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn add(self: *TransformTree, parent: ?ids.TransformId, local: geometry.Mat4) errors.Error!ids.TransformId {
+        if (parent) |pid| {
+            if (pid.slot >= self.nodes.items.len or self.nodes.items[pid.slot].generation != pid.generation) {
+                return error.StaleGeneration;
+            }
+        }
+        const slot: u32 = @intCast(self.nodes.items.len);
+        const rev = self.bumpRev();
+        try self.nodes.append(self.allocator, .{
+            .generation = 1,
+            .parent = parent,
+            .local = local,
+            .revision = rev,
+            .dirty = true,
+        });
+        return ids.TransformId.init(slot, 1);
+    }
+
+    fn bumpRev(self: *TransformTree) u64 {
+        const r = self.next_rev;
+        self.next_rev += 1;
+        return r;
+    }
+
+    pub fn setLocal(self: *TransformTree, id: ids.TransformId, local: geometry.Mat4) errors.Error!void {
+        const n = self.resolveMut(id) orelse return error.StaleGeneration;
+        n.local = local;
+        n.revision = self.bumpRev();
+        n.dirty = true;
+    }
+
+    fn resolveMut(self: *TransformTree, id: ids.TransformId) ?*TransformNode {
+        if (id.slot >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[id.slot];
+        return if (n.generation == id.generation) n else null;
+    }
+
+    pub fn resolveConst(self: *const TransformTree, id: ids.TransformId) ?*const TransformNode {
+        if (id.slot >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[id.slot];
+        return if (n.generation == id.generation) n else null;
+    }
+
+    /// Lazily evaluate and cache the world transform and inverse homography for `id`.
+    /// Propagates moving-parent revisions automatically without eager tree walks.
+    pub fn ensureWorld(self: *TransformTree, id: ids.TransformId) errors.Error!*const TransformNode {
+        if (id.slot >= self.nodes.items.len or self.nodes.items[id.slot].generation != id.generation) {
+            return error.StaleGeneration;
+        }
+        // Build ancestor chain iteratively to avoid OS stack recursion on deep trees.
+        var chain: std.ArrayList(ids.TransformId) = .empty;
+        defer chain.deinit(self.allocator);
+        var curr: ?ids.TransformId = id;
+        var guard: usize = 0;
+        while (curr) |cid| : (guard += 1) {
+            if (guard > self.nodes.items.len) return error.CycleDetected;
+            try chain.append(self.allocator, cid);
+            curr = self.nodes.items[cid.slot].parent;
+        }
+
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            const cid = chain.items[i];
+            const node = &self.nodes.items[cid.slot];
+            if (node.parent) |pid| {
+                const pnode = &self.nodes.items[pid.slot];
+                if (node.dirty or node.parent_revision_seen != pnode.revision) {
+                    node.world = geometry.Mat4.mul(pnode.world, node.local);
+                    node.parent_revision_seen = pnode.revision;
+                    node.revision = @max(node.revision, pnode.revision);
+                    node.inv_homography = node.world.inverseHomography2D();
+                    node.singular = node.inv_homography == null;
+                    node.dirty = false;
+                }
+            } else if (node.dirty) {
+                node.world = node.local;
+                node.inv_homography = node.world.inverseHomography2D();
+                node.singular = node.inv_homography == null;
+                node.dirty = false;
+            }
+        }
+        return &self.nodes.items[id.slot];
+    }
+
+    /// Map a screen-space point into local coordinates of `id`; returns `null` if
+    /// transform is singular or behind the homogeneous near plane.
+    pub fn screenToLocal(self: *TransformTree, id: ids.TransformId, sx: f64, sy: f64) ?geometry.LocalPoint2D {
+        const node = self.ensureWorld(id) catch return null;
+        if (node.singular) return null;
+        const inv = node.inv_homography orelse return null;
+        return geometry.unprojectWithHomography(inv, sx, sy);
+    }
+};
+
+test "transform tree updates moving parents lazily and marks singular nodes unpickable" {
+    var tt = try TransformTree.init(std.testing.allocator);
+    defer tt.deinit();
+    const parent = try tt.add(tt.root_id, geometry.Mat4.translation(100, 50, 0));
+    const child = try tt.add(parent, geometry.Mat4.translation(20, 10, 0));
+
+    const w1 = try tt.ensureWorld(child);
+    try std.testing.expectApproxEqAbs(@as(f64, 120), w1.world.m[12], 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 60), w1.world.m[13], 1e-9);
+
+    // Move parent; child updates lazily on next `ensureWorld`.
+    try tt.setLocal(parent, geometry.Mat4.translation(200, 50, 0));
+    const local_pt = tt.screenToLocal(child, 235, 75).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 15), local_pt.x, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 15), local_pt.y, 1e-9);
+
+    // Singular child cannot be picked.
+    const flat = try tt.add(parent, geometry.Mat4.scaling(0, 1, 1));
+    try std.testing.expect(tt.screenToLocal(flat, 200, 50) == null);
+    try std.testing.expect((try tt.ensureWorld(flat)).singular);
+}

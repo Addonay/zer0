@@ -1,0 +1,348 @@
+//! Full UI reconciler committing `StagedTree` descriptions into a retained
+//! `MountTree` using keyed prefix/suffix/LIS matching, failure-atomic
+//! `CommitJournal` rollback, retained text copying, semantic unnamed-control
+//! linting, reactive binding wiring, and ticket coalescing (spec/04-identity.md,
+//! spec/39-authoring.md, spec/53-internals.md).
+const std = @import("std");
+const reactive = @import("../reactive/root.zig");
+const ids = @import("ids.zig");
+const errors = @import("errors.zig");
+const props_mod = @import("props.zig");
+const hot_node = @import("hot_node.zig");
+const descriptor = @import("descriptor.zig");
+const tree_mod = @import("tree.zig");
+const keyed = @import("reconcile_keyed.zig");
+const staging = @import("staging.zig");
+const patch_mod = @import("patch.zig");
+const invalidation = @import("invalidation.zig");
+const reactive_bridge = @import("reactive_bridge.zig");
+
+pub const ReconcileStats = struct {
+    commits: u64 = 0,
+    rollbacks: u64 = 0,
+    mounts_created: u64 = 0,
+    mounts_reused: u64 = 0,
+    mounts_replaced: u64 = 0,
+    mounts_unmounted: u64 = 0,
+    moves: u64 = 0,
+    props_updated: u64 = 0,
+};
+
+pub const Reconciler = struct {
+    tree: *tree_mod.MountTree,
+    epoch_gen: ids.ViewEpoch = .{},
+    diagnostic: errors.Diagnostic = .{},
+    patches: patch_mod.PatchLog,
+    stats: ReconcileStats = .{},
+    /// Whether actionable controls without visible/accessible names are rejected.
+    strict_a11y_lint: bool = false,
+    /// Active reactive reads recorded during the latest successful root commit.
+    committed_reads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
+
+    pub fn init(tree: *tree_mod.MountTree) Reconciler {
+        return .{
+            .tree = tree,
+            .patches = patch_mod.PatchLog.init(tree.allocator),
+        };
+    }
+
+    pub fn deinit(self: *Reconciler) void {
+        self.patches.deinit();
+        self.committed_reads.deinit(self.tree.allocator);
+        self.* = undefined;
+    }
+
+    pub fn nextEpoch(self: *Reconciler) u64 {
+        return self.epoch_gen.next();
+    }
+
+    /// Reconcile a completed `StagedTree` into `self.tree.root_id` atomically.
+    /// On error (e.g. `DuplicateKey`, `UnnamedActionableControl`, or `OutOfMemory`),
+    /// rolls back every newly created mount and keeps the live tree & committed
+    /// read set completely unchanged!
+    pub fn commit(self: *Reconciler, staged: *const descriptor.StagedTree) errors.Error!void {
+        self.patches.clear();
+        var journal = staging.CommitJournal.init(self.tree);
+        defer journal.deinit();
+        errdefer self.stats.rollbacks += 1;
+
+        try self.reconcileChildren(self.tree.root_id, staged, 0, &journal);
+
+        // Validate staged reads swap cleanly before committing.
+        var next_reads: std.ArrayList(reactive.ids.ReadEntry) = .empty;
+        errdefer next_reads.deinit(self.tree.allocator);
+        try next_reads.appendSlice(self.tree.allocator, staged.reads.items);
+
+        // Swap live topology/releases and read set only after everything succeeded.
+        const unmounted = journal.commit();
+        self.stats.mounts_unmounted += unmounted;
+
+        self.committed_reads.deinit(self.tree.allocator);
+        self.committed_reads = next_reads;
+        _ = self.tree.bumpVersion();
+        self.stats.commits += 1;
+    }
+
+    /// Force a full rebuild (used by the differential oracle in spec/07-invalidation.md).
+    pub fn fullRebuild(self: *Reconciler, staged: *const descriptor.StagedTree) errors.Error!void {
+        self.patches.clear();
+        var old_children: std.ArrayList(ids.MountId) = .empty;
+        defer old_children.deinit(self.tree.allocator);
+        try self.tree.childrenOf(self.tree.root_id, &old_children);
+
+        var journal = staging.CommitJournal.init(self.tree);
+        defer journal.deinit();
+        for (old_children.items) |old_id| try journal.recordUnmount(old_id);
+
+        var desired: std.ArrayList(u32) = .empty;
+        defer desired.deinit(self.tree.allocator);
+        try staged.childIndices(0, &desired);
+
+        var ordered: std.ArrayList(ids.MountId) = .empty;
+        defer ordered.deinit(self.tree.allocator);
+        for (desired.items) |sidx| {
+            const mount = try self.createSubtree(staged, sidx, &journal);
+            try ordered.append(self.tree.allocator, mount);
+        }
+        try self.tree.setChildOrder(self.tree.root_id, ordered.items);
+        const unmounted = journal.commit();
+        self.stats.mounts_unmounted += unmounted;
+        _ = self.tree.bumpVersion();
+        self.stats.commits += 1;
+    }
+
+    fn reconcileChildren(
+        self: *Reconciler,
+        parent_id: ids.MountId,
+        staged: *const descriptor.StagedTree,
+        staged_parent: u32,
+        journal: *staging.CommitJournal,
+    ) errors.Error!void {
+        var existing_ids: std.ArrayList(ids.MountId) = .empty;
+        defer existing_ids.deinit(self.tree.allocator);
+        try self.tree.childrenOf(parent_id, &existing_ids);
+
+        var existing: std.ArrayList(keyed.ExistingSibling) = .empty;
+        defer existing.deinit(self.tree.allocator);
+        try existing.ensureTotalCapacity(self.tree.allocator, existing_ids.items.len);
+        for (existing_ids.items) |mid| {
+            const n = self.tree.resolveConst(mid) orelse continue;
+            const cold = self.tree.getCold(mid);
+            existing.appendAssumeCapacity(.{
+                .mount = mid,
+                .key = if (cold) |c| c.key else .none,
+                .kind = n.kindId(),
+                .loc = if (cold) |c| c.loc else .none,
+            });
+        }
+
+        var desired_idx: std.ArrayList(u32) = .empty;
+        defer desired_idx.deinit(self.tree.allocator);
+        try staged.childIndices(staged_parent, &desired_idx);
+
+        var desired: std.ArrayList(keyed.DesiredSibling) = .empty;
+        defer desired.deinit(self.tree.allocator);
+        try desired.ensureTotalCapacity(self.tree.allocator, desired_idx.items.len);
+        for (desired_idx.items) |sidx| {
+            const sn = staged.nodes.items[sidx];
+            desired.appendAssumeCapacity(.{
+                .staged_index = sidx,
+                .key = staged.resolveKey(sidx),
+                .kind = sn.kind,
+                .loc = sn.loc,
+            });
+        }
+
+        var plan_res = try keyed.plan(self.tree.allocator, parent_id, existing.items, desired.items, &self.diagnostic);
+        defer plan_res.deinit();
+
+        for (plan_res.unmount) |old_id| {
+            try journal.recordUnmount(old_id);
+            try self.patches.record(.{ .kind = .unmount, .mount = old_id, .parent = parent_id });
+        }
+
+        var next_order: std.ArrayList(ids.MountId) = .empty;
+        defer next_order.deinit(self.tree.allocator);
+        try next_order.ensureTotalCapacity(self.tree.allocator, plan_res.actions.len);
+
+        for (plan_res.actions) |act| {
+            switch (act) {
+                .reuse => |info| {
+                    self.stats.mounts_reused += 1;
+                    if (info.moved) {
+                        self.stats.moves += 1;
+                        try self.patches.record(.{ .kind = .reorder, .mount = info.mount, .parent = parent_id });
+                    }
+                    try self.applyNodeState(info.mount, staged, info.staged_index);
+                    try self.reconcileChildren(info.mount, staged, info.staged_index, journal);
+                    next_order.appendAssumeCapacity(info.mount);
+                },
+                .replace_kind => |info| {
+                    self.stats.mounts_replaced += 1;
+                    try journal.recordUnmount(info.old_mount);
+                    const created = try self.createSubtree(staged, info.staged_index, journal);
+                    try self.patches.record(.{ .kind = .replace_kind, .mount = created, .parent = parent_id });
+                    next_order.appendAssumeCapacity(created);
+                },
+                .create => |info| {
+                    const created = try self.createSubtree(staged, info.staged_index, journal);
+                    try self.patches.record(.{ .kind = .mount, .mount = created, .parent = parent_id });
+                    next_order.appendAssumeCapacity(created);
+                },
+            }
+        }
+
+        try self.tree.setChildOrder(parent_id, next_order.items);
+    }
+
+    fn createSubtree(
+        self: *Reconciler,
+        staged: *const descriptor.StagedTree,
+        staged_idx: u32,
+        journal: *staging.CommitJournal,
+    ) errors.Error!ids.MountId {
+        const sn = staged.nodes.items[staged_idx];
+        const mount = self.tree.allocMount(sn.kind, staged.resolveKey(staged_idx), sn.loc) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.StaleMount,
+        };
+        try journal.recordMount(mount);
+        self.stats.mounts_created += 1;
+
+        try self.applyNodeState(mount, staged, staged_idx);
+
+        var child_indices: std.ArrayList(u32) = .empty;
+        defer child_indices.deinit(self.tree.allocator);
+        try staged.childIndices(staged_idx, &child_indices);
+        for (child_indices.items) |cidx| {
+            const child_mount = try self.createSubtree(staged, cidx, journal);
+            try self.tree.appendChild(mount, child_mount);
+        }
+        return mount;
+    }
+
+    fn applyNodeState(
+        self: *Reconciler,
+        mount: ids.MountId,
+        staged: *const descriptor.StagedTree,
+        staged_idx: u32,
+    ) errors.Error!void {
+        const sn = staged.nodes.items[staged_idx];
+        if (self.strict_a11y_lint and sn.actionable and sn.visible) {
+            const has_label = sn.label_slice != null and sn.label_slice.?.len > 0;
+            const has_name = sn.accessible_name_slice != null and sn.accessible_name_slice.?.len > 0;
+            if (!has_label and !has_name) {
+                self.diagnostic.recordUnnamedActionable(mount, staged.resolveKey(staged_idx));
+                return error.UnnamedActionableControl;
+            }
+        }
+
+        const node = self.tree.resolve(mount) orelse return error.StaleMount;
+        const np = self.tree.getProps(mount) orelse return error.StaleMount;
+
+        // Apply lifecycle/semantic flags.
+        var flags = hot_node.HotNode.flag_alive;
+        if (sn.visible) flags |= hot_node.HotNode.flag_visible;
+        if (sn.enabled) flags |= hot_node.HotNode.flag_enabled;
+        if (sn.focusable) flags |= hot_node.HotNode.flag_focusable;
+        if (sn.busy) flags |= hot_node.HotNode.flag_busy;
+        if (sn.selected) flags |= hot_node.HotNode.flag_selected;
+        if (sn.checked) flags |= hot_node.HotNode.flag_checked;
+        if (sn.portal) flags |= hot_node.HotNode.flag_portal;
+        if (np.scope_id.isValid()) flags |= hot_node.HotNode.flag_has_scope;
+        node.flags = flags;
+
+        np.role = sn.role;
+        np.heading_level = sn.heading_level;
+        np.actionable = sn.actionable;
+        np.theme_id = sn.theme_id;
+        np.commit_rev = self.tree.version;
+
+        // Copy text strings into immutable TextStore.
+        if (sn.label_slice) |lbl| {
+            if (try self.tree.setLabel(mount, lbl)) {
+                try self.patches.record(.{ .kind = .update_text, .mount = mount, .dirty = props_mod.PropTag.text.dirtyMask() });
+            }
+        }
+        if (sn.accessible_name_slice) |an| {
+            if (try self.tree.setAccessibleName(mount, an)) {
+                try self.patches.record(.{ .kind = .update_semantics, .mount = mount, .dirty = props_mod.DirtySet.initOne(.semantics) });
+            }
+        }
+
+        // Diff concrete props and propagate narrow dirty masks only when changed.
+        const new_props = staged.propsOf(staged_idx);
+        const dirty = props_mod.diffPropsDirty(np.items.items, new_props);
+        if (dirty.count() > 0) {
+            np.items.clearRetainingCapacity();
+            try np.items.appendSlice(self.tree.allocator, new_props);
+            invalidation.markDirty(self.tree, mount, dirty);
+            self.stats.props_updated += 1;
+            try self.patches.record(.{ .kind = .update_props, .mount = mount, .dirty = dirty });
+        }
+
+        // Refresh reactive property bindings if any changed on this staged node.
+        const new_bindings = staged.bindings.items[sn.bindings_start..][0..sn.bindings_count];
+        for (np.bindings.items) |old_bid| {
+            self.tree.graph.disposeNode(reactive.ids.toNodeId(old_bid));
+        }
+        np.bindings.clearRetainingCapacity();
+        for (new_bindings) |sb| {
+            const bid = reactive_bridge.attachPropBinding(self.tree, mount, sb.prop, sb.source_node) catch return error.OutOfMemory;
+            _ = bid;
+        }
+    }
+
+    /// Clear a child rebuild ticket only if it matches the version this pass built
+    /// (spec/04-identity.md).
+    pub fn consumeChildTicket(self: *Reconciler, mount: ids.MountId, built_ticket: u64) bool {
+        const np = self.tree.getProps(mount) orelse return false;
+        if (np.rebuild_ticket == built_ticket) {
+            np.rebuild_ticket = 0;
+            return true;
+        }
+        return false;
+    }
+};
+
+test "reconciler commits, reuses keyed siblings, rejects unnamed actionable, and consumes tickets" {
+    var g = reactive.Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var scopes = reactive.ScopeTree.init(&g);
+    defer scopes.deinit();
+    var tree = try tree_mod.MountTree.init(std.testing.allocator, 1, &g, &scopes);
+    defer tree.deinit();
+    var rec = Reconciler.init(&tree);
+    defer rec.deinit();
+
+    var staged = descriptor.StagedTree.init(std.testing.allocator);
+    defer staged.deinit();
+
+    try staged.begin(rec.nextEpoch());
+    const n1 = try staged.appendNode(0, ids.Key.name("a"), .label, .none);
+    staged.nodes.items[n1].label_slice = try staged.copyString("Alpha");
+    const n2 = try staged.appendNode(0, ids.Key.name("b"), .label, .none);
+    staged.nodes.items[n2].label_slice = try staged.copyString("Beta");
+    staged.end();
+    try rec.commit(&staged);
+    try std.testing.expectEqual(@as(usize, 3), tree.live_count);
+    tree.verifyInvariants();
+
+    // Ticket guard clears only matching version.
+    var kids: std.ArrayList(ids.MountId) = .empty;
+    defer kids.deinit(std.testing.allocator);
+    try tree.childrenOf(tree.root_id, &kids);
+    tree.getProps(kids.items[0]).?.rebuild_ticket = 5;
+    try std.testing.expect(!rec.consumeChildTicket(kids.items[0], 4));
+    try std.testing.expect(rec.consumeChildTicket(kids.items[0], 5));
+
+    // Strict a11y lint rejects unnamed actionable control without mutating live tree.
+    rec.strict_a11y_lint = true;
+    try staged.begin(rec.nextEpoch());
+    const bad = try staged.appendNode(0, ids.Key.name("icon_btn"), .button, .none);
+    staged.nodes.items[bad].actionable = true;
+    staged.end();
+    try std.testing.expectError(error.UnnamedActionableControl, rec.commit(&staged));
+    try std.testing.expectEqual(errors.DiagnosticKind.unnamed_actionable, rec.diagnostic.kind);
+    try std.testing.expectEqual(@as(usize, 3), tree.live_count);
+}

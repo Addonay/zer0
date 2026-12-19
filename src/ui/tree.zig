@@ -1,0 +1,547 @@
+//! Retained UI mount tree storing contiguous 64-byte `HotNode` records,
+//! intrusive doubly-linked sibling topology, cold side tables, retained text
+//! pool, handlers, reactive scopes, and invariant checking (spec/04-identity.md,
+//! spec/53-internals.md).
+const std = @import("std");
+const core = @import("../core/root.zig");
+const utils = @import("../utils/root.zig");
+const reactive = @import("../reactive/root.zig");
+const ids = @import("ids.zig");
+const source_loc = @import("source_loc.zig");
+const props_mod = @import("props.zig");
+const hot_node = @import("hot_node.zig");
+const text_store = @import("text_store.zig");
+const handler_mod = @import("handler.zig");
+const semantics_mod = @import("semantics.zig");
+
+pub const NodeProps = struct {
+    items: std.ArrayList(props_mod.PropEntry) = .empty,
+    label_text: ids.TextId = ids.TextId.invalid(),
+    accessible_name_text: ids.TextId = ids.TextId.invalid(),
+    role: semantics_mod.Role = .none,
+    heading_level: u8 = 0,
+    actionable: bool = false,
+    theme_id: ids.ThemeId = ids.ThemeId.invalid(),
+    /// Optional retained reactive scope tied to this mount's lifetime.
+    scope_id: ids.ScopeId = ids.ScopeId.invalid(),
+    /// Optional reactive bindings attached directly to this mount.
+    bindings: std.ArrayList(reactive.ids.BindingId) = .empty,
+    /// Optional composing IME state or local editor snapshot marker (for reorder tests).
+    composition_active: bool = false,
+    composition_caret: usize = 0,
+    /// Revision incremented whenever this mount's subtree commits.
+    commit_rev: u64 = 1,
+    /// Pending rebuild ticket version (0 = clean).
+    rebuild_ticket: u64 = 0,
+};
+
+pub const MountTree = struct {
+    allocator: std.mem.Allocator,
+    namespace: ids.Namespace,
+    hot: std.ArrayList(hot_node.HotNode) = .empty,
+    free_head: u32 = hot_node.none_slot,
+    live_count: usize = 0,
+    root_id: ids.MountId = ids.MountId.invalid(),
+
+    /// Cold side tables indexed by generational `MountId`.
+    cold: utils.dense_map.SecondaryMap(ids.MountId, source_loc.ColdMeta),
+    props_store: utils.dense_map.SecondaryMap(ids.MountId, NodeProps),
+
+    texts: text_store.TextStore,
+    handlers: handler_mod.HandlerTable,
+    graph: *reactive.Graph,
+    scopes: *reactive.ScopeTree,
+    version: u64 = 1,
+    /// Total allocations/bytes accounted by subsystems.
+    peak_nodes: usize = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        namespace: ids.Namespace,
+        graph: *reactive.Graph,
+        scopes: *reactive.ScopeTree,
+    ) !MountTree {
+        var tree: MountTree = .{
+            .allocator = allocator,
+            .namespace = namespace,
+            .cold = utils.dense_map.SecondaryMap(ids.MountId, source_loc.ColdMeta).init(allocator),
+            .props_store = utils.dense_map.SecondaryMap(ids.MountId, NodeProps).init(allocator),
+            .texts = text_store.TextStore.init(allocator),
+            .handlers = handler_mod.HandlerTable.init(allocator),
+            .graph = graph,
+            .scopes = scopes,
+        };
+        errdefer tree.deinit();
+        tree.root_id = try tree.allocMount(.root, ids.Key.name("root"), .none);
+        return tree;
+    }
+
+    pub fn deinit(self: *MountTree) void {
+        // Release all owned text refs, key copies, prop lists, and bindings.
+        for (self.props_store.entries.items) |*entry| {
+            if (entry.generation != 0) {
+                self.releaseNodeProps(&entry.value);
+            }
+        }
+        for (self.cold.entries.items) |*entry| {
+            if (entry.generation != 0) {
+                if (entry.value.key_owned) |k| self.allocator.free(k);
+                if (entry.value.debug_label) |d| self.allocator.free(d);
+            }
+        }
+        self.cold.deinit();
+        self.props_store.deinit();
+        self.texts.deinit();
+        self.handlers.deinit();
+        self.hot.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn releaseNodeProps(self: *MountTree, np: *NodeProps) void {
+        np.items.deinit(self.allocator);
+        for (np.bindings.items) |bid| {
+            self.graph.disposeNode(reactive.ids.toNodeId(bid));
+        }
+        np.bindings.deinit(self.allocator);
+        if (np.label_text.isValid()) self.texts.release(np.label_text);
+        if (np.accessible_name_text.isValid()) self.texts.release(np.accessible_name_text);
+        if (np.scope_id.isValid()) self.scopes.disposeScope(np.scope_id);
+        np.label_text = ids.TextId.invalid();
+        np.accessible_name_text = ids.TextId.invalid();
+        np.scope_id = ids.ScopeId.invalid();
+    }
+
+    pub fn bumpVersion(self: *MountTree) u64 {
+        self.version +%= 1;
+        if (self.version == 0) self.version = 1;
+        return self.version;
+    }
+
+    pub fn resolve(self: *MountTree, id: ids.MountId) ?*hot_node.HotNode {
+        if (!id.isValid() or id.slot >= self.hot.items.len) return null;
+        const n = &self.hot.items[id.slot];
+        if (!n.isAlive() or n.generation != id.generation) return null;
+        return n;
+    }
+
+    pub fn resolveConst(self: *const MountTree, id: ids.MountId) ?*const hot_node.HotNode {
+        if (!id.isValid() or id.slot >= self.hot.items.len) return null;
+        const n = &self.hot.items[id.slot];
+        if (!n.isAlive() or n.generation != id.generation) return null;
+        return n;
+    }
+
+    pub fn isAlive(self: *const MountTree, id: ids.MountId) bool {
+        return self.resolveConst(id) != null;
+    }
+
+    pub fn getCold(self: *const MountTree, id: ids.MountId) ?*const source_loc.ColdMeta {
+        return self.cold.getConst(id);
+    }
+
+    pub fn getProps(self: *MountTree, id: ids.MountId) ?*NodeProps {
+        return self.props_store.get(id);
+    }
+
+    pub fn getPropsConst(self: *const MountTree, id: ids.MountId) ?*const NodeProps {
+        return self.props_store.getConst(id);
+    }
+
+    pub fn keyOf(self: *const MountTree, id: ids.MountId) ids.Key {
+        const meta = self.cold.getConst(id) orelse return .none;
+        return meta.key;
+    }
+
+    pub fn labelOf(self: *const MountTree, id: ids.MountId) ?[]const u8 {
+        const np = self.props_store.getConst(id) orelse return null;
+        if (!np.label_text.isValid()) return null;
+        return self.texts.get(np.label_text);
+    }
+
+    pub fn setLabel(self: *MountTree, id: ids.MountId, text: []const u8) !bool {
+        const node = self.resolve(id) orelse return error.StaleMount;
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const next_id = try self.texts.retain(text);
+        if (np.label_text.eql(next_id)) {
+            self.texts.release(next_id);
+            return false;
+        }
+        if (np.label_text.isValid()) self.texts.release(np.label_text);
+        np.label_text = next_id;
+        node.mergeDirty(props_mod.PropTag.text.dirtyMask());
+        return true;
+    }
+
+    pub fn setAccessibleName(self: *MountTree, id: ids.MountId, text: []const u8) !bool {
+        const node = self.resolve(id) orelse return error.StaleMount;
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const next_id = try self.texts.retain(text);
+        if (np.accessible_name_text.eql(next_id)) {
+            self.texts.release(next_id);
+            return false;
+        }
+        if (np.accessible_name_text.isValid()) self.texts.release(np.accessible_name_text);
+        np.accessible_name_text = next_id;
+        node.addDirty(.semantics);
+        return true;
+    }
+
+    /// Ensure this mount has a dedicated reactive `Scope` for `remember` state.
+    pub fn ensureScope(self: *MountTree, id: ids.MountId) !reactive.Scope {
+        if (!self.isAlive(id)) return error.StaleMount;
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (np.scope_id.isValid() and self.scopes.isAlive(np.scope_id)) {
+            return .{ .tree = self.scopes, .id = np.scope_id };
+        }
+        const s = try self.scopes.createRoot();
+        np.scope_id = s.id;
+        if (self.resolve(id)) |node| node.flags |= hot_node.HotNode.flag_has_scope;
+        return s;
+    }
+
+    /// Allocate a detached mount node with cold metadata and prop storage.
+    pub fn allocMount(
+        self: *MountTree,
+        kind: ids.ComponentKindId,
+        key: ids.Key,
+        loc: source_loc.SourceLoc,
+    ) !ids.MountId {
+        var owned_key: ?[]u8 = null;
+        var stored_key = key;
+        if (key == .text) {
+            owned_key = try self.allocator.dupe(u8, key.text.bytes);
+            stored_key = ids.Key.name(owned_key.?);
+        }
+        errdefer if (owned_key) |k| self.allocator.free(k);
+
+        var slot: u32 = undefined;
+        var generation: u32 = 1;
+        var reused = false;
+        if (self.free_head != hot_node.none_slot) {
+            reused = true;
+            slot = self.free_head;
+            const n = &self.hot.items[slot];
+            self.free_head = n.next_sibling;
+            generation = n.generation;
+            n.* = .{
+                .generation = generation,
+                .kind = @intCast(@intFromEnum(kind)),
+                .flags = hot_node.HotNode.flag_alive | hot_node.HotNode.flag_visible | hot_node.HotNode.flag_enabled,
+                .version = self.version,
+            };
+        } else {
+            if (self.hot.items.len >= ids.MountId.invalid_slot) return error.OutOfMemory;
+            slot = @intCast(self.hot.items.len);
+            try self.hot.append(self.allocator, .{
+                .generation = 1,
+                .kind = @intCast(@intFromEnum(kind)),
+                .flags = hot_node.HotNode.flag_alive | hot_node.HotNode.flag_visible | hot_node.HotNode.flag_enabled,
+                .version = self.version,
+            });
+        }
+        errdefer {
+            const n = &self.hot.items[slot];
+            n.flags = 0;
+            if (reused) {
+                n.next_sibling = self.free_head;
+                self.free_head = slot;
+            } else {
+                _ = self.hot.pop();
+            }
+        }
+
+        const id = ids.MountId.init(slot, generation);
+        _ = try self.cold.insert(id, .{
+            .key_owned = owned_key,
+            .key = stored_key,
+            .loc = loc,
+        });
+        owned_key = null;
+        errdefer {
+            if (self.cold.remove(id)) |old| {
+                if (old.key_owned) |k| self.allocator.free(k);
+            }
+        }
+
+        _ = try self.props_store.insert(id, .{});
+        self.live_count += 1;
+        if (self.live_count > self.peak_nodes) self.peak_nodes = self.live_count;
+        return id;
+    }
+
+    /// Detach `child_id` from its current parent's sibling list.
+    pub fn detach(self: *MountTree, child_id: ids.MountId) void {
+        const child = self.resolve(child_id) orelse return;
+        const parent_slot = child.parent;
+        if (parent_slot == hot_node.none_slot) return;
+        const parent = &self.hot.items[parent_slot];
+
+        if (child.prev_sibling != hot_node.none_slot) {
+            self.hot.items[child.prev_sibling].next_sibling = child.next_sibling;
+        } else if (parent.first_child == child_id.slot) {
+            parent.first_child = child.next_sibling;
+        }
+        if (child.next_sibling != hot_node.none_slot) {
+            self.hot.items[child.next_sibling].prev_sibling = child.prev_sibling;
+        } else if (parent.last_child == child_id.slot) {
+            parent.last_child = child.prev_sibling;
+        }
+        child.parent = hot_node.none_slot;
+        child.prev_sibling = hot_node.none_slot;
+        child.next_sibling = hot_node.none_slot;
+    }
+
+    /// Append `child_id` to the end of `parent_id`'s children.
+    pub fn appendChild(self: *MountTree, parent_id: ids.MountId, child_id: ids.MountId) !void {
+        if (!self.isAlive(parent_id) or !self.isAlive(child_id)) return error.StaleMount;
+        self.detach(child_id);
+        const parent = &self.hot.items[parent_id.slot];
+        const child = &self.hot.items[child_id.slot];
+        child.parent = parent_id.slot;
+        child.prev_sibling = parent.last_child;
+        child.next_sibling = hot_node.none_slot;
+        if (parent.last_child != hot_node.none_slot) {
+            self.hot.items[parent.last_child].next_sibling = child_id.slot;
+        } else {
+            parent.first_child = child_id.slot;
+        }
+        parent.last_child = child_id.slot;
+    }
+
+    /// Replace `parent_id`'s child order atomically with `ordered_children`.
+    /// Detaches any previously linked children first so deferred disposal can
+    /// never splice through stale `prev_sibling`/`next_sibling` links.
+    /// Preserves mount IDs, scopes, focus, and IME composition across reorder!
+    pub fn setChildOrder(self: *MountTree, parent_id: ids.MountId, ordered_children: []const ids.MountId) !void {
+        const parent = self.resolve(parent_id) orelse return error.StaleMount;
+        var old_curr = parent.first_child;
+        while (old_curr != hot_node.none_slot) {
+            const old_node = &self.hot.items[old_curr];
+            const next = old_node.next_sibling;
+            old_node.parent = hot_node.none_slot;
+            old_node.prev_sibling = hot_node.none_slot;
+            old_node.next_sibling = hot_node.none_slot;
+            old_curr = next;
+        }
+        parent.first_child = hot_node.none_slot;
+        parent.last_child = hot_node.none_slot;
+        var prev_slot: u32 = hot_node.none_slot;
+        for (ordered_children) |cid| {
+            const child = self.resolve(cid) orelse return error.StaleMount;
+            child.parent = parent_id.slot;
+            child.prev_sibling = prev_slot;
+            child.next_sibling = hot_node.none_slot;
+            if (prev_slot == hot_node.none_slot) {
+                parent.first_child = cid.slot;
+            } else {
+                self.hot.items[prev_slot].next_sibling = cid.slot;
+            }
+            prev_slot = cid.slot;
+        }
+        parent.last_child = prev_slot;
+    }
+
+    /// Collect the current ordered child `MountId`s of `parent_id`.
+    pub fn childrenOf(self: *const MountTree, parent_id: ids.MountId, out: *std.ArrayList(ids.MountId)) !void {
+        out.clearRetainingCapacity();
+        const parent = self.resolveConst(parent_id) orelse return;
+        var curr = parent.first_child;
+        while (curr != hot_node.none_slot) {
+            const n = self.hot.items[curr];
+            try out.append(self.allocator, ids.MountId.init(curr, n.generation));
+            curr = n.next_sibling;
+        }
+    }
+
+    /// Recursively (iteratively) dispose a mount subtree: invalidate generations
+    /// FIRST, remove handlers, release text/scopes/bindings, and recycle slots.
+    pub fn disposeSubtree(self: *MountTree, root_id: ids.MountId) usize {
+        if (!self.isAlive(root_id)) return 0;
+        self.detach(root_id);
+
+        var stack: std.ArrayList(ids.MountId) = .empty;
+        defer stack.deinit(self.allocator);
+        var order: std.ArrayList(ids.MountId) = .empty;
+        defer order.deinit(self.allocator);
+
+        stack.append(self.allocator, root_id) catch return 0;
+        while (stack.pop()) |curr| {
+            const n = self.resolveConst(curr) orelse continue;
+            order.append(self.allocator, curr) catch break;
+            var child_slot = n.first_child;
+            while (child_slot != hot_node.none_slot) {
+                const cn = self.hot.items[child_slot];
+                stack.append(self.allocator, ids.MountId.init(child_slot, cn.generation)) catch break;
+                child_slot = cn.next_sibling;
+            }
+        }
+
+        // Dispose leaves first.
+        var disposed: usize = 0;
+        var idx = order.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const id = order.items[idx];
+            const n = self.resolve(id) orelse continue;
+
+            // Invalidate generation immediately before running any cleanup!
+            n.flags = 0;
+            n.parent = hot_node.none_slot;
+            n.first_child = hot_node.none_slot;
+            n.last_child = hot_node.none_slot;
+            n.prev_sibling = hot_node.none_slot;
+            if (n.generation == std.math.maxInt(u32)) {
+                n.next_sibling = hot_node.none_slot;
+            } else {
+                n.generation += 1;
+                n.next_sibling = self.free_head;
+                self.free_head = id.slot;
+            }
+
+            _ = self.handlers.removeForMount(id);
+            if (self.props_store.remove(id)) |np_val| {
+                var np = np_val;
+                self.releaseNodeProps(&np);
+            }
+            if (self.cold.remove(id)) |meta| {
+                if (meta.key_owned) |k| self.allocator.free(k);
+                if (meta.debug_label) |d| self.allocator.free(d);
+            }
+            self.live_count -= 1;
+            disposed += 1;
+        }
+        return disposed;
+    }
+
+    pub fn reserveCapacity(self: *MountTree, expected_nodes: usize) !void {
+        try self.hot.ensureTotalCapacity(self.allocator, expected_nodes);
+    }
+
+    /// Iterative pre-order walk visiting every live descendant of `root_id`.
+    /// Safe for arbitrarily deep trees without overflowing the OS call stack.
+    pub fn walkPreOrder(
+        self: *const MountTree,
+        root_id: ids.MountId,
+        ctx: anytype,
+        comptime visitor: fn (@TypeOf(ctx), ids.MountId, usize) anyerror!void,
+    ) anyerror!void {
+        const Frame = struct { id: ids.MountId, depth: usize };
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, .{ .id = root_id, .depth = 0 });
+
+        while (stack.pop()) |frame| {
+            const hn = self.resolveConst(frame.id) orelse continue;
+            try visitor(ctx, frame.id, frame.depth);
+            var cslot = hn.last_child;
+            while (cslot != hot_node.none_slot) {
+                const cn = self.hot.items[cslot];
+                try stack.append(self.allocator, .{
+                    .id = ids.MountId.init(cslot, cn.generation),
+                    .depth = frame.depth + 1,
+                });
+                cslot = cn.prev_sibling;
+            }
+        }
+    }
+
+    /// Format the mount ancestry path from root down to `id` into `buf`.
+    /// When deeper than 32 levels, prefixes the tail with `.../`.
+    pub fn formatPath(self: *const MountTree, id: ids.MountId, buf: []u8) []const u8 {
+        var chain: [32]ids.MountId = undefined;
+        var len: usize = 0;
+        var truncated = false;
+        var curr = id;
+        while (true) {
+            const hn = self.resolveConst(curr) orelse break;
+            if (len >= chain.len) {
+                truncated = true;
+                break;
+            }
+            chain[len] = curr;
+            len += 1;
+            if (hn.parent == hot_node.none_slot) break;
+            curr = ids.MountId.init(hn.parent, self.hot.items[hn.parent].generation);
+        }
+        var stream = std.Io.Writer.fixed(buf);
+        if (truncated) stream.writeAll(".../") catch return stream.buffered();
+        var i = len;
+        while (i > 0) {
+            i -= 1;
+            if (i + 1 < len) stream.writeAll("/") catch break;
+            var kbuf: [64]u8 = undefined;
+            stream.writeAll(source_loc.formatKey(self.keyOf(chain[i]), &kbuf)) catch break;
+        }
+        return stream.buffered();
+    }
+
+    /// Approximate memory breakdown for `spec/53-internals.md` reporting.
+    pub fn memoryStats(self: *const MountTree) struct {
+        hot_bytes: usize,
+        text_bytes: usize,
+        handler_slots: usize,
+        live_nodes: usize,
+    } {
+        return .{
+            .hot_bytes = self.hot.items.len * @sizeOf(hot_node.HotNode),
+            .text_bytes = self.texts.live_bytes,
+            .handler_slots = self.handlers.live_count,
+            .live_nodes = self.live_count,
+        };
+    }
+
+    /// Check intrusive doubly-linked tree symmetry, parent links, and live counts.
+    pub fn verifyInvariants(self: *const MountTree) void {
+        var counted_live: usize = 0;
+        for (self.hot.items, 0..) |n, slot| {
+            if (!n.isAlive()) continue;
+            counted_live += 1;
+
+            var child = n.first_child;
+            var prev: u32 = hot_node.none_slot;
+            var last_seen: u32 = hot_node.none_slot;
+            while (child != hot_node.none_slot) {
+                const cn = self.hot.items[child];
+                std.debug.assert(cn.isAlive());
+                std.debug.assert(cn.parent == slot);
+                std.debug.assert(cn.prev_sibling == prev);
+                prev = child;
+                last_seen = child;
+                child = cn.next_sibling;
+            }
+            std.debug.assert(n.last_child == last_seen);
+        }
+        std.debug.assert(counted_live == self.live_count);
+    }
+};
+
+test "mount tree manages intrusive siblings, reorder preservation, and cascade disposal" {
+    var g = reactive.Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var scopes = reactive.ScopeTree.init(&g);
+    defer scopes.deinit();
+
+    var tree = try MountTree.init(std.testing.allocator, 1, &g, &scopes);
+    defer tree.deinit();
+
+    const a = try tree.allocMount(.label, ids.Key.name("a"), .none);
+    const b = try tree.allocMount(.input, ids.Key.name("b"), .none);
+    const c = try tree.allocMount(.label, ids.Key.name("c"), .none);
+    try tree.appendChild(tree.root_id, a);
+    try tree.appendChild(tree.root_id, b);
+    try tree.appendChild(tree.root_id, c);
+    tree.getProps(b).?.composition_active = true;
+    tree.getProps(b).?.composition_caret = 3;
+    tree.verifyInvariants();
+
+    // Reorder A/B/C -> C/A/B preserves B's identity and IME composition!
+    try tree.setChildOrder(tree.root_id, &.{ c, a, b });
+    tree.verifyInvariants();
+    try std.testing.expect(tree.getProps(b).?.composition_active);
+    try std.testing.expectEqual(@as(usize, 3), tree.getProps(b).?.composition_caret);
+
+    // Disposing subtree removes node & invalidates generation.
+    try std.testing.expectEqual(@as(usize, 1), tree.disposeSubtree(b));
+    try std.testing.expect(!tree.isAlive(b));
+    tree.verifyInvariants();
+}
