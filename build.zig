@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
         // Every example is one self-contained file. Shader examples compile it
         // twice: once for the window and once for each SPIR-V fragment stage.
         const is_lg = std.mem.eql(u8, spec.name, "liquid-glass");
-        const source = b.fmt("examples/{s}/main.zig", .{spec.name});
+        const source = b.fmt("examples/{s}.zig", .{ spec.name });
         const root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = target,
