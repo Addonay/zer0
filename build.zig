@@ -21,12 +21,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     lib.addOptions("build_options", opts);
-    const canvas = b.createModule(.{
-        .root_source_file = b.path("examples/canvas.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{ .{ .name = "zer0", .module = lib }, .{ .name = "wio", .module = wio.module("wio") } },
-    });
     const spv_target = b.resolveTargetQuery(.{
         .cpu_arch = .spirv32,
         .os_tag = .vulkan,
@@ -35,21 +29,6 @@ pub fn build(b: *std.Build) void {
         .cpu_model = .{ .explicit = &std.Target.spirv.cpu.vulkan_v1_2 },
     });
     const spv_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
-    const shader_math = b.createModule(.{
-        .root_source_file = b.path("examples/shader.zig"),
-        .target = spv_target,
-        .optimize = spv_optimize,
-    });
-    const lg_layout_host = b.createModule(.{
-        .root_source_file = b.path("examples/liquid-glass/layout.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const lg_layout_spv = b.createModule(.{
-        .root_source_file = b.path("examples/liquid-glass/layout.zig"),
-        .target = spv_target,
-        .optimize = spv_optimize,
-    });
     const examples = b.step("examples", "Build and install all six standalone examples");
     for ([_]struct { name: []const u8, shader: bool }{
         .{ .name = "liquid-glass", .shader = true },
@@ -59,53 +38,37 @@ pub fn build(b: *std.Build) void {
         .{ .name = "editor", .shader = false },
         .{ .name = "node-editor", .shader = false },
     }) |spec| {
+        // Every example is one self-contained file. Shader examples compile it
+        // twice: once for the window and once for each SPIR-V fragment stage.
         const is_lg = std.mem.eql(u8, spec.name, "liquid-glass");
+        const source = b.fmt("examples/{s}/main.zig", .{spec.name});
         const root_module = b.createModule(.{
-            .root_source_file = b.path(b.fmt("examples/{s}/main.zig", .{spec.name})),
+            .root_source_file = b.path(source),
             .target = target,
             .optimize = optimize,
-            .imports = if (is_lg)
-                &.{
-                    .{ .name = "zer0", .module = lib },
-                    .{ .name = "wio", .module = wio.module("wio") },
-                    .{ .name = "layout", .module = lg_layout_host },
-                }
-            else
-                &.{ .{ .name = "zer0", .module = lib }, .{ .name = "canvas", .module = canvas } },
+            .imports = &.{ .{ .name = "zer0", .module = lib }, .{ .name = "wio", .module = wio.module("wio") } },
         });
         if (spec.shader) {
-            const frag_mod = b.createModule(.{
-                .root_source_file = b.path(b.fmt("examples/{s}/scene.zig", .{spec.name})),
-                .target = spv_target,
-                .optimize = spv_optimize,
-                .strip = true,
-                .imports = if (is_lg)
-                    &.{ .{ .name = "shader", .module = shader_math }, .{ .name = "layout", .module = lg_layout_spv } }
-                else
-                    &.{.{ .name = "shader", .module = shader_math }},
-            });
-            const frag = b.addObject(.{
-                .name = b.fmt("zer0-{s}-frag", .{spec.name}),
-                .root_module = frag_mod,
-                .use_llvm = false,
-                .use_lld = false,
-            });
-            root_module.addAnonymousImport("scene.spv", .{ .root_source_file = frag.getEmittedBin() });
-            if (is_lg) {
-                const bg_mod = b.createModule(.{
-                    .root_source_file = b.path("examples/liquid-glass/backdrop.zig"),
+            const stages: u8 = if (is_lg) 2 else 1;
+            for (0..stages) |stage| {
+                const frag_mod = b.createModule(.{
+                    .root_source_file = b.path(source),
                     .target = spv_target,
                     .optimize = spv_optimize,
                     .strip = true,
-                    .imports = &.{ .{ .name = "shader", .module = shader_math }, .{ .name = "layout", .module = lg_layout_spv } },
                 });
-                const bg = b.addObject(.{
-                    .name = "zer0-liquid-glass-backdrop",
-                    .root_module = bg_mod,
+                if (is_lg) {
+                    const stage_opts = b.addOptions();
+                    stage_opts.addOption(u8, "stage", @as(u8, @intCast(stage + 1)));
+                    frag_mod.addOptions("shader_stage", stage_opts);
+                }
+                const frag = b.addObject(.{
+                    .name = b.fmt("zer0-{s}-frag{d}", .{ spec.name, stage }),
+                    .root_module = frag_mod,
                     .use_llvm = false,
                     .use_lld = false,
                 });
-                root_module.addAnonymousImport("backdrop.spv", .{ .root_source_file = bg.getEmittedBin() });
+                root_module.addAnonymousImport(if (stage == 0) "scene.spv" else "backdrop.spv", .{ .root_source_file = frag.getEmittedBin() });
             }
         }
         const example = b.addExecutable(.{
