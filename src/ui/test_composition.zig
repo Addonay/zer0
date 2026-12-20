@@ -106,7 +106,7 @@ test "WindowHost integrates View DSL, Zafi layout, pointer hit, and a11y snapsho
     try box.button(.cta, .{ .label = "Open", .activate = .open });
     host.staged.end();
 
-    try host.reconciler.commit(&host.staged);
+    try host.commitStaged();
     const frame = try host.endFrame(core.time.Instant.fromNs(0));
     defer std.testing.allocator.free(frame.semantic_patches);
     try std.testing.expect(frame.layout_ran);

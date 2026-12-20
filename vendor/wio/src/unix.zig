@@ -140,6 +140,9 @@ pub fn wait(options: wio.WaitOptions) void {
     while (std.c.read(pipe[0], &buf, buf.len) == buf.len) {}
 
     internal.wait = true;
+    // Vulkan WSI can leave already-read events in the Xlib queue.
+    // Drain them before polling a socket which may now be empty.
+    if (build_options.x11 and active == .x11) x11.update();
     if (timeout == -1) {
         while (internal.wait) {
             _ = std.c.poll(pollfds.items.ptr, @intCast(pollfds.items.len), timeout);

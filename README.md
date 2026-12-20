@@ -11,21 +11,57 @@ Use Zig 0.17.1 with a Wayland or X11 session and a Vulkan 1.3 driver. The first 
 ```sh
 zig build check
 zig build test
+zig build test-vulkan
 zig build run
 zig build run -- --smoke
+zig build run-counter
+zig build run-counter -- --smoke --trace
+zig build run-motion-probe
+zig build run-interact
+python3 scripts/verify_counter_x11.py
+python3 scripts/verify_motion_routing_x11.py
+python3 scripts/verify_interact_x11.py
 ```
+
+### Afterglow (`zig build run`)
 
 Move the pointer across the card to shift the mountain layers and highlight. Click the card or press Space to toggle zoom. Escape closes the window. Smoke mode presents three frames and exits.
 
-For a software-driver check on Fedora with Mesa and Xvfb installed, run after `zig build`.
+### Counter (`zig build run-counter`)
+
+A native retained example built strictly on the public typed `zer0.ui.View(Action)` API via `zer0.app.runWindow` (no access to `StagedTree.nodes`, raw props, `PaintOp`s, glyph emission, or mount rects). Supports pointer hover/press/capture/release/drag-out cancel, window focus loss cancel, `Tab`/`Shift+Tab` focus traversal with a visible focus ring, `Space`/`Enter` activation, reactive `Memo(bool)` enabling of **Reset**, window resize centering, and clean idle quiescence.
+
+### Motion Probe (`zig build run-motion-probe`)
+
+Uses `zer0.app.MotionRequest` and `WindowOptions.initial_motions` / `reduce_motion` (zero private action-map, slot, or paint-record access) to verify that pointer routing follows the displayed transformed pose instead of stale layout rects (`--dy -54` or `--dy 60`).
+
+### Scroll & Drag (`zig build run-interact`)
+
+A composed public-API example combining:
+- An outer clipped `.scroll` region containing `Item 1..8`, a draggable `Scroll Drag` button inside the scrollable content, and a nested `.scroll` (`Sub 1..4`).
+- **Explicit scroll & focus policies:**
+  - `Tab`/`Shift+Tab` (and window resize while keyboard focus is visible) automatically reveals the focused descendant with a `6 px` focus-ring margin across all nested `.scroll` ancestors (innermost first, accounting for effective reactive/motion offsets).
+  - Intentional wheel scrolling is never fought by focus-follow scrolling.
+  - Pressing `Enter`/`Space` while the focused control is scrolled out of view reveals it first without firing a hidden activation; a subsequent press activates visibly.
+  - `Home`/`End` jump to exact `0` and real content `max_scroll` (verified on lists `> 10,000` logical units).
+  - Wheel scrolling preserves fractional high-resolution deltas (`wheel_dy * 40.0` logical px) and chains unconsumed residual deltas upward to enclosing `.scroll` ancestors at bounds.
+- **Explicit drag lifecycle (`DragPhase`: `.begin`, `.update`, `.commit`, `.cancel`):**
+  - Pointer capture with a `6 px` drag threshold (click below threshold activates once; dragging suppresses click on release), `gesture_id` ownership checking, and application-owned pre-gesture baseline so `Escape` / focus loss / unmount rolls back only the current gesture and preserves prior drags and keyboard `Arrow` nudges.
+  - `.mouse_leave` clears hover only (`InputRouter.onPointerLeave`) without emitting synthetic off-screen deltas into active drags, and releasing outside the client area (`in_window = false`) never activates a button at stale `pointer_pos`.
+
+### Software-driver checks (X11 / Xvfb)
+
+On Linux with Mesa llvmpipe, `Xvfb`, `xdotool`, and ImageMagick `import` installed:
 
 ```sh
 xvfb-run -a -s "-screen 0 1280x900x24" env XDG_SESSION_TYPE=x11 \
-  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+  VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
   zig-out/bin/zer0 --smoke
+
+python3 scripts/verify_counter_x11.py
 ```
 
-Regenerate the Vulkan shader pair after editing the GLSL sources.
+Note: `src/spirv/` emits pure-Zig SPIR-V 1.3 for the retained renderer; the GLSL commands below apply only to the preserved Afterglow control shader pair.
 
 ```sh
 glslc src/renderer/fullscreen.vert -o src/renderer/fullscreen.vert.spv
@@ -34,12 +70,28 @@ glslc src/renderer/card.frag -o src/renderer/card.frag.spv
 
 ## Library boundary
 
-The package exports the `zer0` module in [src/root.zig](src/root.zig). [Afterglow](src/main.zig) is a consumer. Its scene receives logical input, computes card layout only on size changes and supplies physical uniforms for a fullscreen pass. [runSurface](src/desktop.zig) is an experimental one-window Linux API. It owns the host, swapchain and device. The application supplies a fragment shader with one uniform block at set 0, binding 0. The scene's fallible event handler runs before acquisition. Its uniform writer must not fail or perform IO. Returning false from advance lets the host sleep after drawing the final sample.
+The package exports the `zer0` module in [src/root.zig](src/root.zig):
+- **Afterglow control:** [src/main.zig](src/main.zig) and [src/desktop.zig](src/desktop.zig) (`runSurface`) remain untouched as the original procedural fullscreen Vulkan example.
+- **Authoritative retained runtime:** [src/app.zig](src/app.zig) (`UiRuntime(App)` and `runWindow`) owns the reactive graph, scope tree, `WindowHost`, `MotionEngine`, Cozmic `TextEngine` + shaped label cache, pure-Zig `GpuRenderer`, typed action map (pre-allocated before commit), Zafi layout, focus ring painting, strict prepare-before-acquire swapchain presentation with extent checking, and **displayed-geometry pointer routing**. `candidate_snap` is promoted to `displayed_snap` only after successful `present()` (or offscreen `executePass()`); deferred, discarded, mismatched, or failed frames never replace displayed hit geometry. Because OS display-confirmation timing (`wp_presentation` / `VK_GOOGLE_display_timing`) is not yet wired, successful submission/present is the fallback promotion boundary.
+- **Typed authoring:** [src/counter_main.zig](src/counter_main.zig), [src/motion_probe_main.zig](src/motion_probe_main.zig), and [src/interact_main.zig](src/interact_main.zig) consume only `zer0.ui.View(Action)`, `zer0.reactive`, and `zer0.app.runWindow`.
 
-The public foundation also includes logical geometry, a critically damped spring, a centered flex layout and borrowed UTF-8 text with grapheme-aware navigation. Linux defaults to Cozmic's system library mode. Use `-Dsystem-libs=false` to bundle its native dependencies. The example does not draw text yet.
+Linux defaults to Cozmic's system library mode. Use `-Dsystem-libs=false` to bundle its native dependencies.
 
-## Status
+## Status and verified boundaries
 
-Tested on Wayland with RADV and X11 with Mesa llvmpipe. The [source ledger](SOURCES.md) describes code reuse. Windows and macOS hosting, a general widget tree, text rendering, accessibility, presentation feedback and device recovery remain future work. The 8 ms animation retry interval is provisional. The screenshot is from X11. No performance claims have been validated.
+Tested on Linux only: Wayland with `AMD Radeon Graphics (RADV RENOIR)` and X11/Xvfb with Mesa `llvmpipe`.
 
-Read the [design guide](spec/README.md) and [native backend decision](spec/56-native.md) for the longer-term plan.
+- **Native interactive windows (`zer0-counter`, `zer0-motion-probe`, `zer0-interact`):** Smoke-tested on Wayland/RADV (`--smoke --trace`). Externally driven on X11/Xvfb/`llvmpipe` via `xdotool` + ImageMagick `import`:
+  - `python3 scripts/verify_counter_x11.py`: disabled Reset noop, `0→1→2`, `Space`/`Enter` (`2→4`), drag-out cancel, `Shift+Tab`+`Space` (`4→3`), `9→10` glyph width reflow, `480x360→640x460` centered resize, reactively enabled Reset back to exact `0` pixels, and idle quiescence (`frames` flat over `0.8s`).
+  - `python3 scripts/verify_motion_routing_x11.py`: translated `+` button at `dy=-54` and `dy=+60` hits the visible pose (`actions=1`) and misses the vacated layout pose (`+0`).
+  - `python3 scripts/verify_interact_x11.py`: verifies visible sky-blue focus rings across all 14 `Tab` stops (outer `Item 1..8`, `Scroll Drag`, nested `Sub 1..4`, main handle), `Shift+Tab` + `Return` on `Item 5`, intentional wheel scroll away + hidden `Return` reveal-before-activate, click after auto-scroll, handle click without drag, `260→320` drag commit, `320→360` + `Escape` restoring baseline `320`, actual departure outside native client area (`screen 20,20` with window at `100,100`) without synthetic `-10000` jump or stale click, keyboard `ArrowRight` preserving committed position, and idle quiescence.
+- **Offscreen Vulkan regression suite (`zig build test-vulkan` on RADV):**
+  - **A–C:** Rects, offset clips, fractional scale, rounded rects, borders, shadows, opacity groups, Cozmic/Zafi label shaping, wrap resize, and color-only no-reshape updates.
+  - **F:** Settled and active motion poses via `frame_driver.applyMotionToSnapshot` (including unrelated resize, reduced-motion return to `0`, idle wake quiescence, recycled generation isolation, and isolated opacity group animation).
+  - **G:** Clipped virtual list rendering; the `warm_allocs=0` measurement covers `syncViewport` only, **not** end-to-end scroll frame allocations.
+  - **H:** Two offscreen material fixtures — **not** a public Afterglow control replacement.
+  - **I:** Manually constructed 3-card offscreen composition.
+  - **J:** Two `WindowHost` instances targeting two offscreen surfaces with manual painting — **not** two native OS windows.
+- **Not yet implemented / unverified:** OS presentation-timing feedback (`wp_presentation` / `VK_GOOGLE_display_timing`), OS accessibility IPC (AT-SPI2 / NSAccessibility / UIA; `AccessibilityBridge.platform_status` is `.in_process_only`), Metal/D3D12 backends, macOS/Windows hosting, end-to-end zero-alloc scroll profiling, device-lost recovery, multi-touch/pinch/fling/DnD, and any general gesture subsystem. The 8 ms animation retry interval is provisional. No general performance claims have been validated.
+
+The [source ledger](SOURCES.md) describes code reuse. Read the [design guide](spec/README.md) and [native backend decision](spec/56-native.md) for the longer-term plan.

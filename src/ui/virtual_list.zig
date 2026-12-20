@@ -169,6 +169,9 @@ pub const RowPool = struct {
         mount: ids.MountId = ids.MountId.invalid(),
         bound_key: ?u64 = null,
         generation: u32 = 1,
+        bound_generation: u32 = 0,
+        image_id: u32 = 0,
+        image_token: u64 = 1,
         hover: bool = false,
         composing: bool = false,
         pinned: bool = false,
@@ -191,6 +194,7 @@ pub const RowPool = struct {
         for (self.slots.items, 0..) |*s, i| {
             if (s.bound_key == null) {
                 s.bound_key = key;
+                s.image_id = 0;
                 s.hover = false;
                 s.composing = false;
                 return i;
@@ -204,12 +208,33 @@ pub const RowPool = struct {
         return error.CapacityExceeded;
     }
 
-    /// Release a slot, cancelling hover/composition and bumping generation so
-    /// recycled slots never inherit previous item state.
+    /// Apply an async decoded image ONLY if the slot is still bound to the
+    /// exact item key and request token that issued the decode.
+    pub fn completeAsyncImage(
+        self: *RowPool,
+        slot_index: usize,
+        expected_key: u64,
+        expected_token: u64,
+        image_id: u32,
+    ) bool {
+        if (slot_index >= self.slots.items.len) return false;
+        var s = &self.slots.items[slot_index];
+        if (s.bound_key == null or s.bound_key.? != expected_key or s.image_token != expected_token) {
+            return false;
+        }
+        s.image_id = image_id;
+        return true;
+    }
+
+    /// Release a slot, cancelling hover/composition/image state and bumping
+    /// generation + image token so recycled slots never inherit previous item state.
     pub fn release(self: *RowPool, slot_index: usize) void {
         var s = &self.slots.items[slot_index];
         if (s.pinned) return;
         s.bound_key = null;
+        s.image_id = 0;
+        s.image_token +%= 1;
+        if (s.image_token == 0) s.image_token = 1;
         s.hover = false;
         s.composing = false;
         s.generation +%= 1;

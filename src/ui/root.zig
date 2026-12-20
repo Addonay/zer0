@@ -15,6 +15,7 @@ pub const handler = @import("handler.zig");
 pub const context = @import("context.zig");
 pub const component = @import("component.zig");
 pub const custom_paint = @import("custom_paint.zig");
+pub const window_icons = @import("window_icons.zig");
 pub const view = @import("view.zig");
 pub const tree = @import("tree.zig");
 pub const reconcile_keyed = @import("reconcile_keyed.zig");
@@ -58,6 +59,7 @@ pub const oracle = @import("oracle.zig");
 pub const test_counter = @import("test_counter.zig");
 pub const test_palette = @import("test_palette.zig");
 pub const test_composition = @import("test_composition.zig");
+pub const test_milestones_d_e = @import("test_milestones_d_e.zig");
 pub const test_suite = @import("test_suite.zig");
 
 pub const MountId = ids.MountId;

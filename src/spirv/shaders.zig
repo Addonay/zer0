@@ -14,6 +14,474 @@ const module = @import("module.zig");
 const validator = @import("validator.zig");
 const reflect = @import("reflect.zig");
 
+/// Pure-Zig bounded UI vertex shader consuming `UiVertex` attributes (`loc 0..4`)
+/// and `FrameUniforms { vec4 viewport_scale }` at `set=0, binding=0`.
+/// Converts top-left physical framebuffer pixels `(x, y)` into Vulkan's
+/// flipped-viewport NDC (`(-1, +1)` top-left, `(+1, -1)` bottom-right).
+pub fn buildUiQuadVert(allocator: std.mem.Allocator) ![]align(4) u8 {
+    var mb = module.ModuleBuilder.init(allocator);
+    defer mb.deinit();
+
+    try mb.addCapability(.shader);
+    try mb.setMemoryModel(.logical, .glsl450);
+
+    const void_t = try mb.typeVoid();
+    const fn_t = try mb.typeFunction(void_t, &.{});
+    const f32_t = try mb.typeFloat(32);
+    const v2f_t = try mb.typeVector(f32_t, 2);
+    const v4f_t = try mb.typeVector(f32_t, 4);
+
+    const ubo_t = try mb.typeStruct(&.{v4f_t});
+    try mb.decorate(ubo_t.raw(), .block, &.{});
+    try mb.memberDecorate(ubo_t, 0, .offset, &.{0});
+
+    const ptr_ubo = try mb.typePointer(.uniform, ubo_t);
+    const ptr_ubo_v4f = try mb.typePointer(.uniform, v4f_t);
+    const ptr_in_v2f = try mb.typePointer(.input, v2f_t);
+    const ptr_in_v4f = try mb.typePointer(.input, v4f_t);
+    const ptr_out_v2f = try mb.typePointer(.output, v2f_t);
+    const ptr_out_v4f = try mb.typePointer(.output, v4f_t);
+
+    const ubo_var = try mb.globalVar(ptr_ubo, .uniform);
+    const in_pos = try mb.globalVar(ptr_in_v2f, .input);
+    const in_uv = try mb.globalVar(ptr_in_v2f, .input);
+    const in_col = try mb.globalVar(ptr_in_v4f, .input);
+    const in_params = try mb.globalVar(ptr_in_v4f, .input);
+    const in_rect = try mb.globalVar(ptr_in_v4f, .input);
+
+    const out_pos = try mb.globalVar(ptr_out_v4f, .output);
+    const out_uv = try mb.globalVar(ptr_out_v2f, .output);
+    const out_col = try mb.globalVar(ptr_out_v4f, .output);
+    const out_params = try mb.globalVar(ptr_out_v4f, .output);
+    const out_rect = try mb.globalVar(ptr_out_v4f, .output);
+
+    try mb.decorate(ubo_var.raw(), .descriptor_set, &.{0});
+    try mb.decorate(ubo_var.raw(), .binding, &.{0});
+    try mb.decorate(in_pos.raw(), .location, &.{0});
+    try mb.decorate(in_uv.raw(), .location, &.{1});
+    try mb.decorate(in_col.raw(), .location, &.{2});
+    try mb.decorate(in_params.raw(), .location, &.{3});
+    try mb.decorate(in_rect.raw(), .location, &.{4});
+
+    try mb.decorate(out_pos.raw(), .built_in, &.{@intFromEnum(spec.BuiltIn.position)});
+    try mb.decorate(out_uv.raw(), .location, &.{0});
+    try mb.decorate(out_col.raw(), .location, &.{1});
+    try mb.decorate(out_params.raw(), .location, &.{2});
+    try mb.decorate(out_rect.raw(), .location, &.{3});
+
+    const c_0i = try mb.constI32(0);
+    const c_0f = try mb.constF32(0.0);
+    const c_1f = try mb.constF32(1.0);
+    const c_2f = try mb.constF32(2.0);
+
+    const main_fn = try mb.beginFunction(void_t, fn_t);
+    _ = try mb.label();
+
+    const pos = try mb.load(v2f_t, in_pos.raw());
+    const vp_vec = try mb.load(v4f_t, (try mb.accessChain(ptr_ubo_v4f, ubo_var.raw(), &.{c_0i.raw()})).raw());
+    const px = try mb.compositeExtract(f32_t, pos.raw(), 0);
+    const py = try mb.compositeExtract(f32_t, pos.raw(), 1);
+    const vw = try mb.compositeExtract(f32_t, vp_vec.raw(), 0);
+    const vh = try mb.compositeExtract(f32_t, vp_vec.raw(), 1);
+
+    const ux = try mb.emitResult(.f_div, f32_t, &.{ px.raw(), vw.raw() });
+    const uy = try mb.emitResult(.f_div, f32_t, &.{ py.raw(), vh.raw() });
+    const nx = try mb.emitResult(.f_sub, f32_t, &.{
+        (try mb.emitResult(.f_mul, f32_t, &.{ ux.raw(), c_2f.raw() })).raw(),
+        c_1f.raw(),
+    });
+    // Vulkan backend flips viewport height negative, so NDC y=+1 is top edge.
+    const ny = try mb.emitResult(.f_sub, f32_t, &.{
+        c_1f.raw(),
+        (try mb.emitResult(.f_mul, f32_t, &.{ uy.raw(), c_2f.raw() })).raw(),
+    });
+    const gl_pos = try mb.compositeConstruct(v4f_t, &.{ nx.raw(), ny.raw(), c_0f.raw(), c_1f.raw() });
+    try mb.store(out_pos.raw(), gl_pos.raw());
+    try mb.store(out_uv.raw(), (try mb.load(v2f_t, in_uv.raw())).raw());
+    try mb.store(out_col.raw(), (try mb.load(v4f_t, in_col.raw())).raw());
+    try mb.store(out_params.raw(), (try mb.load(v4f_t, in_params.raw())).raw());
+    try mb.store(out_rect.raw(), (try mb.load(v4f_t, in_rect.raw())).raw());
+    try mb.ret();
+    try mb.endFunction();
+
+    try mb.addEntryPoint(.vertex, main_fn, "main", &.{
+        in_pos, in_uv, in_col, in_params, in_rect,
+        out_pos, out_uv, out_col, out_params, out_rect,
+    });
+    return mb.finalizeBytes(allocator);
+}
+
+const ClipUboDecl = struct {
+    f32_t: types.TypeId,
+    bool_t: types.TypeId,
+    v2f_t: types.TypeId,
+    v4f_t: types.TypeId,
+    ptr_ubo_v4f: types.TypeId,
+    fc_var: types.VarId,
+    clip_ubo_var: types.VarId,
+    c_0i: types.Id,
+    c_1i: types.Id,
+    c_2i: types.Id,
+    c_0f: types.Id,
+    c_half: types.Id,
+    c_neg_half: types.Id,
+    c_1f: types.Id,
+    c_15: types.Id,
+    v2_zero: types.Id,
+};
+
+fn declareClipUbo(
+    mb: *module.ModuleBuilder,
+    f32_t: types.TypeId,
+    bool_t: types.TypeId,
+    v2f_t: types.TypeId,
+    v4f_t: types.TypeId,
+    fc_var: types.VarId,
+) !ClipUboDecl {
+    const ubo_t = try mb.typeStruct(&.{ v4f_t, v4f_t, v4f_t });
+    try mb.decorate(ubo_t.raw(), .block, &.{});
+    try mb.memberDecorate(ubo_t, 0, .offset, &.{0});
+    try mb.memberDecorate(ubo_t, 1, .offset, &.{16});
+    try mb.memberDecorate(ubo_t, 2, .offset, &.{32});
+
+    const ptr_ubo = try mb.typePointer(.uniform, ubo_t);
+    const ptr_ubo_v4f = try mb.typePointer(.uniform, v4f_t);
+    const clip_ubo_var = try mb.globalVar(ptr_ubo, .uniform);
+    try mb.decorate(clip_ubo_var.raw(), .descriptor_set, &.{0});
+    try mb.decorate(clip_ubo_var.raw(), .binding, &.{1});
+
+    const c_0f = try mb.constF32(0.0);
+    return .{
+        .f32_t = f32_t,
+        .bool_t = bool_t,
+        .v2f_t = v2f_t,
+        .v4f_t = v4f_t,
+        .ptr_ubo_v4f = ptr_ubo_v4f,
+        .fc_var = fc_var,
+        .clip_ubo_var = clip_ubo_var,
+        .c_0i = try mb.constI32(0),
+        .c_1i = try mb.constI32(1),
+        .c_2i = try mb.constI32(2),
+        .c_0f = c_0f,
+        .c_half = try mb.constF32(0.5),
+        .c_neg_half = try mb.constF32(-0.5),
+        .c_1f = try mb.constF32(1.0),
+        .c_15 = try mb.constF32(1.5),
+        .v2_zero = try mb.constComposite(v2f_t, &.{ c_0f, c_0f }),
+    };
+}
+
+fn emitSingleRoundedClipCov(
+    mb: *module.ModuleBuilder,
+    d: ClipUboDecl,
+    fxy: types.Id,
+    clip_rect: types.Id,
+    radius: types.Id,
+) !types.Id {
+    const center = try mb.vectorShuffle(d.v2f_t, clip_rect.raw(), clip_rect.raw(), &.{ 0, 1 });
+    const half_sz = try mb.vectorShuffle(d.v2f_t, clip_rect.raw(), clip_rect.raw(), &.{ 2, 3 });
+    const p = try mb.extGlsl(d.v2f_t, .f_abs, &.{
+        (try mb.emitResult(.f_sub, d.v2f_t, &.{ fxy.raw(), center.raw() })).raw(),
+    });
+    const r_vec = try mb.compositeConstruct(d.v2f_t, &.{ radius.raw(), radius.raw() });
+    const q = try mb.emitResult(.f_add, d.v2f_t, &.{
+        (try mb.emitResult(.f_sub, d.v2f_t, &.{ p.raw(), half_sz.raw() })).raw(),
+        r_vec.raw(),
+    });
+    const q_pos = try mb.extGlsl(d.v2f_t, .f_max, &.{ q.raw(), d.v2_zero.raw() });
+    const out_d = try mb.extGlsl(d.f32_t, .length, &.{q_pos.raw()});
+    const qx = try mb.compositeExtract(d.f32_t, q.raw(), 0);
+    const qy = try mb.compositeExtract(d.f32_t, q.raw(), 1);
+    const in_d = try mb.extGlsl(d.f32_t, .f_min, &.{
+        (try mb.extGlsl(d.f32_t, .f_max, &.{ qx.raw(), qy.raw() })).raw(),
+        d.c_0f.raw(),
+    });
+    const sdf = try mb.emitResult(.f_sub, d.f32_t, &.{
+        (try mb.emitResult(.f_add, d.f32_t, &.{ out_d.raw(), in_d.raw() })).raw(),
+        radius.raw(),
+    });
+    return mb.emitResult(.f_sub, d.f32_t, &.{
+        d.c_1f.raw(),
+        (try mb.extGlsl(d.f32_t, .smooth_step, &.{ d.c_neg_half.raw(), d.c_half.raw(), sdf.raw() })).raw(),
+    });
+}
+
+fn emitRoundedClipMultiply(mb: *module.ModuleBuilder, d: ClipUboDecl, col: types.Id) !types.Id {
+    const fc = try mb.load(d.v4f_t, d.fc_var.raw());
+    const fxy = try mb.vectorShuffle(d.v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
+    const c0 = try mb.load(d.v4f_t, (try mb.accessChain(d.ptr_ubo_v4f, d.clip_ubo_var.raw(), &.{d.c_0i.raw()})).raw());
+    const c1 = try mb.load(d.v4f_t, (try mb.accessChain(d.ptr_ubo_v4f, d.clip_ubo_var.raw(), &.{d.c_1i.raw()})).raw());
+    const cr = try mb.load(d.v4f_t, (try mb.accessChain(d.ptr_ubo_v4f, d.clip_ubo_var.raw(), &.{d.c_2i.raw()})).raw());
+    const r0 = try mb.compositeExtract(d.f32_t, cr.raw(), 0);
+    const r1 = try mb.compositeExtract(d.f32_t, cr.raw(), 1);
+    const cnt = try mb.compositeExtract(d.f32_t, cr.raw(), 2);
+
+    const cov0 = try emitSingleRoundedClipCov(mb, d, fxy, c0, r0);
+    const has0 = try mb.emitResult(.f_ord_greater_than, d.bool_t, &.{ cnt.raw(), d.c_half.raw() });
+    const eff0 = try mb.emitResult(.select, d.f32_t, &.{ has0.raw(), cov0.raw(), d.c_1f.raw() });
+
+    const cov1 = try emitSingleRoundedClipCov(mb, d, fxy, c1, r1);
+    const has1 = try mb.emitResult(.f_ord_greater_than, d.bool_t, &.{ cnt.raw(), d.c_15.raw() });
+    const eff1 = try mb.emitResult(.select, d.f32_t, &.{ has1.raw(), cov1.raw(), d.c_1f.raw() });
+
+    const clip_cov = try mb.emitResult(.f_mul, d.f32_t, &.{ eff0.raw(), eff1.raw() });
+    return mb.emitResult(.vector_times_scalar, d.v4f_t, &.{ col.raw(), clip_cov.raw() });
+}
+
+/// Pure-Zig fragment shader emitting linear premultiplied vertex color with
+/// hard pixel-exact quad boundaries (used for solid rects) plus up to 2 nested
+/// rounded clips from `ClipUniforms` (`set=0, binding=1`).
+pub fn buildUiSolidFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
+    var mb = module.ModuleBuilder.init(allocator);
+    defer mb.deinit();
+
+    try mb.addCapability(.shader);
+    _ = try mb.importGlslStd450();
+    try mb.setMemoryModel(.logical, .glsl450);
+
+    const void_t = try mb.typeVoid();
+    const fn_t = try mb.typeFunction(void_t, &.{});
+    const f32_t = try mb.typeFloat(32);
+    const bool_t = try mb.typeBool();
+    const v2f_t = try mb.typeVector(f32_t, 2);
+    const v4f_t = try mb.typeVector(f32_t, 4);
+
+    const ptr_in_v2f = try mb.typePointer(.input, v2f_t);
+    const ptr_in_v4f = try mb.typePointer(.input, v4f_t);
+    const ptr_out_v4f = try mb.typePointer(.output, v4f_t);
+
+    const fc_var = try mb.globalVar(ptr_in_v4f, .input);
+    const in_uv = try mb.globalVar(ptr_in_v2f, .input);
+    const in_col = try mb.globalVar(ptr_in_v4f, .input);
+    const in_params = try mb.globalVar(ptr_in_v4f, .input);
+    const in_rect = try mb.globalVar(ptr_in_v4f, .input);
+    const out_var = try mb.globalVar(ptr_out_v4f, .output);
+
+    try mb.decorate(fc_var.raw(), .built_in, &.{@intFromEnum(spec.BuiltIn.frag_coord)});
+    try mb.decorate(in_uv.raw(), .location, &.{0});
+    try mb.decorate(in_col.raw(), .location, &.{1});
+    try mb.decorate(in_params.raw(), .location, &.{2});
+    try mb.decorate(in_rect.raw(), .location, &.{3});
+    try mb.decorate(out_var.raw(), .location, &.{0});
+
+    const clip_d = try declareClipUbo(&mb, f32_t, bool_t, v2f_t, v4f_t, fc_var);
+
+    const main_fn = try mb.beginFunction(void_t, fn_t);
+    _ = try mb.label();
+    const col = try mb.load(v4f_t, in_col.raw());
+    const out_col = try emitRoundedClipMultiply(&mb, clip_d, col);
+    try mb.store(out_var.raw(), out_col.raw());
+    try mb.ret();
+    try mb.endFunction();
+
+    try mb.addEntryPoint(.fragment, main_fn, "main", &.{ fc_var, in_uv, in_col, in_params, in_rect, out_var });
+    try mb.addExecutionMode(main_fn, .origin_upper_left, &.{});
+    return mb.finalizeBytes(allocator);
+}
+
+/// Pure-Zig analytic SDF fragment shader supporting rounded-rect fills (`mode=1`),
+/// rounded borders (`mode=2`), and Gaussian outer drop shadows (`mode=3`).
+/// `params = (radius_px, border_w_px, shadow_sigma_px, mode)`
+/// `rect_local = (center_x, center_y, half_w, half_h)` in top-left physical px.
+pub fn buildUiShapeFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
+    var mb = module.ModuleBuilder.init(allocator);
+    defer mb.deinit();
+
+    try mb.addCapability(.shader);
+    _ = try mb.importGlslStd450();
+    try mb.setMemoryModel(.logical, .glsl450);
+
+    const void_t = try mb.typeVoid();
+    const fn_t = try mb.typeFunction(void_t, &.{});
+    const f32_t = try mb.typeFloat(32);
+    const bool_t = try mb.typeBool();
+    const v2f_t = try mb.typeVector(f32_t, 2);
+    const v4f_t = try mb.typeVector(f32_t, 4);
+
+    const ptr_in_v2f = try mb.typePointer(.input, v2f_t);
+    const ptr_in_v4f = try mb.typePointer(.input, v4f_t);
+    const ptr_out_v4f = try mb.typePointer(.output, v4f_t);
+
+    const fc_var = try mb.globalVar(ptr_in_v4f, .input);
+    const in_uv = try mb.globalVar(ptr_in_v2f, .input);
+    const in_col = try mb.globalVar(ptr_in_v4f, .input);
+    const in_params = try mb.globalVar(ptr_in_v4f, .input);
+    const in_rect = try mb.globalVar(ptr_in_v4f, .input);
+    const out_var = try mb.globalVar(ptr_out_v4f, .output);
+
+    try mb.decorate(fc_var.raw(), .built_in, &.{@intFromEnum(spec.BuiltIn.frag_coord)});
+    try mb.decorate(in_uv.raw(), .location, &.{0});
+    try mb.decorate(in_col.raw(), .location, &.{1});
+    try mb.decorate(in_params.raw(), .location, &.{2});
+    try mb.decorate(in_rect.raw(), .location, &.{3});
+    try mb.decorate(out_var.raw(), .location, &.{0});
+
+    const clip_d = try declareClipUbo(&mb, f32_t, bool_t, v2f_t, v4f_t, fc_var);
+    const c_0f = clip_d.c_0f;
+    const c_half = clip_d.c_half;
+    const c_neg_half = clip_d.c_neg_half;
+    const c_1f = clip_d.c_1f;
+    const c_15 = clip_d.c_15;
+    const c_25 = try mb.constF32(2.5);
+    const c_eps = try mb.constF32(0.001);
+    const v2_zero = clip_d.v2_zero;
+
+    const main_fn = try mb.beginFunction(void_t, fn_t);
+    _ = try mb.label();
+
+    const fc = try mb.load(v4f_t, fc_var.raw());
+    const col = try mb.load(v4f_t, in_col.raw());
+    const params = try mb.load(v4f_t, in_params.raw());
+    const rloc = try mb.load(v4f_t, in_rect.raw());
+
+    const fxy = try mb.vectorShuffle(v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
+    const center = try mb.vectorShuffle(v2f_t, rloc.raw(), rloc.raw(), &.{ 0, 1 });
+    const half_sz = try mb.vectorShuffle(v2f_t, rloc.raw(), rloc.raw(), &.{ 2, 3 });
+    const radius = try mb.compositeExtract(f32_t, params.raw(), 0);
+    const border_w = try mb.compositeExtract(f32_t, params.raw(), 1);
+    const sigma_raw = try mb.compositeExtract(f32_t, params.raw(), 2);
+    const mode = try mb.compositeExtract(f32_t, params.raw(), 3);
+
+    const p = try mb.extGlsl(v2f_t, .f_abs, &.{
+        (try mb.emitResult(.f_sub, v2f_t, &.{ fxy.raw(), center.raw() })).raw(),
+    });
+    const r_vec = try mb.compositeConstruct(v2f_t, &.{ radius.raw(), radius.raw() });
+    const q = try mb.emitResult(.f_add, v2f_t, &.{
+        (try mb.emitResult(.f_sub, v2f_t, &.{ p.raw(), half_sz.raw() })).raw(),
+        r_vec.raw(),
+    });
+    const q_pos = try mb.extGlsl(v2f_t, .f_max, &.{ q.raw(), v2_zero.raw() });
+    const out_d = try mb.extGlsl(f32_t, .length, &.{q_pos.raw()});
+    const qx = try mb.compositeExtract(f32_t, q.raw(), 0);
+    const qy = try mb.compositeExtract(f32_t, q.raw(), 1);
+    const in_d = try mb.extGlsl(f32_t, .f_min, &.{
+        (try mb.extGlsl(f32_t, .f_max, &.{ qx.raw(), qy.raw() })).raw(),
+        c_0f.raw(),
+    });
+    const sdf = try mb.emitResult(.f_sub, f32_t, &.{
+        (try mb.emitResult(.f_add, f32_t, &.{ out_d.raw(), in_d.raw() })).raw(),
+        radius.raw(),
+    });
+
+    // Mode 1: filled rounded rect coverage = 1 - smoothstep(-0.5, 0.5, sdf)
+    const cov_fill = try mb.emitResult(.f_sub, f32_t, &.{
+        c_1f.raw(),
+        (try mb.extGlsl(f32_t, .smooth_step, &.{ c_neg_half.raw(), c_half.raw(), sdf.raw() })).raw(),
+    });
+
+    // Mode 2: inner border ring coverage = inside outer edge AND outside inner edge (sdf + border_w > 0)
+    const inner_sdf = try mb.emitResult(.f_add, f32_t, &.{ sdf.raw(), border_w.raw() });
+    const inside_inner = try mb.emitResult(.f_sub, f32_t, &.{
+        c_1f.raw(),
+        (try mb.extGlsl(f32_t, .smooth_step, &.{ c_neg_half.raw(), c_half.raw(), inner_sdf.raw() })).raw(),
+    });
+    const cov_border = try mb.extGlsl(f32_t, .f_clamp, &.{
+        (try mb.emitResult(.f_sub, f32_t, &.{ cov_fill.raw(), inside_inner.raw() })).raw(),
+        c_0f.raw(),
+        c_1f.raw(),
+    });
+
+    // Mode 3: soft outer shadow falloff exp(-max(sdf, 0)^2 / (2 * sigma^2))
+    const sigma = try mb.extGlsl(f32_t, .f_max, &.{ sigma_raw.raw(), c_eps.raw() });
+    const d_pos = try mb.extGlsl(f32_t, .f_max, &.{ sdf.raw(), c_0f.raw() });
+    const neg_d2 = try mb.emitResult(.f_negate, f32_t, &.{
+        (try mb.emitResult(.f_mul, f32_t, &.{ d_pos.raw(), d_pos.raw() })).raw(),
+    });
+    const denom = try mb.emitResult(.f_mul, f32_t, &.{
+        (try mb.emitResult(.f_add, f32_t, &.{ sigma.raw(), sigma.raw() })).raw(),
+        sigma.raw(),
+    });
+    const cov_shadow = try mb.extGlsl(f32_t, .exp, &.{
+        (try mb.emitResult(.f_div, f32_t, &.{ neg_d2.raw(), denom.raw() })).raw(),
+    });
+
+    const is_border = try mb.emitResult(.f_ord_greater_than, bool_t, &.{ mode.raw(), c_15.raw() });
+    const is_shadow = try mb.emitResult(.f_ord_greater_than, bool_t, &.{ mode.raw(), c_25.raw() });
+    const cov_fb = try mb.emitResult(.select, f32_t, &.{ is_border.raw(), cov_border.raw(), cov_fill.raw() });
+    const cov = try mb.emitResult(.select, f32_t, &.{ is_shadow.raw(), cov_shadow.raw(), cov_fb.raw() });
+
+    const shape_col = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ col.raw(), cov.raw() });
+    const out_col = try emitRoundedClipMultiply(&mb, clip_d, shape_col);
+    try mb.store(out_var.raw(), out_col.raw());
+    try mb.ret();
+    try mb.endFunction();
+
+    try mb.addEntryPoint(.fragment, main_fn, "main", &.{ fc_var, in_uv, in_col, in_params, in_rect, out_var });
+    try mb.addExecutionMode(main_fn, .origin_upper_left, &.{});
+    return mb.finalizeBytes(allocator);
+}
+
+/// Pure-Zig fragment shader for separate-image/sampler bindings expected by
+/// `src/gpu/backends/vulkan/descriptor_sets.zig` (`set=1, b0` image, `set=1, b1` sampler).
+/// When `alpha_mask_only` is true, uses `.r` channel as glyph coverage multiplying `loc 1` color.
+pub fn buildUiSampledFrag(allocator: std.mem.Allocator, alpha_mask_only: bool) ![]align(4) u8 {
+    var mb = module.ModuleBuilder.init(allocator);
+    defer mb.deinit();
+
+    try mb.addCapability(.shader);
+    _ = try mb.importGlslStd450();
+    try mb.setMemoryModel(.logical, .glsl450);
+
+    const void_t = try mb.typeVoid();
+    const fn_t = try mb.typeFunction(void_t, &.{});
+    const f32_t = try mb.typeFloat(32);
+    const bool_t = try mb.typeBool();
+    const v2f_t = try mb.typeVector(f32_t, 2);
+    const v4f_t = try mb.typeVector(f32_t, 4);
+    const img_t = try mb.typeImage2D(f32_t, .unknown);
+    const smp_t = try mb.typeSampler();
+    const simp_t = try mb.typeSampledImage(img_t);
+
+    const ptr_img = try mb.typePointer(.uniform_constant, img_t);
+    const ptr_smp = try mb.typePointer(.uniform_constant, smp_t);
+    const ptr_in_v2f = try mb.typePointer(.input, v2f_t);
+    const ptr_in_v4f = try mb.typePointer(.input, v4f_t);
+    const ptr_out_v4f = try mb.typePointer(.output, v4f_t);
+
+    const img_var = try mb.globalVar(ptr_img, .uniform_constant);
+    const smp_var = try mb.globalVar(ptr_smp, .uniform_constant);
+    const fc_var = try mb.globalVar(ptr_in_v4f, .input);
+    const in_uv = try mb.globalVar(ptr_in_v2f, .input);
+    const in_col = try mb.globalVar(ptr_in_v4f, .input);
+    const in_params = try mb.globalVar(ptr_in_v4f, .input);
+    const in_rect = try mb.globalVar(ptr_in_v4f, .input);
+    const out_var = try mb.globalVar(ptr_out_v4f, .output);
+
+    try mb.decorate(img_var.raw(), .descriptor_set, &.{1});
+    try mb.decorate(img_var.raw(), .binding, &.{0});
+    try mb.decorate(smp_var.raw(), .descriptor_set, &.{1});
+    try mb.decorate(smp_var.raw(), .binding, &.{1});
+    try mb.decorate(fc_var.raw(), .built_in, &.{@intFromEnum(spec.BuiltIn.frag_coord)});
+    try mb.decorate(in_uv.raw(), .location, &.{0});
+    try mb.decorate(in_col.raw(), .location, &.{1});
+    try mb.decorate(in_params.raw(), .location, &.{2});
+    try mb.decorate(in_rect.raw(), .location, &.{3});
+    try mb.decorate(out_var.raw(), .location, &.{0});
+
+    const clip_d = try declareClipUbo(&mb, f32_t, bool_t, v2f_t, v4f_t, fc_var);
+
+    const main_fn = try mb.beginFunction(void_t, fn_t);
+    _ = try mb.label();
+    const uv = try mb.load(v2f_t, in_uv.raw());
+    const col = try mb.load(v4f_t, in_col.raw());
+    const img = try mb.load(img_t, img_var.raw());
+    const smp = try mb.load(smp_t, smp_var.raw());
+    const combined = try mb.emitResult(.sampled_image, simp_t, &.{ img.raw(), smp.raw() });
+    const texel = try mb.emitResult(.image_sample_implicit_lod, v4f_t, &.{ combined.raw(), uv.raw() });
+    const raw_col = if (alpha_mask_only) blk: {
+        const cov = try mb.compositeExtract(f32_t, texel.raw(), 0);
+        break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ col.raw(), cov.raw() });
+    } else try mb.emitResult(.f_mul, v4f_t, &.{ texel.raw(), col.raw() });
+    const out_col = try emitRoundedClipMultiply(&mb, clip_d, raw_col);
+    try mb.store(out_var.raw(), out_col.raw());
+    try mb.ret();
+    try mb.endFunction();
+
+    try mb.addEntryPoint(.fragment, main_fn, "main", &.{ fc_var, in_uv, in_col, in_params, in_rect, out_var });
+    try mb.addExecutionMode(main_fn, .origin_upper_left, &.{});
+    return mb.finalizeBytes(allocator);
+}
+
 /// Emit exact equivalent of `src/renderer/fullscreen.vert`:
 ///   vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
 ///   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
@@ -436,9 +904,216 @@ pub fn buildFoilFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
     return mb.finalizeBytes(allocator);
 }
 
+/// Pure-Zig SPIR-V 1.3 procedural holographic foil & Afterglow card material
+/// compatible with `buildUiQuadVert` (`set=0, b1` `ClipUniforms`, `set=0, b2`
+/// `FoilParams` 48 B std140). Clips cleanly to rounded card SDF (`in_rect`, `in_params.x`).
+pub fn buildUiFoilFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
+    var mb = module.ModuleBuilder.init(allocator);
+    defer mb.deinit();
+
+    try mb.addCapability(.shader);
+    _ = try mb.importGlslStd450();
+    try mb.setMemoryModel(.logical, .glsl450);
+
+    const void_t = try mb.typeVoid();
+    const fn_t = try mb.typeFunction(void_t, &.{});
+    const f32_t = try mb.typeFloat(32);
+    const bool_t = try mb.typeBool();
+    const v2f_t = try mb.typeVector(f32_t, 2);
+    const v3f_t = try mb.typeVector(f32_t, 3);
+    const v4f_t = try mb.typeVector(f32_t, 4);
+
+    const ptr_in_v2f = try mb.typePointer(.input, v2f_t);
+    const ptr_in_v4f = try mb.typePointer(.input, v4f_t);
+    const ptr_out_v4f = try mb.typePointer(.output, v4f_t);
+
+    const fc_var = try mb.globalVar(ptr_in_v4f, .input);
+    const in_uv = try mb.globalVar(ptr_in_v2f, .input);
+    const in_col = try mb.globalVar(ptr_in_v4f, .input);
+    const in_params = try mb.globalVar(ptr_in_v4f, .input);
+    const in_rect = try mb.globalVar(ptr_in_v4f, .input);
+    const out_var = try mb.globalVar(ptr_out_v4f, .output);
+
+    try mb.decorate(fc_var.raw(), .built_in, &.{@intFromEnum(spec.BuiltIn.frag_coord)});
+    try mb.decorate(in_uv.raw(), .location, &.{0});
+    try mb.decorate(in_col.raw(), .location, &.{1});
+    try mb.decorate(in_params.raw(), .location, &.{2});
+    try mb.decorate(in_rect.raw(), .location, &.{3});
+    try mb.decorate(out_var.raw(), .location, &.{0});
+
+    const clip_d = try declareClipUbo(&mb, f32_t, bool_t, v2f_t, v4f_t, fc_var);
+
+    // FoilParams UBO at set=0, binding=2 (matches `abi.FoilParams` 48 B std140).
+    const foil_t = try mb.typeStruct(&.{ v4f_t, v4f_t, v4f_t });
+    try mb.decorate(foil_t.raw(), .block, &.{});
+    try mb.memberDecorate(foil_t, 0, .offset, &.{0});
+    try mb.memberDecorate(foil_t, 1, .offset, &.{16});
+    try mb.memberDecorate(foil_t, 2, .offset, &.{32});
+    const ptr_foil = try mb.typePointer(.uniform, foil_t);
+    const foil_var = try mb.globalVar(ptr_foil, .uniform);
+    try mb.decorate(foil_var.raw(), .descriptor_set, &.{0});
+    try mb.decorate(foil_var.raw(), .binding, &.{2});
+
+    const c_0f = clip_d.c_0f;
+    const c_half = clip_d.c_half;
+    const c_neg_half = clip_d.c_neg_half;
+    const c_1f = clip_d.c_1f;
+    const c_028 = try mb.constF32(0.28);
+    const c_055 = try mb.constF32(0.55);
+    const c_neg6 = try mb.constF32(-6.0);
+    const c_4f = try mb.constF32(4.0);
+    const c_628 = try mb.constF32(6.2831853);
+    const c_ph_g = try mb.constF32(2.0943951);
+    const c_ph_b = try mb.constF32(4.1887902);
+    const c_025 = try mb.constF32(0.25);
+
+    const main_fn = try mb.beginFunction(void_t, fn_t);
+    _ = try mb.label();
+
+    const fc = try mb.load(v4f_t, fc_var.raw());
+    const uv = try mb.load(v2f_t, in_uv.raw());
+    const col = try mb.load(v4f_t, in_col.raw());
+    const params = try mb.load(v4f_t, in_params.raw());
+    const rloc = try mb.load(v4f_t, in_rect.raw());
+
+    const f_pt = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, foil_var.raw(), &.{clip_d.c_0i.raw()})).raw());
+    const f_sp = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, foil_var.raw(), &.{clip_d.c_1i.raw()})).raw());
+    const f_to = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, foil_var.raw(), &.{clip_d.c_2i.raw()})).raw());
+
+    const fxy = try mb.vectorShuffle(v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
+    const center = try mb.vectorShuffle(v2f_t, rloc.raw(), rloc.raw(), &.{ 0, 1 });
+    const half_sz = try mb.vectorShuffle(v2f_t, rloc.raw(), rloc.raw(), &.{ 2, 3 });
+    const radius = try mb.compositeExtract(f32_t, params.raw(), 0);
+
+    // Card rounded-rect SDF coverage.
+    const p = try mb.extGlsl(v2f_t, .f_abs, &.{
+        (try mb.emitResult(.f_sub, v2f_t, &.{ fxy.raw(), center.raw() })).raw(),
+    });
+    const r_vec = try mb.compositeConstruct(v2f_t, &.{ radius.raw(), radius.raw() });
+    const q = try mb.emitResult(.f_add, v2f_t, &.{
+        (try mb.emitResult(.f_sub, v2f_t, &.{ p.raw(), half_sz.raw() })).raw(),
+        r_vec.raw(),
+    });
+    const q_pos = try mb.extGlsl(v2f_t, .f_max, &.{ q.raw(), clip_d.v2_zero.raw() });
+    const out_d = try mb.extGlsl(f32_t, .length, &.{q_pos.raw()});
+    const qx = try mb.compositeExtract(f32_t, q.raw(), 0);
+    const qy = try mb.compositeExtract(f32_t, q.raw(), 1);
+    const in_d = try mb.extGlsl(f32_t, .f_min, &.{
+        (try mb.extGlsl(f32_t, .f_max, &.{ qx.raw(), qy.raw() })).raw(),
+        c_0f.raw(),
+    });
+    const sdf = try mb.emitResult(.f_sub, f32_t, &.{
+        (try mb.emitResult(.f_add, f32_t, &.{ out_d.raw(), in_d.raw() })).raw(),
+        radius.raw(),
+    });
+    const cov_card = try mb.emitResult(.f_sub, f32_t, &.{
+        c_1f.raw(),
+        (try mb.extGlsl(f32_t, .smooth_step, &.{ c_neg_half.raw(), c_half.raw(), sdf.raw() })).raw(),
+    });
+
+    // Pointer-driven specular glare lobe.
+    const ptr_uv = try mb.vectorShuffle(v2f_t, f_pt.raw(), f_pt.raw(), &.{ 0, 1 });
+    const pitch = try mb.compositeExtract(f32_t, f_pt.raw(), 2);
+    const yaw = try mb.compositeExtract(f32_t, f_pt.raw(), 3);
+    const strength = try mb.compositeExtract(f32_t, f_sp.raw(), 2);
+    const phase = try mb.compositeExtract(f32_t, f_sp.raw(), 3);
+    const tint_rgb = try mb.vectorShuffle(v3f_t, f_to.raw(), f_to.raw(), &.{ 0, 1, 2 });
+    const opacity = try mb.compositeExtract(f32_t, f_to.raw(), 3);
+
+    const d_uv = try mb.emitResult(.f_sub, v2f_t, &.{ uv.raw(), ptr_uv.raw() });
+    const d2 = try mb.emitResult(.dot, f32_t, &.{ d_uv.raw(), d_uv.raw() });
+    const glare_exp = try mb.extGlsl(f32_t, .exp, &.{
+        (try mb.emitResult(.f_mul, f32_t, &.{ d2.raw(), c_neg6.raw() })).raw(),
+    });
+    const glare_s = try mb.emitResult(.f_mul, f32_t, &.{ glare_exp.raw(), strength.raw() });
+
+    // Diagonal cosine iridescence driven by UV, tilt (pitch - yaw), and phase.
+    const u = try mb.compositeExtract(f32_t, uv.raw(), 0);
+    const v = try mb.compositeExtract(f32_t, uv.raw(), 1);
+    const diag = try mb.emitResult(.f_mul, f32_t, &.{
+        (try mb.emitResult(.f_add, f32_t, &.{ u.raw(), v.raw() })).raw(),
+        c_628.raw(),
+    });
+    const tilt_term = try mb.emitResult(.f_mul, f32_t, &.{
+        (try mb.emitResult(.f_sub, f32_t, &.{ pitch.raw(), yaw.raw() })).raw(),
+        c_4f.raw(),
+    });
+    const ph_base = try mb.emitResult(.f_add, f32_t, &.{
+        (try mb.emitResult(.f_add, f32_t, &.{ diag.raw(), tilt_term.raw() })).raw(),
+        phase.raw(),
+    });
+    const sr = try mb.emitResult(.f_add, f32_t, &.{
+        c_half.raw(),
+        (try mb.emitResult(.f_mul, f32_t, &.{ c_half.raw(), (try mb.extGlsl(f32_t, .cos, &.{ph_base.raw()})).raw() })).raw(),
+    });
+    const sg = try mb.emitResult(.f_add, f32_t, &.{
+        c_half.raw(),
+        (try mb.emitResult(.f_mul, f32_t, &.{
+            c_half.raw(),
+            (try mb.extGlsl(f32_t, .cos, &.{ (try mb.emitResult(.f_add, f32_t, &.{ ph_base.raw(), c_ph_g.raw() })).raw() })).raw(),
+        })).raw(),
+    });
+    const sb = try mb.emitResult(.f_add, f32_t, &.{
+        c_half.raw(),
+        (try mb.emitResult(.f_mul, f32_t, &.{
+            c_half.raw(),
+            (try mb.extGlsl(f32_t, .cos, &.{ (try mb.emitResult(.f_add, f32_t, &.{ ph_base.raw(), c_ph_b.raw() })).raw() })).raw(),
+        })).raw(),
+    });
+    const sheen_v = try mb.compositeConstruct(v3f_t, &.{ sr.raw(), sg.raw(), sb.raw() });
+    const irid_scale = try mb.emitResult(.f_mul, f32_t, &.{ c_028.raw(), strength.raw() });
+    const irid_rgb = try mb.emitResult(.vector_times_scalar, v3f_t, &.{
+        (try mb.emitResult(.f_mul, v3f_t, &.{ sheen_v.raw(), tint_rgb.raw() })).raw(),
+        irid_scale.raw(),
+    });
+
+    const glare_rgb = try mb.emitResult(.vector_times_scalar, v3f_t, &.{
+        tint_rgb.raw(),
+        (try mb.emitResult(.f_mul, f32_t, &.{ glare_s.raw(), c_055.raw() })).raw(),
+    });
+    const rim = try mb.emitResult(.f_mul, f32_t, &.{
+        (try mb.extGlsl(f32_t, .smooth_step, &.{ c_neg6.raw(), c_0f.raw(), sdf.raw() })).raw(),
+        c_025.raw(),
+    });
+    const rim_rgb = try mb.emitResult(.vector_times_scalar, v3f_t, &.{ tint_rgb.raw(), rim.raw() });
+
+    const base_rgb = try mb.vectorShuffle(v3f_t, col.raw(), col.raw(), &.{ 0, 1, 2 });
+    const lit_a = try mb.emitResult(.f_add, v3f_t, &.{ base_rgb.raw(), irid_rgb.raw() });
+    const lit_b = try mb.emitResult(.f_add, v3f_t, &.{ lit_a.raw(), glare_rgb.raw() });
+    const lit_c = try mb.emitResult(.f_add, v3f_t, &.{ lit_b.raw(), rim_rgb.raw() });
+    const lit_clamped = try mb.extGlsl(v3f_t, .f_clamp, &.{
+        lit_c.raw(),
+        (try mb.compositeConstruct(v3f_t, &.{ c_0f.raw(), c_0f.raw(), c_0f.raw() })).raw(),
+        (try mb.compositeConstruct(v3f_t, &.{ c_1f.raw(), c_1f.raw(), c_1f.raw() })).raw(),
+    });
+    const cr = try mb.compositeExtract(f32_t, lit_clamped.raw(), 0);
+    const cg = try mb.compositeExtract(f32_t, lit_clamped.raw(), 1);
+    const cb = try mb.compositeExtract(f32_t, lit_clamped.raw(), 2);
+    const merged = try mb.compositeConstruct(v4f_t, &.{ cr.raw(), cg.raw(), cb.raw(), c_1f.raw() });
+
+    const op_clamped = try mb.extGlsl(f32_t, .f_clamp, &.{ opacity.raw(), c_0f.raw(), c_1f.raw() });
+    const alpha = try mb.emitResult(.f_mul, f32_t, &.{ cov_card.raw(), op_clamped.raw() });
+    const foil_col = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ merged.raw(), alpha.raw() });
+    const out_col = try emitRoundedClipMultiply(&mb, clip_d, foil_col);
+
+    try mb.store(out_var.raw(), out_col.raw());
+    try mb.ret();
+    try mb.endFunction();
+
+    try mb.addEntryPoint(.fragment, main_fn, "main", &.{ fc_var, in_uv, in_col, in_params, in_rect, out_var });
+    try mb.addExecutionMode(main_fn, .origin_upper_left, &.{});
+    return mb.finalizeBytes(allocator);
+}
+
 test "all pure-Zig emitted SPIR-V shaders pass structural validator and reflection" {
     const alloc = std.testing.allocator;
     const built = [_]struct { name: []const u8, bytes: []align(4) u8, model: spec.ExecutionModel, entry: []const u8 }{
+        .{ .name = "ui_quad.vert", .bytes = try buildUiQuadVert(alloc), .model = .vertex, .entry = "main" },
+        .{ .name = "ui_solid.frag", .bytes = try buildUiSolidFrag(alloc), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_shape.frag", .bytes = try buildUiShapeFrag(alloc), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_textured.frag", .bytes = try buildUiSampledFrag(alloc, false), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_glyph.frag", .bytes = try buildUiSampledFrag(alloc, true), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_foil.frag", .bytes = try buildUiFoilFrag(alloc), .model = .fragment, .entry = "main" },
         .{ .name = "fullscreen.vert", .bytes = try buildFullscreenVert(alloc), .model = .vertex, .entry = "main" },
         .{ .name = "solid.frag", .bytes = try buildSolidColorFrag(alloc), .model = .fragment, .entry = "main" },
         .{ .name = "rounded_rect.frag", .bytes = try buildRoundedRectFrag(alloc), .model = .fragment, .entry = "main" },
@@ -461,7 +1136,7 @@ test "all pure-Zig emitted SPIR-V shaders pass structural validator and reflecti
     }
 
     // Verify foil shader reflects exact spec/44 descriptor sets 2 & 3!
-    const foil_words = std.mem.bytesAsSlice(u32, built[5].bytes);
+    const foil_words = std.mem.bytesAsSlice(u32, built[11].bytes);
     var foil_info = try reflect.reflect(alloc, foil_words);
     defer foil_info.deinit();
     try std.testing.expect(foil_info.findBinding(2, 0) != null); // art

@@ -40,9 +40,28 @@ pub fn attachPropBinding(
                 if (rec.value.asConstPtr(core.color.Rgba)) |col_ptr| {
                     try upsertMountProp(s.tree, s.mount, .{ .tag = s.prop, .value = .{ .color = col_ptr.* } });
                 }
+            } else if (s.prop == .translate_x or s.prop == .translate_y) {
+                if (rec.value.asConstPtr(f32)) |f_ptr| {
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = s.prop, .value = .{ .f32_val = f_ptr.* } });
+                }
             } else if (s.prop == .checked) {
                 if (rec.value.asConstPtr(bool)) |b_ptr| {
                     try upsertMountProp(s.tree, s.mount, .{ .tag = .checked, .value = .{ .bool_val = b_ptr.* } });
+                }
+            } else if (s.prop == .enabled) {
+                if (rec.value.asConstPtr(bool)) |b_ptr| {
+                    const hot_mod = @import("hot_node.zig");
+                    if (s.tree.resolve(s.mount)) |hn| {
+                        if (b_ptr.*) {
+                            hn.flags |= hot_mod.HotNode.flag_enabled;
+                            if (hn.kindId() == .button or hn.kindId() == .control or hn.kindId() == .input) {
+                                hn.flags |= hot_mod.HotNode.flag_focusable;
+                            }
+                        } else {
+                            hn.flags &= ~(hot_mod.HotNode.flag_enabled | hot_mod.HotNode.flag_focusable);
+                        }
+                    }
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = .enabled, .value = .{ .bool_val = b_ptr.* } });
                 }
             }
         }

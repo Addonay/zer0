@@ -147,6 +147,8 @@ pub const CreateWindowOptions = struct {
     event_fn_data: ?*anyopaque,
 
     title: []const u8 = "wio",
+    /// zer0 Linux clients drawing their own window controls.
+    custom_chrome: bool = false,
     /// Application identifier used as the window class (X11) or app_id (Wayland).
     app_id: ?[]const u8 = null,
 

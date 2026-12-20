@@ -54,7 +54,7 @@ pub const WindowHost = struct {
             .allocator = allocator,
             .namespace = namespace,
             .tree = tree,
-            .reconciler = reconciler_mod.Reconciler.init(&tree),
+            .reconciler = reconciler_mod.Reconciler.initDetached(allocator),
             .layout = zafi_bridge.ZafiBridge.init(allocator),
             .focus = focus_mod.FocusManager.init(allocator),
             .overlays = overlay_mod.OverlayStack.init(allocator),
@@ -80,10 +80,16 @@ pub const WindowHost = struct {
         self.* = undefined;
     }
 
-    /// Re-bind internal `reconciler.tree` pointer after moving `WindowHost` into its
-    /// final storage location (must be called once if initialized by value).
+    /// No-op compatibility shim: `WindowHost` no longer stores an interior
+    /// `reconciler.tree` pointer and is safe to move by value after `init`.
     pub fn fixupPointers(self: *WindowHost) void {
-        self.reconciler.tree = &self.tree;
+        _ = self;
+    }
+
+    /// Explicitly commit the currently staged descriptor tree into `tree`.
+    /// On failure, the previously committed `tree` remains intact.
+    pub fn commitStaged(self: *WindowHost) !void {
+        try self.reconciler.commitInto(&self.tree, &self.staged);
     }
 
     pub fn setViewport(self: *WindowHost, size: core.geometry.Size) void {
@@ -93,10 +99,10 @@ pub const WindowHost = struct {
         }
     }
 
-    /// Commit staged view, sanitize focus/input pointers, compute Zafi layout if
-    /// needed, retire finished exit layers, and emit semantic diffs.
+    /// Sanitize focus/input pointers, compute Zafi layout if dirty, retire finished
+    /// exit layers, and emit semantic diffs. Does NOT commit `staged` — callers
+    /// must invoke `commitStaged()` first.
     pub fn endFrame(self: *WindowHost, now: core.time.Instant) !FrameResult {
-        self.fixupPointers();
         self.focus.sanitize(&self.tree);
         self.input.sanitize(&self.tree);
 
@@ -120,6 +126,14 @@ pub const WindowHost = struct {
 
     pub fn handlePointer(self: *WindowHost, ev: input_router.PointerEvent) input_router.RouteOutcome {
         return self.input.handlePointer(&self.tree, &self.portals, &self.overlays, &self.focus, ev);
+    }
+
+    pub fn handleKey(self: *WindowHost, ev: input_router.KeyEvent) !input_router.KeyOutcome {
+        return self.input.handleKey(&self.tree, &self.focus, ev);
+    }
+
+    pub fn handleWindowUnfocused(self: *WindowHost) void {
+        self.input.onWindowUnfocused();
     }
 };
 
@@ -145,7 +159,7 @@ test "window host coordinates commit, zafi layout, pointer routing, and semantic
     try host.staged.addProp(btn, .{ .tag = .height, .value = .{ .length = .{ .px = 44 } } });
     host.staged.end();
 
-    try host.reconciler.commit(&host.staged);
+    try host.commitStaged();
     const fr = try host.endFrame(core.time.Instant.fromNs(0));
     defer std.testing.allocator.free(fr.semantic_patches);
     try std.testing.expect(fr.layout_ran);

@@ -269,6 +269,44 @@ pub const MountTree = struct {
         return id;
     }
 
+    /// Recycle an already-mounted virtual list row slot for a new item key in
+    /// O(1) with zero heap allocations. Bumps `generation` identically across
+    /// `hot`, `cold`, and `props_store` so any stale `MountId`, `PressTarget`,
+    /// or async image callback targeting the previous item is immediately rejected.
+    pub fn rekeyForRecycle(self: *MountTree, old_id: ids.MountId, new_key: ids.Key) ?ids.MountId {
+        if (!self.isAlive(old_id)) return null;
+        var hn = &self.hot.items[old_id.slot];
+        var next_gen = hn.generation +% 1;
+        if (next_gen == 0) next_gen = 1;
+        hn.generation = next_gen;
+
+        if (old_id.slot < self.cold.entries.items.len and self.cold.entries.items[old_id.slot].generation == old_id.generation) {
+            var ce = &self.cold.entries.items[old_id.slot];
+            if (ce.value.key_owned) |k| {
+                self.allocator.free(k);
+                ce.value.key_owned = null;
+            }
+            ce.value.key = new_key;
+            ce.generation = next_gen;
+        }
+        if (old_id.slot < self.props_store.entries.items.len and self.props_store.entries.items[old_id.slot].generation == old_id.generation) {
+            var pe = &self.props_store.entries.items[old_id.slot];
+            pe.value.items.clearRetainingCapacity();
+            pe.value.composition_active = false;
+            pe.value.composition_caret = 0;
+            if (pe.value.label_text.isValid()) {
+                self.texts.release(pe.value.label_text);
+                pe.value.label_text = ids.TextId.invalid();
+            }
+            if (pe.value.accessible_name_text.isValid()) {
+                self.texts.release(pe.value.accessible_name_text);
+                pe.value.accessible_name_text = ids.TextId.invalid();
+            }
+            pe.generation = next_gen;
+        }
+        return ids.MountId.init(old_id.slot, next_gen);
+    }
+
     /// Detach `child_id` from its current parent's sibling list.
     pub fn detach(self: *MountTree, child_id: ids.MountId) void {
         const child = self.resolve(child_id) orelse return;

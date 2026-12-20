@@ -115,7 +115,11 @@ pub const ZafiBridge = struct {
             return style;
         }
         switch (hn.kindId()) {
-            .column, .dialog, .virtual_list, .scroll => style.flex_direction = .column,
+            .column, .panel, .dialog, .virtual_list => style.flex_direction = .column,
+            .scroll => {
+                style.flex_direction = .column;
+                style.overflow = .{ .x = .hidden, .y = .scroll };
+            },
             .row, .combobox => style.flex_direction = .row,
             .root => {
                 style.flex_direction = .column;
@@ -125,6 +129,12 @@ pub const ZafiBridge = struct {
                 };
             },
             else => {},
+        }
+        if (hn.parent != hot_node.none_slot) {
+            const parent = tree.hot.items[hn.parent];
+            if (parent.isAlive() and parent.kindId() == .scroll) {
+                style.flex_shrink = 0.0;
+            }
         }
         const np = tree.getPropsConst(mount) orelse return style;
         for (np.items.items) |prop| {
@@ -394,4 +404,34 @@ test "zafi bridge supports intrinsic leaf measurement and world rects" {
     try std.testing.expectEqual(@as(f32, 120), wr.size.width);
     try std.testing.expectEqual(@as(f32, 24), wr.size.height);
     try std.testing.expectEqual(@as(u64, 1), bridge.stats.intrinsic_measured);
+}
+
+test "zafi bridge stacks panel children vertically" {
+    const reactive = @import("../reactive/root.zig");
+    var g = reactive.Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var scopes = reactive.ScopeTree.init(&g);
+    defer scopes.deinit();
+    var tree = try tree_mod.MountTree.init(std.testing.allocator, 1, &g, &scopes);
+    defer tree.deinit();
+
+    const panel = try tree.allocMount(.panel, ids.Key.name("card"), .none);
+    const a = try tree.allocMount(.label, ids.Key.name("a"), .none);
+    const b = try tree.allocMount(.label, ids.Key.name("b"), .none);
+    try tree.appendChild(tree.root_id, panel);
+    try tree.appendChild(panel, a);
+    try tree.appendChild(panel, b);
+    try tree.getProps(panel).?.items.append(std.testing.allocator, .{ .tag = .gap, .value = .{ .f32_val = 10 } });
+    try tree.getProps(a).?.items.append(std.testing.allocator, .{ .tag = .width, .value = .{ .length = .{ .px = 80 } } });
+    try tree.getProps(a).?.items.append(std.testing.allocator, .{ .tag = .height, .value = .{ .length = .{ .px = 20 } } });
+    try tree.getProps(b).?.items.append(std.testing.allocator, .{ .tag = .width, .value = .{ .length = .{ .px = 80 } } });
+    try tree.getProps(b).?.items.append(std.testing.allocator, .{ .tag = .height, .value = .{ .length = .{ .px = 20 } } });
+
+    var bridge = ZafiBridge.init(std.testing.allocator);
+    defer bridge.deinit();
+    try bridge.computeLayout(&tree, core.geometry.Size.init(400, 300));
+    try std.testing.expectEqual(@as(f32, 0), tree.resolveConst(a).?.rect.origin.x);
+    try std.testing.expectEqual(@as(f32, 0), tree.resolveConst(a).?.rect.origin.y);
+    try std.testing.expectEqual(@as(f32, 0), tree.resolveConst(b).?.rect.origin.x);
+    try std.testing.expectEqual(@as(f32, 30), tree.resolveConst(b).?.rect.origin.y);
 }

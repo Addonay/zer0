@@ -49,6 +49,7 @@ pub const SemanticNode = struct {
     name: ids.TextId = ids.TextId.invalid(),
     description: ids.TextId = ids.TextId.invalid(),
     value_text: ids.TextId = ids.TextId.invalid(),
+    numeric_value: ?i64 = null,
     flags: SemanticFlags = .{},
     bounds: core.geometry.Rect = core.geometry.Rect.zero,
     /// Optional active-descendant mount (e.g. combobox input -> highlighted row).
@@ -67,6 +68,7 @@ pub const DiffGroup = enum(u8) {
     added,
     removed,
     name_changed,
+    value_changed,
     flags_changed,
     bounds_changed,
     active_descendant_changed,
@@ -109,6 +111,9 @@ pub fn diffSnapshots(
         const old = maybe_old.?;
         if (!old.name.eql(n.name) or !old.description.eql(n.description) or !old.value_text.eql(n.value_text)) {
             try patches.append(allocator, .{ .mount = n.mount, .group = .name_changed });
+        }
+        if (old.numeric_value != n.numeric_value) {
+            try patches.append(allocator, .{ .mount = n.mount, .group = .value_changed });
         }
         if (@as(u16, @bitCast(old.flags)) != @as(u16, @bitCast(n.flags)) or old.role != n.role) {
             try patches.append(allocator, .{ .mount = n.mount, .group = .flags_changed });

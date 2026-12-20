@@ -4,8 +4,8 @@
 //! copy/cut/paste, word navigation, Shift-extend, max-length limit, and
 //! password masking.
 const std = @import("std");
+const cozmic = @import("cozmic");
 const core = @import("../core/root.zig");
-const utils = @import("../utils/root.zig");
 
 const Snapshot = struct {
     bytes: []u8,
@@ -89,20 +89,24 @@ pub const TextField = struct {
     }
 
     /// Replace committed text directly (e.g. programmatic set).
+    /// OOM-atomic: preserves previous text, caret, anchor, preedit, and revision on failure.
     pub fn setText(self: *TextField, next: []const u8) !void {
+        try self.buffer.ensureTotalCapacity(self.allocator, next.len);
         self.cancelPreedit();
         self.buffer.clearRetainingCapacity();
-        try self.buffer.appendSlice(self.allocator, next);
+        self.buffer.appendSliceAssumeCapacity(next);
         self.caret = self.buffer.items.len;
         self.anchor = self.caret;
         self.revision += 1;
     }
 
     /// Update active IME preedit text without mutating committed content or undo history.
+    /// OOM-atomic: preserves previous preedit on failure.
     pub fn setPreedit(self: *TextField, composition: []const u8) !void {
         if (self.read_only) return;
+        try self.preedit.ensureTotalCapacity(self.allocator, composition.len);
         self.preedit.clearRetainingCapacity();
-        try self.preedit.appendSlice(self.allocator, composition);
+        self.preedit.appendSliceAssumeCapacity(composition);
         self.composing = composition.len > 0;
     }
 
@@ -112,12 +116,38 @@ pub const TextField = struct {
     }
 
     /// Commit an IME candidate exactly once and clear preedit.
+    /// OOM-atomic: leaves preedit and committed text untouched if insertion fails.
     pub fn commitPreedit(self: *TextField, candidate: []const u8) !void {
-        self.cancelPreedit();
         if (candidate.len > 0) try self.insert(candidate);
+        self.cancelPreedit();
+    }
+
+    fn prepareUndoAndApply(self: *TextField, next_bytes: []const u8, next_caret: usize, next_anchor: usize) !void {
+        const undo_copy = try self.allocator.dupe(u8, self.buffer.items);
+        errdefer self.allocator.free(undo_copy);
+        try self.undo_stack.ensureUnusedCapacity(self.allocator, 1);
+        try self.buffer.ensureTotalCapacity(self.allocator, next_bytes.len);
+
+        // All fallible allocations succeeded — commit state atomically.
+        self.clearStack(&self.redo_stack);
+        if (self.undo_stack.items.len >= self.max_undo) {
+            const oldest = self.undo_stack.orderedRemove(0);
+            self.allocator.free(oldest.bytes);
+        }
+        self.undo_stack.appendAssumeCapacity(.{
+            .bytes = undo_copy,
+            .caret = self.caret,
+            .anchor = self.anchor,
+        });
+        self.buffer.clearRetainingCapacity();
+        self.buffer.appendSliceAssumeCapacity(next_bytes);
+        self.caret = next_caret;
+        self.anchor = next_anchor;
+        self.revision += 1;
     }
 
     /// Insert UTF-8 bytes replacing any active selection.
+    /// OOM-atomic: preserves previous text, selection, undo/redo stacks, and revision on failure.
     pub fn insert(self: *TextField, bytes: []const u8) !void {
         if (self.read_only or bytes.len == 0) return;
         const sel = self.selectionRange();
@@ -125,7 +155,6 @@ pub const TextField = struct {
         if (self.max_bytes) |limit| {
             if (self.buffer.items.len - removed + bytes.len > limit) return;
         }
-        try self.saveUndo();
         const new_len = self.buffer.items.len - removed + bytes.len;
         const next = try self.allocator.alloc(u8, new_len);
         defer self.allocator.free(next);
@@ -133,14 +162,10 @@ pub const TextField = struct {
             .range = .{ .start = sel.start, .end = sel.end },
             .replacement = bytes,
         });
-        self.buffer.clearRetainingCapacity();
-        try self.buffer.appendSlice(self.allocator, applied);
-        self.caret = sel.start + bytes.len;
-        self.anchor = self.caret;
-        self.revision += 1;
+        try self.prepareUndoAndApply(applied, sel.start + bytes.len, sel.start + bytes.len);
     }
 
-    /// Delete selection or one UTF-8 codepoint backward.
+    /// Delete selection or one extended grapheme cluster backward.
     pub fn backspace(self: *TextField) !bool {
         if (self.read_only) return false;
         if (self.hasSelection()) {
@@ -148,7 +173,7 @@ pub const TextField = struct {
             return true;
         }
         if (self.caret == 0) return false;
-        const prev = prevCodepointBoundary(self.buffer.items, self.caret);
+        const prev = prevGraphemeBoundary(self.buffer.items, self.caret);
         try self.saveUndo();
         const remove_len = self.caret - prev;
         for (0..remove_len) |_| _ = self.buffer.orderedRemove(prev);
@@ -158,7 +183,7 @@ pub const TextField = struct {
         return true;
     }
 
-    /// Delete selection or one UTF-8 codepoint forward.
+    /// Delete selection or one extended grapheme cluster forward.
     pub fn deleteForward(self: *TextField) !bool {
         if (self.read_only) return false;
         if (self.hasSelection()) {
@@ -166,7 +191,7 @@ pub const TextField = struct {
             return true;
         }
         if (self.caret >= self.buffer.items.len) return false;
-        const next = nextCodepointBoundary(self.buffer.items, self.caret);
+        const next = nextGraphemeBoundary(self.buffer.items, self.caret);
         try self.saveUndo();
         const remove_len = next - self.caret;
         for (0..remove_len) |_| _ = self.buffer.orderedRemove(self.caret);
@@ -210,7 +235,7 @@ pub const TextField = struct {
             self.anchor = self.caret;
             return;
         }
-        self.caret = prevCodepointBoundary(self.buffer.items, self.caret);
+        self.caret = prevGraphemeBoundary(self.buffer.items, self.caret);
         if (!extend) self.anchor = self.caret;
     }
 
@@ -220,7 +245,7 @@ pub const TextField = struct {
             self.anchor = self.caret;
             return;
         }
-        self.caret = nextCodepointBoundary(self.buffer.items, self.caret);
+        self.caret = nextGraphemeBoundary(self.buffer.items, self.caret);
         if (!extend) self.anchor = self.caret;
     }
 
@@ -234,14 +259,19 @@ pub const TextField = struct {
         if (!extend) self.anchor = self.caret;
     }
 
+    /// OOM-atomic undo: preserves stacks, buffer, caret, anchor, and revision on failure.
     pub fn undo(self: *TextField) !bool {
         if (self.undo_stack.items.len == 0) return false;
-        const snap = self.undo_stack.pop().?;
-        errdefer self.allocator.free(snap.bytes);
+        const top_snap = self.undo_stack.items[self.undo_stack.items.len - 1];
         const cur = try self.allocator.dupe(u8, self.buffer.items);
-        try self.redo_stack.append(self.allocator, .{ .bytes = cur, .caret = self.caret, .anchor = self.anchor });
+        errdefer self.allocator.free(cur);
+        try self.redo_stack.ensureUnusedCapacity(self.allocator, 1);
+        try self.buffer.ensureTotalCapacity(self.allocator, top_snap.bytes.len);
+
+        const snap = self.undo_stack.pop().?;
+        self.redo_stack.appendAssumeCapacity(.{ .bytes = cur, .caret = self.caret, .anchor = self.anchor });
         self.buffer.clearRetainingCapacity();
-        try self.buffer.appendSlice(self.allocator, snap.bytes);
+        self.buffer.appendSliceAssumeCapacity(snap.bytes);
         self.caret = snap.caret;
         self.anchor = snap.anchor;
         self.allocator.free(snap.bytes);
@@ -249,14 +279,19 @@ pub const TextField = struct {
         return true;
     }
 
+    /// OOM-atomic redo: preserves stacks, buffer, caret, anchor, and revision on failure.
     pub fn redo(self: *TextField) !bool {
         if (self.redo_stack.items.len == 0) return false;
-        const snap = self.redo_stack.pop().?;
-        errdefer self.allocator.free(snap.bytes);
+        const top_snap = self.redo_stack.items[self.redo_stack.items.len - 1];
         const cur = try self.allocator.dupe(u8, self.buffer.items);
-        try self.undo_stack.append(self.allocator, .{ .bytes = cur, .caret = self.caret, .anchor = self.anchor });
+        errdefer self.allocator.free(cur);
+        try self.undo_stack.ensureUnusedCapacity(self.allocator, 1);
+        try self.buffer.ensureTotalCapacity(self.allocator, top_snap.bytes.len);
+
+        const snap = self.redo_stack.pop().?;
+        self.undo_stack.appendAssumeCapacity(.{ .bytes = cur, .caret = self.caret, .anchor = self.anchor });
         self.buffer.clearRetainingCapacity();
-        try self.buffer.appendSlice(self.allocator, snap.bytes);
+        self.buffer.appendSliceAssumeCapacity(snap.bytes);
         self.caret = snap.caret;
         self.anchor = snap.anchor;
         self.allocator.free(snap.bytes);
@@ -270,17 +305,15 @@ pub const TextField = struct {
     }
 };
 
-fn prevCodepointBoundary(bytes: []const u8, offset: usize) usize {
+fn prevGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset == 0) return 0;
-    var i = offset - 1;
-    while (i > 0 and (bytes[i] & 0xc0) == 0x80) : (i -= 1) {}
-    return i;
+    const clamped = @min(offset, bytes.len);
+    return cozmic.unicode.prevGraphemeStart(bytes, clamped);
 }
 
-fn nextCodepointBoundary(bytes: []const u8, offset: usize) usize {
+fn nextGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset >= bytes.len) return bytes.len;
-    const seq_len = utils.utf8.sequenceLength(bytes[offset]) orelse 1;
-    return @min(bytes.len, offset + seq_len);
+    return cozmic.unicode.nextGraphemeEnd(bytes, offset);
 }
 
 test "text field supports UTF-8 editing, IME preedit, undo/redo, selection, and masking" {
@@ -318,4 +351,76 @@ test "text field supports UTF-8 editing, IME preedit, undo/redo, selection, and 
     const copied = (try tf.copy(std.testing.allocator)).?;
     defer std.testing.allocator.free(copied);
     try std.testing.expectEqualStrings("caf", copied);
+}
+
+test "text field deletes whole extended grapheme clusters and stays atomic on OOM" {
+    var tf = TextField.init(std.testing.allocator);
+    defer tf.deinit();
+
+    // e + U+0301 combining acute accent must delete in a single backspace/delete.
+    try tf.setText("e\u{0301}");
+    try std.testing.expect(try tf.backspace());
+    try std.testing.expectEqualStrings("", tf.text());
+
+    try tf.setText("e\u{0301}cole");
+    tf.moveHome(false);
+    try std.testing.expect(try tf.deleteForward());
+    try std.testing.expectEqualStrings("cole", tf.text());
+
+    // Navigation skips entire combining cluster in one step.
+    try tf.setText("Ae\u{0301}Z");
+    tf.moveEnd(false);
+    tf.moveLeft(false);
+    try std.testing.expectEqual(@as(usize, 4), tf.caret);
+    tf.moveLeft(false);
+    try std.testing.expectEqual(@as(usize, 1), tf.caret);
+    tf.moveRight(false);
+    try std.testing.expectEqual(@as(usize, 4), tf.caret);
+
+    // OOM atomicity across setText, insert, commitPreedit, undo, redo.
+    const Base = struct {
+        fn run() !void {
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 100 });
+            var f = TextField.init(failing.allocator());
+            defer f.deinit();
+            try f.setText("hello");
+            try f.insert(" world");
+            try f.setPreedit("IME");
+
+            // Fail the next allocation on setText, insert, commitPreedit, undo, redo.
+            const saved_rev = f.revision;
+            const saved_caret = f.caret;
+            const big: [4096]u8 = @splat('x');
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, f.setText(&big));
+            try std.testing.expectEqualStrings("hello world", f.text());
+            try std.testing.expectEqualStrings("IME", f.preeditText());
+            try std.testing.expectEqual(saved_rev, f.revision);
+            try std.testing.expectEqual(saved_caret, f.caret);
+
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, f.insert("!"));
+            try std.testing.expectEqualStrings("hello world", f.text());
+            try std.testing.expectEqual(saved_rev, f.revision);
+
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, f.commitPreedit("?"));
+            try std.testing.expectEqualStrings("hello world", f.text());
+            try std.testing.expectEqualStrings("IME", f.preeditText());
+
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, f.undo());
+            try std.testing.expectEqualStrings("hello world", f.text());
+            try std.testing.expectEqual(@as(usize, 1), f.undo_stack.items.len);
+
+            failing.fail_index = 1000;
+            try std.testing.expect(try f.undo());
+            try std.testing.expectEqualStrings("hello", f.text());
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, f.redo());
+            try std.testing.expectEqualStrings("hello", f.text());
+            try std.testing.expectEqual(@as(usize, 1), f.redo_stack.items.len);
+        }
+    };
+    try Base.run();
 }

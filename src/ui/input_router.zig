@@ -25,16 +25,58 @@ pub const PointerEvent = struct {
     button: u8 = 0,
     wheel_dx: f32 = 0,
     wheel_dy: f32 = 0,
+    in_window: bool = true,
     timestamp_ns: i64 = 0,
 };
 
+pub const KeyCode = enum(u8) {
+    tab,
+    space,
+    enter,
+    escape,
+    arrow_up,
+    arrow_down,
+    arrow_left,
+    arrow_right,
+    home,
+    end,
+    page_up,
+    page_down,
+};
+
+pub const KeyEvent = struct {
+    code: KeyCode,
+    shift: bool = false,
+    ctrl: bool = false,
+    down: bool = true,
+};
+
+pub const KeyOutcome = struct {
+    focus_moved_to: ids.MountId = ids.MountId.invalid(),
+    activated: ids.MountId = ids.MountId.invalid(),
+    handled: bool = false,
+};
+
+fn isDestructiveMount(tree: *const tree_mod.MountTree, id: ids.MountId) bool {
+    const np = tree.getPropsConst(id) orelse return false;
+    for (np.items.items) |prop| {
+        if (prop.tag == .button_variant and prop.value == .variant_val) {
+            return prop.value.variant_val == .destructive;
+        }
+    }
+    return false;
+}
+
 pub const RouteOutcome = struct {
     hit: ids.MountId = ids.MountId.invalid(),
+    local_point: core.geometry.Point = core.geometry.Point.zero,
     hover_entered: ids.MountId = ids.MountId.invalid(),
     hover_left: ids.MountId = ids.MountId.invalid(),
     overlay_dismissed: ids.OverlayId = ids.OverlayId.invalid(),
     release_swallowed: bool = false,
     press_outcome: ?press_guard.PressOutcome = null,
+    activated: ids.MountId = ids.MountId.invalid(),
+    captured_target: ids.MountId = ids.MountId.invalid(),
     captured: bool = false,
 };
 
@@ -43,43 +85,83 @@ pub const InputRouter = struct {
     captured: ids.MountId = ids.MountId.invalid(),
     press: press_guard.PressGuard = .{},
     pointer_events: u64 = 0,
+    key_events: u64 = 0,
     swallowed_releases: u64 = 0,
 
     pub fn releaseCapture(self: *InputRouter) void {
         self.captured = ids.MountId.invalid();
     }
 
-    pub fn handlePointer(
+    pub fn handleKey(
         self: *InputRouter,
         tree: *const tree_mod.MountTree,
-        portals: ?*const portal_mod.PortalRegistry,
+        focus: *focus_mod.FocusManager,
+        ev: KeyEvent,
+    ) !KeyOutcome {
+        self.key_events += 1;
+        if (!ev.down) return .{};
+        switch (ev.code) {
+            .tab => {
+                const next = try focus.moveTab(tree, ev.shift);
+                return .{ .focus_moved_to = next, .handled = true };
+            },
+            .space, .enter => {
+                const cur = focus.current();
+                if (!cur.isValid()) return .{};
+                const hn = tree.resolveConst(cur) orelse return .{};
+                if (!hn.isVisible() or !hn.isEnabled() or hn.isExiting()) return .{};
+                const np = tree.getPropsConst(cur) orelse return .{};
+                if (!np.actionable) return .{};
+                return .{ .activated = cur, .handled = true };
+            },
+            else => return .{},
+        }
+    }
+
+    /// Route a pointer event using a caller-resolved hit result (for example,
+    /// from the displayed `SceneSnapshot` with transforms, clips, painter order,
+    /// and inverse local coordinates).
+    pub fn handlePointerResolved(
+        self: *InputRouter,
+        tree: *const tree_mod.MountTree,
         overlays: *overlay_mod.OverlayStack,
         focus: *focus_mod.FocusManager,
         ev: PointerEvent,
+        resolved_hit: ?hit_test.HitResult,
+        captured_local: ?core.geometry.Point,
     ) RouteOutcome {
         self.pointer_events += 1;
         var out: RouteOutcome = .{};
 
-        const resolved_hit: ?hit_test.HitResult = if (self.captured.isValid() and tree.isAlive(self.captured))
-            .{
-                .mount = ids.RoutedMount.init(tree.namespace, self.captured),
-                .local_point = ev.position,
-                .window_rect = tree.resolveConst(self.captured).?.rect,
-                .actionable = if (tree.getPropsConst(self.captured)) |p| p.actionable else false,
-            }
-        else
-            hit_test.hitTest(tree, portals, ev.position);
+        // Drop stale capture if the captured mount was unmounted or recycled.
+        if (self.captured.isValid() and !tree.isAlive(self.captured)) {
+            self.captured = ids.MountId.invalid();
+            self.press.cancel();
+        }
+        if (self.hovered.isValid() and !tree.isAlive(self.hovered)) {
+            self.hovered = ids.MountId.invalid();
+        }
 
-        const target_id = if (resolved_hit) |h| h.mount.id else ids.MountId.invalid();
-        out.hit = target_id;
+        const actual_target_id = if (resolved_hit) |h| h.mount.id else ids.MountId.invalid();
+        const actual_local = if (resolved_hit) |h| h.local_point else ev.position;
+
+        // Always hit-test actual pointer position on `.up` and `.wheel` so
+        // drag-out cancels press and wheel targets what is visibly beneath the cursor.
+        const use_capture = ev.kind != .up and ev.kind != .wheel and self.captured.isValid() and tree.isAlive(self.captured);
+        const target_id = if (use_capture) self.captured else actual_target_id;
+        out.hit = actual_target_id;
+        out.local_point = if (use_capture) (captured_local orelse ev.position) else actual_local;
+        out.captured_target = self.captured;
         out.captured = self.captured.isValid();
 
         switch (ev.kind) {
             .move => {
-                if (!target_id.eql(self.hovered)) {
+                // Track true hover under the pointer even during capture so button
+                // pressed visuals clear on drag-out and restore on drag-back-in.
+                if (!actual_target_id.eql(self.hovered)) {
                     out.hover_left = self.hovered;
-                    out.hover_entered = target_id;
-                    self.hovered = target_id;
+                    out.hover_entered = actual_target_id;
+                    self.hovered = actual_target_id;
                 }
             },
             .down => {
@@ -93,9 +175,18 @@ pub const InputRouter = struct {
                     return out;
                 }
                 if (target_id.isValid()) {
-                    const hn = tree.resolveConst(target_id).?;
+                    const hn = tree.resolveConst(target_id) orelse {
+                        self.press.cancel();
+                        return out;
+                    };
+                    if (!hn.isEnabled() or !hn.isVisible() or hn.isExiting()) {
+                        self.press.cancel();
+                        return out;
+                    }
                     self.captured = target_id;
+                    self.hovered = actual_target_id;
                     out.captured = true;
+                    out.captured_target = target_id;
                     if (hn.isFocusable()) {
                         _ = focus.setFocus(tree, target_id);
                     }
@@ -103,35 +194,80 @@ pub const InputRouter = struct {
                         .mount = target_id,
                         .item_key = tree.keyOf(target_id),
                         .enabled = hn.isEnabled(),
+                        .destructive = isDestructiveMount(tree, target_id),
                     });
                 }
             },
             .up => {
+                const had_capture = self.captured;
                 self.captured = ids.MountId.invalid();
+                out.captured = false;
+                out.captured_target = had_capture;
                 if (overlays.consumeRelease()) {
                     self.swallowed_releases += 1;
                     out.release_swallowed = true;
                     self.press.cancel();
                     return out;
                 }
-                if (target_id.isValid()) {
-                    const hn = tree.resolveConst(target_id).?;
-                    out.press_outcome = self.press.completeRelease(.{
-                        .mount = target_id,
-                        .item_key = tree.keyOf(target_id),
+                if (actual_target_id.isValid()) {
+                    const hn = tree.resolveConst(actual_target_id) orelse {
+                        self.press.cancel();
+                        return out;
+                    };
+                    const outcome = self.press.completeRelease(.{
+                        .mount = actual_target_id,
+                        .item_key = tree.keyOf(actual_target_id),
                         .enabled = hn.isEnabled(),
+                        .destructive = isDestructiveMount(tree, actual_target_id),
                     }, false);
+                    out.press_outcome = outcome;
+                    if (outcome == .activate) out.activated = actual_target_id;
                 } else {
                     self.press.cancel();
                 }
             },
             .cancel => {
                 self.captured = ids.MountId.invalid();
+                out.captured = false;
+                out.captured_target = ids.MountId.invalid();
                 self.press.cancel();
             },
             .wheel => {},
         }
         return out;
+    }
+
+    pub fn handlePointer(
+        self: *InputRouter,
+        tree: *const tree_mod.MountTree,
+        portals: ?*const portal_mod.PortalRegistry,
+        overlays: *overlay_mod.OverlayStack,
+        focus: *focus_mod.FocusManager,
+        ev: PointerEvent,
+    ) RouteOutcome {
+        const hit = hit_test.hitTest(tree, portals, ev.position);
+        const cap_local: ?core.geometry.Point = if (self.captured.isValid()) blk: {
+            if (tree.resolveConst(self.captured)) |hn| {
+                break :blk core.geometry.Point.init(ev.position.x - hn.rect.origin.x, ev.position.y - hn.rect.origin.y);
+            }
+            break :blk null;
+        } else null;
+        return self.handlePointerResolved(tree, overlays, focus, ev, hit, cap_local);
+    }
+
+    /// Clear hover when pointer leaves the native client area without cancelling
+    /// an active pointer capture or fabricating synthetic coordinates.
+    pub fn onPointerLeave(self: *InputRouter) bool {
+        if (!self.hovered.isValid()) return false;
+        self.hovered = ids.MountId.invalid();
+        return true;
+    }
+
+    /// Clear transient pointer state when the native window loses focus.
+    pub fn onWindowUnfocused(self: *InputRouter) void {
+        self.hovered = ids.MountId.invalid();
+        self.captured = ids.MountId.invalid();
+        self.press.cancel();
     }
 
     /// Clear hover/capture/press references if a referenced mount disappeared.

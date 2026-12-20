@@ -4,6 +4,74 @@
 //! discarded frames, tracks estimation uncertainty, and rejects stale targets.
 const std = @import("std");
 const ids = @import("ids.zig");
+const geometry = @import("geometry.zig");
+const snapshot_mod = @import("snapshot.zig");
+
+pub const SnapshotHit = struct {
+    mount: ids.MountId,
+    local_point: geometry.Point,
+    layer_index: usize,
+};
+
+fn isLayerVisible(snap: *const snapshot_mod.SceneSnapshot, layer: snapshot_mod.LayerState) bool {
+    if (!layer.alive or layer.opacity <= 0.001 or layer.width <= 0 or layer.height <= 0) return false;
+    if (layer.effect_id.isValid() and snap.effects.effectiveOpacity(layer.effect_id) <= 0.001) return false;
+    return true;
+}
+
+/// Hit-test window-space logical point `(sx, sy)` against the **displayed**
+/// transformed and clipped bounds of live layers in `snap` (reverse painter
+/// order), returning mount identity plus inverse local coordinates.
+pub fn hitTestSnapshotDetailed(snap: *snapshot_mod.SceneSnapshot, sx: f64, sy: f64) ?SnapshotHit {
+    var i = snap.layers.items.len;
+    while (i > 0) {
+        i -= 1;
+        const layer = snap.layers.items[i];
+        if (layer.pointer_transparent or !isLayerVisible(snap, layer)) continue;
+        if (layer.clip_id.isValid() and !snap.clips.containsScreenPoint(&snap.transforms, layer.clip_id, sx, sy)) continue;
+        if (layer.transform_id.isValid()) {
+            const local = snap.transforms.screenToLocal(layer.transform_id, sx, sy) orelse continue;
+            if (local.x >= 0 and local.y >= 0 and local.x < layer.width and local.y < layer.height) {
+                return .{
+                    .mount = layer.mount,
+                    .local_point = geometry.Point.init(@floatCast(local.x), @floatCast(local.y)),
+                    .layer_index = i,
+                };
+            }
+        } else if (sx >= layer.x and sy >= layer.y and sx < layer.x + layer.width and sy < layer.y + layer.height) {
+            return .{
+                .mount = layer.mount,
+                .local_point = geometry.Point.init(@floatCast(sx - layer.x), @floatCast(sy - layer.y)),
+                .layer_index = i,
+            };
+        }
+    }
+    return null;
+}
+
+/// Convert window-space logical point `(sx, sy)` into the inverse local
+/// coordinate space of `mount`'s frontmost layer in `snap`.
+pub fn screenToMountLocal(snap: *snapshot_mod.SceneSnapshot, mount: ids.MountId, sx: f64, sy: f64) ?geometry.Point {
+    var i = snap.layers.items.len;
+    while (i > 0) {
+        i -= 1;
+        const layer = snap.layers.items[i];
+        if (!layer.alive or !layer.mount.eql(mount)) continue;
+        if (layer.transform_id.isValid()) {
+            const local = snap.transforms.screenToLocal(layer.transform_id, sx, sy) orelse return null;
+            return geometry.Point.init(@floatCast(local.x), @floatCast(local.y));
+        }
+        return geometry.Point.init(@floatCast(sx - layer.x), @floatCast(sy - layer.y));
+    }
+    return null;
+}
+
+/// Hit-test window-space logical point `(sx, sy)` against the **displayed**
+/// transformed bounds of live layers in `snap` (reverse painter order), so
+/// picking matches rendered pose during animations without rerunning layout.
+pub fn hitTestSnapshot(snap: *snapshot_mod.SceneSnapshot, sx: f64, sy: f64) ?ids.MountId {
+    return if (hitTestSnapshotDetailed(snap, sx, sy)) |h| h.mount else null;
+}
 
 pub const PresentedFrame = struct {
     sequence: u64,

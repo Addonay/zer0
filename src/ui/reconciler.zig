@@ -28,8 +28,17 @@ pub const ReconcileStats = struct {
     props_updated: u64 = 0,
 };
 
+pub const MountedPair = struct {
+    staged_index: u32,
+    mount: ids.MountId,
+};
+
 pub const Reconciler = struct {
-    tree: *tree_mod.MountTree,
+    allocator: std.mem.Allocator,
+    /// Optional borrowed `MountTree` when initialized via `init(&tree)`.
+    /// `WindowHost` uses `initDetached` + `commitInto` so it holds zero interior pointers.
+    tree: *tree_mod.MountTree = undefined,
+    has_attached_tree: bool = false,
     epoch_gen: ids.ViewEpoch = .{},
     diagnostic: errors.Diagnostic = .{},
     patches: patch_mod.PatchLog,
@@ -38,17 +47,32 @@ pub const Reconciler = struct {
     strict_a11y_lint: bool = false,
     /// Active reactive reads recorded during the latest successful root commit.
     committed_reads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
+    /// Mapping from `StagedTree` node index to live `MountId` populated during the latest successful commit.
+    mounted_pairs: std.ArrayList(MountedPair) = .empty,
 
     pub fn init(tree: *tree_mod.MountTree) Reconciler {
         return .{
+            .allocator = tree.allocator,
             .tree = tree,
+            .has_attached_tree = true,
             .patches = patch_mod.PatchLog.init(tree.allocator),
         };
     }
 
+    /// Initialize a reconciler with no stored `*MountTree` interior pointer.
+    /// Call `commitInto(tree, staged)` to reconcile into any live tree safely.
+    pub fn initDetached(allocator: std.mem.Allocator) Reconciler {
+        return .{
+            .allocator = allocator,
+            .has_attached_tree = false,
+            .patches = patch_mod.PatchLog.init(allocator),
+        };
+    }
+
     pub fn deinit(self: *Reconciler) void {
+        self.mounted_pairs.deinit(self.allocator);
         self.patches.deinit();
-        self.committed_reads.deinit(self.tree.allocator);
+        self.committed_reads.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -56,29 +80,49 @@ pub const Reconciler = struct {
         return self.epoch_gen.next();
     }
 
+    /// Commit `staged` into an explicitly supplied `tree` without storing a
+    /// long-lived interior pointer inside `Reconciler`.
+    pub fn commitInto(self: *Reconciler, tree: *tree_mod.MountTree, staged: *const descriptor.StagedTree) errors.Error!void {
+        const prev_tree = self.tree;
+        const prev_attached = self.has_attached_tree;
+        self.tree = tree;
+        self.has_attached_tree = true;
+        defer {
+            self.tree = prev_tree;
+            self.has_attached_tree = prev_attached;
+        }
+        try self.commit(staged);
+    }
+
     /// Reconcile a completed `StagedTree` into `self.tree.root_id` atomically.
     /// On error (e.g. `DuplicateKey`, `UnnamedActionableControl`, or `OutOfMemory`),
-    /// rolls back every newly created mount and keeps the live tree & committed
-    /// read set completely unchanged!
+    /// rolls back every newly created mount and keeps the live tree, mounted pairs,
+    /// and committed read set completely unchanged!
     pub fn commit(self: *Reconciler, staged: *const descriptor.StagedTree) errors.Error!void {
+        std.debug.assert(self.has_attached_tree);
         self.patches.clear();
+        var next_pairs: std.ArrayList(MountedPair) = .empty;
+        errdefer next_pairs.deinit(self.allocator);
+
         var journal = staging.CommitJournal.init(self.tree);
         defer journal.deinit();
         errdefer self.stats.rollbacks += 1;
 
-        try self.reconcileChildren(self.tree.root_id, staged, 0, &journal);
+        try self.reconcileChildrenWithPairs(self.tree.root_id, staged, 0, &journal, &next_pairs);
 
         // Validate staged reads swap cleanly before committing.
         var next_reads: std.ArrayList(reactive.ids.ReadEntry) = .empty;
-        errdefer next_reads.deinit(self.tree.allocator);
-        try next_reads.appendSlice(self.tree.allocator, staged.reads.items);
+        errdefer next_reads.deinit(self.allocator);
+        try next_reads.appendSlice(self.allocator, staged.reads.items);
 
-        // Swap live topology/releases and read set only after everything succeeded.
+        // Swap live topology/releases, read set, and staged->mount map only after everything succeeded.
         const unmounted = journal.commit();
         self.stats.mounts_unmounted += unmounted;
 
-        self.committed_reads.deinit(self.tree.allocator);
+        self.committed_reads.deinit(self.allocator);
         self.committed_reads = next_reads;
+        self.mounted_pairs.deinit(self.allocator);
+        self.mounted_pairs = next_pairs;
         _ = self.tree.bumpVersion();
         self.stats.commits += 1;
     }
@@ -100,8 +144,10 @@ pub const Reconciler = struct {
 
         var ordered: std.ArrayList(ids.MountId) = .empty;
         defer ordered.deinit(self.tree.allocator);
+        var dummy_pairs: std.ArrayList(MountedPair) = .empty;
+        defer dummy_pairs.deinit(self.allocator);
         for (desired.items) |sidx| {
-            const mount = try self.createSubtree(staged, sidx, &journal);
+            const mount = try self.createSubtreeWithPairs(staged, sidx, &journal, &dummy_pairs);
             try ordered.append(self.tree.allocator, mount);
         }
         try self.tree.setChildOrder(self.tree.root_id, ordered.items);
@@ -111,12 +157,13 @@ pub const Reconciler = struct {
         self.stats.commits += 1;
     }
 
-    fn reconcileChildren(
+    fn reconcileChildrenWithPairs(
         self: *Reconciler,
         parent_id: ids.MountId,
         staged: *const descriptor.StagedTree,
         staged_parent: u32,
         journal: *staging.CommitJournal,
+        pairs: *std.ArrayList(MountedPair),
     ) errors.Error!void {
         var existing_ids: std.ArrayList(ids.MountId) = .empty;
         defer existing_ids.deinit(self.tree.allocator);
@@ -174,18 +221,19 @@ pub const Reconciler = struct {
                         try self.patches.record(.{ .kind = .reorder, .mount = info.mount, .parent = parent_id });
                     }
                     try self.applyNodeState(info.mount, staged, info.staged_index);
-                    try self.reconcileChildren(info.mount, staged, info.staged_index, journal);
+                    try pairs.append(self.allocator, .{ .staged_index = info.staged_index, .mount = info.mount });
+                    try self.reconcileChildrenWithPairs(info.mount, staged, info.staged_index, journal, pairs);
                     next_order.appendAssumeCapacity(info.mount);
                 },
                 .replace_kind => |info| {
                     self.stats.mounts_replaced += 1;
                     try journal.recordUnmount(info.old_mount);
-                    const created = try self.createSubtree(staged, info.staged_index, journal);
+                    const created = try self.createSubtreeWithPairs(staged, info.staged_index, journal, pairs);
                     try self.patches.record(.{ .kind = .replace_kind, .mount = created, .parent = parent_id });
                     next_order.appendAssumeCapacity(created);
                 },
                 .create => |info| {
-                    const created = try self.createSubtree(staged, info.staged_index, journal);
+                    const created = try self.createSubtreeWithPairs(staged, info.staged_index, journal, pairs);
                     try self.patches.record(.{ .kind = .mount, .mount = created, .parent = parent_id });
                     next_order.appendAssumeCapacity(created);
                 },
@@ -195,11 +243,12 @@ pub const Reconciler = struct {
         try self.tree.setChildOrder(parent_id, next_order.items);
     }
 
-    fn createSubtree(
+    fn createSubtreeWithPairs(
         self: *Reconciler,
         staged: *const descriptor.StagedTree,
         staged_idx: u32,
         journal: *staging.CommitJournal,
+        pairs: *std.ArrayList(MountedPair),
     ) errors.Error!ids.MountId {
         const sn = staged.nodes.items[staged_idx];
         const mount = self.tree.allocMount(sn.kind, staged.resolveKey(staged_idx), sn.loc) catch |err| switch (err) {
@@ -210,12 +259,13 @@ pub const Reconciler = struct {
         self.stats.mounts_created += 1;
 
         try self.applyNodeState(mount, staged, staged_idx);
+        try pairs.append(self.allocator, .{ .staged_index = staged_idx, .mount = mount });
 
         var child_indices: std.ArrayList(u32) = .empty;
         defer child_indices.deinit(self.tree.allocator);
         try staged.childIndices(staged_idx, &child_indices);
         for (child_indices.items) |cidx| {
-            const child_mount = try self.createSubtree(staged, cidx, journal);
+            const child_mount = try self.createSubtreeWithPairs(staged, cidx, journal, pairs);
             try self.tree.appendChild(mount, child_mount);
         }
         return mount;

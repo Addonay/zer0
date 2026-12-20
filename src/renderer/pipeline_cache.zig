@@ -1,27 +1,84 @@
 //! Pure-Zig shader & pipeline cache deduplicating `gpu.Shader` / `gpu.Pipeline`
-//! handles by shader content hash, target pixel format, blend mode, and sample
-//! count, while tracking creation stats separately from draw execution.
+//! handles by full attachment `TargetSignature` (color format, depth format,
+//! sample count), blend mode, vertex layout kind, and shader handle.
+//! Reserves storage before registration / destroys newly created GPU objects
+//! on failure so no handles leak. Rejects unsupported blend modes explicitly.
 const std = @import("std");
 const utils = @import("../utils/root.zig");
 const gpu = @import("../gpu/root.zig");
 const spirv = @import("../spirv/root.zig");
 const scene = @import("../scene/root.zig");
+const abi = @import("abi.zig");
+
+pub const TargetSignature = struct {
+    color_format: gpu.PixelFormat,
+    depth_format: gpu.PixelFormat = .none,
+    sample_count: u8 = 1,
+
+    pub fn fromSwapchain(
+        sc: gpu.Swapchain,
+        default_color: gpu.PixelFormat,
+        default_depth: gpu.PixelFormat,
+        default_samples: u8,
+    ) TargetSignature {
+        return .{
+            .color_format = sc.color_format orelse default_color,
+            .depth_format = sc.depth_format orelse default_depth,
+            .sample_count = if (sc.sample_count) |s| @intCast(s) else default_samples,
+        };
+    }
+
+    pub fn eql(a: TargetSignature, b: TargetSignature) bool {
+        return a.color_format == b.color_format and
+            a.depth_format == b.depth_format and
+            a.sample_count == b.sample_count;
+    }
+};
+
+pub const LayoutKind = enum(u8) {
+    fullscreen = 0,
+    ui_quad = 1,
+};
 
 pub const PipelineKey = struct {
     shader_id: u64,
-    color_format: gpu.PixelFormat,
+    target: TargetSignature,
     blend_mode: scene.color_space.BlendMode,
-    sample_count: u8,
+    layout: LayoutKind,
 
     pub fn hash(self: PipelineKey) u64 {
         var h = utils.hash.Hasher.init(utils.hash.default_seed);
         h.writeInt(self.shader_id);
-        h.writeInt(@intFromEnum(self.color_format));
+        h.writeInt(@intFromEnum(self.target.color_format));
+        h.writeInt(@intFromEnum(self.target.depth_format));
+        h.writeInt(self.target.sample_count);
         h.writeInt(@intFromEnum(self.blend_mode));
-        h.writeInt(self.sample_count);
+        h.writeInt(@intFromEnum(self.layout));
         return h.final();
     }
 };
+
+pub fn resolveBlend(mode: scene.color_space.BlendMode) error{UnsupportedBlendMode}!?gpu.Blend {
+    return switch (mode) {
+        .source_over => .{
+            .src_rgb = .one,
+            .dst_rgb = .one_minus_src_alpha,
+            .op_rgb = .add,
+            .src_alpha = .one,
+            .dst_alpha = .one_minus_src_alpha,
+            .op_alpha = .add,
+        },
+        .plus_lighter => .{
+            .src_rgb = .one,
+            .dst_rgb = .one,
+            .op_rgb = .add,
+            .src_alpha = .one,
+            .dst_alpha = .one,
+            .op_alpha = .add,
+        },
+        else => error.UnsupportedBlendMode,
+    };
+}
 
 pub const PipelineCache = struct {
     allocator: std.mem.Allocator,
@@ -49,6 +106,7 @@ pub const PipelineCache = struct {
     }
 
     /// Validate pure-Zig SPIR-V bytecode and create a tracked `gpu.Shader`.
+    /// Reserves list slot before creating the GPU object so OOM cannot leak.
     pub fn createSpirvShader(
         self: *PipelineCache,
         dev: *gpu.Device,
@@ -56,9 +114,9 @@ pub const PipelineCache = struct {
         frag_spv: []align(4) const u8,
         desc_override: gpu.ShaderDesc,
     ) !gpu.Shader {
-        // Validate both stages in pure Zig before submitting to any backend driver.
         _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, vert_spv));
         _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, frag_spv));
+        try self.shaders.ensureUnusedCapacity(self.allocator, 1);
 
         var desc = desc_override;
         desc.stages = .{ .render = .{
@@ -66,69 +124,81 @@ pub const PipelineCache = struct {
             .fragment = .{ .code = .{ .bytecode = frag_spv }, .entry = desc_override.stages.render.fragment.entry orelse "main" },
         } };
         const sh = try dev.createShader(desc);
-        try self.shaders.append(self.allocator, sh);
+        self.shaders.appendAssumeCapacity(sh);
         self.spirv_bytes_compiled += vert_spv.len + frag_spv.len;
         return sh;
     }
 
+    /// Look up or create a pipeline matched exactly to `target`.
+    /// Destroys the GPU pipeline if map insertion fails.
     pub fn getOrCreatePipeline(
         self: *PipelineCache,
         dev: *gpu.Device,
         shader: gpu.Shader,
-        color_format: gpu.PixelFormat,
+        target: TargetSignature,
         blend_mode: scene.color_space.BlendMode,
-        sample_count: u8,
+        layout: LayoutKind,
     ) !gpu.Pipeline {
         const key = (PipelineKey{
             .shader_id = @intFromEnum(shader),
-            .color_format = color_format,
+            .target = target,
             .blend_mode = blend_mode,
-            .sample_count = sample_count,
+            .layout = layout,
         }).hash();
         if (self.pipelines.get(key)) |existing| {
             self.hits += 1;
             return existing;
         }
-        self.misses += 1;
-        const blend_cfg: ?gpu.Blend = switch (blend_mode) {
-            .source_over => .{
-                .src_rgb = .one,
-                .dst_rgb = .one_minus_src_alpha,
-                .op_rgb = .add,
-                .src_alpha = .one,
-                .dst_alpha = .one_minus_src_alpha,
-                .op_alpha = .add,
-            },
-            .plus_lighter => .{
-                .src_rgb = .one,
-                .dst_rgb = .one,
-                .op_rgb = .add,
-                .src_alpha = .one,
-                .dst_alpha = .one,
-                .op_alpha = .add,
-            },
-            else => null,
+        const blend_cfg = try resolveBlend(blend_mode);
+        try self.pipelines.ensureUnusedCapacity(self.allocator, 1);
+
+        const vb_layouts = [_]gpu.VertexBufferLayout{
+            .{ .stride = @sizeOf(abi.UiVertex), .step = .per_vertex },
         };
-        const pipe = try dev.createPipeline(.{
-            .shader = shader,
-            .colors = &.{.{ .format = color_format, .blend = blend_cfg }},
-            .depth = .{ .format = .none },
-            .sample_count = sample_count,
-        });
-        try self.pipelines.put(self.allocator, key, pipe);
+        const v_attrs = [_]gpu.VertexAttr{
+            .{ .format = .float2, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "pos") },
+            .{ .format = .float2, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "uv") },
+            .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "color") },
+            .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "params") },
+            .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "rect_local") },
+        };
+
+        const desc: gpu.PipelineDesc = switch (layout) {
+            .fullscreen => .{
+                .shader = shader,
+                .colors = &.{.{ .format = target.color_format, .blend = blend_cfg }},
+                .depth = .{ .format = target.depth_format },
+                .sample_count = target.sample_count,
+            },
+            .ui_quad => .{
+                .shader = shader,
+                .vertex_buffers = &vb_layouts,
+                .vertex_attrs = &v_attrs,
+                .colors = &.{.{ .format = target.color_format, .blend = blend_cfg }},
+                .depth = .{ .format = target.depth_format },
+                .sample_count = target.sample_count,
+            },
+        };
+        const pipe = try dev.createPipeline(desc);
+        errdefer dev.destroy(pipe);
+        self.pipelines.putAssumeCapacity(key, pipe);
+        self.misses += 1;
         return pipe;
     }
 };
 
-test "pipeline cache validates pure-Zig SPIR-V and deduplicates pipeline creation" {
-    var dev = try gpu.Device.init(std.testing.allocator, .{ .backend = .dummy });
+test "pipeline cache separates depth vs depthless signatures and rejects unsupported blends" {
+    var dev = try gpu.Device.init(std.testing.allocator, .{
+        .backend = .dummy,
+        .defaults = .{ .color_format = .rgba8, .depth_format = .depth },
+    });
     defer dev.deinit();
     var cache = PipelineCache.init(std.testing.allocator);
     defer cache.deinit(&dev);
 
-    const vs = try spirv.shaders.buildFullscreenVert(std.testing.allocator);
+    const vs = try spirv.shaders.buildUiQuadVert(std.testing.allocator);
     defer std.testing.allocator.free(vs);
-    const fs = try spirv.shaders.buildSolidColorFrag(std.testing.allocator);
+    const fs = try spirv.shaders.buildUiSolidFrag(std.testing.allocator);
     defer std.testing.allocator.free(fs);
 
     const sh = try cache.createSpirvShader(&dev, vs, fs, .{
@@ -136,12 +206,42 @@ test "pipeline cache validates pure-Zig SPIR-V and deduplicates pipeline creatio
             .vertex = .{ .code = .{ .bytecode = vs } },
             .fragment = .{ .code = .{ .bytecode = fs } },
         } },
-        .uniform_blocks = &.{.{ .slot = 0, .stage = .fragment, .size = @sizeOf(@import("abi.zig").SolidColorUniforms) }},
+        .uniform_blocks = &.{.{ .slot = 0, .stage = .vertex, .size = @sizeOf(abi.FrameUniforms) }},
     });
-    const p1 = try cache.getOrCreatePipeline(&dev, sh, .rgba8, .source_over, 1);
-    const p2 = try cache.getOrCreatePipeline(&dev, sh, .rgba8, .source_over, 1);
-    try std.testing.expectEqual(p1, p2);
+    const with_depth: TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
+    const no_depth: TargetSignature = .{ .color_format = .rgba8, .depth_format = .none, .sample_count = 1 };
+
+    const p_depth = try cache.getOrCreatePipeline(&dev, sh, with_depth, .source_over, .ui_quad);
+    const p_none = try cache.getOrCreatePipeline(&dev, sh, no_depth, .source_over, .ui_quad);
+    try std.testing.expect(p_depth != p_none);
+    try std.testing.expectEqual(@as(u64, 2), cache.misses);
+    try std.testing.expectEqual(p_depth, try cache.getOrCreatePipeline(&dev, sh, with_depth, .source_over, .ui_quad));
     try std.testing.expectEqual(@as(u64, 1), cache.hits);
-    try std.testing.expectEqual(@as(u64, 1), cache.misses);
-    try std.testing.expect(cache.spirv_bytes_compiled > 0);
+    try std.testing.expectError(error.UnsupportedBlendMode, cache.getOrCreatePipeline(&dev, sh, no_depth, .multiply, .ui_quad));
+}
+
+test "pipeline cache leaks zero GPU handles under allocation failure injection" {
+    var dev = try gpu.Device.init(std.testing.allocator, .{
+        .backend = .dummy,
+        .defaults = .{ .color_format = .rgba8, .depth_format = .none },
+    });
+    defer dev.deinit();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var cache = PipelineCache.init(failing.allocator());
+    defer cache.deinit(&dev);
+
+    const vs = try spirv.shaders.buildUiQuadVert(std.testing.allocator);
+    defer std.testing.allocator.free(vs);
+    const fs = try spirv.shaders.buildUiSolidFrag(std.testing.allocator);
+    defer std.testing.allocator.free(fs);
+
+    try std.testing.expectError(error.OutOfMemory, cache.createSpirvShader(&dev, vs, fs, .{
+        .stages = .{ .render = .{
+            .vertex = .{ .code = .{ .bytecode = vs } },
+            .fragment = .{ .code = .{ .bytecode = fs } },
+        } },
+        .uniform_blocks = &.{.{ .slot = 0, .stage = .vertex, .size = @sizeOf(abi.FrameUniforms) }},
+    }));
+    try std.testing.expectEqual(@as(usize, 0), cache.shaders.items.len);
 }

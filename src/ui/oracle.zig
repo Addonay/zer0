@@ -18,7 +18,6 @@ const ItemSpec = struct {
 };
 
 fn emitList(staged: *descriptor.StagedTree, items: []const ItemSpec) !void {
-    try staged.text_bytes.ensureTotalCapacity(staged.allocator, items.len * 32 + 64);
     for (items) |item| {
         const idx = try staged.appendNode(0, ids.Key.item(item.id), item.kind, .none);
         var buf: [24]u8 = undefined;

@@ -26,6 +26,7 @@ var imports: extern struct {
     XFlush: *const fn (?*h.Display) callconv(.c) c_int,
     XCreateWindow: *const fn (?*h.Display, h.Window, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint, [*c]h.Visual, c_ulong, [*c]h.XSetWindowAttributes) callconv(.c) h.Window,
     XDestroyWindow: *const fn (?*h.Display, h.Window) callconv(.c) c_int,
+    XQueryPointer: *const fn (?*h.Display, h.Window, *h.Window, *h.Window, *c_int, *c_int, *c_int, *c_int, *c_uint) callconv(.c) c_int,
     XMapWindow: *const fn (?*h.Display, h.Window) callconv(.c) c_int,
     XChangeProperty: *const fn (?*h.Display, h.Window, h.Atom, h.Atom, c_int, c_int, [*c]const u8, c_int) callconv(.c) c_int,
     XVaCreateNestedList: *const fn (c_int, ...) callconv(.c) h.XVaNestedList,
@@ -88,6 +89,8 @@ var glx: struct {
 
 var atoms: blk: {
     const names = [_][]const u8{
+        "_MOTIF_WM_HINTS",
+        "_NET_WM_MOVERESIZE",
         "WM_PROTOCOLS",
         "WM_DELETE_WINDOW",
         "_NET_WM_NAME",
@@ -355,6 +358,10 @@ pub const Window = struct {
             &attributes,
         );
         errdefer _ = c.XDestroyWindow(globals.display, window);
+        if (options.custom_chrome) {
+            const hints = [_]c_ulong{ 2, 0, 0, 0, 0 };
+            _ = c.XChangeProperty(globals.display, window, atoms._MOTIF_WM_HINTS, atoms._MOTIF_WM_HINTS, 32, h.PropModeReplace, @ptrCast(&hints), hints.len);
+        }
         _ = c.XMapWindow(globals.display, window);
 
         const protocols = [_]h.Atom{atoms.WM_DELETE_WINDOW};
@@ -484,6 +491,26 @@ pub const Window = struct {
             self.draw_available_ns = 0;
             self.draw_available_thread.join();
         }
+    }
+
+    pub fn startMove(self: *Window) void {
+        var root: h.Window = undefined;
+        var child: h.Window = undefined;
+        var rx: c_int = undefined;
+        var ry: c_int = undefined;
+        var x: c_int = undefined;
+        var y: c_int = undefined;
+        var buttons: c_uint = undefined;
+        if (c.XQueryPointer(globals.display, self.window, &root, &child, &rx, &ry, &x, &y, &buttons) == 0) return;
+        var event = h.XEvent{ .xclient = std.mem.zeroInit(h.XClientMessageEvent, .{
+            .type = h.ClientMessage,
+            .window = self.window,
+            .message_type = atoms._NET_WM_MOVERESIZE,
+            .format = 32,
+        }) };
+        event.xclient.data.l = .{ rx, ry, 8, 1, 1 };
+        _ = c.XUngrabPointer(globals.display, h.CurrentTime);
+        _ = c.XSendEvent(globals.display, root, h.False, h.SubstructureRedirectMask | h.SubstructureNotifyMask, &event);
     }
 
     pub fn setTitle(self: *Window, title: []const u8) void {

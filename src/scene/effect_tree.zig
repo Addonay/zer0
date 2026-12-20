@@ -93,6 +93,25 @@ pub const EffectTree = struct {
         self.* = undefined;
     }
 
+    pub fn resolveMut(self: *EffectTree, id: ids.EffectId) ?*EffectNode {
+        if (id.slot >= self.nodes.items.len) return null;
+        const n = &self.nodes.items[id.slot];
+        return if (n.generation == id.generation) n else null;
+    }
+
+    pub fn effectiveOpacity(self: *const EffectTree, id: ids.EffectId) f32 {
+        var acc: f32 = 1.0;
+        var curr: ?ids.EffectId = id;
+        var guard: usize = 0;
+        while (curr) |eid| : (guard += 1) {
+            if (guard > self.nodes.items.len) return 0.0;
+            const node = self.resolveConst(eid) orelse return 0.0;
+            if (node.op == .opacity) acc *= node.op.opacity;
+            curr = node.parent;
+        }
+        return acc;
+    }
+
     pub fn add(self: *EffectTree, parent: ?ids.EffectId, op: EffectOp) errors.Error!ids.EffectId {
         if (parent) |pid| {
             if (pid.slot >= self.nodes.items.len or self.nodes.items[pid.slot].generation != pid.generation) {

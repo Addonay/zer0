@@ -40,6 +40,8 @@ var imports: extern struct {
     libdecor_unref: *const fn (context: ?*h.struct_libdecor) callconv(.c) void,
     libdecor_decorate: *const fn (context: ?*h.struct_libdecor, surface: ?*h.struct_wl_surface, iface: [*c]h.struct_libdecor_frame_interface, user_data: ?*anyopaque) callconv(.c) ?*h.struct_libdecor_frame,
     libdecor_frame_unref: *const fn (frame: ?*h.struct_libdecor_frame) callconv(.c) void,
+    libdecor_frame_move: *const fn (?*h.struct_libdecor_frame, ?*h.wl_seat, u32) callconv(.c) void,
+    libdecor_frame_set_visibility: *const fn (?*h.struct_libdecor_frame, bool) callconv(.c) void,
     libdecor_frame_map: *const fn (frame: ?*h.struct_libdecor_frame) callconv(.c) void,
     libdecor_configuration_get_window_state: *const fn (configuration: ?*h.struct_libdecor_configuration, window_state: [*c]h.enum_libdecor_window_state) callconv(.c) bool,
     libdecor_configuration_get_content_size: *const fn (configuration: ?*h.struct_libdecor_configuration, frame: ?*h.struct_libdecor_frame, width: [*c]c_int, height: [*c]c_int) callconv(.c) bool,
@@ -358,6 +360,7 @@ pub const Window = struct {
         if (self.fractional_scale == null) internal.sendEvent(self.event_fn_data, .{ .scale = 1 });
 
         h.wl_surface_commit(surface);
+        if (options.custom_chrome) c.libdecor_frame_set_visibility(frame, false);
         c.libdecor_frame_map(frame);
         while (!self.configured) {
             if (c.wl_display_dispatch(globals.display) == -1) return error.Unexpected;
@@ -462,6 +465,10 @@ pub const Window = struct {
 
     pub fn disableDrawAvailableEvents(self: *Window) void {
         self.draw_available_events = false;
+    }
+
+    pub fn startMove(self: *Window) void {
+        if (globals.seat) |seat| c.libdecor_frame_move(self.frame, seat, globals.last_serial);
     }
 
     pub fn setTitle(self: *Window, title: []const u8) void {

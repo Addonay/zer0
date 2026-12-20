@@ -82,7 +82,15 @@ pub const ListAdapter = struct {
             var slot = &self.pool.slots.items[sidx];
             if (!slot.mount.isValid() or !tree.isAlive(slot.mount)) {
                 slot.mount = try tree.allocMount(.option_row, ids.Key.item(key), .none);
+                slot.bound_generation = slot.generation;
                 try tree.appendChild(self.container, slot.mount);
+            } else if (slot.bound_generation != slot.generation) {
+                // Slot was released and reassigned to a new key: bump mount generation
+                // in place with zero allocations so stale PressTarget/async callbacks fail!
+                if (tree.rekeyForRecycle(slot.mount, ids.Key.item(key))) |next_m| {
+                    slot.mount = next_m;
+                }
+                slot.bound_generation = slot.generation;
             }
             const local_y = self.heights.localOffsetF32(i, scroll_offset);
             const h: f32 = @floatCast(self.heights.heights.items[i]);
@@ -135,6 +143,85 @@ test "list adapter bounds realized mounts, pins focused editor, and clears recyc
     const view2 = try adapter.syncViewport(&tree, &keys, 2400, 120);
     try std.testing.expect(view2.len > 0);
     try std.testing.expect(tree.getPropsConst(row0_mount).?.composition_active);
-    try std.testing.expect(!tree.getPropsConst(row1_mount).?.composition_active);
+    // Note: row1_mount was recycled with bumped generation so the old handle is now stale!
+    try std.testing.expect(!tree.isAlive(row1_mount));
     try std.testing.expect(adapter.pool.slots.items.len <= 16);
+}
+
+test "Milestone G: bounded recycling blocks stale destructive press, rejects stale async image, and allocates 0 B during warm scroll" {
+    const reactive = @import("../reactive/root.zig");
+    const press_guard = @import("press_guard.zig");
+    const metrics = @import("../utils/root.zig").metrics;
+
+    var astats: metrics.AllocatorStats = .{};
+    var counter: metrics.Counting = .{ .child = std.testing.allocator, .stats = &astats };
+    const alloc = counter.allocator();
+
+    var g = reactive.Graph.init(alloc);
+    defer g.deinit();
+    var scopes = reactive.ScopeTree.init(&g);
+    defer scopes.deinit();
+    var tree = try tree_mod.MountTree.init(alloc, 1, &g, &scopes);
+    defer tree.deinit();
+
+    const list_m = try tree.allocMount(.virtual_list, ids.Key.name("rows"), .none);
+    try tree.appendChild(tree.root_id, list_m);
+
+    const n_rows = 10_000;
+    const keys = try alloc.alloc(u64, n_rows);
+    defer alloc.free(keys);
+    for (keys, 0..) |*k, i| k.* = @intCast(i + 5000);
+
+    var adapter = ListAdapter.init(alloc, list_m, 24, 2);
+    defer adapter.deinit();
+    try adapter.heights.buildUniform(n_rows, 24.0);
+
+    // Warm up viewport + pool capacity.
+    const v0 = try adapter.syncViewport(&tree, keys, 0, 120);
+    try std.testing.expect(v0.len <= 10);
+    const open_row = v0[0];
+    const open_token = adapter.pool.slots.items[open_row.slot_index].image_token;
+
+    // Press "Open Folder" row 0.
+    var guard: press_guard.PressGuard = .{};
+    guard.beginPress(.{
+        .mount = open_row.mount,
+        .item_key = ids.Key.item(open_row.item_key),
+        .enabled = true,
+        .destructive = false,
+    });
+
+    // Scroll far down so row 0's slot gets recycled to a different item (e.g. "Delete Project").
+    const v1 = try adapter.syncViewport(&tree, keys, 120_000, 120);
+    try std.testing.expect(v1.len > 0);
+    try std.testing.expect(adapter.pool.slots.items.len <= 24);
+    try std.testing.expect(!tree.isAlive(open_row.mount));
+
+    // Releasing onto the recycled slot (even marked destructive!) MUST NOT activate!
+    const outcome = guard.completeRelease(.{
+        .mount = v1[0].mount,
+        .item_key = ids.Key.item(v1[0].item_key),
+        .enabled = true,
+        .destructive = true,
+    }, true);
+    try std.testing.expect(outcome != .activate);
+
+    // Late async image completion for old row 0 MUST be rejected!
+    try std.testing.expect(!adapter.pool.completeAsyncImage(open_row.slot_index, open_row.item_key, open_token, 77));
+    const live_tok = adapter.pool.slots.items[v1[0].slot_index].image_token;
+    try std.testing.expect(adapter.pool.completeAsyncImage(v1[0].slot_index, v1[0].item_key, live_tok, 88));
+    try std.testing.expectEqual(@as(u32, 88), adapter.pool.slots.items[v1[0].slot_index].image_id);
+
+    // Warm scroll allocations across 100 scroll steps after pool reaches steady capacity: EXACTLY 0 bytes!
+    for (0..4) |w| {
+        _ = try adapter.syncViewport(&tree, keys, @as(f64, @floatFromInt(w * 200)), 120);
+    }
+    const allocs_before = counter.stats.allocations;
+    const bytes_before = counter.stats.total_allocated;
+    for (0..100) |step| {
+        const y = @as(f64, @floatFromInt(1000 + step * 37));
+        _ = try adapter.syncViewport(&tree, keys, y, 120);
+    }
+    try std.testing.expectEqual(allocs_before, counter.stats.allocations);
+    try std.testing.expectEqual(bytes_before, counter.stats.total_allocated);
 }

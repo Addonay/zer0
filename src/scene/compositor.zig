@@ -83,10 +83,12 @@ pub const Compositor = struct {
         } }, &self.effects_buf);
     }
 
-    /// Compile batches + render graph + acquire/submit a frame through the lease
-    /// protocol and record it into `HitHistory`.
+    /// Compile batches + render graph truthfully without fabricating swapchain
+    /// acquire readiness. Only mints a submission serial when `acquire_result`
+    /// is explicitly supplied as `.ready` by a real backend/caller.
     pub fn compileAndSubmitFrame(
         self: *Compositor,
+        acquire_result: ?lease_protocol.AcquireStatus,
         submit_time_ns: u64,
         predicted_visible_ns: u64,
     ) errors.Error!CompositorFrame {
@@ -123,25 +125,29 @@ pub const Compositor = struct {
         defer plan.deinit();
 
         var serial: ?ids.CompletionSerial = null;
-        if (self.lease.beginEncoding()) {
-            self.lease.onAcquire(.ready);
-            serial = self.lease.submit();
-            if (serial) |ser| {
-                const seq = self.next_seq;
-                self.next_seq += 1;
-                self.hit_history.recordSubmit(.{
-                    .sequence = seq,
-                    .snapshot_id = snap.snapshot_id,
-                    .surface_epoch = self.presenter_fsm.surface_epoch,
-                    .submit_time_ns = submit_time_ns,
-                    .predicted_visible_ns = predicted_visible_ns,
-                });
-                self.effects_buf.clearRetainingCapacity();
-                try self.presenter_fsm.handle(.{ .submit = .{
-                    .serial = ser,
-                    .snapshot_id = snap.snapshot_id,
-                    .more_work = false,
-                } }, &self.effects_buf);
+        if (acquire_result) |acq| {
+            if (self.lease.beginEncoding()) {
+                self.lease.onAcquire(acq);
+                if (acq == .ready) {
+                    serial = self.lease.submit();
+                    if (serial) |ser| {
+                        const seq = self.next_seq;
+                        self.next_seq += 1;
+                        self.hit_history.recordSubmit(.{
+                            .sequence = seq,
+                            .snapshot_id = snap.snapshot_id,
+                            .surface_epoch = self.presenter_fsm.surface_epoch,
+                            .submit_time_ns = submit_time_ns,
+                            .predicted_visible_ns = predicted_visible_ns,
+                        });
+                        self.effects_buf.clearRetainingCapacity();
+                        try self.presenter_fsm.handle(.{ .submit = .{
+                            .serial = ser,
+                            .snapshot_id = snap.snapshot_id,
+                            .more_work = false,
+                        } }, &self.effects_buf);
+                    }
+                }
             }
         }
 
@@ -193,7 +199,12 @@ test "compositor drives snapshot, batching, render graph, lease submit, and hit 
     );
     try comp.installSnapshot(snap);
 
-    const frame = try comp.compileAndSubmitFrame(1_000, 16_000);
+    // Without an acquire result, no fake serial or live pin is minted.
+    const dry_frame = try comp.compileAndSubmitFrame(null, 500, 15_000);
+    try std.testing.expect(dry_frame.completion_serial == null);
+    try std.testing.expectEqual(@as(usize, 0), comp.presenter_fsm.livePinCount());
+
+    const frame = try comp.compileAndSubmitFrame(.ready, 1_000, 16_000);
     try std.testing.expect(frame.completion_serial != null);
     try std.testing.expectEqual(@as(u64, 1), frame.stats.batches_emitted);
     try std.testing.expectEqual(@as(usize, 1), comp.presenter_fsm.livePinCount());

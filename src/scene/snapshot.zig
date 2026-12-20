@@ -11,12 +11,16 @@ const paint_record = @import("paint_record.zig");
 pub const LayerState = struct {
     id: ids.SceneNodeId,
     mount: ids.MountId = ids.MountId.invalid(),
+    transform_id: ids.TransformId = ids.TransformId.invalid(),
+    clip_id: ids.ClipId = ids.ClipId.invalid(),
+    effect_id: ids.EffectId = ids.EffectId.invalid(),
     x: f32 = 0,
     y: f32 = 0,
     width: f32 = 0,
     height: f32 = 0,
     opacity: f32 = 1.0,
     alive: bool = true,
+    pointer_transparent: bool = false,
     destructive: bool = false,
 };
 

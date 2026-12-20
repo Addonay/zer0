@@ -26,6 +26,11 @@ pub const EngineStats = struct {
 pub const MotionEngine = struct {
     allocator: std.mem.Allocator,
     tracks: std.ArrayList(track_mod.Track) = .empty,
+    /// Persistent presentation destinations keyed by exact `(MountId slot+gen, ChannelId, user_key)`.
+    /// Retains the declared destination after active tracks retire so fresh snapshots,
+    /// resizes, repaints, and reduced-motion snaps stay coherent with ZERO idle wakes.
+    /// Cleared on `disposeMount` or `clearDestination`, never transferred across generations.
+    settled_poses: std.HashMapUnmanaged(ids.TrackKey, f64, ids.TrackKeyContext, 80) = .empty,
     timelines: std.ArrayList(timeline_mod.Timeline) = .empty,
     arbiter: blend.ChannelArbiter,
     shared: shared_element.SharedElementManager,
@@ -52,6 +57,7 @@ pub const MotionEngine = struct {
         for (self.timelines.items) |*tl| tl.deinit();
         self.timelines.deinit(self.allocator);
         self.tracks.deinit(self.allocator);
+        self.settled_poses.deinit(self.allocator);
         self.shared.deinit();
         self.arbiter.deinit();
         self.* = undefined;
@@ -77,6 +83,10 @@ pub const MotionEngine = struct {
         priority: ids.SourcePriority,
     ) errors.Error!ids.TrackId {
         const id = self.allocTrackId();
+        // Reserve & record declared destination intent BEFORE mutating tracks so
+        // settlement and reduced-motion snaps never OOM or drop the destination.
+        try self.settled_poses.ensureUnusedCapacity(self.allocator, 1);
+
         // If an active spring already owns this key with compatible priority, retarget preserving velocity!
         if (self.arbiter.ownerOf(key)) |owner_id| {
             if (self.findTrackMut(owner_id)) |existing| {
@@ -84,12 +94,14 @@ pub const MotionEngine = struct {
                     if (self.prefs.reduce_motion) {
                         existing.target = target;
                         existing.finishWith(.reduced_motion);
+                        self.settled_poses.putAssumeCapacity(key, target);
                         self.arbiter.release(key, owner_id);
                         self.stats.tracks_settled += 1;
                         return owner_id;
                     }
                     existing.priority = priority;
                     try existing.retargetSpring(target);
+                    self.settled_poses.putAssumeCapacity(key, target);
                     return owner_id;
                 }
             }
@@ -109,10 +121,12 @@ pub const MotionEngine = struct {
             },
         }
 
-        var tr = try track_mod.Track.initSpring(id, key, initial, target, params);
+        const start_val = self.settled_poses.get(key) orelse initial;
+        var tr = try track_mod.Track.initSpring(id, key, start_val, target, params);
         tr.priority = priority;
         if (self.prefs.reduce_motion) tr.applyReducedMotion(self.prefs);
         try self.tracks.append(self.allocator, tr);
+        self.settled_poses.putAssumeCapacity(key, target);
         self.stats.tracks_started += 1;
         if (tr.finished) {
             self.arbiter.release(key, id);
@@ -131,6 +145,7 @@ pub const MotionEngine = struct {
         priority: ids.SourcePriority,
     ) errors.Error!ids.TrackId {
         const id = self.allocTrackId();
+        try self.settled_poses.ensureUnusedCapacity(self.allocator, 1);
         const claim = try self.arbiter.claim(key, id, priority);
         switch (claim) {
             .denied => |winner| return winner,
@@ -148,12 +163,50 @@ pub const MotionEngine = struct {
         tr.priority = priority;
         if (self.prefs.reduce_motion) tr.applyReducedMotion(self.prefs);
         try self.tracks.append(self.allocator, tr);
+        self.settled_poses.putAssumeCapacity(key, to);
         self.stats.tracks_started += 1;
         if (tr.finished) {
             self.arbiter.release(key, id);
             self.stats.tracks_settled += 1;
         }
         return id;
+    }
+
+    /// Return the current rendered value for `key` if animating, or its retained
+    /// settled destination if the track already finished. Strict `MountId` match.
+    pub fn poseOf(self: *const MotionEngine, key: ids.TrackKey) ?f64 {
+        for (self.tracks.items) |tr| {
+            if (!tr.finished and tr.key.eql(key)) return tr.last_rendered;
+        }
+        return self.settled_poses.get(key);
+    }
+
+    pub fn clearDestination(self: *MotionEngine, key: ids.TrackKey) void {
+        _ = self.settled_poses.remove(key);
+    }
+
+    /// Sum active track poses (or settled destinations if inactive) for `(mount, channel)`.
+    pub fn channelOffsetOf(self: *const MotionEngine, mount: ids.MountId, channel: ids.ChannelId) f64 {
+        var total: f64 = 0;
+        for (self.tracks.items) |tr| {
+            if (!tr.finished and tr.key.mount.eql(mount) and tr.key.channel == channel) {
+                total += tr.last_rendered;
+            }
+        }
+        var it = self.settled_poses.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (!key.mount.eql(mount) or key.channel != channel) continue;
+            var has_active = false;
+            for (self.tracks.items) |tr| {
+                if (!tr.finished and tr.key.eql(key)) {
+                    has_active = true;
+                    break;
+                }
+            }
+            if (!has_active) total += entry.value_ptr.*;
+        }
+        return total;
     }
 
     pub fn setReduceMotion(self: *MotionEngine, enabled: bool) void {
@@ -200,8 +253,8 @@ pub const MotionEngine = struct {
         return false;
     }
 
-    /// Dispose all tracks associated with a destroyed mount node so dead owners
-    /// never leak work or callbacks.
+    /// Dispose all active tracks AND retained settled destinations associated
+    /// with a destroyed/recycled mount (strict slot+generation match).
     pub fn disposeMount(self: *MotionEngine, mount: ids.MountId) usize {
         var removed: usize = 0;
         for (self.tracks.items) |*tr| {
@@ -210,6 +263,48 @@ pub const MotionEngine = struct {
                 self.arbiter.release(tr.key, tr.id);
                 removed += 1;
             }
+        }
+        var stale_keys: std.ArrayList(ids.TrackKey) = .empty;
+        defer stale_keys.deinit(self.allocator);
+        var it = self.settled_poses.keyIterator();
+        while (it.next()) |kp| {
+            if (kp.mount.eql(mount)) {
+                stale_keys.append(self.allocator, kp.*) catch break;
+            }
+        }
+        for (stale_keys.items) |k| _ = self.settled_poses.remove(k);
+        return removed;
+    }
+
+    /// Dispose active tracks and settled destinations for any mount for which
+    /// `isAliveFn(ctx, mount)` returns `false` (catches whole unmounted subtrees
+    /// and recycled slot generations).
+    pub fn pruneDeadMounts(
+        self: *MotionEngine,
+        ctx: anytype,
+        comptime isAliveFn: fn (@TypeOf(ctx), ids.MountId) bool,
+    ) usize {
+        var removed: usize = 0;
+        for (self.tracks.items) |*tr| {
+            if (!tr.finished and !isAliveFn(ctx, tr.key.mount)) {
+                tr.finishWith(.owner_disposed);
+                self.arbiter.release(tr.key, tr.id);
+                removed += 1;
+            }
+        }
+        while (true) {
+            var dead_key: ?ids.TrackKey = null;
+            var it = self.settled_poses.keyIterator();
+            while (it.next()) |kp| {
+                if (!isAliveFn(ctx, kp.mount)) {
+                    dead_key = kp.*;
+                    break;
+                }
+            }
+            if (dead_key) |dk| {
+                _ = self.settled_poses.remove(dk);
+                removed += 1;
+            } else break;
         }
         return removed;
     }

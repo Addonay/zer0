@@ -91,17 +91,19 @@ pub const StagedTree = struct {
     props: std.ArrayList(props_mod.PropEntry) = .empty,
     handlers: std.ArrayList(StagedHandler) = .empty,
     bindings: std.ArrayList(StagedBinding) = .empty,
-    /// Temporary byte storage duplicating caller strings so stack buffers cannot alias.
-    text_bytes: std.ArrayList(u8) = .empty,
-    /// Temporary key byte ranges copied into `text_bytes` during staging.
-    key_spans: std.ArrayList(struct { node: u32, start: usize, len: usize }) = .empty,
+    /// Arena duplicating caller strings so stack buffers cannot alias and
+    /// earlier slices remain valid across growth within one staging epoch.
+    text_arena: std.heap.ArenaAllocator,
     /// Recorded reactive reads during this build epoch (committed only on success).
     reads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
     /// Whether this build called a live `read(...)` creating structural dependencies.
     structural_reads: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) StagedTree {
-        return .{ .allocator = allocator };
+        return .{
+            .allocator = allocator,
+            .text_arena = std.heap.ArenaAllocator.init(allocator),
+        };
     }
 
     pub fn deinit(self: *StagedTree) void {
@@ -109,8 +111,7 @@ pub const StagedTree = struct {
         self.props.deinit(self.allocator);
         self.handlers.deinit(self.allocator);
         self.bindings.deinit(self.allocator);
-        self.text_bytes.deinit(self.allocator);
-        self.key_spans.deinit(self.allocator);
+        self.text_arena.deinit();
         self.reads.deinit(self.allocator);
         self.* = undefined;
     }
@@ -122,8 +123,7 @@ pub const StagedTree = struct {
         self.props.clearRetainingCapacity();
         self.handlers.clearRetainingCapacity();
         self.bindings.clearRetainingCapacity();
-        self.text_bytes.clearRetainingCapacity();
-        self.key_spans.clearRetainingCapacity();
+        _ = self.text_arena.reset(.retain_capacity);
         self.reads.clearRetainingCapacity();
         self.structural_reads = 0;
 
@@ -139,24 +139,16 @@ pub const StagedTree = struct {
         self.active = false;
     }
 
-    /// Copy string bytes into the staging buffer so transient caller buffers
-    /// can be overwritten immediately after the call returns.
+    /// Copy string bytes into the epoch arena so transient caller buffers
+    /// can be overwritten immediately and subsequent copies never invalidate
+    /// previously returned slices.
     pub fn copyString(self: *StagedTree, bytes: []const u8) ![]const u8 {
-        const start = self.text_bytes.items.len;
-        try self.text_bytes.appendSlice(self.allocator, bytes);
-        return self.text_bytes.items[start..][0..bytes.len];
+        return self.text_arena.allocator().dupe(u8, bytes);
     }
 
-    /// Return the stable copied key for `node_index` (handles `text_bytes` reallocation).
+    /// Return the stable copied key for `node_index`.
     pub fn resolveKey(self: *const StagedTree, node_index: u32) ids.Key {
-        const node = self.nodes.items[node_index];
-        if (node.key != .text) return node.key;
-        for (self.key_spans.items) |span| {
-            if (span.node == node_index) {
-                return ids.Key.name(self.text_bytes.items[span.start..][0..span.len]);
-            }
-        }
-        return node.key;
+        return self.nodes.items[node_index].key;
     }
 
     /// Append a new child node under `parent_index` in insertion order.
@@ -169,13 +161,10 @@ pub const StagedTree = struct {
     ) !u32 {
         std.debug.assert(parent_index < self.nodes.items.len);
         const idx: u32 = @intCast(self.nodes.items.len);
-        var stored_key = key;
-        if (key == .text) {
-            const start = self.text_bytes.items.len;
-            try self.text_bytes.appendSlice(self.allocator, key.text.bytes);
-            try self.key_spans.append(self.allocator, .{ .node = idx, .start = start, .len = key.text.bytes.len });
-            stored_key = ids.Key.name(self.text_bytes.items[start..][0..key.text.bytes.len]);
-        }
+        const stored_key = if (key == .text)
+            ids.Key.name(try self.copyString(key.text.bytes))
+        else
+            key;
 
         try self.nodes.append(self.allocator, .{
             .parent_index = parent_index,
@@ -262,4 +251,26 @@ test "staged tree copies keys from reused stack buffers and links siblings" {
     defer kids.deinit(std.testing.allocator);
     try st.childIndices(0, &kids);
     try std.testing.expectEqualSlices(u32, &.{ n1, n2 }, kids.items);
+}
+
+test "staged tree label and accessible_name slices stay valid past arena block growth" {
+    var st = StagedTree.init(std.testing.allocator);
+    defer st.deinit();
+    try st.begin(1);
+
+    const first = try st.appendNode(0, ids.Key.name("first"), .label, .none);
+    st.nodes.items[first].label_slice = try st.copyString("Counter");
+    st.nodes.items[first].accessible_name_slice = try st.copyString("Counter heading");
+
+    var filler: [256]u8 = @splat('x');
+    for (0..48) |i| {
+        var kbuf: [24]u8 = undefined;
+        const k = try std.fmt.bufPrint(&kbuf, "k-{d}", .{i});
+        const idx = try st.appendNode(0, ids.Key.name(k), .label, .none);
+        st.nodes.items[idx].label_slice = try st.copyString(&filler);
+    }
+
+    try std.testing.expectEqualStrings("first", st.resolveKey(first).text.bytes);
+    try std.testing.expectEqualStrings("Counter", st.nodes.items[first].label_slice.?);
+    try std.testing.expectEqualStrings("Counter heading", st.nodes.items[first].accessible_name_slice.?);
 }

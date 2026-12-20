@@ -13,6 +13,6 @@
         },
         .wio = .{ .path = "vendor/wio" },
     },
-    .paths = .{ "src", "vendor", "SOURCES.md", "build.zig", "build.zig.zon" },
+    .paths = .{ "src", "examples", "vendor", "SOURCES.md", "build.zig", "build.zig.zon" },
     .fingerprint = 0x500abdf7e61233cc,
 }

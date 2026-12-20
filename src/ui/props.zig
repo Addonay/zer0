@@ -88,6 +88,7 @@ pub const PropTag = enum(ids.PropId) {
     token_bg = 45,
     token_fg = 46,
     token_border = 47,
+    draggable = 48,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -137,7 +138,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.semantics);
                 mask.insert(.paint);
             },
-            .enabled, .focusable, .pointer_transparent => {
+            .enabled, .focusable, .pointer_transparent, .draggable => {
                 mask.insert(.hit);
                 mask.insert(.semantics);
                 mask.insert(.paint);

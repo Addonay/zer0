@@ -16,8 +16,16 @@ pub const A11yActionResult = enum {
     disabled,
 };
 
+pub const PlatformBridgeStatus = enum {
+    /// Semantic tree, role/name/state flags, diffs, and stale-action rejection
+    /// run in-process. Native OS IPC (AT-SPI2 / NSAccessibility / UIA) is not wired.
+    in_process_only,
+    platform_connected,
+};
+
 pub const AccessibilityBridge = struct {
     allocator: std.mem.Allocator,
+    platform_status: PlatformBridgeStatus = .in_process_only,
     snapshot_version: u64 = 0,
     prev_snapshot: std.ArrayList(semantics.SemanticNode) = .empty,
     next_snapshot: std.ArrayList(semantics.SemanticNode) = .empty,
@@ -92,6 +100,15 @@ pub const AccessibilityBridge = struct {
         const role: semantics.Role = if (np) |p| p.role else .none;
         if (role != .none or (np != null and np.?.actionable)) {
             const focused = focus.current().eql(mount);
+            var num_val: ?i64 = null;
+            if (np) |p| {
+                for (p.items.items) |prop| {
+                    if (prop.tag == .number_value and prop.value == .int_val) {
+                        num_val = prop.value.int_val;
+                        break;
+                    }
+                }
+            }
             try self.next_snapshot.append(self.allocator, .{
                 .mount = mount,
                 .role = role,
@@ -99,6 +116,7 @@ pub const AccessibilityBridge = struct {
                     (if (p.accessible_name_text.isValid()) p.accessible_name_text else p.label_text)
                 else
                     ids.TextId.invalid(),
+                .numeric_value = num_val,
                 .flags = .{
                     .hidden = !hn.isVisible(),
                     .disabled = !hn.isEnabled(),
