@@ -867,7 +867,7 @@ pub fn main(init: std.process.Init) !void {
     }, .any);
     defer ctx.deinit();
 
-    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{});
+    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{ .linear_blending = false });
     defer surface.deinit();
 
     var dev = try gpu.Device.init(a, .{

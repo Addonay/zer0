@@ -26,6 +26,8 @@ const QUEUE_GRAPHICS: u32 = 0x1;
 const DEVICE_TYPE_DISCRETE = 2;
 const DEVICE_TYPE_INTEGRATED = 1;
 const DEVICE_TYPE_CPU = 4;
+const FORMAT_RGBA8_SRGB = 43;
+const FORMAT_BGRA8_SRGB = 50;
 const FORMAT_RGBA8 = 37;
 const FORMAT_BGRA8 = 44;
 const COLOR_SPACE_SRGB_NONLINEAR = 0;
@@ -497,10 +499,14 @@ pub const NativeSurface = union(enum) {
     x11: struct { display: *anyopaque, window: c_ulong },
 };
 
-/// The swapchain of one window. `acquire` returns null when no image can be drawn
-/// right now (window has no size, or the swapchain went stale and must wait a frame).
-/// The surface format frames are drawn in: 8-bit BGRA or RGBA, non-sRGB, as in GPUI (its
-/// blending happens in the encoded space). Both carry alpha, so transparent windows need no other.
+/// Prefer hardware sRGB attachments for linear premultiplied PaintOps.
+fn pickLinearSurface(formats: []const SurfaceFormat) ?SurfaceFormat {
+    for (formats) |f| if (f.format == FORMAT_BGRA8_SRGB and f.colorSpace == COLOR_SPACE_SRGB_NONLINEAR) return f;
+    for (formats) |f| if (f.format == FORMAT_RGBA8_SRGB and f.colorSpace == COLOR_SPACE_SRGB_NONLINEAR) return f;
+    return null;
+}
+
+/// Legacy UNORM targets for clients that already encode their shader outputs.
 pub fn pick_surface_format(formats: []const SurfaceFormat) ?SurfaceFormat {
     for (formats) |f| if (f.format == FORMAT_BGRA8 and f.colorSpace == COLOR_SPACE_SRGB_NONLINEAR) return f;
     for (formats) |f| if (f.format == FORMAT_RGBA8 and f.colorSpace == COLOR_SPACE_SRGB_NONLINEAR) return f;
@@ -547,6 +553,8 @@ pub const WindowSwapchain = struct {
         /// mailbox then never blocks the main thread on an occluded window.
         externally_paced: bool = false,
         transparent: bool = false,
+        /// Require sRGB conversion on writes so PaintOp colors blend in linear space.
+        linear_blending: bool = true,
     };
 
     pub fn init(ctx: *Context, native: NativeSurface, width: u32, height: u32, options: Options) !WindowSwapchain {
@@ -568,7 +576,7 @@ pub const WindowSwapchain = struct {
         format_count = @min(format_count, formats.len);
         const format_status = sf.vkGetPhysicalDeviceSurfaceFormatsKHR(ctx.physical, surface, &format_count, &formats);
         if (format_status != SUCCESS and format_status != 5) return error.SurfaceQueryFailed;
-        const chosen = pick_surface_format(formats[0..format_count]) orelse return error.NoUsableSurfaceFormat;
+        const chosen = (if (options.linear_blending) pickLinearSurface(formats[0..format_count]) else pick_surface_format(formats[0..format_count])) orelse return error.NoUsableSurfaceFormat;
 
         var mode_count: u32 = 0;
         var modes: [16]i32 = undefined;
@@ -587,7 +595,12 @@ pub const WindowSwapchain = struct {
             .ctx = ctx,
             .surface = surface,
             .format = chosen,
-            .color_format = if (chosen.format == FORMAT_BGRA8) .bgra8 else .rgba8,
+            .color_format = switch (chosen.format) {
+                FORMAT_BGRA8_SRGB => .sbgr8a8,
+                FORMAT_RGBA8_SRGB => .srgb8a8,
+                FORMAT_BGRA8 => .bgra8,
+                else => .rgba8,
+            },
             .present_mode = present_mode,
             .transparent = options.transparent,
         };
@@ -910,4 +923,11 @@ test "vulkan status classification distinguishes DeviceLost and SurfaceLost" {
 test "busy swapchains defer instead of blocking event dispatch" {
     for ([_]i32{ NOT_READY, TIMEOUT }) |code|
         try std.testing.expectEqual(WindowSwapchain.AcquireOutcome.deferred, try WindowSwapchain.classify_acquire_status(code));
+}
+
+test "linear blending only selects hardware sRGB targets" {
+    const encoded: SurfaceFormat = .{ .format = FORMAT_BGRA8_SRGB, .colorSpace = COLOR_SPACE_SRGB_NONLINEAR };
+    const raw: SurfaceFormat = .{ .format = FORMAT_BGRA8, .colorSpace = COLOR_SPACE_SRGB_NONLINEAR };
+    try std.testing.expectEqual(encoded, pickLinearSurface(&.{ raw, encoded }).?);
+    try std.testing.expect(pickLinearSurface(&.{raw}) == null);
 }

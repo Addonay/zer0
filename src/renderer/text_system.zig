@@ -1,12 +1,6 @@
-//! Cozmic + FreeType/HarfBuzz text engine backed by an R8 GPU glyph atlas
-//! (`TextureAtlas` + `gpu.Image(.r8)` + `spirv.shaders.buildUiSampledFrag(true)`).
-//!
-//! - `ShapedLabel` caches its shaped `cozmic.Buffer` and ONLY re-shapes when
-//!   text, font size, line height, max width, wrap mode, or family changes.
-//!   Color-only changes never invoke shaping.
-//! - Provides exact measured bounds compatible with `ui.ZafiBridge.setMeasureCallback`.
-//! - Emits `.glyph_run` `PaintOp`s into `scene.SceneSnapshot` with baseline-aligned
-//!   1:1 physical-pixel glyph quads sharing one atlas binding.
+//! Cozmic + FreeType/HarfBuzz text shaping with paged R8 coverage masks
+//! and premultiplied RGBA color glyphs. Plain labels cache matching layouts.
+//! Rich spans are reshaped on update because attributes may change in place.
 const std = @import("std");
 const cozmic = @import("cozmic");
 const gpu = @import("../gpu/root.zig");
@@ -29,7 +23,41 @@ pub fn hashCacheKey(k: cozmic.CacheKey) u64 {
     return h.final();
 }
 
+const AtlasPage = struct {
+    atlas: atlas_mod.TextureAtlas,
+    staging: gpu.Buffer,
+    view: gpu.View,
+
+    fn init(a: std.mem.Allocator, dev: *gpu.Device, width: u32, height: u32, bpp: u32) !AtlasPage {
+        var atlas = try atlas_mod.TextureAtlas.init(a, width, height, bpp);
+        errdefer atlas.deinit();
+        atlas.gpu_image = try dev.createImage(.{
+            .width = atlas.width,
+            .height = atlas.height,
+            .format = if (bpp == 4) .rgba8 else .r8,
+            .usage = .{ .writes = .copy },
+        });
+        errdefer dev.destroy(atlas.gpu_image);
+        const staging = try dev.createBuffer(.{
+            .size = atlas.pixels.len,
+            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
+        });
+        errdefer dev.destroy(staging);
+        const view = try dev.createView(.{ .texture = .{ .image = atlas.gpu_image } });
+        return .{ .atlas = atlas, .staging = staging, .view = view };
+    }
+
+    fn deinit(self: *AtlasPage, dev: *gpu.Device) void {
+        dev.destroy(self.view);
+        dev.destroy(self.staging);
+        dev.destroy(self.atlas.gpu_image);
+        self.atlas.deinit();
+    }
+};
+
 pub const TextEngine = struct {
+    pub const supports_colrv1 = @import("build_options").bundled_fonts;
+    pages: std.ArrayList(AtlasPage) = .empty,
     allocator: std.mem.Allocator,
     dev: *gpu.Device,
     fsys: cozmic.FontSystem,
@@ -95,6 +123,8 @@ pub const TextEngine = struct {
     }
 
     pub fn deinit(self: *TextEngine) void {
+        for (self.pages.items) |*page| page.deinit(self.dev);
+        self.pages.deinit(self.allocator);
         self.swash.deinit();
         self.raster.deinit();
         self.fsys.deinit();
@@ -113,35 +143,78 @@ pub const TextEngine = struct {
 
     /// Load a TTF/OTF font file from disk into both HarfBuzz shaping and FreeType rasterization.
     pub fn loadFontFile(self: *TextEngine, io: std.Io, path: []const u8, family: []const u8, mono: bool) !u32 {
+        return self.loadFontFileWithOptions(io, path, .{ .family = family, .mono = mono });
+    }
+
+    pub const FontLoadOptions = struct {
+        family: []const u8,
+        weight: cozmic.font_system.Weight = cozmic.font_system.WEIGHT_NORMAL,
+        style: cozmic.font_system.Style = .normal,
+        mono: bool = false,
+    };
+
+    pub fn loadFontMemory(self: *TextEngine, bytes: []const u8, opts: FontLoadOptions) !u32 {
+        return self.registerFont("", bytes, opts);
+    }
+
+    pub fn loadFontFileWithOptions(self: *TextEngine, io: std.Io, path: []const u8, opts: FontLoadOptions) !u32 {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(32 * 1024 * 1024));
         defer self.allocator.free(bytes);
+        return self.registerFont(path, bytes, opts);
+    }
+
+    fn registerFont(self: *TextEngine, path: []const u8, bytes: []const u8, opts: FontLoadOptions) !u32 {
         const id = try self.fsys.dbMut().addFace(
             path,
             0,
-            &.{family},
-            family,
-            cozmic.font_system.WEIGHT_NORMAL,
+            &.{opts.family},
+            opts.family,
+            opts.weight,
             .normal,
-            .normal,
-            mono,
+            opts.style,
+            opts.mono,
         );
-        try self.fsys.addFontData(id, bytes, 0, false, null);
-        try self.raster.addFromFontSystem(&self.fsys, self.fsys.fontIds());
+        try self.fsys.addFontData(id, bytes, 0, opts.style != .normal, null);
+        try self.raster.addFromFontSystem(&self.fsys, &.{id});
         self.bindRaster();
         self.fonts_loaded += 1;
         return id;
     }
 
-    /// Upload dirty atlas contents to the persistent R8 GPU image only when new glyphs were rasterized.
+    /// Upload the dirty row range on each changed atlas page.
     pub fn syncAtlasToGpu(self: *TextEngine) void {
-        if (self.atlas.dirty_regions.items.len == 0) return;
-        self.dev.writeBuffer(self.atlas_staging, 0, self.atlas.pixels);
+        self.syncPage(&self.atlas, self.atlas_staging);
+        for (self.pages.items) |*page| self.syncPage(&page.atlas, page.staging);
+    }
+
+    pub fn loadSystemFonts(self: *TextEngine, io: std.Io) !usize {
+        const stats = self.fsys.loadSystemFonts(io);
+        try self.raster.addFromFontSystem(&self.fsys, self.fsys.fontIds());
+        self.bindRaster();
+        self.fonts_loaded += stats.faces_added;
+        return stats.faces_added;
+    }
+
+    fn syncPage(self: *TextEngine, atlas: *atlas_mod.TextureAtlas, staging: gpu.Buffer) void {
+        if (atlas.dirty_regions.items.len == 0) return;
+        var first = atlas.height;
+        var end: u32 = 0;
+        for (atlas.dirty_regions.items) |region| {
+            first = @min(first, region.y);
+            end = @max(end, region.y + region.h);
+        }
+        // Linear sampling can touch the transparent gutter above or below a glyph.
+        first -|= atlas.gutter;
+        end = @min(atlas.height, end + atlas.gutter);
+        const pitch = atlas.width * atlas.bytes_per_pixel;
+        self.dev.writeBuffer(staging, 0, atlas.pixels[first * pitch .. end * pitch]);
         self.dev.copyBufferToImage(.{
-            .src = self.atlas_staging,
-            .dst = self.atlas_img,
-            .layout = .{ .bytes_per_row = self.atlas.width },
+            .src = staging,
+            .dst = atlas.gpu_image,
+            .region = .{ .y = first, .height = end - first },
+            .layout = .{ .bytes_per_row = pitch },
         });
-        self.atlas.dirty_regions.clearRetainingCapacity();
+        atlas.dirty_regions.clearRetainingCapacity();
         self.atlas_uploads += 1;
     }
 
@@ -152,9 +225,12 @@ pub const TextEngine = struct {
     pub fn resolver(self: *TextEngine) gpu_renderer.TextureResolver {
         const Fn = struct {
             fn resolve(ctx: ?*anyopaque, tex_id: u32) ?gpu_renderer.TextureBinding {
-                if (tex_id != atlas_texture_id) return null;
+                if (tex_id < atlas_texture_id) return null;
                 const eng: *TextEngine = @ptrCast(@alignCast(ctx.?));
-                return eng.atlasBinding();
+                if (tex_id == atlas_texture_id) return eng.atlasBinding();
+                const index = tex_id - atlas_texture_id - 1;
+                if (index >= eng.pages.items.len) return null;
+                return .{ .view = eng.pages.items[index].view, .sampler = eng.atlas_sampler };
             }
         };
         return .{ .ctx = self, .resolve_fn = Fn.resolve };
@@ -164,26 +240,63 @@ pub const TextEngine = struct {
         self: *TextEngine,
         cache_key: cozmic.CacheKey,
         frame_num: u64,
-    ) !?struct { rect: atlas_mod.AtlasRect, left: i32, top: i32 } {
+    ) !?struct { rect: atlas_mod.AtlasRect, left: i32, top: i32, texture: u32, color: bool } {
         self.bindRaster();
         const key = hashCacheKey(cache_key);
         const view = (try self.swash.getImage(cache_key)) orelse return null;
-        if (view.content != .mask or view.placement.width == 0 or view.placement.height == 0) return null;
-
-        if (self.atlas.lookup(key, frame_num)) |entry| {
-            return .{ .rect = entry.rect, .left = view.placement.left, .top = view.placement.top };
-        }
-        const handle = (try self.atlas.insert(key, view.placement.width, view.placement.height, view.data, frame_num)) orelse {
-            return error.GlyphAtlasFull;
+        const w = view.placement.width;
+        const h = view.placement.height;
+        if (w == 0 or h == 0) return null;
+        const bpp: u32 = switch (view.content) {
+            .mask => 1,
+            .color => 4,
+            else => return null,
         };
-        self.glyphs_rasterized += 1;
-        const entry = self.atlas.entries.items[handle.slot];
-        return .{ .rect = entry.rect, .left = view.placement.left, .top = view.placement.top };
+        // Keep old pages alive: retained snapshots reference their UVs.
+        var index: usize = 0;
+        const next_page = self.pages.items.len + 1;
+        while (index <= next_page) : (index += 1) {
+            if (index > self.pages.items.len) {
+                try self.pages.ensureUnusedCapacity(self.allocator, 1);
+                const page = try AtlasPage.init(self.allocator, self.dev, @max(w + 2, self.atlas.width), @max(h + 2, self.atlas.height), bpp);
+                self.pages.appendAssumeCapacity(page);
+            }
+            const atlas = if (index == 0) &self.atlas else &self.pages.items[index - 1].atlas;
+            if (atlas.bytes_per_pixel != bpp) continue;
+            const rect = if (atlas.lookup(key, frame_num)) |entry| entry.rect else blk: {
+                const handle = try atlas.insert(key, w, h, view.data, frame_num) orelse {
+                    continue;
+                };
+                const rect = atlas.entries.items[handle.slot].rect;
+                if (bpp == 4) {
+                    // Cozmic returns straight RGBA, image draws use premultiplied alpha.
+                    for (0..h) |row| for (0..w) |col| {
+                        const off = ((rect.y + row) * atlas.width + rect.x + col) * 4;
+                        for (atlas.pixels[off..][0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * atlas.pixels[off + 3] + 127) / 255);
+                    };
+                }
+                self.glyphs_rasterized += 1;
+                break :blk rect;
+            };
+            return .{ .rect = rect, .left = view.placement.left, .top = view.placement.top, .texture = atlas_texture_id + @as(u32, @intCast(index)), .color = bpp == 4 };
+        }
+        return error.InvalidGlyph;
     }
 };
 
+pub const Overflow = enum { clip, ellipsis };
+pub const RichSpan = cozmic.Buffer.RichSpan;
+
 pub const LabelConfig = struct {
+    /// When set, spans must concatenate to text. Attributes are copied by Cozmic.
+    spans: []const RichSpan = &.{},
     text: []const u8,
+    alignment: ?cozmic.Align = null,
+    max_lines: ?usize = null,
+    overflow: Overflow = .clip,
+    weight: u16 = 400,
+    style: cozmic.attrs.Style = .normal,
+    letter_spacing: f32 = 0,
     font_size: f32 = 16.0,
     line_height: f32 = 22.0,
     max_width: ?f32 = null,
@@ -196,10 +309,17 @@ pub const ShapedLabel = struct {
     buffer: cozmic.Buffer,
     text_owned: []u8 = &.{},
     family_owned: ?[]u8 = null,
+    alignment: ?cozmic.Align = null,
+    max_lines: ?usize = null,
+    overflow: Overflow = .clip,
+    weight: u16 = 400,
+    style: cozmic.attrs.Style = .normal,
+    letter_spacing: f32 = 0,
     font_size: f32 = 0,
     line_height: f32 = 0,
     max_width: ?f32 = null,
     wrap: cozmic.Wrap = .none,
+    rich: bool = false,
     shape_count: u64 = 0,
     measured_width: f32 = 0,
     measured_height: f32 = 0,
@@ -223,8 +343,10 @@ pub const ShapedLabel = struct {
             (self.max_width != null and cfg.max_width != null and @abs(self.max_width.? - cfg.max_width.?) < 0.01);
         const same_fam = (self.family_owned == null and cfg.family == null) or
             (self.family_owned != null and cfg.family != null and std.mem.eql(u8, self.family_owned.?, cfg.family.?));
-        return self.shape_count > 0 and
+        return !self.rich and cfg.spans.len == 0 and self.shape_count > 0 and
+            self.alignment == cfg.alignment and self.max_lines == cfg.max_lines and self.overflow == cfg.overflow and
             std.mem.eql(u8, self.text_owned, cfg.text) and
+            self.weight == cfg.weight and self.style == cfg.style and self.letter_spacing == cfg.letter_spacing and
             self.font_size == cfg.font_size and
             self.line_height == cfg.line_height and
             self.wrap == cfg.wrap and
@@ -243,12 +365,30 @@ pub const ShapedLabel = struct {
 
         var attrs = cozmic.Attrs.init(self.allocator);
         defer attrs.deinit();
+        attrs.weight = .{ .value = cfg.weight };
+        attrs.style = cfg.style;
+        _ = attrs.with_letter_spacing(cfg.letter_spacing);
         if (fam_copy) |f| attrs.family = .{ .name = f };
 
         try self.buffer.setMetrics(cozmic.Metrics.new(cfg.font_size, cfg.line_height));
         self.buffer.setWrap(cfg.wrap);
         self.buffer.setSize(cfg.max_width orelse 10_000.0, 10_000.0);
-        try self.buffer.setText(text_copy, &attrs, .advanced, null);
+        if (cfg.max_lines == 0) return error.InvalidLineLimit;
+        self.buffer.setEllipsize(if (cfg.overflow == .ellipsis)
+            .{ .end = .{ .lines = cfg.max_lines orelse 1 } }
+        else
+            .{ .none = {} });
+        if (cfg.spans.len == 0) {
+            try self.buffer.setText(text_copy, &attrs, .advanced, cfg.alignment);
+        } else {
+            var remaining: []const u8 = text_copy;
+            for (cfg.spans) |span| {
+                if (!std.mem.startsWith(u8, remaining, span.text)) return error.InvalidSpans;
+                remaining = remaining[span.text.len..];
+            }
+            if (remaining.len != 0) return error.InvalidSpans;
+            try self.buffer.setRichText(cfg.spans, &attrs, .advanced, cfg.alignment);
+        }
         try self.buffer.shapeUntilScroll(&engine.fsys, false);
 
         var max_w: f32 = 0;
@@ -256,6 +396,7 @@ pub const ShapedLabel = struct {
         var first_base: f32 = cfg.line_height;
         var it = self.buffer.layoutRuns();
         while (it.next()) |run| {
+            if (lines == (cfg.max_lines orelse std.math.maxInt(usize))) break;
             if (lines == 0) first_base = run.line_y;
             max_w = @max(max_w, run.line_w);
             lines += 1;
@@ -265,6 +406,13 @@ pub const ShapedLabel = struct {
         if (self.text_owned.len > 0) self.allocator.free(self.text_owned);
         self.text_owned = text_copy;
         self.family_owned = fam_copy;
+        self.rich = cfg.spans.len != 0;
+        self.alignment = cfg.alignment;
+        self.max_lines = cfg.max_lines;
+        self.overflow = cfg.overflow;
+        self.weight = cfg.weight;
+        self.style = cfg.style;
+        self.letter_spacing = cfg.letter_spacing;
         self.font_size = cfg.font_size;
         self.line_height = cfg.line_height;
         self.max_width = cfg.max_width;
@@ -277,7 +425,7 @@ pub const ShapedLabel = struct {
         return true;
     }
 
-    /// Emit shaped glyphs into `snap` as `.glyph_run` quads sharing the R8 atlas.
+    /// Emit mask and color glyphs with bindings for the corresponding atlas page.
     /// Changing `color` here emits recolored vertices without re-shaping.
     pub fn emitToSnapshot(
         self: *const ShapedLabel,
@@ -295,7 +443,10 @@ pub const ShapedLabel = struct {
         const scale: f32 = @floatCast(snap.scale_factor);
         var emitted: usize = 0;
         var it = self.buffer.layoutRuns();
+        var remaining = self.line_count;
         while (it.next()) |run| {
+            if (remaining == 0) break;
+            remaining -= 1;
             for (run.glyphs) |g| {
                 if (g.w <= 0 or g.glyph_id == 0) continue;
                 const pg = g.physical(origin_x * scale, (origin_y + run.line_y) * scale, scale);
@@ -318,14 +469,17 @@ pub const ShapedLabel = struct {
                     cached.rect.v1 - cached.rect.v0,
                 );
                 try snap.paint.emit(.{
-                    .kind = .glyph_run,
+                    .kind = if (cached.color) .image else .glyph_run,
                     .transform = transform,
                     .clip = clip,
                     .effect = effect,
                     .local_bounds = rect_logical,
                     .ink_bounds = scene.geometry.InkBounds.fromRect(rect_logical),
-                    .color = color,
-                    .texture_id = atlas_texture_id,
+                    .color = if (cached.color) scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a) else if (g.color_opt) |c| scene.color_space.LinearPremul.fromSrgbHex(
+                        (@as(u32, c.r()) << 16) | (@as(u32, c.g()) << 8) | c.b(),
+                        @as(f32, @floatFromInt(c.a())) / 255.0,
+                    ) else color,
+                    .texture_id = cached.texture,
                     .source_uv = uv,
                     .mount = mount,
                 });
@@ -337,7 +491,10 @@ pub const ShapedLabel = struct {
 
     pub fn usedFontIds(self: *const ShapedLabel, out: *std.ArrayList(u32), allocator: std.mem.Allocator) !void {
         var it = self.buffer.layoutRuns();
+        var remaining = self.line_count;
         while (it.next()) |run| {
+            if (remaining == 0) break;
+            remaining -= 1;
             for (run.glyphs) |g| {
                 if (g.glyph_id == 0) continue;
                 var seen = false;

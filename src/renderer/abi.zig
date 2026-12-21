@@ -43,16 +43,12 @@ pub const FrameUniforms = extern struct {
 };
 
 /// Fragment-stage nested rounded-clip uniform block (`set=0, binding=1`).
-/// Up to 2 nested axis-aligned rounded clips in top-left physical px.
+/// Each clip stores local bounds, corner radii, and two inverse affine rows.
 pub const ClipUniforms = extern struct {
-    clip0: [4]f32 = .{ 0, 0, 0, 0 }, // (center_x, center_y, half_w, half_h)
-    clip1: [4]f32 = .{ 0, 0, 0, 0 }, // (center_x, center_y, half_w, half_h)
-    radii: [4]f32 = .{ 0, 0, 0, 0 }, // (r0_px, r1_px, active_count, 0)
+    slots: [6][4][4]f32 = @splat(@splat(@splat(0))),
 
     pub fn eql(a: ClipUniforms, b: ClipUniforms) bool {
-        return std.mem.eql(f32, &a.clip0, &b.clip0) and
-            std.mem.eql(f32, &a.clip1, &b.clip1) and
-            std.mem.eql(f32, &a.radii, &b.radii);
+        return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
     }
 };
 
@@ -60,9 +56,9 @@ pub const ClipUniforms = extern struct {
 /// Locations match `spirv.shaders.buildUiQuadVert`.
 pub const UiVertex = extern struct {
     pos: [2]f32, // loc 0: top-left physical framebuffer pixels
-    uv: [2]f32, // loc 1: local/atlas UV
+    uv: [2]f32, // loc 1: local/atlas UV or (width/sigma, shape mode)
     color: [4]f32, // loc 2: linear premultiplied RGBA
-    params: [4]f32, // loc 3: (radius_px, border_w_px, shadow_sigma_px, mode)
+    params: [4]f32, // loc 3: TL, TR, BR, BL radii for shape and image shaders
     rect_local: [4]f32, // loc 4: (center_x, center_y, half_w, half_h) in physical px
     clip_rrect: [4]f32 = .{ 0, 0, 0, 0 }, // unused reserved for future rounded clip
 };
@@ -90,9 +86,7 @@ comptime {
     spirv.types.assertStd140(BlurUniforms, 32);
     spirv.types.assertStd140(GradientUniforms, 64);
     spirv.types.assertStd140(FrameUniforms, 16);
-    spirv.types.assertStd140(ClipUniforms, 48);
-    if (@offsetOf(ClipUniforms, "clip1") != 16) @compileError("ClipUniforms clip1 offset");
-    if (@offsetOf(ClipUniforms, "radii") != 32) @compileError("ClipUniforms radii offset");
+    spirv.types.assertStd140(ClipUniforms, 384);
     if (@sizeOf(UiVertex) != 80) @compileError("UiVertex ABI size");
     if (@offsetOf(UiVertex, "uv") != 8) @compileError("UiVertex uv offset");
     if (@offsetOf(UiVertex, "color") != 16) @compileError("UiVertex color offset");

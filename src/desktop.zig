@@ -6,6 +6,10 @@ const vk = @import("renderer/vulkan.zig");
 const gpu = @import("gpu/root.zig");
 const z = @import("root.zig");
 
+/// Retained GPU application host. The legacy run function draws a fullscreen shader.
+pub const runWindow = @import("app.zig").runWindow;
+pub const WindowOptions = @import("app.zig").WindowOptions;
+
 pub const Event = union(enum) {
     resize: z.Size,
     pointer: ?z.Point,
@@ -48,7 +52,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, scene: an
         .wayland => .wayland,
     }, .any);
     defer ctx.deinit();
-    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{});
+    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{ .linear_blending = false });
     defer surface.deinit();
     var device = try gpu.Device.init(allocator, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
     defer device.deinit();

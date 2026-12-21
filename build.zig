@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
     const wio = b.dependency("wio", .{ .target = target, .optimize = optimize, .enable_vulkan = false });
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
     const opts = b.addOptions();
+    opts.addOption(bool, "bundled_fonts", !system_fonts);
     opts.addOption(?bool, "debug", b.option(bool, "gpu-debug", "GPU validation"));
     opts.addOption(bool, "validate_non_fatal", false);
     const lib = b.addModule("zer0", .{
@@ -137,6 +138,17 @@ pub fn build(b: *std.Build) void {
     run_tests.addPassthruArgs();
     b.step("test", "Run library tests").dependOn(&run_tests.step);
     const check = b.step("check", "Check library, tests and demos");
+    const chrome = b.addExecutable(.{
+        .name = "zer0-chrome-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/chrome.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    check.dependOn(&chrome.step);
+    b.step("test-chrome", "Exercise a transparent native window on the active display").dependOn(&b.addRunArtifact(chrome).step);
     check.dependOn(&tests.step);
     check.dependOn(&b.addExecutable(.{ .name = "check", .root_module = exe.root_module }).step);
     check.dependOn(&b.addExecutable(.{ .name = "check-counter", .root_module = counter_exe.root_module }).step);

@@ -40,6 +40,7 @@ var imports: extern struct {
     libdecor_unref: *const fn (context: ?*h.struct_libdecor) callconv(.c) void,
     libdecor_decorate: *const fn (context: ?*h.struct_libdecor, surface: ?*h.struct_wl_surface, iface: [*c]h.struct_libdecor_frame_interface, user_data: ?*anyopaque) callconv(.c) ?*h.struct_libdecor_frame,
     libdecor_frame_unref: *const fn (frame: ?*h.struct_libdecor_frame) callconv(.c) void,
+    libdecor_frame_resize: *const fn (?*h.struct_libdecor_frame, ?*h.wl_seat, u32, c_uint) callconv(.c) void,
     libdecor_frame_move: *const fn (?*h.struct_libdecor_frame, ?*h.wl_seat, u32) callconv(.c) void,
     libdecor_frame_set_visibility: *const fn (?*h.struct_libdecor_frame, bool) callconv(.c) void,
     libdecor_frame_map: *const fn (frame: ?*h.struct_libdecor_frame) callconv(.c) void,
@@ -299,6 +300,7 @@ pub fn update() void {
 }
 
 pub const Window = struct {
+    mapped: bool = true,
     event_fn_data: ?*anyopaque,
     surface: *h.wl_surface,
     frame: *h.libdecor_frame,
@@ -356,7 +358,6 @@ pub const Window = struct {
         errdefer if (self.fractional_scale) |_| h.wp_fractional_scale_v1_destroy(self.fractional_scale);
 
         internal.sendEvent(self.event_fn_data, .{ .position = .{ .x = 0, .y = 0 } });
-        internal.sendEvent(self.event_fn_data, .visible);
         if (self.fractional_scale == null) internal.sendEvent(self.event_fn_data, .{ .scale = 1 });
 
         h.wl_surface_commit(surface);
@@ -465,6 +466,27 @@ pub const Window = struct {
 
     pub fn disableDrawAvailableEvents(self: *Window) void {
         self.draw_available_events = false;
+    }
+
+    pub fn startResize(self: *Window, edge: wio.ResizeEdge) void {
+        // libdecor_resize_edge values in EWMH order.
+        const edges = [_]c_uint{ 4, 1, 7, 6, 8, 2, 5, 3 };
+        if (globals.seat) |seat| c.libdecor_frame_resize(self.frame, seat, globals.last_serial, edges[@backingInt(edge)]);
+    }
+
+    pub fn setVisible(self: *Window, visible: bool) void {
+        if (self.mapped == visible) return;
+        self.mapped = visible;
+        if (visible) {
+            // Remapping requires a new configure before a buffer may be attached.
+            self.configured = false;
+            h.wl_surface_commit(self.surface);
+            c.libdecor_frame_map(self.frame);
+        } else {
+            internal.sendEvent(self.event_fn_data, .hidden);
+            h.wl_surface_attach(self.surface, null, 0, 0);
+            h.wl_surface_commit(self.surface);
+        }
     }
 
     pub fn startMove(self: *Window) void {
@@ -1468,6 +1490,7 @@ var libdecor_frame_interface: h.libdecor_frame_interface = .{
 
 fn frameConfigure(frame: ?*h.libdecor_frame, configuration: ?*h.libdecor_configuration, data: ?*anyopaque) callconv(.c) void {
     const self: *Window = @ptrCast(@alignCast(data));
+    if (!self.configured and self.mapped) internal.sendEvent(self.event_fn_data, .visible);
     self.configured = true;
 
     var mode = wio.WindowMode.normal;

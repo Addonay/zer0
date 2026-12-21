@@ -601,7 +601,7 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
         .wayland => .wayland,
     }, .any);
     defer ctx.deinit();
-    var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{});
+    var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{ .linear_blending = false });
     defer surface.deinit();
     var dev = try z.gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
     defer dev.deinit();

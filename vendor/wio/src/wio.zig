@@ -143,7 +143,11 @@ pub const Rect = struct {
     size: Size,
 };
 
+pub const ResizeEdge = enum(u8) { top_left, top, top_right, right, bottom_right, bottom, bottom_left, left };
+
 pub const CreateWindowOptions = struct {
+    /// Request a 32-bit TrueColor visual on X11.
+    transparent: bool = false,
     event_fn_data: ?*anyopaque,
 
     title: []const u8 = "wio",
@@ -221,6 +225,18 @@ pub const Window = struct {
 
     pub fn setTitle(self: *Window, title: []const u8) void {
         self.backend.setTitle(title);
+    }
+
+    pub fn startMove(self: *Window) void {
+        self.backend.startMove();
+    }
+
+    pub fn startResize(self: *Window, edge: ResizeEdge) void {
+        self.backend.startResize(edge);
+    }
+
+    pub fn setVisible(self: *Window, visible: bool) void {
+        self.backend.setVisible(visible);
     }
 
     pub fn setMode(self: *Window, mode: WindowMode) void {

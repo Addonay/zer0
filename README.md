@@ -77,6 +77,26 @@ The package exports the `zer0` module in [src/root.zig](src/root.zig):
 
 Linux defaults to Cozmic's system library mode. Use `-Dsystem-libs=false` to bundle its native dependencies.
 
+## Drawing and native windows
+
+Use `zer0.desktop.runWindow` for a retained app. The host uses wio, Vulkan, GpuRenderer and TextEngine. An optional `pub fn onNativeEvent(self: *App, window: *zer0.wio.Window, event: zer0.wio.Event) !void` receives each event before built-in handling. Linux windows expose `startMove()`, `startResize(.bottom_right)` and `setVisible(bool)`. Request `.custom_chrome = true` for client decorations. For transparency set `.transparent = true` and use a transparent clear color. X11 requires a 32-bit TrueColor visual and a compositor for visible transparency. Pause presentation while hidden on Wayland.
+
+Swapchains default to sRGB attachments for linear premultiplied paint colors. Initialization fails with `NoUsableSurfaceFormat` if the requested format is unavailable. The fullscreen shader host and examples with pre-encoded colors explicitly select `.linear_blending = false` for UNORM attachments.
+
+### Paint operations
+
+- `.gradient` uses normalized bounds coordinates, up to eight sorted stops for linear or radial fills, or four mesh colors in clockwise order from top left.
+- `.path_fill` and `.path_stroke` borrow a `Path2D`. Include the stroke in the supplied bounds. Fills use scanline winding and strokes use round joins and caps with pixel-center coverage. `.particle_batch` takes a slice of colored rectangles with an optional radius. Keep all borrowed data alive through `prepareSnapshot`.
+- `.backdrop_blur` samples earlier draws in its current pass. A `.glass` effect adds tint. Set `.content_blur` on a group push to filter the group on composition. The filter uses a fixed 5×5 kernel. Backdrop capture requires a single-sample target.
+- Rounded fills, borders, shadows and images carry four radii. Six affine clips fit in the fragment uniform block. Perspective clips and complex masks remain unsupported.
+- Assign `GpuRenderer.custom_materials` to handle `.material` operations by pipeline ID. The resolver receives the target signature. Return a compatible UI quad pipeline with frame and clip uniforms in slots 0 and 1, optional uniform blocks starting at 2, views and samplers. Keep bindings alive through execution. Returning null falls back to the foil resolver.
+
+### Fonts
+
+`TextEngine.loadFontMemory(bytes, .{ .family = "Inter", .weight = 600 })` accepts embedded fonts. Use `loadFontFileWithOptions` for the same options on disk. The native host discovers fallback fonts unless `.system_fallback = false`. Custom hosts can call `loadSystemFonts(io)`. Linux defaults to system libraries. Build with `-Dsystem-libs=false` for bundled HarfBuzz and COLRv1 emoji support.
+
+`ShapedLabel.update` accepts `alignment`, `max_lines`, `overflow = .ellipsis`, `letter_spacing`, weight, style and `zer0.cozmic.Buffer.RichSpan` values. Span text must concatenate to the label text. Use `TextEngine.resolver()` for all atlas pages. Pages remain allocated until engine teardown to preserve snapshot UVs. Only dirty rows are uploaded.
+
 ## Status and verified boundaries
 
 Tested on Linux only: Wayland with `AMD Radeon Graphics (RADV RENOIR)` and X11/Xvfb with Mesa `llvmpipe`.
