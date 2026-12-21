@@ -7,8 +7,9 @@ const gpu = @import("gpu/root.zig");
 const z = @import("root.zig");
 
 /// Retained GPU application host. The legacy run function draws a fullscreen shader.
-pub const runWindow = @import("app.zig").runWindow;
-pub const WindowOptions = @import("app.zig").WindowOptions;
+pub const runWindow = @import("app/platform.zig").runWindow;
+pub const runWindowWith = @import("app/platform.zig").runWindowWith;
+pub const WindowOptions = @import("app/runtime.zig").WindowOptions;
 
 pub const Event = union(enum) {
     resize: z.Size,

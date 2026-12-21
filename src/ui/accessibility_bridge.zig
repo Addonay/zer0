@@ -29,6 +29,9 @@ pub const AccessibilityBridge = struct {
     snapshot_version: u64 = 0,
     prev_snapshot: std.ArrayList(semantics.SemanticNode) = .empty,
     next_snapshot: std.ArrayList(semantics.SemanticNode) = .empty,
+    prev_map: std.AutoHashMapUnmanaged(u32, semantics.SemanticNode) = .empty,
+    seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    patches_buf: std.ArrayList(semantics.SemanticPatch) = .empty,
     stale_actions: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) AccessibilityBridge {
@@ -36,9 +39,38 @@ pub const AccessibilityBridge = struct {
     }
 
     pub fn deinit(self: *AccessibilityBridge) void {
+        self.patches_buf.deinit(self.allocator);
+        self.seen.deinit(self.allocator);
+        self.prev_map.deinit(self.allocator);
         self.prev_snapshot.deinit(self.allocator);
         self.next_snapshot.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    /// Build a fresh semantic snapshot reusing internal scratch maps and patch
+    /// buffer (zero steady-state allocations once capacity warms). Returned slice
+    /// is borrowed until the next `publish*` call.
+    pub fn publishBorrowed(
+        self: *AccessibilityBridge,
+        tree: *const tree_mod.MountTree,
+        focus: *const focus_mod.FocusManager,
+    ) ![]const semantics.SemanticPatch {
+        self.next_snapshot.clearRetainingCapacity();
+        try self.walk(tree, focus, tree.root_id);
+
+        try semantics.diffSnapshotsReusable(
+            self.allocator,
+            self.prev_snapshot.items,
+            self.next_snapshot.items,
+            &self.prev_map,
+            &self.seen,
+            &self.patches_buf,
+        );
+
+        std.mem.swap(std.ArrayList(semantics.SemanticNode), &self.prev_snapshot, &self.next_snapshot);
+        self.snapshot_version +%= 1;
+        if (self.snapshot_version == 0) self.snapshot_version = 1;
+        return self.patches_buf.items;
     }
 
     /// Build a fresh semantic snapshot and return incremental diffs against the
@@ -48,19 +80,8 @@ pub const AccessibilityBridge = struct {
         tree: *const tree_mod.MountTree,
         focus: *const focus_mod.FocusManager,
     ) ![]semantics.SemanticPatch {
-        self.next_snapshot.clearRetainingCapacity();
-        try self.walk(tree, focus, tree.root_id);
-
-        const patches = try semantics.diffSnapshots(
-            self.allocator,
-            self.prev_snapshot.items,
-            self.next_snapshot.items,
-        );
-
-        std.mem.swap(std.ArrayList(semantics.SemanticNode), &self.prev_snapshot, &self.next_snapshot);
-        self.snapshot_version +%= 1;
-        if (self.snapshot_version == 0) self.snapshot_version = 1;
-        return patches;
+        const borrowed = try self.publishBorrowed(tree, focus);
+        return self.allocator.dupe(semantics.SemanticPatch, borrowed);
     }
 
     /// Validate an assistive action request against the current snapshot version
@@ -114,6 +135,10 @@ pub const AccessibilityBridge = struct {
                 .role = role,
                 .name = if (np) |p|
                     (if (p.accessible_name_text.isValid()) p.accessible_name_text else p.label_text)
+                else
+                    ids.TextId.invalid(),
+                .value_text = if (role == .text_input and np != null)
+                    np.?.label_text
                 else
                     ids.TextId.invalid(),
                 .numeric_value = num_val,

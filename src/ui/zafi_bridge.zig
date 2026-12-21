@@ -115,8 +115,12 @@ pub const ZafiBridge = struct {
             return style;
         }
         switch (hn.kindId()) {
-            .column, .panel, .dialog, .virtual_list => style.flex_direction = .column,
-            .scroll => {
+            .column, .panel, .dialog, .overlay, .layer => style.flex_direction = .column,
+            .portal => {
+                style.flex_direction = .column;
+                style.position = .absolute;
+            },
+            .scroll, .virtual_list => {
                 style.flex_direction = .column;
                 style.overflow = .{ .x = .hidden, .y = .scroll };
             },
@@ -132,7 +136,7 @@ pub const ZafiBridge = struct {
         }
         if (hn.parent != hot_node.none_slot) {
             const parent = tree.hot.items[hn.parent];
-            if (parent.isAlive() and parent.kindId() == .scroll) {
+            if (parent.isAlive() and (parent.kindId() == .scroll or parent.kindId() == .virtual_list)) {
                 style.flex_shrink = 0.0;
             }
         }

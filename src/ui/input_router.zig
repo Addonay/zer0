@@ -34,6 +34,8 @@ pub const KeyCode = enum(u8) {
     space,
     enter,
     escape,
+    backspace,
+    delete,
     arrow_up,
     arrow_down,
     arrow_left,
@@ -42,6 +44,12 @@ pub const KeyCode = enum(u8) {
     end,
     page_up,
     page_down,
+    key_a,
+    key_c,
+    key_x,
+    key_v,
+    key_z,
+    key_y,
 };
 
 pub const KeyEvent = struct {

@@ -83,23 +83,23 @@ pub const SemanticPatch = struct {
 /// Compute minimal semantic diffs between two snapshots (e.g. highlight moving
 /// from row 1 to row 2 emits `active_descendant_changed` and `flags_changed`,
 /// never re-emitting unchanged sibling option names).
-pub fn diffSnapshots(
+pub fn diffSnapshotsReusable(
     allocator: std.mem.Allocator,
     prev: []const SemanticNode,
     next: []const SemanticNode,
-) ![]SemanticPatch {
-    var patches: std.ArrayList(SemanticPatch) = .empty;
-    errdefer patches.deinit(allocator);
-
-    var prev_map = std.AutoHashMap(u32, SemanticNode).init(allocator);
-    defer prev_map.deinit();
-    for (prev) |n| try prev_map.put(n.mount.slot, n);
-
-    var seen = std.AutoHashMap(u32, void).init(allocator);
-    defer seen.deinit();
+    prev_map: *std.AutoHashMapUnmanaged(u32, SemanticNode),
+    seen: *std.AutoHashMapUnmanaged(u32, void),
+    patches: *std.ArrayList(SemanticPatch),
+) !void {
+    patches.clearRetainingCapacity();
+    prev_map.clearRetainingCapacity();
+    seen.clearRetainingCapacity();
+    if (prev.len > 0) try prev_map.ensureTotalCapacity(allocator, @intCast(prev.len));
+    if (next.len > 0) try seen.ensureTotalCapacity(allocator, @intCast(next.len));
+    for (prev) |n| prev_map.putAssumeCapacity(n.mount.slot, n);
 
     for (next) |n| {
-        try seen.put(n.mount.slot, {});
+        seen.putAssumeCapacity(n.mount.slot, {});
         const maybe_old = prev_map.get(n.mount.slot);
         if (maybe_old == null or !maybe_old.?.mount.eql(n.mount)) {
             if (maybe_old != null) {
@@ -134,6 +134,20 @@ pub fn diffSnapshots(
             try patches.append(allocator, .{ .mount = old.mount, .group = .removed });
         }
     }
+}
+
+pub fn diffSnapshots(
+    allocator: std.mem.Allocator,
+    prev: []const SemanticNode,
+    next: []const SemanticNode,
+) ![]SemanticPatch {
+    var prev_map: std.AutoHashMapUnmanaged(u32, SemanticNode) = .empty;
+    defer prev_map.deinit(allocator);
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(allocator);
+    var patches: std.ArrayList(SemanticPatch) = .empty;
+    errdefer patches.deinit(allocator);
+    try diffSnapshotsReusable(allocator, prev, next, &prev_map, &seen, &patches);
     return patches.toOwnedSlice(allocator);
 }
 

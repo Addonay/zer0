@@ -34,6 +34,8 @@ test {
     _ = renderer;
     _ = app;
     _ = @import("app_routing_test.zig");
+    _ = @import("app_structural_test.zig");
+    _ = @import("app_audit_test.zig");
     _ = Text;
     _ = Center;
     _ = Spring;

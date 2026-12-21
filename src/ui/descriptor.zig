@@ -42,7 +42,46 @@ pub const HandlerEvent = enum(u8) {
     text_change,
     submit,
     scroll,
+    nav_up,
+    nav_down,
     custom,
+};
+
+/// Opaque scoped builder trampoline recorded on `StagedTree` when an app uses
+/// `v.scope(key, opts, ctx, build_fn)`.
+pub const ScopeBuildFn = *const fn (ctx: ?*anyopaque, staged: *StagedTree, graph: *reactive.Graph, diag: *anyopaque, parent_index: u32, recorder_ctx: ?*anyopaque, recorder_fn: ?*const fn (?*anyopaque, u32, HandlerEvent, []const u8) anyerror!void) anyerror!void;
+
+pub const StagedScopeRead = struct {
+    scope_index: u32,
+    entry: reactive.ids.ReadEntry,
+};
+
+pub const StagedScope = struct {
+    node_index: u32,
+    ctx: ?*anyopaque = null,
+    build_fn: ScopeBuildFn,
+};
+
+/// Opaque virtual list callback descriptor recorded on `StagedTree` when an app
+/// uses `v.virtualListItems(...)`.
+pub const VirtualRowBuildFn = *const fn (ctx: ?*anyopaque, staged: *StagedTree, graph: *reactive.Graph, diag: *anyopaque, parent_index: u32, row_index: usize, recorder_ctx: ?*anyopaque, recorder_fn: ?*const fn (?*anyopaque, u32, HandlerEvent, []const u8) anyerror!void) anyerror!void;
+
+pub const StagedVirtualList = struct {
+    node_index: u32,
+    item_count: usize,
+    row_height: f32,
+    overscan: usize = 2,
+    ctx: ?*anyopaque = null,
+    build_row_fn: VirtualRowBuildFn,
+    /// Optional explicit active/selected item identity & index for narrow
+    /// selection painting and range reveal without rebuilding the parent scope.
+    active_key: ?ids.Key = null,
+    active_index: ?usize = null,
+    reveal_seq: u64 = 0,
+    active_item_id_source: ?reactive.ids.NodeId = null,
+    active_index_source: ?reactive.ids.NodeId = null,
+    reveal_seq_source: ?reactive.ids.NodeId = null,
+    reveal_on_resize: bool = true,
 };
 
 /// One transiently described UI node. Owned text is referenced by copied slice
@@ -96,6 +135,14 @@ pub const StagedTree = struct {
     text_arena: std.heap.ArenaAllocator,
     /// Recorded reactive reads during this build epoch (committed only on success).
     reads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
+    /// Per-scope read entries tagged by `scope_index` so nested scopes never overlap.
+    scope_reads: std.ArrayList(StagedScopeRead) = .empty,
+    /// Scoped builders registered during this build epoch.
+    scopes: std.ArrayList(StagedScope) = .empty,
+    /// Virtual lists registered during this build epoch.
+    virtual_lists: std.ArrayList(StagedVirtualList) = .empty,
+    /// Active read-collection target (0 = root `reads`, >0 = index+1 into `scopes`).
+    active_scope_target: usize = 0,
     /// Whether this build called a live `read(...)` creating structural dependencies.
     structural_reads: usize = 0,
 
@@ -113,6 +160,9 @@ pub const StagedTree = struct {
         self.bindings.deinit(self.allocator);
         self.text_arena.deinit();
         self.reads.deinit(self.allocator);
+        self.scope_reads.deinit(self.allocator);
+        self.scopes.deinit(self.allocator);
+        self.virtual_lists.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -125,6 +175,10 @@ pub const StagedTree = struct {
         self.bindings.clearRetainingCapacity();
         _ = self.text_arena.reset(.retain_capacity);
         self.reads.clearRetainingCapacity();
+        self.scope_reads.clearRetainingCapacity();
+        self.scopes.clearRetainingCapacity();
+        self.virtual_lists.clearRetainingCapacity();
+        self.active_scope_target = 0;
         self.structural_reads = 0;
 
         // Node 0 is always the logical root container.
@@ -220,15 +274,30 @@ pub const StagedTree = struct {
         }
     }
 
-    /// Record a reactive producer read during this staged build.
+    /// Record a reactive producer read during this staged build into the
+    /// currently active scope (`root` or innermost `v.scope(...)`).
     pub fn recordRead(self: *StagedTree, producer: reactive.ids.NodeId, observed_rev: u64) !void {
-        for (self.reads.items) |*entry| {
-            if (entry.producer.eql(producer)) {
-                entry.observed_rev = observed_rev;
-                return;
+        if (self.active_scope_target == 0) {
+            for (self.reads.items) |*entry| {
+                if (entry.producer.eql(producer)) {
+                    entry.observed_rev = observed_rev;
+                    return;
+                }
             }
+            try self.reads.append(self.allocator, .{ .producer = producer, .observed_rev = observed_rev });
+        } else {
+            const sidx: u32 = @intCast(self.active_scope_target - 1);
+            for (self.scope_reads.items) |*sr| {
+                if (sr.scope_index == sidx and sr.entry.producer.eql(producer)) {
+                    sr.entry.observed_rev = observed_rev;
+                    return;
+                }
+            }
+            try self.scope_reads.append(self.allocator, .{
+                .scope_index = sidx,
+                .entry = .{ .producer = producer, .observed_rev = observed_rev },
+            });
         }
-        try self.reads.append(self.allocator, .{ .producer = producer, .observed_rev = observed_rev });
         self.structural_reads += 1;
     }
 };

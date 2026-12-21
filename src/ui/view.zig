@@ -85,6 +85,7 @@ pub fn ButtonOptions(comptime Action: type) type {
         corner_radius: f32 = 8,
         font_size: ?f32 = null,
         busy: bool = false,
+        selected: bool = false,
         draggable: bool = false,
         offset_x: ?Input(f32) = null,
         offset_y: ?Input(f32) = null,
@@ -104,6 +105,33 @@ pub fn ControlOptions(comptime Action: type) type {
         activate: ?Action = null,
     };
 }
+
+pub const TextFieldOptions = struct {
+    pub fn Type(comptime Action: type) type {
+        return struct {
+            placeholder: []const u8 = "",
+            accessible_name: ?[]const u8 = null,
+            enabled: bool = true,
+            enabled_from: ?reactive.Read(bool) = null,
+            read_only: bool = false,
+            password: bool = false,
+            max_bytes: ?usize = null,
+            width: ?props_mod.Length = null,
+            height: ?props_mod.Length = null,
+            font_size: ?f32 = null,
+            initial_text: []const u8 = "",
+            /// Optional typed action fired synchronously on text change (`onTextChange(action, text)`).
+            change: ?Action = null,
+            /// Optional typed action fired on `Enter` when IME is NOT composing.
+            submit: ?Action = null,
+            /// Optional typed action fired on `Escape` when IME is NOT composing.
+            cancel: ?Action = null,
+            /// Optional typed actions for `Up`/`Down` list navigation while editing.
+            arrow_up: ?Action = null,
+            arrow_down: ?Action = null,
+        };
+    }
+};
 
 pub const IconOptions = struct {
     name: ?[]const u8 = null,
@@ -310,6 +338,18 @@ pub fn View(comptime Action: type) type {
             return portal_view;
         }
 
+        /// Unclipped frontmost portal overlay with optional typed `dismiss` action
+        /// fired on `Escape` or outside click (with release consumption and focus
+        /// restoration managed by `UiRuntime`).
+        pub fn portalOverlay(self: *Self, key: anytype, opts: ContainerOptions, dismiss: ?Action) !Self {
+            const portal_view = try self.emitContainer(.portal, key, opts, .none);
+            const idx = portal_view.parent_index;
+            self.staged.nodes.items[idx].portal = true;
+            self.staged.nodes.items[idx].role = .dialog;
+            if (dismiss) |act| try self.recordAction(idx, .dismiss, act);
+            return portal_view;
+        }
+
         pub fn theme(self: *Self, key: anytype, theme_id: ids.ThemeId) !Self {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .theme, .none);
@@ -415,6 +455,7 @@ pub fn View(comptime Action: type) type {
             node.actionable = true;
             node.enabled = is_enabled;
             node.busy = opts.busy;
+            node.selected = opts.selected;
             node.focusable = is_enabled;
             try self.staged.addProp(idx, .{ .tag = .button_variant, .value = .{ .variant_val = opts.variant } });
             if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
@@ -537,6 +578,104 @@ pub fn View(comptime Action: type) type {
             }
         }
 
+        pub fn textField(self: *Self, key: anytype, opts: TextFieldOptions.Type(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .input, .none);
+            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            var node = &self.staged.nodes.items[idx];
+            node.role = .text_input;
+            node.actionable = true;
+            node.enabled = is_enabled;
+            node.focusable = is_enabled;
+            if (opts.placeholder.len > 0) {
+                const ph = try self.staged.copyString(opts.placeholder);
+                node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else ph;
+                try self.staged.addProp(idx, .{ .tag = .placeholder, .value = .{ .u32_val = 0 } });
+                // Store placeholder text in `label_slice` only as initial value when provided;
+                // placeholder itself is read from accessible_name when empty.
+                if (opts.initial_text.len > 0) {
+                    node.label_slice = try self.staged.copyString(opts.initial_text);
+                }
+            } else {
+                if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
+                if (opts.initial_text.len > 0) node.label_slice = try self.staged.copyString(opts.initial_text);
+            }
+            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
+            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.read_only) try self.staged.addProp(idx, .{ .tag = .read_only, .value = .{ .bool_val = true } });
+            if (opts.password) try self.staged.addProp(idx, .{ .tag = .password, .value = .{ .bool_val = true } });
+            if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
+            if (opts.enabled_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
+                try self.staged.addBinding(idx, .{
+                    .node_index = idx,
+                    .prop = .enabled,
+                    .source_node = ro.node,
+                    .is_memo = ro.kind == .memo,
+                });
+            }
+            if (opts.change) |act| try self.recordAction(idx, .text_change, act);
+            if (opts.submit) |act| try self.recordAction(idx, .submit, act);
+            if (opts.cancel) |act| try self.recordAction(idx, .dismiss, act);
+            if (opts.arrow_up) |act| try self.recordAction(idx, .nav_up, act);
+            if (opts.arrow_down) |act| try self.recordAction(idx, .nav_down, act);
+        }
+
+        /// Scoped reactive subtree boundary: reads performed inside `build_fn`
+        /// subscribe ONLY this container mount so mutating a source read here
+        /// rebuilds only this subtree without rerunning sibling scopes or root.
+        pub fn scope(
+            self: *Self,
+            key: anytype,
+            opts: ContainerOptions,
+            comptime Ctx: type,
+            ctx: *Ctx,
+            comptime build_fn: fn (*Ctx, *Self) anyerror!void,
+        ) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .column, .none);
+            self.staged.nodes.items[idx].role = .group;
+            try self.applyContainerOpts(idx, opts);
+
+            const Trampoline = struct {
+                fn call(
+                    raw_ctx: ?*anyopaque,
+                    st: *descriptor.StagedTree,
+                    g: *reactive.Graph,
+                    diag_raw: *anyopaque,
+                    parent_idx: u32,
+                    rec_ctx: ?*anyopaque,
+                    rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
+                ) anyerror!void {
+                    const typed_ctx: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
+                    var writer: Self = .{
+                        .staged = st,
+                        .graph = g,
+                        .diagnostic = typed_diag,
+                        .parent_index = parent_idx,
+                        .epoch = st.epoch,
+                        .recorder = .{ .ctx = rec_ctx, .record_fn = rec_fn },
+                    };
+                    try build_fn(typed_ctx, &writer);
+                }
+            };
+
+            const sidx = self.staged.scopes.items.len;
+            try self.staged.scopes.append(self.staged.allocator, .{
+                .node_index = idx,
+                .ctx = ctx,
+                .build_fn = Trampoline.call,
+            });
+            const prev_target = self.staged.active_scope_target;
+            self.staged.active_scope_target = sidx + 1;
+            defer self.staged.active_scope_target = prev_target;
+
+            var child_w = self.childWriter(idx);
+            try build_fn(ctx, &child_w);
+        }
+
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             const child_w = try self.emitContainer(.scroll, key, opts, .none);
             self.staged.nodes.items[child_w.parent_index].role = .scroll_area;
@@ -547,6 +686,95 @@ pub fn View(comptime Action: type) type {
             const child_w = try self.emitContainer(.virtual_list, key, opts, .none);
             self.staged.nodes.items[child_w.parent_index].role = .listbox;
             return child_w;
+        }
+
+        /// Options for `virtualListItemsWithOptions`: supports stable active-item
+        /// identity and index reveal driven by narrow reactive cells so moving
+        /// selection or revealing an unrealized row does NOT rebuild the parent scope.
+        pub const VirtualListConfig = struct {
+            overscan: usize = 2,
+            active_key: ?ids.Key = null,
+            active_index: ?usize = null,
+            reveal_seq: u64 = 0,
+            active_item_id_from: ?reactive.Read(u64) = null,
+            active_index_from: ?reactive.Read(u64) = null,
+            reveal_seq_from: ?reactive.Read(u64) = null,
+            reveal_on_resize: bool = true,
+        };
+
+        /// Virtualized scrollable list backed by `fixedVisibleRange` + bounded slot
+        /// realization in `VirtualHost`: `build_row_fn` is called ONLY for visible
+        /// plus overscan rows, never for offscreen items.
+        pub fn virtualListItems(
+            self: *Self,
+            key: anytype,
+            opts: ContainerOptions,
+            item_count: usize,
+            row_height: f32,
+            overscan: usize,
+            comptime Ctx: type,
+            ctx: *Ctx,
+            comptime build_row_fn: fn (*Ctx, *Self, usize) anyerror!void,
+        ) !void {
+            return self.virtualListItemsWithOptions(key, opts, item_count, row_height, .{ .overscan = overscan }, Ctx, ctx, build_row_fn);
+        }
+
+        pub fn virtualListItemsWithOptions(
+            self: *Self,
+            key: anytype,
+            opts: ContainerOptions,
+            item_count: usize,
+            row_height: f32,
+            config: VirtualListConfig,
+            comptime Ctx: type,
+            ctx: *Ctx,
+            comptime build_row_fn: fn (*Ctx, *Self, usize) anyerror!void,
+        ) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .virtual_list, .none);
+            self.staged.nodes.items[idx].role = .listbox;
+            try self.applyContainerOpts(idx, opts);
+            try self.staged.addProp(idx, .{ .tag = .clip_mode, .value = .{ .clip_val = .bounds } });
+
+            const Trampoline = struct {
+                fn call(
+                    raw_ctx: ?*anyopaque,
+                    st: *descriptor.StagedTree,
+                    g: *reactive.Graph,
+                    diag_raw: *anyopaque,
+                    parent_idx: u32,
+                    row_idx: usize,
+                    rec_ctx: ?*anyopaque,
+                    rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
+                ) anyerror!void {
+                    const typed_ctx: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
+                    var writer: Self = .{
+                        .staged = st,
+                        .graph = g,
+                        .diagnostic = typed_diag,
+                        .parent_index = parent_idx,
+                        .epoch = st.epoch,
+                        .recorder = .{ .ctx = rec_ctx, .record_fn = rec_fn },
+                    };
+                    try build_row_fn(typed_ctx, &writer, row_idx);
+                }
+            };
+            try self.staged.virtual_lists.append(self.staged.allocator, .{
+                .node_index = idx,
+                .item_count = item_count,
+                .row_height = @max(row_height, 1.0),
+                .overscan = config.overscan,
+                .ctx = ctx,
+                .build_row_fn = Trampoline.call,
+                .active_key = config.active_key,
+                .active_index = config.active_index,
+                .reveal_seq = config.reveal_seq,
+                .active_item_id_source = if (config.active_item_id_from) |r| r.node else null,
+                .active_index_source = if (config.active_index_from) |r| r.node else null,
+                .reveal_seq_source = if (config.reveal_seq_from) |r| r.node else null,
+                .reveal_on_resize = config.reveal_on_resize,
+            });
         }
 
         pub fn combobox(self: *Self, key: anytype, name: []const u8) !Self {

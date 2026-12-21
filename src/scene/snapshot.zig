@@ -71,6 +71,27 @@ pub const SceneSnapshot = struct {
         self.* = undefined;
     }
 
+    /// Reuse this exclusively owned snapshot's backing buffers for a new frame.
+    /// Precondition: this snapshot is NOT currently live in `displayed_snap` or
+    /// `candidate_snap` (no aliasing between presented and preparing frames).
+    pub fn reset(
+        self: *SceneSnapshot,
+        snapshot_id: ids.SnapshotId,
+        version: ids.SceneVersion,
+        viewport_logical: geometry.Rect,
+        scale_factor: f64,
+    ) void {
+        self.snapshot_id = snapshot_id;
+        self.version = version;
+        self.viewport_logical = viewport_logical;
+        self.scale_factor = @max(scale_factor, 0.25);
+        self.transforms.reset();
+        self.clips.reset(self.transforms.root_id, viewport_logical);
+        self.effects.reset();
+        self.paint.clear();
+        self.layers.clearRetainingCapacity();
+    }
+
     pub fn addLayer(self: *SceneSnapshot, layer: LayerState) !ids.SceneNodeId {
         const slot: u32 = @intCast(self.layers.items.len);
         const gen = if (layer.id.generation == 0) 1 else layer.id.generation;

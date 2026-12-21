@@ -46,6 +46,19 @@ pub const ClipTree = struct {
         self.* = undefined;
     }
 
+    /// Reset to a fresh root clip node while retaining allocated backing capacity.
+    pub fn reset(self: *ClipTree, root_transform: ids.TransformId, viewport: geometry.Rect) void {
+        self.nodes.clearRetainingCapacity();
+        self.nodes.appendAssumeCapacity(.{
+            .generation = 1,
+            .parent = null,
+            .transform = root_transform,
+            .kind = .rect,
+            .shape = (geometry.RoundedRect{ .rect = viewport }).normalized(),
+        });
+        self.root_id = ids.ClipId.init(0, 1);
+    }
+
     pub fn add(
         self: *ClipTree,
         parent: ?ids.ClipId,

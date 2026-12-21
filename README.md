@@ -18,9 +18,14 @@ zig build run-counter
 zig build run-counter -- --smoke --trace
 zig build run-motion-probe
 zig build run-interact
+zig build run-quick-open
+zig build run-quick-open -- --items 5000 --smoke --trace
+zig build bench -Doptimize=ReleaseFast
 python3 scripts/verify_counter_x11.py
 python3 scripts/verify_motion_routing_x11.py
 python3 scripts/verify_interact_x11.py
+python3 scripts/verify_quick_open_x11.py
+python3 scripts/verify_examples_x11.py
 ```
 
 ### Afterglow (`zig build run`)
@@ -49,6 +54,17 @@ A composed public-API example combining:
   - Pointer capture with a `6 px` drag threshold (click below threshold activates once; dragging suppresses click on release), `gesture_id` ownership checking, and application-owned pre-gesture baseline so `Escape` / focus loss / unmount rolls back only the current gesture and preserves prior drags and keyboard `Arrow` nudges.
   - `.mouse_leave` clears hover only (`InputRouter.onPointerLeave`) without emitting synthetic off-screen deltas into active drags, and releasing outside the client area (`in_window = false`) never activates a button at stale `pointer_pos`.
 
+### Quick Open (`zig build run-quick-open`)
+
+A single-file example in [examples/quick-open.zig](examples/quick-open.zig) authored strictly on the public typed `zer0` API with zero process globals (`--items N`, `--smoke`, `--trace`; default 500 synthetic paths):
+- **Application-owned lifecycle:** Initialized via `zer0.app.runWindowWith` (`initWith` / `deinit`) with heap-owned dynamic UTF-8 query and opened-path buffers (no fixed-byte truncation).
+- **Live structural `v.read(...)` reactivity:** Header title/match count updates automatically when `match_count` changes (zero manual `needs_rebuild`), with `v.peek` untracked, lazy memo equal-value suppression, transaction coalescing, dynamic branch read-set replacement, deterministic `FailingAllocator` rollback safety, and observer disposal on unmount.
+- **Scoped rebuilds (`v.scope`):** `results_scope` and `detail_scope` subscribe independently so typing, selecting, or reordering never rebuilds unrelated siblings or disrupts the focused editor.
+- **Virtualized list (`v.virtualListItemsWithOptions` + `src/app/virtual_host.zig`):** Realizes only visible + overscan rows via `fixedVisibleRange` (`17` live mounts at both 500 and 5,000 items), preserving overlapping row mounts across parent-scope rebuilds. Supports narrow reactive `active_item_id_from`, `active_index_from`, and `reveal_seq_from` bindings so selection movement flips `HotNode.flag_selected` directly (zero `results_scope` rebuild, zero unchanged-row reshape) and reveals unrealized targets inside the constrained padded viewport.
+- **Explicit scroll/reveal policy:** Ordinary wheel scrolling never snaps back to the active item; keyboard navigation (`Up`/`Down`), filtering, insert/delete/reorder, window resize, and `Enter` reveal the active row so visible selected row, detail pane, and opened key always agree.
+- **Retained editable `TextField` (`v.textField`):** Preserves `v.input` while adding UTF-8 `.char` input, grapheme-safe deletion/navigation, `Space` as text (never button activation while focused), `Home`/`End`, `Shift` selection, shaped pointer hit-to-caret and drag selection, clipboard hooks (`Ctrl+C/X/V`), undo/redo (`Ctrl+Z/Shift+Z/Y`), horizontal caret reveal, IME preedit isolation (`.preview_reset`, `.preview_char`, `.preview_cursor` with `Enter`/`Escape` composition guards), and live semantic `value_text`.
+- **Foreground portal overlay (`v.portalOverlay`):** Launched from inside a clipped `.scroll` strip (`Commands...`), emitted in a frontmost unclipped root pass with dark scrim, `Escape` dismissal without quitting, outside-click release consumption, focus restoration, and duplicate local keys (`.title`, `.action_btn`) scoped to parent/feature (`UiRuntime.resolveMountByPath`; `resolveMountByKey` rejects ambiguity with `error.AmbiguousKey`).
+
 ### Software-driver checks (X11 / Xvfb)
 
 On Linux with Mesa llvmpipe, `Xvfb`, `xdotool`, and ImageMagick `import` installed:
@@ -72,14 +88,42 @@ glslc src/renderer/card.frag -o src/renderer/card.frag.spv
 
 The package exports the `zer0` module in [src/root.zig](src/root.zig):
 - **Afterglow control:** [src/main.zig](src/main.zig) and [src/desktop.zig](src/desktop.zig) (`runSurface`) remain untouched as the original procedural fullscreen Vulkan example.
-- **Authoritative retained runtime:** [src/app.zig](src/app.zig) (`UiRuntime(App)` and `runWindow`) owns the reactive graph, scope tree, `WindowHost`, `MotionEngine`, Cozmic `TextEngine` + shaped label cache, pure-Zig `GpuRenderer`, typed action map (pre-allocated before commit), Zafi layout, focus ring painting, strict prepare-before-acquire swapchain presentation with extent checking, and **displayed-geometry pointer routing**. `candidate_snap` is promoted to `displayed_snap` only after successful `present()` (or offscreen `executePass()`); deferred, discarded, mismatched, or failed frames never replace displayed hit geometry. Because OS display-confirmation timing (`wp_presentation` / `VK_GOOGLE_display_timing`) is not yet wired, successful submission/present is the fallback promotion boundary.
-- **Typed authoring:** [src/counter_main.zig](src/counter_main.zig), [src/motion_probe_main.zig](src/motion_probe_main.zig), and [src/interact_main.zig](src/interact_main.zig) consume only `zer0.ui.View(Action)`, `zer0.reactive`, and `zer0.app.runWindow`.
+- **Authoritative retained runtime:** [src/app.zig](src/app.zig) is a thin public re-export facade over modular subsystems in `src/app/`:
+  - [src/app/structural.zig](src/app/structural.zig): `StructuralScheduler` linking `StagedTree.reads` and `v.scope` boundaries into `reactive.Graph` (with explicit `ScopeSignal` ownership transfer and `rollbackAppended`).
+  - [src/app/virtual_host.zig](src/app/virtual_host.zig): `VirtualHost` owning virtual range realization, constrained pre-layout viewport/padding calculation, reveal by stable key/index, and narrow `flag_selected` updates.
+  - [src/app/editing.zig](src/app/editing.zig): `FieldRegistry` managing retained `TextField` state, shaped caret/hit mapping, IME preedit, clipboard hooks, and undo/redo.
+  - [src/app/input.zig](src/app/input.zig): `DragState` and `ScrollController` (with `virtual_totals` and portal exclusion).
+  - [src/app/scene_prep.zig](src/app/scene_prep.zig): OOM-safe `LabelCache` and `emitTree` (selection/caret/preedit rendering, virtual row offsets, deferred unclipped portals).
+  - [src/app/runtime.zig](src/app/runtime.zig): `UiRuntime(App)` (`create`/`createWith`) with pre-reserved transactional action swaps, `actions_moved` ownership disarm, `recycle_snap` exclusive double-buffer snapshot reuse, `OverlayStack` sync, `MotionEngine`, `GpuRenderer`, and strict `candidate_snap` → `displayed_snap` promotion (successful `present()` / `executePass()` fallback boundary until OS display-confirmation timing is wired).
+  - [src/app/platform.zig](src/app/platform.zig): `runWindow` / `runWindowWith` hosting native Linux Wayland/X11 `wio` windows, IME text input toggling, clipboard callbacks, key repeat, and swapchain presentation.
+- **Hot-path & safety fixes:** Fixed the `ScopeSignal` double-free in `ensureScope`, armed/disarmed `next_actions`/`next_owners` ownership in `rebuildAndCommit`, pre-reserved action swaps before `commitSubtreeInto`, added `rollbackAppended` + virtual-list backup restoration on partial registration failure, added full `errdefer` coverage in `createWith`, preserved externally managed `.virtual_list` children across parent-scope rebuilds in `reconciler.zig`, clamped stale `scroll.offsets` in `syncVirtualLists`, added `SceneSnapshot.reset` exclusive buffer recycling, pooled `pass_builds` and `group_stack` in `GpuRenderer`, stack-buffered `TransformTree.ensureWorld`, reusable `diffSnapshotsReusable` / `AccessibilityBridge.publishBorrowed`, `zafi_bridge.zig` `.portal` vertical/absolute layout, and the `05a6a1e` `prepareFrame` double-free on `prepareSnapshot` errors.
+- **Integrated windowing (`src/platform/wio/`):** The local Wio fork now lives directly inside [src/platform/wio](src/platform/wio) (built as the `wio` module by `build.zig` with no `vendor/` directory), preserving X11/Wayland support, borrowed native surfaces, deadline-based timed waits, and `v0.1.0` transparent/custom-chrome extensions.
+- **Typed authoring:** [src/counter_main.zig](src/counter_main.zig), [src/motion_probe_main.zig](src/motion_probe_main.zig), [src/interact_main.zig](src/interact_main.zig), and [examples/quick-open.zig](examples/quick-open.zig) consume only public `zer0.ui.View(Action)`, `zer0.reactive`, and `zer0.app.runWindow` / `runWindowWith`.
 
-Linux defaults to Cozmic's system library mode. Use `-Dsystem-libs=false` to bundle its native dependencies.
+## Full-path list benchmarks (`ReleaseFast`, CPU preparation only)
+
+Measured with `zig build bench -Doptimize=ReleaseFast` ([src/probes/list_perf_bench.zig](src/probes/list_perf_bench.zig)) on the dummy GPU backend with a counting backing allocator (`zer0.utils.metrics.Counting`) after a 4-frame warmup (CPU preparation timing only, not GPU latency). The recorded baseline used a preallocated 1,500,000-vertex buffer. Both modes now start with the default capacity and grow as needed.
+
+| Workload | Items | Metric | Baseline (`.scroll`) | Virtual (`VirtualHost` + `v.scope`) |
+| --- | ---: | --- | ---: | ---: |
+| Init | 500 | time / mounts / shapes / allocs / live | `28,262 µs` / `504` / `501` / `12,577` / `11.37 MB` | `2,950 µs` / `17` / `12` / `1,326` / `2.23 MB` |
+| Same-range scroll (40 × ±10px) | 500 | p50 / p95 / allocs / bytes | `5,640 µs` / `5,858 µs` / `0` / `0 B` | `155 µs` / `199 µs` / `0` / `0 B` |
+| Range-crossing scroll (40 × ±80px) | 500 | p50 / p95 / vrows / allocs / bytes | `5,614 µs` / `5,759 µs` / `0` / `0` / `0 B` | `236 µs` / `323 µs` / `550` / `2,746` / `1.51 MB` |
+| Warm hover (40 steps) | 500 | p50 / p95 / allocs / bytes | `5,559 µs` / `5,793 µs` / `0` / `0 B` | `155 µs` / `182 µs` / `0` / `0 B` |
+| Selection nav (20 `Down`) | 500 | p50 / p95 / scopes / layouts / shapes / allocs | n/a | `214 µs` / `238 µs` / `0` / `12` / `12` / `659` |
+| Filter (`all→10→all`) | 500 | total / builders / shapes / allocs / peak | `10,610 µs` / `2 root` / `490` / `9,894` / `15.15 MB` | `477 µs` / `0 root, 2 scoped` / `10` / `274` / `2.49 MB` |
+| Init | 5,000 | time / mounts / shapes / allocs / live | `197,795 µs` / `5,004` / `5,001` / `108,452` / `92.98 MB` | `2,828 µs` / `17` / `12` / `1,326` / `2.23 MB` |
+| Same-range scroll (40 × ±10px) | 5,000 | p50 / p95 / allocs / bytes | `61,755 µs` / `66,539 µs` / `0` / `0 B` | `154 µs` / `208 µs` / `0` / `0 B` |
+| Range-crossing scroll (40 × ±80px) | 5,000 | p50 / p95 / vrows / allocs / bytes | `61,977 µs` / `63,547 µs` / `0` / `0` / `0 B` | `232 µs` / `326 µs` / `550` / `2,746` / `1.51 MB` |
+| Warm hover (40 steps) | 5,000 | p50 / p95 / allocs / bytes | `61,216 µs` / `63,893 µs` / `0` / `0 B` | `154 µs` / `166 µs` / `0` / `0 B` |
+| Selection nav (20 `Down`) | 5,000 | p50 / p95 / scopes / layouts / shapes / allocs | n/a | `214 µs` / `225 µs` / `0` / `12` / `12` / `659` |
+| Filter (`all→10→all`) | 5,000 | total / builders / shapes / allocs / peak | `118,022 µs` / `2 root` / `4,990` / `99,903` / `123.09 MB` | `566 µs` / `0 root, 2 scoped` / `10` / `274` / `2.49 MB` |
+
+**Regression & remaining work:** After exclusive `recycle_snap` reuse and `GpuRenderer` scratch pooling (`pass_builds_pool`, `group_stack_scratch`), warm **same-range scroll** and **hover** allocate `0 B` (`0` allocs across 40 steps, `snaps=40`). Range-crossing scroll (`±80 px`, >2 rows/step) still allocates `2,746` times / `1.51 MB` across 40 steps (mounting/unmounting and shaping `86` newly entering rows), though CPU p50 is `267×` faster than the 5,000-item baseline and invariant across 500 vs 5,000 items.
 
 ## Drawing and native windows
 
-Use `zer0.desktop.runWindow` for a retained app. The host uses wio, Vulkan, GpuRenderer and TextEngine. An optional `pub fn onNativeEvent(self: *App, window: *zer0.wio.Window, event: zer0.wio.Event) !void` receives each event before built-in handling. Linux windows expose `startMove()`, `startResize(.bottom_right)` and `setVisible(bool)`. Request `.custom_chrome = true` for client decorations. For transparency set `.transparent = true` and use a transparent clear color. X11 requires a 32-bit TrueColor visual and a compositor for visible transparency. Pause presentation while hidden on Wayland.
+Use `zer0.desktop.runWindow` or `runWindowWith` for a retained app. The host uses wio, Vulkan, GpuRenderer and TextEngine. An optional `pub fn onNativeEvent(self: *App, window: *zer0.wio.Window, event: zer0.wio.Event) !void` receives each event before built-in handling. Linux windows expose `startMove()`, `startResize(.bottom_right)` and `setVisible(bool)`. Request `.custom_chrome = true` for client decorations. For transparency set `.transparent = true` and use a transparent clear color. X11 requires a 32-bit TrueColor visual and a compositor for visible transparency. Pause presentation while hidden on Wayland.
 
 Swapchains default to sRGB attachments for linear premultiplied paint colors. Initialization fails with `NoUsableSurfaceFormat` if the requested format is unavailable. The fullscreen shader host and examples with pre-encoded colors explicitly select `.linear_blending = false` for UNORM attachments.
 
@@ -101,10 +145,13 @@ Swapchains default to sRGB attachments for linear premultiplied paint colors. In
 
 Tested on Linux only: Wayland with `AMD Radeon Graphics (RADV RENOIR)` and X11/Xvfb with Mesa `llvmpipe`.
 
-- **Native interactive windows (`zer0-counter`, `zer0-motion-probe`, `zer0-interact`):** Smoke-tested on Wayland/RADV (`--smoke --trace`). Externally driven on X11/Xvfb/`llvmpipe` via `xdotool` + ImageMagick `import`:
+- **Unit & synthetic runtime suite (`zig build test`, Debug and `ReleaseSafe`):** Includes [src/app_audit_test.zig](src/app_audit_test.zig) (`ScopeSignal` double-free regression + node/edge baseline recovery, deterministic `FailingAllocator` sweeps across `createWith`, dynamic branch rebuilds, handler replacement, and virtual range transitions, virtual reveal/manual-scroll/filter/reorder/empty/recovery/stale-press tests, dual independent runtimes, and 360-byte multibyte UTF-8 query agreement) plus [src/app_structural_test.zig](src/app_structural_test.zig) (`v.read`, lazy memo suppression, `v.peek`, batch coalescing, branch read-set switch, `v.scope` isolation & unmount observer disposal, `TextField` + synthetic IME + shaped hit-to-caret/drag select + reveal + `v.input`, portal overlay + `Escape`/outside-click + scoped duplicate keys).
+- **Native interactive windows (`zer0`, `zer0-counter`, `zer0-motion-probe`, `zer0-interact`, `zer0-quick-open`):** Smoke-tested on Wayland/RADV (`--smoke --trace`). Externally driven on X11/Xvfb/`llvmpipe` via `xdotool` + ImageMagick `import`:
+  - `python3 scripts/verify_quick_open_x11.py`: drives 5,000 items checking actual selected-row highlight pixels across init (`widget_0` at top), `Tab` + `Down`×20 + `Return` (`widget_20` revealed & highlighted at bottom, detail & `Last opened` updated, zero `results_scope`/root rebuild), `Up`×20 back to top, deep wheel scroll away without snap-back, narrowing filter to `module_1/widget_1` (`widget_10` revealed & highlighted at top), empty state & recovery, Command Palette `Reverse Result Order` preserving highlighted selection, `Escape` dismissal, outside-click release consumption over `Delete`, `780×520→860×580` resize, and idle quiescence.
   - `python3 scripts/verify_counter_x11.py`: disabled Reset noop, `0→1→2`, `Space`/`Enter` (`2→4`), drag-out cancel, `Shift+Tab`+`Space` (`4→3`), `9→10` glyph width reflow, `480x360→640x460` centered resize, reactively enabled Reset back to exact `0` pixels, and idle quiescence (`frames` flat over `0.8s`).
   - `python3 scripts/verify_motion_routing_x11.py`: translated `+` button at `dy=-54` and `dy=+60` hits the visible pose (`actions=1`) and misses the vacated layout pose (`+0`).
   - `python3 scripts/verify_interact_x11.py`: verifies visible sky-blue focus rings across all 14 `Tab` stops (outer `Item 1..8`, `Scroll Drag`, nested `Sub 1..4`, main handle), `Shift+Tab` + `Return` on `Item 5`, intentional wheel scroll away + hidden `Return` reveal-before-activate, click after auto-scroll, handle click without drag, `260→320` drag commit, `320→360` + `Escape` restoring baseline `320`, actual departure outside native client area (`screen 20,20` with window at `100,100`) without synthetic `-10000` jump or stale click, keyboard `ArrowRight` preserving committed position, and idle quiescence.
+  - `python3 scripts/verify_examples_x11.py`: all 6 flattened examples (`editor`, `titlebar`, `node-editor`, `liquid-glass`, `animations`, `transitions`).
 - **Offscreen Vulkan regression suite (`zig build test-vulkan` on RADV):**
   - **A–C:** Rects, offset clips, fractional scale, rounded rects, borders, shadows, opacity groups, Cozmic/Zafi label shaping, wrap resize, and color-only no-reshape updates.
   - **F:** Settled and active motion poses via `frame_driver.applyMotionToSnapshot` (including unrelated resize, reduced-motion return to `0`, idle wake quiescence, recycled generation isolation, and isolated opacity group animation).
@@ -112,6 +159,6 @@ Tested on Linux only: Wayland with `AMD Radeon Graphics (RADV RENOIR)` and X11/X
   - **H:** Two offscreen material fixtures — **not** a public Afterglow control replacement.
   - **I:** Manually constructed 3-card offscreen composition.
   - **J:** Two `WindowHost` instances targeting two offscreen surfaces with manual painting — **not** two native OS windows.
-- **Not yet implemented / unverified:** OS presentation-timing feedback (`wp_presentation` / `VK_GOOGLE_display_timing`), OS accessibility IPC (AT-SPI2 / NSAccessibility / UIA; `AccessibilityBridge.platform_status` is `.in_process_only`), Metal/D3D12 backends, macOS/Windows hosting, end-to-end zero-alloc scroll profiling, device-lost recovery, multi-touch/pinch/fling/DnD, and any general gesture subsystem. The 8 ms animation retry interval is provisional. No general performance claims have been validated.
+- **Not yet implemented / unverified:** Live OS IME composition engines (IBus/Fcitx/Wayland text-input — IME protocol is tested synthetically in unit tests only), OS presentation-timing feedback (`wp_presentation` / `VK_GOOGLE_display_timing`), OS accessibility IPC (AT-SPI2 / NSAccessibility / UIA; `AccessibilityBridge.platform_status` is `.in_process_only`), Metal/D3D12 backends, macOS/Windows hosting, variable-height retained `virtualListItems` (`FenwickHeights` exists in `ui/virtual_list.zig` but runtime currently uses `fixedVisibleRange`), end-to-end zero-alloc scroll profiling, device-lost recovery, multi-touch/pinch/fling/DnD, and any general gesture subsystem. The 8 ms animation retry interval is provisional.
 
 The [source ledger](SOURCES.md) describes code reuse. Read the [design guide](spec/README.md) and [native backend decision](spec/56-native.md) for the longer-term plan.

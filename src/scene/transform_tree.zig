@@ -36,6 +36,21 @@ pub const TransformTree = struct {
         self.* = undefined;
     }
 
+    /// Reset to a fresh root node while retaining allocated backing capacity.
+    /// Caller must ensure this tree is no longer referenced by displayed/candidate frames.
+    pub fn reset(self: *TransformTree) void {
+        self.nodes.clearRetainingCapacity();
+        self.next_rev = 2;
+        self.nodes.appendAssumeCapacity(.{
+            .generation = 1,
+            .parent = null,
+            .local = geometry.Mat4.identity,
+            .revision = 1,
+            .dirty = true,
+        });
+        self.root_id = ids.TransformId.init(0, 1);
+    }
+
     pub fn add(self: *TransformTree, parent: ?ids.TransformId, local: geometry.Mat4) errors.Error!ids.TransformId {
         if (parent) |pid| {
             if (pid.slot >= self.nodes.items.len or self.nodes.items[pid.slot].generation != pid.generation) {
@@ -85,21 +100,34 @@ pub const TransformTree = struct {
         if (id.slot >= self.nodes.items.len or self.nodes.items[id.slot].generation != id.generation) {
             return error.StaleGeneration;
         }
-        // Build ancestor chain iteratively to avoid OS stack recursion on deep trees.
-        var chain: std.ArrayList(ids.TransformId) = .empty;
-        defer chain.deinit(self.allocator);
+        // Build ancestor chain iteratively on the stack (spilling to heap only
+        // for trees deeper than 64 levels) so steady-state picking allocates 0 B.
+        var stack_buf: [64]ids.TransformId = undefined;
+        var stack_len: usize = 0;
+        var heap_chain: std.ArrayList(ids.TransformId) = .empty;
+        defer heap_chain.deinit(self.allocator);
+
         var curr: ?ids.TransformId = id;
         var guard: usize = 0;
         while (curr) |cid| : (guard += 1) {
             if (guard > self.nodes.items.len) return error.CycleDetected;
-            try chain.append(self.allocator, cid);
+            if (heap_chain.items.len == 0 and stack_len < stack_buf.len) {
+                stack_buf[stack_len] = cid;
+                stack_len += 1;
+            } else {
+                if (heap_chain.items.len == 0) {
+                    try heap_chain.appendSlice(self.allocator, stack_buf[0..stack_len]);
+                }
+                try heap_chain.append(self.allocator, cid);
+            }
             curr = self.nodes.items[cid.slot].parent;
         }
 
-        var i = chain.items.len;
+        const chain_slice = if (heap_chain.items.len > 0) heap_chain.items else stack_buf[0..stack_len];
+        var i = chain_slice.len;
         while (i > 0) {
             i -= 1;
-            const cid = chain.items[i];
+            const cid = chain_slice[i];
             const node = &self.nodes.items[cid.slot];
             if (node.parent) |pid| {
                 const pnode = &self.nodes.items[pid.slot];

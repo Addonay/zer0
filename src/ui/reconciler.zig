@@ -4,6 +4,7 @@
 //! linting, reactive binding wiring, and ticket coalescing (spec/04-identity.md,
 //! spec/39-authoring.md, spec/53-internals.md).
 const std = @import("std");
+const core = @import("../core/root.zig");
 const reactive = @import("../reactive/root.zig");
 const ids = @import("ids.zig");
 const errors = @import("errors.zig");
@@ -92,6 +93,45 @@ pub const Reconciler = struct {
             self.has_attached_tree = prev_attached;
         }
         try self.commit(staged);
+    }
+
+    /// Reconcile a staged tree's root children (node 0) directly into an existing
+    /// non-root container `anchor` mount (used for scoped rebuilds and virtual
+    /// list windows) without touching sibling subtrees or root `committed_reads`.
+    /// On error, rolls back all staged edits atomically.
+    pub fn commitSubtreeInto(
+        self: *Reconciler,
+        tree: *tree_mod.MountTree,
+        anchor: ids.MountId,
+        staged: *const descriptor.StagedTree,
+    ) errors.Error!void {
+        if (!tree.isAlive(anchor)) return error.StaleMount;
+        const prev_tree = self.tree;
+        const prev_attached = self.has_attached_tree;
+        self.tree = tree;
+        self.has_attached_tree = true;
+        defer {
+            self.tree = prev_tree;
+            self.has_attached_tree = prev_attached;
+        }
+
+        self.patches.clear();
+        var next_pairs: std.ArrayList(MountedPair) = .empty;
+        errdefer next_pairs.deinit(self.allocator);
+
+        var journal = staging.CommitJournal.init(self.tree);
+        defer journal.deinit();
+        errdefer self.stats.rollbacks += 1;
+
+        try self.reconcileChildrenWithPairs(anchor, staged, 0, &journal, &next_pairs);
+
+        const unmounted = journal.commit();
+        self.stats.mounts_unmounted += unmounted;
+
+        self.mounted_pairs.deinit(self.allocator);
+        self.mounted_pairs = next_pairs;
+        _ = self.tree.bumpVersion();
+        self.stats.commits += 1;
     }
 
     /// Reconcile a completed `StagedTree` into `self.tree.root_id` atomically.
@@ -187,6 +227,16 @@ pub const Reconciler = struct {
         defer desired_idx.deinit(self.tree.allocator);
         try staged.childIndices(staged_parent, &desired_idx);
 
+        // Preserve externally managed virtual-list row mounts when rebuilding a
+        // parent/root scope that emits the `.virtual_list` placeholder with no
+        // staged children. `VirtualHost` reconciles the exact visible window via
+        // `commitSubtreeInto(tree, vl.mount, staged)` where `staged_parent == 0`.
+        if (staged_parent != 0 and desired_idx.items.len == 0) {
+            if (self.tree.resolveConst(parent_id)) |pn| {
+                if (pn.kindId() == .virtual_list) return;
+            }
+        }
+
         var desired: std.ArrayList(keyed.DesiredSibling) = .empty;
         defer desired.deinit(self.tree.allocator);
         try desired.ensureTotalCapacity(self.tree.allocator, desired_idx.items.len);
@@ -203,6 +253,7 @@ pub const Reconciler = struct {
         var plan_res = try keyed.plan(self.tree.allocator, parent_id, existing.items, desired.items, &self.diagnostic);
         defer plan_res.deinit();
 
+        var topology_changed = plan_res.unmount.len > 0;
         for (plan_res.unmount) |old_id| {
             try journal.recordUnmount(old_id);
             try self.patches.record(.{ .kind = .unmount, .mount = old_id, .parent = parent_id });
@@ -217,6 +268,7 @@ pub const Reconciler = struct {
                 .reuse => |info| {
                     self.stats.mounts_reused += 1;
                     if (info.moved) {
+                        topology_changed = true;
                         self.stats.moves += 1;
                         try self.patches.record(.{ .kind = .reorder, .mount = info.mount, .parent = parent_id });
                     }
@@ -226,6 +278,7 @@ pub const Reconciler = struct {
                     next_order.appendAssumeCapacity(info.mount);
                 },
                 .replace_kind => |info| {
+                    topology_changed = true;
                     self.stats.mounts_replaced += 1;
                     try journal.recordUnmount(info.old_mount);
                     const created = try self.createSubtreeWithPairs(staged, info.staged_index, journal, pairs);
@@ -233,6 +286,7 @@ pub const Reconciler = struct {
                     next_order.appendAssumeCapacity(created);
                 },
                 .create => |info| {
+                    topology_changed = true;
                     const created = try self.createSubtreeWithPairs(staged, info.staged_index, journal, pairs);
                     try self.patches.record(.{ .kind = .mount, .mount = created, .parent = parent_id });
                     next_order.appendAssumeCapacity(created);
@@ -241,6 +295,13 @@ pub const Reconciler = struct {
         }
 
         try self.tree.setChildOrder(parent_id, next_order.items);
+        if (topology_changed) {
+            var d = core.flags.DirtySet.empty;
+            d.insert(.measure);
+            d.insert(.layout);
+            d.insert(.paint);
+            invalidation.markDirty(self.tree, parent_id, d);
+        }
     }
 
     fn createSubtreeWithPairs(

@@ -1,0 +1,1604 @@
+//! Authoritative retained UI runtime (`UiRuntime(App)`): owns reactive graph,
+//! `WindowHost`, `StructuralScheduler` (live `v.read` + scoped rebuilds),
+//! `FieldRegistry` (editable `TextField` + IME + clipboard + undo/redo),
+//! `ScrollController`, `DragState`, `VirtualListHost`s, `OverlayStack` sync,
+//! `MotionEngine`, Cozmic `TextEngine` + `LabelCache`, pure-Zig `GpuRenderer`,
+//! and strict `candidate_snap` -> `displayed_snap` promotion.
+const std = @import("std");
+const core = @import("../core/root.zig");
+const reactive = @import("../reactive/root.zig");
+const ui = @import("../ui/root.zig");
+const motion = @import("../motion/root.zig");
+const scene = @import("../scene/root.zig");
+const gpu = @import("../gpu/root.zig");
+const renderer_mod = @import("../renderer/root.zig");
+const structural_mod = @import("structural.zig");
+const editing_mod = @import("editing.zig");
+const input_mod = @import("input.zig");
+const virtual_host_mod = @import("virtual_host.zig");
+const scene_prep = @import("scene_prep.zig");
+
+pub const MotionRequest = struct {
+    key: ui.ids.Key,
+    channel: motion.ids.ChannelId,
+    initial: f64,
+    target: f64,
+    params: motion.spring_params.SpringParams = motion.spring_presets.sheet,
+    priority: motion.ids.SourcePriority = .transition,
+    user_key: u64 = 0,
+};
+
+pub const WindowOptions = struct {
+    transparent: bool = false,
+    custom_chrome: bool = false,
+    linear_blending: bool = true,
+    system_fallback: bool = true,
+    title: []const u8,
+    app_id: [:0]const u8 = "zer0",
+    width: u16 = 520,
+    height: u16 = 400,
+    frame_limit: ?usize = null,
+    trace: bool = false,
+    reduce_motion: bool = false,
+    escape_quits: bool = true,
+    initial_motions: []const MotionRequest = &.{},
+    clear_color: scene.color_space.LinearPremul = .{ .r = 0.014, .g = 0.017, .b = 0.026, .a = 1.0 },
+};
+
+pub const RuntimeStats = struct {
+    builder_runs: u64 = 0,
+    scope_builder_runs: u64 = 0,
+    virtual_row_builds: u64 = 0,
+    virtual_reveals: u64 = 0,
+    selection_toggles: u64 = 0,
+    snaps_reused: u64 = 0,
+    commits: u64 = 0,
+    failed_commits: u64 = 0,
+    layout_runs: u64 = 0,
+    text_reshapes: u64 = 0,
+    draws_emitted: u64 = 0,
+    atlas_uploads: u64 = 0,
+    frames_presented: u64 = 0,
+    actions_dispatched: u64 = 0,
+    drags_started: u64 = 0,
+    drags_committed: u64 = 0,
+    drags_cancelled: u64 = 0,
+    scroll_events: u64 = 0,
+    idle_waits: u64 = 0,
+    extent_mismatches: u64 = 0,
+    candidates_discarded: u64 = 0,
+    displayed_promotions: u64 = 0,
+    motions_pruned: u64 = 0,
+    scopes_pruned: u64 = 0,
+};
+
+const PendingActionKey = struct {
+    node_index: u32,
+    event: ui.descriptor.HandlerEvent,
+};
+
+const ActionKey = struct {
+    mount: ui.ids.MountId,
+    event: ui.descriptor.HandlerEvent,
+};
+
+const PortalRecord = struct {
+    mount: ui.ids.MountId,
+    overlay_id: ui.ids.OverlayId,
+    opener_focus: ui.ids.MountId,
+};
+
+pub fn UiRuntime(comptime App: type) type {
+    return struct {
+        const Self = @This();
+        pub const Action = App.Action;
+
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        dev: *gpu.Device,
+        graph: reactive.Graph,
+        scopes: reactive.ScopeTree,
+        scheduler: structural_mod.StructuralScheduler,
+        host: ui.WindowHost,
+        motions: motion.engine.MotionEngine,
+        renderer: renderer_mod.GpuRenderer,
+        text: renderer_mod.TextEngine,
+        labels: scene_prep.LabelCache,
+        fields: editing_mod.FieldRegistry,
+        scroll: input_mod.ScrollController,
+        actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty,
+        action_owner: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.ids.MountId) = .empty,
+        virtual_host: virtual_host_mod.VirtualHost,
+        portal_records: std.ArrayList(PortalRecord) = .empty,
+        portal_scratch: std.ArrayList(ui.ids.MountId) = .empty,
+        staged_to_mount: std.AutoHashMapUnmanaged(u32, ui.ids.MountId) = .empty,
+        reusable_to_remove: std.ArrayList(ActionKey) = .empty,
+        reusable_sreads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
+        reusable_dirty_anchors: std.ArrayList(ui.ids.MountId) = .empty,
+        reusable_vlist_pending: std.AutoHashMapUnmanaged(PendingActionKey, Action) = .empty,
+        drag: input_mod.DragState = .{},
+        next_gesture_id: u64 = 1,
+        pending_reveal_focus: bool = false,
+        app: App,
+        primary_family: ?[]const u8 = null,
+        keyboard_focus_visible: bool = false,
+        needs_paint: bool = true,
+        needs_rebuild: bool = false,
+        stats: RuntimeStats = .{},
+        candidate_snap: ?scene.snapshot.SceneSnapshot = null,
+        candidate_w: u32 = 0,
+        candidate_h: u32 = 0,
+        displayed_snap: ?scene.snapshot.SceneSnapshot = null,
+        recycle_snap: ?scene.snapshot.SceneSnapshot = null,
+        displayed_frame_seq: u64 = 0,
+        last_focus_for_ime: ui.ids.MountId = ui.ids.MountId.invalid(),
+        ime_state_changed: bool = false,
+        /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
+        last_rebuild_error: ?anyerror = null,
+
+        pub fn create(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            dev: *gpu.Device,
+            namespace: ui.ids.Namespace,
+            viewport: core.geometry.Size,
+        ) !*Self {
+            return createWith(allocator, io, dev, namespace, viewport, {});
+        }
+
+        pub fn createWith(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            dev: *gpu.Device,
+            namespace: ui.ids.Namespace,
+            viewport: core.geometry.Size,
+            init_ctx: anytype,
+        ) !*Self {
+            const self = try allocator.create(Self);
+            errdefer allocator.destroy(self);
+
+            self.allocator = allocator;
+            self.io = io;
+            self.dev = dev;
+            self.graph = reactive.Graph.init(allocator);
+            errdefer self.graph.deinit();
+            self.scopes = reactive.ScopeTree.init(&self.graph);
+            errdefer self.scopes.deinit();
+            self.scheduler = structural_mod.StructuralScheduler.init(allocator);
+            errdefer self.scheduler.deinit(&self.graph);
+            self.host = try ui.WindowHost.init(allocator, namespace, &self.graph, &self.scopes);
+            errdefer self.host.deinit();
+            self.host.setViewport(viewport);
+            self.motions = motion.engine.MotionEngine.init(allocator);
+            errdefer self.motions.deinit();
+            self.renderer = try renderer_mod.GpuRenderer.init(allocator, dev, 65536);
+            errdefer self.renderer.deinit();
+            self.text = try renderer_mod.TextEngine.init(allocator, dev, 512, 512);
+            errdefer self.text.deinit();
+            self.text.bindRaster();
+            self.labels = scene_prep.LabelCache.init(allocator);
+            errdefer self.labels.deinit();
+            self.fields = editing_mod.FieldRegistry.init(allocator);
+            errdefer self.fields.deinit();
+            self.scroll = input_mod.ScrollController.init(allocator);
+            errdefer self.scroll.deinit();
+
+            self.actions = .empty;
+            errdefer self.actions.deinit(self.allocator);
+            self.action_owner = .empty;
+            errdefer self.action_owner.deinit(self.allocator);
+            self.virtual_host = virtual_host_mod.VirtualHost.init(allocator);
+            errdefer self.virtual_host.deinit();
+            self.portal_records = .empty;
+            errdefer self.portal_records.deinit(self.allocator);
+            self.portal_scratch = .empty;
+            errdefer self.portal_scratch.deinit(self.allocator);
+            self.staged_to_mount = .empty;
+            errdefer self.staged_to_mount.deinit(self.allocator);
+            self.reusable_to_remove = .empty;
+            errdefer self.reusable_to_remove.deinit(self.allocator);
+            self.reusable_sreads = .empty;
+            errdefer self.reusable_sreads.deinit(self.allocator);
+            self.reusable_dirty_anchors = .empty;
+            errdefer self.reusable_dirty_anchors.deinit(self.allocator);
+            self.reusable_vlist_pending = .empty;
+            errdefer self.reusable_vlist_pending.deinit(self.allocator);
+            self.drag = .{};
+            self.next_gesture_id = 1;
+            self.pending_reveal_focus = false;
+            self.primary_family = null;
+            self.keyboard_focus_visible = false;
+            self.needs_paint = true;
+            self.needs_rebuild = false;
+            self.stats = .{};
+            self.candidate_snap = null;
+            errdefer if (self.candidate_snap) |*s| s.deinit();
+            self.candidate_w = 0;
+            self.candidate_h = 0;
+            self.displayed_snap = null;
+            errdefer if (self.displayed_snap) |*s| s.deinit();
+            self.recycle_snap = null;
+            errdefer if (self.recycle_snap) |*s| s.deinit();
+            self.displayed_frame_seq = 0;
+            self.last_focus_for_ime = ui.ids.MountId.invalid();
+            self.ime_state_changed = false;
+            self.last_rebuild_error = null;
+
+            self.loadDefaultFonts();
+            self.app = if (@hasDecl(App, "initWith"))
+                try App.initWith(allocator, &self.graph, init_ctx)
+            else
+                try App.init(&self.graph);
+            errdefer if (@hasDecl(App, "deinit")) self.app.deinit();
+            _ = try self.scheduler.ensureScope(&self.graph, self.host.tree.root_id, true, null, null);
+            try self.rebuildAndCommit();
+            return self;
+        }
+
+        pub fn destroy(self: *Self) void {
+            if (@hasDecl(App, "deinit")) self.app.deinit();
+            if (self.recycle_snap) |*s| s.deinit();
+            if (self.candidate_snap) |*s| s.deinit();
+            if (self.displayed_snap) |*s| s.deinit();
+            self.reusable_vlist_pending.deinit(self.allocator);
+            self.reusable_dirty_anchors.deinit(self.allocator);
+            self.reusable_sreads.deinit(self.allocator);
+            self.reusable_to_remove.deinit(self.allocator);
+            self.staged_to_mount.deinit(self.allocator);
+            self.portal_scratch.deinit(self.allocator);
+            self.portal_records.deinit(self.allocator);
+            self.virtual_host.deinit();
+            self.action_owner.deinit(self.allocator);
+            self.actions.deinit(self.allocator);
+            self.scroll.deinit();
+            self.fields.deinit();
+            self.labels.deinit();
+            self.text.deinit();
+            self.renderer.deinit();
+            self.motions.deinit();
+            self.scheduler.deinit(&self.graph);
+            self.host.deinit();
+            self.scopes.deinit();
+            self.graph.deinit();
+            const alloc = self.allocator;
+            alloc.destroy(self);
+        }
+
+        fn loadDefaultFonts(self: *Self) void {
+            const candidates = [_]struct { path: []const u8, family: []const u8 }{
+                .{ .path = "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", .family = "Noto Sans" },
+                .{ .path = "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf", .family = "Liberation Sans" },
+                .{ .path = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf", .family = "Adwaita Sans" },
+            };
+            for (candidates) |c| {
+                if (self.text.loadFontFile(self.io, c.path, c.family, false)) |_| {
+                    if (self.primary_family == null) self.primary_family = c.family;
+                    break;
+                } else |_| {}
+            }
+            _ = self.text.loadFontFile(self.io, "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf", "Noto Sans Arabic", false) catch {};
+        }
+
+        const RecorderCtx = struct {
+            alloc: std.mem.Allocator,
+            pending: std.AutoHashMapUnmanaged(PendingActionKey, Action) = .empty,
+
+            fn record(raw: ?*anyopaque, node_index: u32, event: ui.descriptor.HandlerEvent, bytes: []const u8) anyerror!void {
+                const rc: *@This() = @ptrCast(@alignCast(raw.?));
+                var act: Action = undefined;
+                if (@sizeOf(Action) > 0) {
+                    @memcpy(std.mem.asBytes(&act), bytes[0..@sizeOf(Action)]);
+                }
+                try rc.pending.put(rc.alloc, .{ .node_index = node_index, .event = event }, act);
+            }
+        };
+
+        fn buildStagedLookup(self: *Self) !void {
+            self.staged_to_mount.clearRetainingCapacity();
+            const pairs = self.host.reconciler.mounted_pairs.items;
+            if (pairs.len > 0) {
+                try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(pairs.len));
+                for (pairs) |p| {
+                    self.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
+                }
+            }
+        }
+
+        /// Transactionally register staged virtual lists and child `v.scope(...)`
+        /// entries. On error, rolls back newly appended scopes and restores the
+        /// previous `virtual_host.lists` snapshot so live state never diverges.
+        fn registerStagedScopesAndVirtualLists(
+            self: *Self,
+            staged: *const ui.descriptor.StagedTree,
+            owner_scope_mount: ?ui.ids.MountId,
+        ) !void {
+            const prev_scope_len = self.scheduler.scopes.items.len;
+            self.virtual_host.backup_lists.clearRetainingCapacity();
+            try self.virtual_host.backup_lists.appendSlice(self.allocator, self.virtual_host.lists.items);
+
+            errdefer {
+                self.scheduler.rollbackAppended(prev_scope_len, &self.graph);
+                self.virtual_host.lists.clearRetainingCapacity();
+                self.virtual_host.lists.appendSliceAssumeCapacity(self.virtual_host.backup_lists.items);
+            }
+
+            // Build replacement list preserving runtime range/selection state for
+            // surviving virtual-list mounts so overlapping rows stay cached!
+            if (staged.virtual_lists.items.len > 0) {
+                try self.virtual_host.lists.ensureUnusedCapacity(self.allocator, staged.virtual_lists.items.len);
+            }
+            if (owner_scope_mount == null) {
+                self.virtual_host.lists.clearRetainingCapacity();
+            } else {
+                var i: usize = 0;
+                while (i < self.virtual_host.lists.items.len) {
+                    const vm = self.virtual_host.lists.items[i].mount;
+                    if (!self.host.tree.isAlive(vm) or self.isDescendantOf(vm, owner_scope_mount.?)) {
+                        _ = self.virtual_host.lists.orderedRemove(i);
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            for (staged.virtual_lists.items) |svl| {
+                const vm = self.staged_to_mount.get(svl.node_index) orelse continue;
+                var entry: virtual_host_mod.VirtualListEntry = .{
+                    .mount = vm,
+                    .item_count = svl.item_count,
+                    .row_height = svl.row_height,
+                    .overscan = svl.overscan,
+                    .ctx = svl.ctx,
+                    .build_row_fn = svl.build_row_fn,
+                    .active_key = svl.active_key,
+                    .active_index = svl.active_index,
+                    .reveal_seq = svl.reveal_seq,
+                    .active_item_id_source = svl.active_item_id_source,
+                    .active_index_source = svl.active_index_source,
+                    .reveal_seq_source = svl.reveal_seq_source,
+                    .reveal_on_resize = svl.reveal_on_resize,
+                    .dirty = true,
+                };
+                virtual_host_mod.preserveExistingState(self.virtual_host.backup_lists.items, &entry);
+                const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, vm);
+                const total_h = @as(f32, @floatFromInt(svl.item_count)) * svl.row_height + insets.top + insets.bottom;
+                try self.scroll.virtual_totals.put(self.allocator, vm, total_h);
+                try self.virtual_host.lists.append(self.allocator, entry);
+            }
+
+            // Register child `v.scope(...)` entries with their own read lists.
+            for (staged.scopes.items, 0..) |ss, sidx| {
+                const sm = self.staged_to_mount.get(ss.node_index) orelse continue;
+                self.reusable_sreads.clearRetainingCapacity();
+                for (staged.scope_reads.items) |sr| {
+                    if (sr.scope_index == @as(u32, @intCast(sidx))) {
+                        try self.reusable_sreads.append(self.allocator, sr.entry);
+                    }
+                }
+                const bsc = try self.scheduler.ensureScope(&self.graph, sm, false, ss.ctx, ss.build_fn);
+                try self.scheduler.commitReads(&self.graph, bsc, self.reusable_sreads.items);
+                bsc.build_runs += 1;
+                bsc.commits += 1;
+            }
+        }
+
+        fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
+            var cur = node;
+            var guard: usize = 0;
+            while (cur.isValid() and guard < 128) : (guard += 1) {
+                if (cur.eql(ancestor)) return true;
+                const hn = self.host.tree.resolveConst(cur) orelse return false;
+                if (hn.parent == ui.hot_node.none_slot) return false;
+                const p = self.host.tree.hot.items[hn.parent];
+                cur = ui.ids.MountId.init(hn.parent, p.generation);
+            }
+            return false;
+        }
+
+        fn sanitizeAfterTopologyChange(self: *Self) !void {
+            // Cancel drag BEFORE actions swap if its owner disappeared or changed key.
+            if (self.drag.mount.isValid()) {
+                const still_valid = self.host.tree.isAlive(self.drag.mount) and
+                    self.host.tree.keyOf(self.drag.mount).eql(self.drag.item_key);
+                if (!still_valid) try self.cancelActiveDrag();
+            }
+            self.host.focus.sanitize(&self.host.tree);
+            self.host.input.sanitize(&self.host.tree);
+            self.scroll.pruneDead(&self.host.tree);
+            self.fields.pruneDead(&self.host.tree);
+            // Prune dead virtual row offsets so filtered-out mounts do not linger.
+            self.virtual_host.pruneDeadOffsets(&self.host.tree);
+            self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, &self.graph);
+            self.stats.motions_pruned += self.motions.pruneDeadMounts(&self.host.tree, struct {
+                fn alive(tree: *const ui.tree.MountTree, m: ui.ids.MountId) bool {
+                    return tree.isAlive(m);
+                }
+            }.alive);
+        }
+
+        fn syncPortalRecords(self: *Self) void {
+            // 1. Remove records whose portal mount died and restore opener focus.
+            var i: usize = 0;
+            while (i < self.portal_records.items.len) {
+                const rec = self.portal_records.items[i];
+                if (!self.host.tree.isAlive(rec.mount)) {
+                    _ = self.host.overlays.close(rec.overlay_id);
+                    if (rec.opener_focus.isValid() and self.host.tree.isAlive(rec.opener_focus)) {
+                        _ = self.host.focus.setFocus(&self.host.tree, rec.opener_focus);
+                    }
+                    _ = self.portal_records.orderedRemove(i);
+                    continue;
+                }
+                i += 1;
+            }
+            // 2. Discover newly mounted portal nodes and push onto OverlayStack.
+            for (self.host.tree.hot.items, 0..) |hn, slot| {
+                if (!hn.isAlive() or (hn.flags & ui.hot_node.HotNode.flag_portal) == 0) continue;
+                const mid = ui.ids.MountId.init(@intCast(slot), hn.generation);
+                var found = false;
+                for (self.portal_records.items) |*rec| {
+                    if (rec.mount.eql(mid)) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    const prev_focus = self.host.focus.current();
+                    const oid = self.host.overlays.push(
+                        mid,
+                        hn.rect,
+                        .{ .escape = true, .outside_click = true, .consume_outside_release = true, .modal = true },
+                        ui.ids.FocusId.invalid(),
+                        ui.ids.OverlayId.invalid(),
+                    ) catch continue;
+                    self.portal_records.append(self.allocator, .{
+                        .mount = mid,
+                        .overlay_id = oid,
+                        .opener_focus = if (!self.isDescendantOf(prev_focus, mid)) prev_focus else ui.ids.MountId.invalid(),
+                    }) catch {
+                        _ = self.host.overlays.close(oid);
+                    };
+                    // Move focus to first focusable control inside the newly opened portal.
+                    if (self.findFirstFocusable(mid)) |first_f| {
+                        _ = self.host.focus.setFocus(&self.host.tree, first_f);
+                        self.keyboard_focus_visible = true;
+                    }
+                }
+            }
+        }
+
+        fn updatePortalOverlayBoundsFromDisplayed(self: *Self) void {
+            const snap = if (self.displayed_snap) |*s| s else return;
+            for (self.portal_records.items) |rec| {
+                for (self.host.overlays.entries.items) |*oe| {
+                    if (!oe.id.eql(rec.overlay_id)) continue;
+                    for (snap.layers.items) |layer| {
+                        if (layer.alive and layer.mount.eql(rec.mount)) {
+                            const world_tl = snap.transforms.ensureWorld(layer.transform_id) catch break;
+                            oe.bounds = core.geometry.Rect.init(
+                                @floatCast(world_tl.world.m[12]),
+                                @floatCast(world_tl.world.m[13]),
+                                layer.width,
+                                layer.height,
+                            );
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        fn findFirstFocusable(self: *const Self, root: ui.ids.MountId) ?ui.ids.MountId {
+            const hn = self.host.tree.resolveConst(root) orelse return null;
+            if (hn.isVisible() and hn.isEnabled() and hn.isFocusable()) return root;
+            var child = hn.first_child;
+            while (child != ui.hot_node.none_slot) {
+                const cn = self.host.tree.hot.items[child];
+                if (self.findFirstFocusable(ui.ids.MountId.init(child, cn.generation))) |f| return f;
+                child = cn.next_sibling;
+            }
+            return null;
+        }
+
+        /// Full root rebuild + atomic reconcile + O(1) staged->mount action map swap.
+        ///
+        /// Transactional invariants:
+        /// - All action/owner/lookup storage is pre-allocated BEFORE `commitStaged()`.
+        /// - `actions_moved` disarms `next_actions`/`next_owners` cleanup immediately
+        ///   upon transfer into `self` so later fallible steps can NEVER free live maps.
+        /// - If `view()` or `commitStaged()` fails, the prior tree, actions, and read
+        ///   edges remain completely intact.
+        /// - Drag cancel action is captured before swapping `actions` and fired afterward.
+        pub fn rebuildAndCommit(self: *Self) !void {
+            var rctx: RecorderCtx = .{ .alloc = self.allocator };
+            defer rctx.pending.deinit(self.allocator);
+
+            var diag: ui.errors.Diagnostic = .{};
+            try self.host.staged.begin(self.host.reconciler.nextEpoch());
+            errdefer self.host.staged.end();
+
+            var v = ui.View(Action).root(&self.host.staged, &self.graph, &diag, .{
+                .ctx = &rctx,
+                .record_fn = RecorderCtx.record,
+            });
+            self.stats.builder_runs += 1;
+            self.app.view(&v) catch |err| {
+                self.last_rebuild_error = err;
+                if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
+                return err;
+            };
+            self.host.staged.end();
+
+            var next_actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty;
+            var next_owners: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.ids.MountId) = .empty;
+            var actions_moved = false;
+            errdefer if (!actions_moved) {
+                next_actions.deinit(self.allocator);
+                next_owners.deinit(self.allocator);
+            };
+            try next_actions.ensureTotalCapacity(self.allocator, @intCast(rctx.pending.count()));
+            try next_owners.ensureTotalCapacity(self.allocator, @intCast(rctx.pending.count()));
+
+            // Pre-reserve lookup capacity BEFORE mutating the live tree.
+            try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(self.host.staged.nodes.items.len));
+
+            self.host.commitStaged() catch |err| {
+                self.stats.failed_commits += 1;
+                self.last_rebuild_error = err;
+                if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
+                return err;
+            };
+
+            // O(nodes + actions) staged->mount mapping (replaces nested loop!).
+            self.staged_to_mount.clearRetainingCapacity();
+            for (self.host.reconciler.mounted_pairs.items) |p| {
+                self.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
+            }
+
+            var pit = rctx.pending.iterator();
+            while (pit.next()) |entry| {
+                const pk = entry.key_ptr.*;
+                if (self.staged_to_mount.get(pk.node_index)) |m| {
+                    next_actions.putAssumeCapacity(.{ .mount = m, .event = pk.event }, entry.value_ptr.*);
+                    next_owners.putAssumeCapacity(m, self.host.tree.root_id);
+                }
+            }
+
+            // Capture stale drag cancel payload from old actions BEFORE swapping.
+            var cancel_payload: ?struct { started: bool, gid: u64, act: ?Action } = null;
+            if (self.drag.mount.isValid()) {
+                const still_valid = self.host.tree.isAlive(self.drag.mount) and
+                    self.host.tree.keyOf(self.drag.mount).eql(self.drag.item_key);
+                if (!still_valid) {
+                    cancel_payload = .{
+                        .started = self.drag.started,
+                        .gid = self.drag.gesture_id,
+                        .act = self.actions.get(.{ .mount = self.drag.mount, .event = .activate }),
+                    };
+                    self.drag = .{};
+                    self.host.input.releaseCapture();
+                    self.host.input.press.cancel();
+                }
+            }
+
+            // Commit the swap atomically and disarm `errdefer` ownership immediately!
+            self.actions.deinit(self.allocator);
+            self.actions = next_actions;
+            self.action_owner.deinit(self.allocator);
+            self.action_owner = next_owners;
+            actions_moved = true;
+
+            if (cancel_payload) |cp| {
+                if (cp.started) {
+                    self.stats.drags_cancelled += 1;
+                    if (@hasDecl(App, "onDragEvent")) {
+                        if (cp.act) |act| {
+                            try self.app.onDragEvent(act, .{
+                                .phase = .cancel,
+                                .gesture_id = cp.gid,
+                                .total_dx = 0,
+                                .total_dy = 0,
+                                .dx = 0,
+                                .dy = 0,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Commit structural reads for root and transactionally register child scopes / virtual lists.
+            if (self.scheduler.rootScopeMut()) |rs| {
+                self.scheduler.commitReads(&self.graph, rs, self.host.reconciler.committed_reads.items) catch |err| {
+                    self.last_rebuild_error = err;
+                    rs.failed_commits += 1;
+                    return err;
+                };
+                rs.build_runs += 1;
+                rs.commits += 1;
+            }
+            try self.registerStagedScopesAndVirtualLists(&self.host.staged, null);
+
+            try self.sanitizeAfterTopologyChange();
+            self.syncPortalRecords();
+            self.stats.commits += 1;
+            self.needs_rebuild = false;
+            self.needs_paint = true;
+            self.last_rebuild_error = null;
+        }
+
+        /// Prepare an infallible action-map swap for `owner` BEFORE mutating the
+        /// live tree (prevents half-cleared action maps on OOM).
+        fn prepareScopeActionSwap(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) !void {
+            self.reusable_to_remove.clearRetainingCapacity();
+            var it = self.actions.keyIterator();
+            while (it.next()) |kp| {
+                const act_owner = self.action_owner.get(kp.mount) orelse ui.ids.MountId.invalid();
+                if (act_owner.eql(owner) or !self.host.tree.isAlive(kp.mount)) {
+                    try self.reusable_to_remove.append(self.allocator, kp.*);
+                }
+            }
+            const add_count: u32 = @intCast(rctx.pending.count());
+            if (add_count > 0) {
+                try self.actions.ensureUnusedCapacity(self.allocator, add_count);
+                try self.action_owner.ensureUnusedCapacity(self.allocator, add_count);
+            }
+        }
+
+        fn applyPreparedScopeActions(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) void {
+            for (self.reusable_to_remove.items) |k| {
+                _ = self.actions.remove(k);
+                _ = self.action_owner.remove(k.mount);
+            }
+            var pit = rctx.pending.iterator();
+            while (pit.next()) |entry| {
+                const pk = entry.key_ptr.*;
+                if (self.staged_to_mount.get(pk.node_index)) |m| {
+                    self.actions.putAssumeCapacity(.{ .mount = m, .event = pk.event }, entry.value_ptr.*);
+                    self.action_owner.putAssumeCapacity(m, owner);
+                }
+            }
+        }
+
+        /// Rebuild ONLY one dirty child `v.scope(...)` without rerunning root or
+        /// unrelated sibling scopes. Pre-reserves all swap maps before commit.
+        fn rebuildChildScope(self: *Self, anchor: ui.ids.MountId) !void {
+            const sc_ptr = self.scheduler.findByAnchorMut(anchor) orelse return;
+            const build_fn = sc_ptr.build_fn orelse return;
+            const ctx = sc_ptr.ctx;
+
+            var rctx: RecorderCtx = .{ .alloc = self.allocator };
+            defer rctx.pending.deinit(self.allocator);
+            var diag: ui.errors.Diagnostic = .{};
+
+            try self.host.staged.begin(self.host.reconciler.nextEpoch());
+            errdefer self.host.staged.end();
+
+            self.stats.scope_builder_runs += 1;
+            build_fn(ctx, &self.host.staged, &self.graph, @ptrCast(&diag), 0, &rctx, RecorderCtx.record) catch |err| {
+                sc_ptr.failed_commits += 1;
+                self.last_rebuild_error = err;
+                return err;
+            };
+            self.host.staged.end();
+
+            try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(self.host.staged.nodes.items.len));
+            try self.prepareScopeActionSwap(anchor, &rctx);
+
+            self.host.reconciler.commitSubtreeInto(&self.host.tree, anchor, &self.host.staged) catch |err| {
+                sc_ptr.failed_commits += 1;
+                self.stats.failed_commits += 1;
+                self.last_rebuild_error = err;
+                return err;
+            };
+
+            self.staged_to_mount.clearRetainingCapacity();
+            for (self.host.reconciler.mounted_pairs.items) |p| {
+                self.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
+            }
+
+            // Capture stale drag before stripping old owner's action.
+            if (self.drag.mount.isValid()) {
+                const still_valid = self.host.tree.isAlive(self.drag.mount) and
+                    self.host.tree.keyOf(self.drag.mount).eql(self.drag.item_key);
+                if (!still_valid) try self.cancelActiveDrag();
+            }
+
+            // Infallible action swap (capacity already reserved!).
+            self.applyPreparedScopeActions(anchor, &rctx);
+
+            if (self.scheduler.findByAnchorMut(anchor)) |refreshed| {
+                try self.scheduler.commitReads(&self.graph, refreshed, self.host.staged.reads.items);
+                refreshed.build_runs += 1;
+                refreshed.commits += 1;
+            }
+            try self.registerStagedScopesAndVirtualLists(&self.host.staged, anchor);
+            try self.sanitizeAfterTopologyChange();
+            self.syncPortalRecords();
+            self.stats.commits += 1;
+            self.needs_paint = true;
+        }
+
+        fn flushDirtyScopes(self: *Self) !void {
+            if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
+                try self.rebuildAndCommit();
+                return;
+            }
+            // Collect dirty non-root anchors into reusable buffer (scopes array may reallocate).
+            self.reusable_dirty_anchors.clearRetainingCapacity();
+            for (self.scheduler.scopes.items) |sc| {
+                if (!sc.is_root and sc.dirty and self.host.tree.isAlive(sc.anchor)) {
+                    try self.reusable_dirty_anchors.append(self.allocator, sc.anchor);
+                }
+            }
+            for (self.reusable_dirty_anchors.items) |anchor| {
+                if (!self.host.tree.isAlive(anchor)) continue;
+                try self.rebuildChildScope(anchor);
+            }
+        }
+
+        /// Realize ONLY the visible + overscan window for each `v.virtualListItems`,
+        /// apply reveal requests by stable index/identity without snapping back on
+        /// ordinary wheel scroll, and flip `HotNode.flag_selected` narrowly with
+        /// zero parent-scope rebuild or unchanged-row text reshape!
+        fn syncVirtualLists(self: *Self) !void {
+            var i: usize = 0;
+            while (i < self.virtual_host.lists.items.len) : (i += 1) {
+                var vl = &self.virtual_host.lists.items[i];
+                if (!self.host.tree.isAlive(vl.mount)) continue;
+
+                const view_h = virtual_host_mod.constrainedViewHeight(&self.host.tree, vl.mount, self.host.viewport.height);
+                const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, vl.mount);
+                const inner_h = @max(1.0, view_h - insets.top - insets.bottom);
+                const total_h = @as(f32, @floatFromInt(vl.item_count)) * vl.row_height + insets.top + insets.bottom;
+                if (self.scroll.virtual_totals.getPtr(vl.mount)) |existing_t| {
+                    existing_t.* = total_h;
+                } else {
+                    try self.scroll.virtual_totals.put(self.allocator, vl.mount, total_h);
+                }
+
+                const eff = virtual_host_mod.VirtualHost.resolveSelectionAndReveal(&self.graph, vl);
+                const max_s = @max(0.0, total_h - view_h);
+                const raw_scroll_y = self.scroll.getOffset(vl.mount);
+                var scroll_y = std.math.clamp(raw_scroll_y, 0.0, max_s);
+                if (@abs(scroll_y - raw_scroll_y) > 0.01) {
+                    if (self.scroll.offsets.getPtr(vl.mount)) |op| {
+                        op.* = scroll_y;
+                    } else {
+                        try self.scroll.offsets.put(self.allocator, vl.mount, scroll_y);
+                    }
+                    self.needs_paint = true;
+                }
+
+                const need_reveal = (eff.reveal_seq != vl.last_reveal_seq and eff.active_index != null) or
+                    (vl.reveal_on_resize and vl.last_inner_h > 0.0 and @abs(inner_h - vl.last_inner_h) > 0.5 and eff.active_index != null);
+                if (need_reveal) {
+                    const next_s = virtual_host_mod.revealOffsetForRow(scroll_y, inner_h, vl.row_height, vl.item_count, eff.active_index.?);
+                    if (@abs(next_s - scroll_y) > 0.01) {
+                        scroll_y = next_s;
+                        if (self.scroll.offsets.getPtr(vl.mount)) |op| {
+                            op.* = scroll_y;
+                        } else {
+                            try self.scroll.offsets.put(self.allocator, vl.mount, scroll_y);
+                        }
+                        self.scroll.scroll_events += 1;
+                        self.stats.scroll_events = self.scroll.scroll_events;
+                        self.needs_paint = true;
+                    }
+                    self.stats.virtual_reveals += 1;
+                    self.virtual_host.reveals_applied += 1;
+                    vl.last_reveal_seq = eff.reveal_seq;
+                } else if (eff.reveal_seq != vl.last_reveal_seq) {
+                    vl.last_reveal_seq = eff.reveal_seq;
+                }
+                vl.last_inner_h = inner_h;
+
+                const range = ui.virtual_list.fixedVisibleRange(
+                    vl.item_count,
+                    vl.row_height,
+                    scroll_y,
+                    inner_h,
+                    vl.overscan,
+                ) catch continue;
+
+                const need_reconcile = vl.dirty or
+                    range.start != vl.last_start or
+                    range.end != vl.last_end or
+                    vl.item_count != vl.last_item_count;
+
+                if (need_reconcile) {
+                    self.reusable_vlist_pending.clearRetainingCapacity();
+                    const moved_pending = self.reusable_vlist_pending;
+                    self.reusable_vlist_pending = .empty;
+                    var rctx: RecorderCtx = .{ .alloc = self.allocator, .pending = moved_pending };
+                    defer self.reusable_vlist_pending = rctx.pending;
+                    var diag: ui.errors.Diagnostic = .{};
+
+                    try self.host.staged.begin(self.host.reconciler.nextEpoch());
+                    errdefer self.host.staged.end();
+                    for (range.start..range.end) |row_idx| {
+                        try vl.build_row_fn(vl.ctx, &self.host.staged, &self.graph, @ptrCast(&diag), 0, row_idx, &rctx, RecorderCtx.record);
+                        self.stats.virtual_row_builds += 1;
+                        self.virtual_host.row_builds += 1;
+                    }
+                    self.host.staged.end();
+
+                    try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(self.host.staged.nodes.items.len));
+                    try self.prepareScopeActionSwap(vl.mount, &rctx);
+                    try self.host.reconciler.commitSubtreeInto(&self.host.tree, vl.mount, &self.host.staged);
+                    self.staged_to_mount.clearRetainingCapacity();
+                    for (self.host.reconciler.mounted_pairs.items) |p| {
+                        self.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
+                    }
+                    self.applyPreparedScopeActions(vl.mount, &rctx);
+                    vl.last_start = range.start;
+                    vl.last_end = range.end;
+                    vl.last_item_count = vl.item_count;
+                    vl.dirty = false;
+                    self.needs_paint = true;
+                }
+
+                // Narrow selection update (flips flag_selected + .paint dirty only;
+                // zero rebuild, zero layout, zero reshape of unchanged rows!).
+                if (virtual_host_mod.syncSelectionFlags(&self.host.tree, vl.mount, eff.active_key)) {
+                    self.stats.selection_toggles += 1;
+                    self.needs_paint = true;
+                }
+                vl.last_active_key = eff.active_key;
+
+                if (try self.virtual_host.updateOffsets(&self.host.tree, vl, range.start, range.end, scroll_y, insets.top)) {
+                    self.needs_paint = true;
+                }
+            }
+        }
+
+        pub fn scopeStatsByKey(self: *const Self, key: anytype) !?struct { build_runs: u64, commits: u64, failed_commits: u64 } {
+            const m = (try self.resolveMountByKey(key)) orelse return null;
+            const sc = self.scheduler.findByAnchor(m) orelse return null;
+            return .{ .build_runs = sc.build_runs, .commits = sc.commits, .failed_commits = sc.failed_commits };
+        }
+
+        pub fn setReduceMotion(self: *Self, enabled: bool) void {
+            self.motions.setReduceMotion(enabled);
+        }
+
+        /// Resolve a unique live mount by its authored `Key` without exposing
+        /// internal slots. Returns `error.AmbiguousKey` when duplicates exist —
+        /// use `resolveMountByPath` for scoped/local keys!
+        pub fn resolveMountByKey(self: *const Self, key: anytype) !?ui.ids.MountId {
+            const target_key = ui.ids.normalizeKey(key);
+            var found: ?ui.ids.MountId = null;
+            for (self.host.tree.hot.items, 0..) |hn, slot| {
+                if (!hn.isAlive()) continue;
+                const mid = ui.ids.MountId.init(@intCast(slot), hn.generation);
+                if (self.host.tree.keyOf(mid).eql(target_key)) {
+                    if (found != null) return error.AmbiguousKey;
+                    found = mid;
+                }
+            }
+            return found;
+        }
+
+        /// Resolve a mount strictly along a scoped key path (e.g. `.{ .overlay, .title }`),
+        /// never guessing globally when duplicate local keys exist across sibling panels.
+        pub fn resolveMountByPath(self: *const Self, keys: []const ui.ids.Key) ?ui.ids.MountId {
+            var cur = self.host.tree.root_id;
+            for (keys) |k| {
+                const hn = self.host.tree.resolveConst(cur) orelse return null;
+                var child = hn.first_child;
+                var matched: ?ui.ids.MountId = null;
+                while (child != ui.hot_node.none_slot) {
+                    const cn = self.host.tree.hot.items[child];
+                    const cm = ui.ids.MountId.init(child, cn.generation);
+                    if (self.host.tree.keyOf(cm).eql(k)) {
+                        matched = cm;
+                        break;
+                    }
+                    child = cn.next_sibling;
+                }
+                cur = matched orelse return null;
+            }
+            return cur;
+        }
+
+        pub fn startSpringOn(self: *Self, req: MotionRequest) !bool {
+            const mid = (try self.resolveMountByKey(req.key)) orelse return false;
+            _ = try self.motions.startSpring(
+                motion.ids.TrackKey.init(mid, req.channel, req.user_key),
+                req.initial,
+                req.target,
+                req.params,
+                req.priority,
+            );
+            self.needs_paint = true;
+            return true;
+        }
+
+        pub fn setViewport(self: *Self, size: core.geometry.Size) void {
+            if (!size.eql(self.host.viewport)) {
+                self.host.setViewport(size);
+                if (self.keyboard_focus_visible and self.host.focus.current().isValid()) {
+                    self.pending_reveal_focus = true;
+                }
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn discardCandidate(self: *Self) void {
+            if (self.candidate_snap) |cand| {
+                // Recycle backing buffers exclusively into `recycle_snap` without
+                // ever aliasing `displayed_snap`.
+                if (self.recycle_snap) |*old_rec| old_rec.deinit();
+                self.recycle_snap = cand;
+                self.candidate_snap = null;
+                self.candidate_w = 0;
+                self.candidate_h = 0;
+                self.stats.candidates_discarded += 1;
+            }
+        }
+
+        pub fn candidateMatchesExtent(self: *const Self, width: u32, height: u32) bool {
+            return self.candidate_snap != null and self.candidate_w == width and self.candidate_h == height;
+        }
+
+        pub fn promoteCandidate(self: *Self) void {
+            const cand = self.candidate_snap orelse return;
+            if (self.displayed_snap) |old| {
+                if (self.recycle_snap) |*old_rec| old_rec.deinit();
+                self.recycle_snap = old;
+            }
+            self.displayed_snap = cand;
+            self.candidate_snap = null;
+            self.candidate_w = 0;
+            self.candidate_h = 0;
+            self.displayed_frame_seq += 1;
+            self.stats.displayed_promotions += 1;
+            self.needs_paint = false;
+            self.updatePortalOverlayBoundsFromDisplayed();
+        }
+
+        pub fn scrollOffsetOf(self: *const Self, key: anytype) !f32 {
+            const mid = (try self.resolveMountByKey(key)) orelse return 0;
+            return self.scroll.getOffset(mid);
+        }
+
+        pub fn maxScrollOf(self: *const Self, key: anytype) !f32 {
+            const mid = (try self.resolveMountByKey(key)) orelse return 0;
+            return self.scroll.maxScrollFor(&self.host.tree, &self.motions, mid);
+        }
+
+        pub fn spanInScrollAncestor(self: *const Self, target: ui.ids.MountId, ancestor: ui.ids.MountId) ?input_mod.ScrollSpan {
+            return self.scroll.spanInScrollAncestor(&self.host.tree, &self.motions, target, ancestor);
+        }
+
+        pub fn isMountVisibleInScrollAncestors(self: *const Self, target: ui.ids.MountId) bool {
+            return self.scroll.isMountVisibleInScrollAncestors(&self.host.tree, &self.motions, target);
+        }
+
+        pub fn revealMount(self: *Self, target: ui.ids.MountId) !bool {
+            const moved = try self.scroll.revealMount(&self.host.tree, &self.motions, target);
+            self.stats.scroll_events = self.scroll.scroll_events;
+            if (moved) self.needs_paint = true;
+            return moved;
+        }
+
+        pub fn hasActiveDrag(self: *const Self) bool {
+            return self.drag.mount.isValid() and self.drag.started;
+        }
+
+        pub fn isInputFocused(self: *const Self) bool {
+            const cur = self.host.focus.current();
+            if (!cur.isValid()) return false;
+            const hn = self.host.tree.resolveConst(cur) orelse return false;
+            return hn.kindId() == .input and hn.isEnabled();
+        }
+
+        pub fn isComposing(self: *const Self) bool {
+            const cur = self.host.focus.current();
+            if (!cur.isValid()) return false;
+            const entry = self.fields.getConst(cur) orelse return false;
+            return entry.field.composing;
+        }
+
+        pub fn hasOpenOverlay(self: *const Self) bool {
+            return self.host.overlays.entries.items.len > 0;
+        }
+
+        pub fn fieldTextOf(self: *const Self, key: anytype) !?[]const u8 {
+            const m = (try self.resolveMountByKey(key)) orelse return null;
+            const entry = self.fields.getConst(m) orelse return null;
+            return entry.field.text();
+        }
+
+        pub fn fieldPreeditOf(self: *const Self, key: anytype) !?[]const u8 {
+            const m = (try self.resolveMountByKey(key)) orelse return null;
+            const entry = self.fields.getConst(m) orelse return null;
+            return entry.field.preeditText();
+        }
+
+        pub fn fieldScrollXOf(self: *const Self, key: anytype) !f32 {
+            const m = (try self.resolveMountByKey(key)) orelse return 0;
+            const entry = self.fields.getConst(m) orelse return 0;
+            return entry.scroll_x;
+        }
+
+        fn dispatchAction(self: *Self, mount: ui.ids.MountId, event: ui.descriptor.HandlerEvent) !bool {
+            const act = self.actions.get(.{ .mount = mount, .event = event }) orelse return false;
+            self.stats.actions_dispatched += 1;
+            try self.app.onAction(act);
+            _ = try self.graph.flushBindings();
+            if (self.scheduler.hasDirty()) self.needs_rebuild = false; // scopes handle themselves
+            self.needs_paint = true;
+            return true;
+        }
+
+        fn dispatchTextChange(self: *Self, mount: ui.ids.MountId) !void {
+            if (!@hasDecl(App, "onTextChange")) return;
+            const act = self.actions.get(.{ .mount = mount, .event = .text_change }) orelse return;
+            const entry = self.fields.getConst(mount) orelse return;
+            try self.app.onTextChange(act, entry.field.text());
+            _ = try self.graph.flushBindings();
+            if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+            self.needs_paint = true;
+        }
+
+        fn isDraggableMount(self: *const Self, mount: ui.ids.MountId) bool {
+            const np = self.host.tree.getPropsConst(mount) orelse return false;
+            for (np.items.items) |prop| {
+                if (prop.tag == .draggable and prop.value == .bool_val) return prop.value.bool_val;
+            }
+            return false;
+        }
+
+        fn mintGestureId(self: *Self) u64 {
+            const id = self.next_gesture_id;
+            self.next_gesture_id +%= 1;
+            if (self.next_gesture_id == 0) self.next_gesture_id = 1;
+            return id;
+        }
+
+        fn dispatchDragEvent(self: *Self, mount: ui.ids.MountId, ev: input_mod.DragEvent) !void {
+            if (!@hasDecl(App, "onDragEvent")) return;
+            const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
+            try self.app.onDragEvent(act, ev);
+            _ = try self.graph.flushBindings();
+            self.needs_paint = true;
+        }
+
+        fn cancelActiveDrag(self: *Self) !void {
+            const was_mount = self.drag.mount;
+            const was_started = self.drag.started;
+            const was_gid = self.drag.gesture_id;
+            self.drag = .{};
+            if (!was_mount.isValid()) return;
+            self.host.input.releaseCapture();
+            self.host.input.press.cancel();
+            if (was_started) {
+                self.stats.drags_cancelled += 1;
+                try self.dispatchDragEvent(was_mount, .{
+                    .phase = .cancel,
+                    .gesture_id = was_gid,
+                    .total_dx = 0,
+                    .total_dy = 0,
+                    .dx = 0,
+                    .dy = 0,
+                });
+            }
+            self.needs_paint = true;
+        }
+
+        fn resolveDisplayedHit(self: *Self, pos: core.geometry.Point) ?ui.hit_test.HitResult {
+            const snap = if (self.displayed_snap) |*s| s else return null;
+            const sh = scene.picking.hitTestSnapshotDetailed(snap, pos.x, pos.y) orelse return null;
+            const hn = self.host.tree.resolveConst(sh.mount) orelse return null;
+            if (!hn.isVisible() or hn.isExiting()) return null;
+            const np = self.host.tree.getPropsConst(sh.mount);
+            return .{
+                .mount = ui.ids.RoutedMount.init(self.host.tree.namespace, sh.mount),
+                .local_point = core.geometry.Point.init(sh.local_point.x, sh.local_point.y),
+                .window_rect = hn.rect,
+                .actionable = if (np) |p| p.actionable else false,
+            };
+        }
+
+        fn updateImeFocusFlag(self: *Self) void {
+            const cur = self.host.focus.current();
+            if (!cur.eql(self.last_focus_for_ime)) {
+                self.fields.cancelAllPreeditExcept(cur);
+                self.last_focus_for_ime = cur;
+                self.ime_state_changed = true;
+            }
+        }
+
+        pub fn handlePointerLeave(self: *Self) void {
+            if (self.host.input.onPointerLeave()) {
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handleChar(self: *Self, codepoint: u21) !void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            if (try self.fields.handleChar(&self.host.tree, focused, codepoint)) {
+                try self.dispatchTextChange(focused);
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handlePreeditReset(self: *Self) void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            self.fields.handlePreeditReset(focused);
+            self.needs_paint = true;
+        }
+
+        pub fn handlePreeditChar(self: *Self, codepoint: u21) !void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            try self.fields.handlePreeditChar(&self.host.tree, focused, codepoint);
+            self.needs_paint = true;
+        }
+
+        pub fn handlePreeditCursor(self: *Self, cursor: [2]u16) void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            self.fields.handlePreeditCursor(focused, cursor);
+            self.needs_paint = true;
+        }
+
+        pub fn handlePasteText(self: *Self, text: []const u8) !void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            if (try self.fields.pasteText(&self.host.tree, focused, text)) {
+                try self.dispatchTextChange(focused);
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handlePointer(self: *Self, ev: ui.input_router.PointerEvent) !void {
+            const prev_hover = self.host.input.hovered;
+            const prev_cap = self.host.input.captured;
+            const prev_focus = self.host.focus.current();
+            if (ev.kind == .down) self.keyboard_focus_visible = false;
+            if (self.displayed_snap == null) return;
+            if (ev.kind == .cancel) try self.cancelActiveDrag();
+
+            const resolved: ?ui.hit_test.HitResult = if (!ev.in_window and ev.kind == .up)
+                null
+            else
+                self.resolveDisplayedHit(ev.position);
+            const cap_local: ?core.geometry.Point = if (self.host.input.captured.isValid()) blk: {
+                const pt = scene.picking.screenToMountLocal(&self.displayed_snap.?, self.host.input.captured, ev.position.x, ev.position.y) orelse break :blk null;
+                break :blk core.geometry.Point.init(pt.x, pt.y);
+            } else null;
+
+            const out = self.host.input.handlePointerResolved(
+                &self.host.tree,
+                &self.host.overlays,
+                &self.host.focus,
+                ev,
+                resolved,
+                cap_local,
+            );
+            if (!prev_hover.eql(self.host.input.hovered) or
+                !prev_cap.eql(self.host.input.captured) or
+                !prev_focus.eql(self.host.focus.current()))
+            {
+                self.needs_paint = true;
+            }
+            self.updateImeFocusFlag();
+
+            if (out.overlay_dismissed.isValid()) {
+                for (self.portal_records.items) |rec| {
+                    if (rec.overlay_id.eql(out.overlay_dismissed)) {
+                        _ = try self.dispatchAction(rec.mount, .dismiss);
+                        if (rec.opener_focus.isValid() and self.host.tree.isAlive(rec.opener_focus)) {
+                            _ = self.host.focus.setFocus(&self.host.tree, rec.opener_focus);
+                        }
+                        break;
+                    }
+                }
+                return;
+            }
+
+            switch (ev.kind) {
+                .down => {
+                    if (out.captured and self.host.tree.resolveConst(out.captured_target) != null and self.host.tree.resolveConst(out.captured_target).?.kindId() == .input) {
+                        _ = try self.fields.handlePointerDown(&self.host.tree, out.captured_target, out.local_point.x, false);
+                        self.needs_paint = true;
+                        self.drag = .{};
+                    } else if (out.captured and self.isDraggableMount(out.captured_target)) {
+                        self.drag = .{
+                            .mount = out.captured_target,
+                            .item_key = self.host.tree.keyOf(out.captured_target),
+                            .press_pos = ev.position,
+                            .last_pos = ev.position,
+                        };
+                    } else {
+                        self.drag = .{};
+                    }
+                },
+                .move => {
+                    if (self.host.input.captured.isValid() and self.fields.handlePointerMove(self.host.input.captured, out.local_point.x)) {
+                        self.needs_paint = true;
+                    }
+                    if (self.drag.mount.isValid()) {
+                        const valid = self.host.input.captured.eql(self.drag.mount) and
+                            self.host.tree.isAlive(self.drag.mount) and
+                            self.host.tree.keyOf(self.drag.mount).eql(self.drag.item_key);
+                        if (!valid) {
+                            try self.cancelActiveDrag();
+                        } else {
+                            if (!self.drag.started) {
+                                const ddx = ev.position.x - self.drag.press_pos.x;
+                                const ddy = ev.position.y - self.drag.press_pos.y;
+                                if (@sqrt(ddx * ddx + ddy * ddy) >= input_mod.DragState.threshold_px) {
+                                    self.drag.gesture_id = self.mintGestureId();
+                                    self.drag.started = true;
+                                    self.stats.drags_started += 1;
+                                    try self.dispatchDragEvent(self.drag.mount, .{
+                                        .phase = .begin,
+                                        .gesture_id = self.drag.gesture_id,
+                                        .total_dx = 0,
+                                        .total_dy = 0,
+                                        .dx = 0,
+                                        .dy = 0,
+                                    });
+                                }
+                            }
+                            if (self.drag.started) {
+                                const dx = ev.position.x - self.drag.last_pos.x;
+                                const dy = ev.position.y - self.drag.last_pos.y;
+                                const total_dx = ev.position.x - self.drag.press_pos.x;
+                                const total_dy = ev.position.y - self.drag.press_pos.y;
+                                self.drag.last_pos = ev.position;
+                                if (dx != 0 or dy != 0) {
+                                    try self.dispatchDragEvent(self.drag.mount, .{
+                                        .phase = .update,
+                                        .gesture_id = self.drag.gesture_id,
+                                        .total_dx = total_dx,
+                                        .total_dy = total_dy,
+                                        .dx = dx,
+                                        .dy = dy,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                },
+                .up => {
+                    if (out.captured_target.isValid()) {
+                        self.fields.handlePointerUp(out.captured_target);
+                    }
+                    var suppress_click = false;
+                    if (self.drag.mount.isValid()) {
+                        const was_started = self.drag.started;
+                        const was_mount = self.drag.mount;
+                        const was_key = self.drag.item_key;
+                        const was_gid = self.drag.gesture_id;
+                        const total_dx = self.drag.last_pos.x - self.drag.press_pos.x;
+                        const total_dy = self.drag.last_pos.y - self.drag.press_pos.y;
+                        self.drag = .{};
+                        if (was_started) {
+                            suppress_click = true;
+                            if (self.host.tree.isAlive(was_mount) and self.host.tree.keyOf(was_mount).eql(was_key)) {
+                                self.stats.drags_committed += 1;
+                                try self.dispatchDragEvent(was_mount, .{
+                                    .phase = .commit,
+                                    .gesture_id = was_gid,
+                                    .total_dx = total_dx,
+                                    .total_dy = total_dy,
+                                    .dx = 0,
+                                    .dy = 0,
+                                });
+                            }
+                        }
+                    }
+                    if (!suppress_click and out.activated.isValid()) {
+                        _ = try self.dispatchAction(out.activated, .activate);
+                    }
+                },
+                .wheel => {
+                    _ = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
+                    self.stats.scroll_events = self.scroll.scroll_events;
+                    self.needs_paint = true;
+                },
+                .cancel => {},
+            }
+        }
+
+        pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
+            if (!ev.down) return;
+            if (ev.code == .escape and self.drag.mount.isValid()) {
+                try self.cancelActiveDrag();
+                return;
+            }
+
+            // Active text field gets first crack at editing keys, IME guards,
+            // Space as text, Home/End, Shift selection, clipboard, and undo/redo.
+            const cur_focus = self.host.focus.current();
+            if (cur_focus.isValid() and ev.code != .tab) {
+                const outcome = try self.fields.handleKey(&self.host.tree, cur_focus, ev.code, ev.shift, ev.ctrl);
+                switch (outcome) {
+                    .changed => {
+                        try self.dispatchTextChange(cur_focus);
+                        self.needs_paint = true;
+                        return;
+                    },
+                    .handled, .consumed_ime, .clipboard_copy, .clipboard_cut, .clipboard_paste_request => {
+                        self.needs_paint = true;
+                        return;
+                    },
+                    .submit => {
+                        _ = try self.dispatchAction(cur_focus, .submit);
+                        return;
+                    },
+                    .cancel => {
+                        if (!try self.dispatchAction(cur_focus, .dismiss)) {
+                            if (self.host.overlays.handleEscape()) |dismissed| {
+                                _ = try self.dispatchAction(dismissed.mount, .dismiss);
+                            }
+                        }
+                        return;
+                    },
+                    .nav_up => {
+                        _ = try self.dispatchAction(cur_focus, .nav_up);
+                        return;
+                    },
+                    .nav_down => {
+                        _ = try self.dispatchAction(cur_focus, .nav_down);
+                        return;
+                    },
+                    .ignored => {},
+                }
+            }
+
+            // Never let Space activate or scroll a focused text input; Wio `.char`
+            // delivers `' '` exactly once when text input is enabled.
+            if (ev.code == .space and self.isInputFocused()) return;
+
+            // Dismiss deepest open portal overlay on Escape when no drag or IME consumed it.
+            if (ev.code == .escape) {
+                if (self.host.overlays.handleEscape()) |dismissed| {
+                    _ = try self.dispatchAction(dismissed.mount, .dismiss);
+                    return;
+                }
+            }
+
+            // Explicit hidden-activation policy: reveal scrolled-away controls first.
+            if (ev.code == .space or ev.code == .enter) {
+                if (cur_focus.isValid() and !self.isMountVisibleInScrollAncestors(cur_focus)) {
+                    self.keyboard_focus_visible = true;
+                    self.pending_reveal_focus = false;
+                    _ = try self.revealMount(cur_focus);
+                    self.needs_paint = true;
+                    return;
+                }
+            }
+
+            const out = try self.host.handleKey(ev);
+            if (ev.code == .tab) {
+                const focused_now = self.host.focus.current();
+                self.keyboard_focus_visible = focused_now.isValid();
+                self.pending_reveal_focus = self.keyboard_focus_visible;
+                if (focused_now.isValid() and !self.needs_rebuild and self.host.layout.stats.layout_runs > 0) {
+                    _ = try self.revealMount(focused_now);
+                    self.pending_reveal_focus = false;
+                }
+                self.updateImeFocusFlag();
+                self.needs_paint = true;
+            }
+            if (out.activated.isValid()) {
+                _ = try self.dispatchAction(out.activated, .activate);
+                return;
+            }
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            if (self.isDraggableMount(focused) and @hasDecl(App, "onDragEvent")) {
+                const step: f32 = 12.0;
+                const d: ?struct { x: f32, y: f32 } = switch (ev.code) {
+                    .arrow_left => .{ .x = -step, .y = 0 },
+                    .arrow_right => .{ .x = step, .y = 0 },
+                    .arrow_up => .{ .x = 0, .y = -step },
+                    .arrow_down => .{ .x = 0, .y = step },
+                    else => null,
+                };
+                if (d) |delta| {
+                    if (!self.drag.started) {
+                        const gid = self.mintGestureId();
+                        try self.dispatchDragEvent(focused, .{ .phase = .begin, .gesture_id = gid, .total_dx = 0, .total_dy = 0, .dx = 0, .dy = 0 });
+                        try self.dispatchDragEvent(focused, .{ .phase = .update, .gesture_id = gid, .total_dx = delta.x, .total_dy = delta.y, .dx = delta.x, .dy = delta.y });
+                        try self.dispatchDragEvent(focused, .{ .phase = .commit, .gesture_id = gid, .total_dx = delta.x, .total_dy = delta.y, .dx = 0, .dy = 0 });
+                        return;
+                    }
+                }
+            }
+            if (input_mod.ScrollController.nearestScrollAncestor(&self.host.tree, focused)) |sm| {
+                const delta: ?f32 = switch (ev.code) {
+                    .arrow_down => 40.0,
+                    .arrow_up => -40.0,
+                    .page_down => 120.0,
+                    .page_up => -120.0,
+                    .home => -self.scroll.getOffset(sm),
+                    .end => self.scroll.maxScrollFor(&self.host.tree, &self.motions, sm) - self.scroll.getOffset(sm),
+                    else => null,
+                };
+                if (delta) |d| {
+                    _ = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, sm, d);
+                    self.stats.scroll_events = self.scroll.scroll_events;
+                    self.needs_paint = true;
+                }
+            }
+        }
+
+        pub fn handleWindowUnfocused(self: *Self) void {
+            if (self.drag.mount.isValid()) self.cancelActiveDrag() catch {};
+            self.fields.cancelAllPreeditExcept(ui.ids.MountId.invalid());
+            self.host.handleWindowUnfocused();
+            self.needs_paint = true;
+        }
+
+        fn measureCallback(raw: ?*anyopaque, mount: ui.ids.MountId, _: ?f32, _: ?f32) core.geometry.Size {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            const hn = self.host.tree.resolveConst(mount) orelse return core.geometry.Size.zero;
+            if (hn.kindId() == .input) {
+                return core.geometry.Size.init(220.0, 38.0);
+            }
+            if (self.labels.get(mount)) |entry| {
+                const w = @ceil(entry.label.measured_width);
+                const h = @ceil(entry.label.measured_height);
+                if (hn.kindId() == .button or hn.kindId() == .option_row) {
+                    return core.geometry.Size.init(@max(w + 28.0, 48.0), @max(h + 16.0, 34.0));
+                }
+                return core.geometry.Size.init(@max(w + 2.0, 4.0), @max(h, 16.0));
+            }
+            return core.geometry.Size.zero;
+        }
+
+        pub fn prepareFrame(
+            self: *Self,
+            now: core.time.Instant,
+            dt_s: f64,
+            scale_factor: f64,
+            target_sig: renderer_mod.gpu_renderer.TargetSignature,
+            viewport_w: u32,
+            viewport_h: u32,
+            clear_color: scene.color_space.LinearPremul,
+        ) !renderer_mod.gpu_renderer.PreparedFrame {
+            try self.flushDirtyScopes();
+            _ = try self.motions.tick(dt_s);
+            try self.syncVirtualLists();
+            try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
+            self.stats.text_reshapes = self.labels.text_reshapes;
+
+            self.host.layout.setMeasureCallback(self, measureCallback);
+            self.host.focus.sanitize(&self.host.tree);
+            self.host.input.sanitize(&self.host.tree);
+
+            const root_dirty = if (self.host.tree.resolveConst(self.host.tree.root_id)) |r| r.dirtySet() else core.flags.DirtySet.empty;
+            const needs_layout = root_dirty.contains(.measure) or root_dirty.contains(.layout) or self.host.layout.stats.layout_runs == 0;
+            if (needs_layout) {
+                try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+            }
+            _ = self.host.exits.retireFinished(now);
+            _ = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+            ui.invalidation.clearAll(&self.host.tree);
+            self.host.frame_number += 1;
+            self.stats.layout_runs = self.host.layout.stats.layout_runs;
+
+            if (self.pending_reveal_focus) {
+                self.pending_reveal_focus = false;
+                if (self.host.focus.current().isValid()) {
+                    _ = try self.revealMount(self.host.focus.current());
+                }
+            }
+
+            var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {
+                self.recycle_snap = null;
+                var reused = rec;
+                reused.reset(
+                    @fromBackingInt(@intCast(self.host.frame_number)),
+                    .{ .device = 1, .surface = 1, .scene = self.host.frame_number, .sequence = 0 },
+                    scene.geometry.Rect.init(0, 0, self.host.viewport.width, self.host.viewport.height),
+                    scale_factor,
+                );
+                self.stats.snaps_reused += 1;
+                break :blk reused;
+            } else try scene.snapshot.SceneSnapshot.init(
+                self.allocator,
+                @fromBackingInt(@intCast(self.host.frame_number)),
+                .{ .device = 1, .surface = 1, .scene = self.host.frame_number, .sequence = 0 },
+                scene.geometry.Rect.init(0, 0, self.host.viewport.width, self.host.viewport.height),
+                scale_factor,
+            );
+            var snap_owned = true;
+            errdefer if (snap_owned) snap.deinit();
+
+            const target_is_srgb = scene_prep.isSrgbFormat(target_sig.color_format);
+            self.portal_scratch.clearRetainingCapacity();
+            const ec: scene_prep.EmitContext = .{
+                .tree = &self.host.tree,
+                .input = &self.host.input,
+                .focus = &self.host.focus,
+                .scroll = &self.scroll,
+                .motions = &self.motions,
+                .labels = &self.labels,
+                .fields = &self.fields,
+                .text = &self.text,
+                .portal_mounts = &self.portal_scratch,
+                .keyboard_focus_visible = self.keyboard_focus_visible,
+                .frame_num = self.host.frame_number,
+                .target_is_srgb = target_is_srgb,
+                .virtual_row_offsets = &self.virtual_host.row_offsets,
+            };
+            try scene_prep.emitTree(&ec, &snap, self.host.tree.root_id, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, false);
+
+            // Emit deferred portals in a separate frontmost unclipped root pass,
+            // centered inside the viewport so popovers always escape parent clips!
+            for (self.portal_scratch.items) |pm| {
+                const phn = self.host.tree.resolveConst(pm) orelse continue;
+                const px = @max(12.0, (self.host.viewport.width - phn.rect.size.width) * 0.5);
+                const py = @max(12.0, (self.host.viewport.height - phn.rect.size.height) * 0.5);
+                // Scrim backdrop behind active portal overlay.
+                try snap.paint.emitSolidRect(
+                    snap.transforms.root_id,
+                    snap.clips.root_id,
+                    snap.effects.root_id,
+                    scene.geometry.Rect.init(0, 0, self.host.viewport.width, self.host.viewport.height),
+                    scene_prep.encodeForTarget(scene.color_space.LinearPremul.fromSrgbHex(0x000000, 0.45), target_is_srgb),
+                    ui.ids.MountId.invalid(),
+                );
+                const pt = try snap.transforms.add(
+                    snap.transforms.root_id,
+                    scene.geometry.Mat4.translation(px - phn.rect.origin.x, py - phn.rect.origin.y, 0),
+                );
+                try scene_prep.emitTree(&ec, &snap, pm, pt, snap.clips.root_id, snap.effects.root_id, true);
+            }
+
+            try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);
+
+            if (self.candidate_snap) |*old| {
+                old.deinit();
+                self.candidate_snap = null;
+                self.stats.candidates_discarded += 1;
+            }
+            self.candidate_snap = snap;
+            snap_owned = false;
+            self.candidate_w = viewport_w;
+            self.candidate_h = viewport_h;
+            errdefer self.discardCandidate();
+
+            return self.renderer.prepareSnapshot(
+                &self.candidate_snap.?,
+                target_sig,
+                viewport_w,
+                viewport_h,
+                scene_prep.encodeForTarget(clear_color, target_is_srgb),
+                self.text.resolver(),
+            );
+        }
+
+        pub fn renderOffscreen(
+            self: *Self,
+            now: core.time.Instant,
+            dt_s: f64,
+            scale_factor: f64,
+            target: *const renderer_mod.gpu_renderer.OffscreenTarget,
+            clear_color: scene.color_space.LinearPremul,
+        ) !void {
+            const prep = try self.prepareFrame(now, dt_s, scale_factor, target.signature, target.width, target.height, clear_color);
+            errdefer self.discardCandidate();
+            if (!self.candidateMatchesExtent(target.width, target.height)) {
+                self.stats.extent_mismatches += 1;
+                self.discardCandidate();
+                return error.ExtentMismatch;
+            }
+            self.text.syncAtlasToGpu();
+            const draws_before = self.renderer.stats.draws_emitted;
+            self.renderer.executePass(prep, .{ .attachments = target.attachments() }, true);
+            self.stats.draws_emitted += (self.renderer.stats.draws_emitted - draws_before);
+            self.stats.atlas_uploads = self.text.atlas_uploads;
+            self.stats.frames_presented += 1;
+            self.promoteCandidate();
+        }
+    };
+}

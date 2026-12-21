@@ -425,6 +425,39 @@ pub const ShapedLabel = struct {
         return true;
     }
 
+    /// Return the logical x position of the caret for `byte_offset` using real
+    /// shaped glyph advances and cluster byte spans (single-line LTR/bidi run).
+    pub fn caretXForByteOffset(self: *const ShapedLabel, byte_offset: usize) f32 {
+        if (self.text_owned.len == 0 or byte_offset == 0) return 0.0;
+        const clamped = @min(byte_offset, self.text_owned.len);
+        var it = self.buffer.layoutRuns();
+        const run = it.next() orelse return 0.0;
+        var last_end_x: f32 = 0.0;
+        for (run.glyphs) |g| {
+            if (clamped <= g.start) return g.x;
+            if (clamped < g.end) {
+                const span = @as(f32, @floatFromInt(g.end - g.start));
+                const frac = @as(f32, @floatFromInt(clamped - g.start)) / @max(span, 1.0);
+                return g.x + g.w * frac;
+            }
+            last_end_x = g.x + g.w;
+        }
+        return last_end_x;
+    }
+
+    /// Map a local logical x coordinate to the nearest grapheme-safe UTF-8 byte
+    /// offset using shaped glyph midpoints.
+    pub fn byteOffsetForX(self: *const ShapedLabel, local_x: f32) usize {
+        if (self.text_owned.len == 0 or local_x <= 0.0) return 0;
+        var it = self.buffer.layoutRuns();
+        const run = it.next() orelse return 0;
+        for (run.glyphs) |g| {
+            const mid = g.x + g.w * 0.5;
+            if (local_x < mid) return @min(g.start, self.text_owned.len);
+        }
+        return self.text_owned.len;
+    }
+
     /// Emit mask and color glyphs with bindings for the corresponding atlas page.
     /// Changing `color` here emits recolored vertices without re-shaping.
     pub fn emitToSnapshot(

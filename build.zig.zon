@@ -1,6 +1,6 @@
 .{
     .name = .zer0,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .cozmic = .{
@@ -11,8 +11,27 @@
             .url = "git+https://github.com/Addonay/zafi.git#fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be",
             .hash = "zafi-0.5.1-gvFdNkVSGAAdRGMif_-lDCinaFZ3tORaQscl5lsMA8-o",
         },
-        .wio = .{ .path = "vendor/wio" },
+        .win32 = .{
+            .url = "git+https://github.com/ypsvlq/win32#578e848e1fa819efcb5f3cd8dc4d0b4ef34059a1",
+            .hash = "win32-0.0.0-4XUubThn_gLDgVDUGb53BqqZ1GRgPAEacB4MrGeuxWW_",
+            .lazy = true,
+        },
+        .wio_unix_headers = .{
+            .url = "git+https://github.com/ypsvlq/wio-unix-headers#779f0441362aa6e860dd182f658df9f271299ff5",
+            .hash = "wio_unix_headers-0.0.0-seffXMQzQgA4LzxSC2seoGVn7nfVwIIHqYhVsm_Kes-2",
+            .lazy = true,
+        },
+        .rc = .{
+            .url = "git+https://codeberg.org/ziglang/rc?ref=zig-0.17.x#a8a3b3cebbe6e414fa12d6ad028c56a3a349c75e",
+            .hash = "rc-0.0.0-rMftL71EAAAxhe4swpM5rrfcmC9k_j7ApwJJPRssBiDL",
+            .lazy = true,
+        },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#02ff0c523fb92a38939b04d0145c4a9602a74d56",
+            .hash = "translate_c-2.0.0-Q_BUWltOBwBYABF84EUL208pIFeUIwbBs29FmVBaafN5",
+            .lazy = true,
+        },
     },
-    .paths = .{ "src", "examples", "vendor", "SOURCES.md", "build.zig", "build.zig.zon" },
+    .paths = .{ "src", "examples", "SOURCES.md", "build.zig", "build.zig.zon" },
     .fingerprint = 0x500abdf7e61233cc,
 }

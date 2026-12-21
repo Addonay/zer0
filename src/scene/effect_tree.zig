@@ -93,6 +93,17 @@ pub const EffectTree = struct {
         self.* = undefined;
     }
 
+    /// Reset to a fresh root effect node while retaining allocated backing capacity.
+    pub fn reset(self: *EffectTree) void {
+        self.nodes.clearRetainingCapacity();
+        self.nodes.appendAssumeCapacity(.{
+            .generation = 1,
+            .parent = null,
+            .op = .none,
+        });
+        self.root_id = ids.EffectId.init(0, 1);
+    }
+
     pub fn resolveMut(self: *EffectTree, id: ids.EffectId) ?*EffectNode {
         if (id.slot >= self.nodes.items.len) return null;
         const n = &self.nodes.items[id.slot];
