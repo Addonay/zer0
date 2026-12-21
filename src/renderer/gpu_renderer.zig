@@ -35,12 +35,30 @@ pub const TextureResolver = struct {
     resolve_fn: *const fn (ctx: ?*anyopaque, texture_id: u32) ?TextureBinding,
 };
 
+/// The caller owns these resources and slices until executePass returns.
+/// Use the UI quad vertex layout and frame/clip uniform blocks 0 and 1.
+pub const CustomMaterial = struct {
+    pipeline: gpu.Pipeline,
+    views: []const gpu.View = &.{},
+    samplers: []const gpu.Sampler = &.{},
+    uniforms: []const []const u8 = &.{}, // consecutive slots starting at 2
+};
+
+pub const CustomResolver = struct {
+    ctx: ?*anyopaque = null,
+    resolve: *const fn (?*anyopaque, scene.paint_record.PaintOp, TargetSignature) anyerror!?CustomMaterial,
+};
+
 pub const MaterialResolver = struct {
     ctx: ?*anyopaque = null,
     resolve_fn: *const fn (ctx: ?*anyopaque, pipeline_id: u16) ?abi.FoilParams,
 };
 
+const GradientBlock = [10][4]f32;
+
 pub const DrawPacket = struct {
+    gradient: ?GradientBlock = null,
+    custom: ?CustomMaterial = null,
     pipeline: gpu.Pipeline,
     scissor: gpu.Rect,
     clip_ubo: abi.ClipUniforms = .{},
@@ -90,11 +108,11 @@ pub const GroupSurface = struct {
     sampled_view: gpu.View,
 
     pub fn init(dev: *gpu.Device, width: u32, height: u32, color_format: gpu.PixelFormat) !GroupSurface {
-        var target = try OffscreenTarget.init(dev, width, height, .{
-            .color_format = color_format,
-            .depth_format = .none,
-            .sample_count = 1,
-        });
+        return initFor(dev, width, height, .{ .color_format = color_format, .depth_format = .none, .sample_count = 1 });
+    }
+
+    fn initFor(dev: *gpu.Device, width: u32, height: u32, sig: TargetSignature) !GroupSurface {
+        var target = try OffscreenTarget.init(dev, width, height, sig);
         errdefer target.deinit();
         const sampled_view = try dev.createView(.{ .texture = .{ .image = target.color_img } });
         return .{ .target = target, .sampled_view = sampled_view };
@@ -119,6 +137,7 @@ const PassBuild = struct {
 };
 
 const GroupFrame = struct {
+    content_sigma: f32 = 0,
     pass_idx: usize,
     surface_idx: usize,
     opacity: f32,
@@ -128,6 +147,7 @@ const GroupFrame = struct {
 };
 
 pub const GpuRenderer = struct {
+    custom_materials: ?CustomResolver = null,
     allocator: std.mem.Allocator,
     dev: *gpu.Device,
     cache: pipeline_cache.PipelineCache,
@@ -139,6 +159,8 @@ pub const GpuRenderer = struct {
     vertices: std.ArrayList(abi.UiVertex) = .empty,
     packets: std.ArrayList(DrawPacket) = .empty,
     passes: std.ArrayList(PassPlan) = .empty,
+    pass_builds_pool: std.ArrayList(PassBuild) = .empty,
+    group_stack_scratch: std.ArrayList(GroupFrame) = .empty,
 
     // Reusable offscreen targets for isolated opacity groups (rebuilt on resize/format change).
     group_targets: std.ArrayList(GroupSurface) = .empty,
@@ -155,8 +177,12 @@ pub const GpuRenderer = struct {
     fs_ui_foil: []align(4) u8,
 
     // Compiled GPU shader handles.
+    sh_gradient: gpu.Shader,
+    fs_gradient: []align(4) u8,
     sh_solid: gpu.Shader,
     sh_shape: gpu.Shader,
+    sh_blur: gpu.Shader,
+    fs_blur: []align(4) u8,
     sh_textured: gpu.Shader,
     sh_glyph: gpu.Shader,
     sh_foil: gpu.Shader,
@@ -202,6 +228,16 @@ pub const GpuRenderer = struct {
             .{ .stage = .fragment, .view = 0, .sampler = 0 },
         };
 
+        const fs_gradient = try spirv.shaders.buildGradientFrag(allocator);
+        errdefer allocator.free(fs_gradient);
+        const sh_gradient = try cache.createSpirvShader(dev, vs_ui_quad, fs_gradient, .{
+            .stages = .{ .render = .{
+                .vertex = .{ .code = .{ .bytecode = vs_ui_quad } },
+                .fragment = .{ .code = .{ .bytecode = fs_gradient } },
+            } },
+            .uniform_blocks = &.{ ubos[0], ubos[1], .{ .slot = 2, .stage = .fragment, .size = @sizeOf(GradientBlock), .bindings = .{ .spirv = 2 } } },
+            .label = "zer0_gradient",
+        });
         const sh_solid = try cache.createSpirvShader(dev, vs_ui_quad, fs_ui_solid, .{
             .stages = .{ .render = .{
                 .vertex = .{ .code = .{ .bytecode = vs_ui_quad } },
@@ -217,6 +253,19 @@ pub const GpuRenderer = struct {
             } },
             .uniform_blocks = &ubos,
             .label = "zer0_ui_shape",
+        });
+        const fs_blur = try spirv.shaders.buildUiBlurFrag(allocator);
+        errdefer allocator.free(fs_blur);
+        const sh_blur = try cache.createSpirvShader(dev, vs_ui_quad, fs_blur, .{
+            .stages = .{ .render = .{
+                .vertex = .{ .code = .{ .bytecode = vs_ui_quad } },
+                .fragment = .{ .code = .{ .bytecode = fs_blur } },
+            } },
+            .uniform_blocks = &ubos,
+            .views = &tex_views,
+            .samplers = &tex_smps,
+            .texture_sampler_pairs = &tex_pairs,
+            .label = "zer0_ui_blur",
         });
         const sh_textured = try cache.createSpirvShader(dev, vs_ui_quad, fs_ui_textured, .{
             .stages = .{ .render = .{
@@ -278,13 +327,17 @@ pub const GpuRenderer = struct {
             .fs_ui_textured = fs_ui_textured,
             .fs_ui_glyph = fs_ui_glyph,
             .fs_ui_foil = fs_ui_foil,
+            .sh_gradient = sh_gradient,
+            .fs_gradient = fs_gradient,
             .sh_solid = sh_solid,
             .sh_shape = sh_shape,
+            .sh_blur = sh_blur,
+            .fs_blur = fs_blur,
             .sh_textured = sh_textured,
             .sh_glyph = sh_glyph,
             .sh_foil = sh_foil,
             .stats = .{
-                .spirv_bytes_emitted = vs_ui_quad.len + fs_ui_solid.len + fs_ui_shape.len + fs_ui_textured.len + fs_ui_glyph.len + fs_ui_foil.len,
+                .spirv_bytes_emitted = vs_ui_quad.len + fs_blur.len + fs_gradient.len + fs_ui_solid.len + fs_ui_shape.len + fs_ui_textured.len + fs_ui_glyph.len + fs_ui_foil.len,
             },
         };
     }
@@ -292,6 +345,9 @@ pub const GpuRenderer = struct {
     pub fn deinit(self: *GpuRenderer) void {
         self.releaseGroupTargets();
         self.group_targets.deinit(self.allocator);
+        for (self.pass_builds_pool.items) |*pb| pb.deinit(self.allocator);
+        self.pass_builds_pool.deinit(self.allocator);
+        self.group_stack_scratch.deinit(self.allocator);
         self.passes.deinit(self.allocator);
         self.vertices.deinit(self.allocator);
         self.packets.deinit(self.allocator);
@@ -300,8 +356,10 @@ pub const GpuRenderer = struct {
         self.cache.deinit(self.dev);
         self.allocator.free(self.fs_ui_foil);
         self.allocator.free(self.fs_ui_glyph);
+        self.allocator.free(self.fs_blur);
         self.allocator.free(self.fs_ui_textured);
         self.allocator.free(self.fs_ui_shape);
+        self.allocator.free(self.fs_gradient);
         self.allocator.free(self.fs_ui_solid);
         self.allocator.free(self.vs_ui_quad);
         self.* = undefined;
@@ -312,7 +370,8 @@ pub const GpuRenderer = struct {
         self.group_targets.clearRetainingCapacity();
     }
 
-    fn ensureGroupSurface(self: *GpuRenderer, idx: usize, w: u32, h: u32, color_format: gpu.PixelFormat) !void {
+    fn ensureGroupSurface(self: *GpuRenderer, idx: usize, w: u32, h: u32, sig: TargetSignature) !void {
+        const color_format = sig.color_format;
         if (self.group_width != w or self.group_height != h or self.group_format != color_format) {
             self.releaseGroupTargets();
             self.group_width = w;
@@ -320,10 +379,22 @@ pub const GpuRenderer = struct {
             self.group_format = color_format;
         }
         while (self.group_targets.items.len <= idx) {
-            var gs = try GroupSurface.init(self.dev, w, h, color_format);
+            var gs = try GroupSurface.initFor(self.dev, w, h, sig);
             errdefer gs.deinit();
             try self.group_targets.append(self.allocator, gs);
         }
+        const surface = &self.group_targets.items[idx];
+        if (!surface.target.signature.eql(sig)) {
+            const replacement = try GroupSurface.initFor(self.dev, w, h, sig);
+            surface.deinit();
+            surface.* = replacement;
+        }
+    }
+
+    fn finishPass(self: *GpuRenderer, pb: *const PassBuild, surface: ?usize) !void {
+        const start = self.packets.items.len;
+        try self.packets.appendSlice(self.allocator, pb.packets.items);
+        try self.passes.append(self.allocator, .{ .surface_idx = surface, .clear_color = pb.clear_color, .packet_start = start, .packet_len = pb.packets.items.len });
     }
 
     fn appendQuad(
@@ -334,7 +405,7 @@ pub const GpuRenderer = struct {
         params: [4]f32,
         sdf_rect_local: [4]f32,
     ) !u32 {
-        if (self.vertices.items.len + 6 > self.max_vertices) return error.VertexBufferFull;
+        if (self.vertices.items.len > std.math.maxInt(u32) - 6) return error.TooManyVertices;
         const first: u32 = @intCast(self.vertices.items.len);
         const x0 = world_rect.origin.x;
         const y0 = world_rect.origin.y;
@@ -371,6 +442,97 @@ pub const GpuRenderer = struct {
         };
     }
 
+    /// Fill one horizontal span per winding interval, including implicit
+    /// closing edges for open contours. Evaluate coverage at pixel centers.
+    fn appendFill(self: *GpuRenderer, points: []scene.path.Pt, contours: []const usize, op: scene.paint_record.PaintOp, world: scene.geometry.Mat4, scale: f32, bounds: scene.geometry.Rect) !void {
+        const Crossing = struct {
+            x: f32,
+            winding: i32,
+            fn less(_: void, a: @This(), b: @This()) bool {
+                return a.x < b.x;
+            }
+        };
+        for (points) |*point| {
+            const projected = world.projectPoint2D(point.x, point.y) orelse return error.InvalidPathProjection;
+            point.* = .{ .x = @floatCast(projected.x * scale), .y = @floatCast(projected.y * scale) };
+        }
+        const crossings = try self.allocator.alloc(Crossing, points.len);
+        defer self.allocator.free(crossings);
+        var y = @floor(bounds.origin.y) + 0.5;
+        while (y < bounds.bottom()) : (y += 1) {
+            var count: usize = 0;
+            for (contours, 0..) |begin, i| {
+                const end = if (i + 1 < contours.len) contours[i + 1] else points.len;
+                if (end <= begin + 1) continue;
+                var a = points[end - 1];
+                for (points[begin..end]) |b| {
+                    defer a = b;
+                    if ((a.y > y) == (b.y > y)) continue;
+                    crossings[count] = .{ .x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y), .winding = if (b.y > a.y) 1 else -1 };
+                    count += 1;
+                }
+            }
+            std.mem.sort(Crossing, crossings[0..count], {}, Crossing.less);
+            var winding: i32 = 0;
+            var left: f32 = 0;
+            for (crossings[0..count]) |edge| {
+                const right = @ceil(std.math.clamp(edge.x, bounds.origin.x, bounds.right()) - 0.5);
+                const inside = if (op.fill_rule == .even_odd) @mod(winding, 2) != 0 else winding != 0;
+                if (inside and right > left) _ = try self.appendQuad(scene.geometry.Rect.init(left, y - 0.5, right - left, 1), .zero, op.color, @splat(0), @splat(0));
+                winding += edge.winding;
+                left = right;
+            }
+        }
+    }
+
+    /// Flatten once, then emit horizontal coverage spans. Overlapping stroke
+    /// segments are unioned before blending so translucent joins stay uniform.
+    fn appendPath(self: *GpuRenderer, path: *const scene.path.Path2D, op: scene.paint_record.PaintOp, world: scene.geometry.Mat4, scale: f32, bounds: scene.geometry.Rect) !void {
+        var points: std.ArrayList(scene.path.Pt) = .empty;
+        defer points.deinit(self.allocator);
+        var contours: std.ArrayList(usize) = .empty;
+        defer contours.deinit(self.allocator);
+        try path.flatten(self.allocator, .standard, scale, &points, &contours);
+        if (op.kind == .path_fill) return self.appendFill(points.items, contours.items, op, world, scale, bounds);
+        if (op.border_width <= 0) return;
+        const inverse = world.inverseHomography2D() orelse return;
+        const radius = op.border_width * 0.5;
+        var y = @floor(bounds.origin.y);
+        while (y < bounds.bottom()) : (y += 1) {
+            var start: ?f32 = null;
+            var x = @floor(bounds.origin.x);
+            while (x <= @ceil(bounds.right())) : (x += 1) {
+                const inside = hit: {
+                    if (x >= @ceil(bounds.right())) break :hit false;
+                    const local = scene.geometry.unprojectWithHomography(inverse, (x + 0.5) / scale, (y + 0.5) / scale) orelse break :hit false;
+                    const px: f32 = @floatCast(local.x);
+                    const py: f32 = @floatCast(local.y);
+                    for (contours.items, 0..) |begin, i| {
+                        const end = if (i + 1 < contours.items.len) contours.items[i + 1] else points.items.len;
+                        var k = begin + 1;
+                        while (k < end) : (k += 1) {
+                            const a = points.items[k - 1];
+                            const b = points.items[k];
+                            const dx = b.x - a.x;
+                            const dy = b.y - a.y;
+                            const t = std.math.clamp(((px - a.x) * dx + (py - a.y) * dy) / @max(dx * dx + dy * dy, 1e-12), 0, 1);
+                            const ex = px - a.x - t * dx;
+                            const ey = py - a.y - t * dy;
+                            if (ex * ex + ey * ey <= radius * radius) break :hit true;
+                        }
+                    }
+                    break :hit false;
+                };
+                if (inside) {
+                    if (start == null) start = x;
+                } else if (start) |left| {
+                    _ = try self.appendQuad(scene.geometry.Rect.init(left, y, x - left, 1), .zero, op.color, @splat(0), @splat(0));
+                    start = null;
+                }
+            }
+        }
+    }
+
     fn mapWorldRect(tw: scene.geometry.Mat4, local: scene.geometry.Rect, scale: f32) ?scene.geometry.Rect {
         const logical = tw.mapRectBounds(local) orelse return null;
         return scene.geometry.Rect.init(
@@ -394,29 +556,25 @@ pub const GpuRenderer = struct {
             if (guard > snap.clips.nodes.items.len) return error.CycleDetected;
             const node = snap.clips.resolveConst(cid) orelse return error.StaleGeneration;
             const tw = try snap.transforms.ensureWorld(node.transform);
-            if (!tw.world.isAxisAligned2D() or node.kind == .complex_mask) {
-                return error.UnsupportedClipKind;
-            }
-            if (node.kind == .rounded_rect and !node.shape.radii.isZero()) {
-                if (count >= 2) return error.UnsupportedClipNesting;
-                const mapped = mapWorldRect(tw.world, node.shape.rect, scale) orelse return error.UnsupportedClipKind;
-                const cx = mapped.origin.x + mapped.size.width * 0.5;
-                const cy = mapped.origin.y + mapped.size.height * 0.5;
-                const hw = mapped.size.width * 0.5;
-                const hh = mapped.size.height * 0.5;
-                const r = node.shape.radii.maxRadius() * scale;
-                if (count == 0) {
-                    ubo.clip0 = .{ cx, cy, hw, hh };
-                    ubo.radii[0] = r;
-                } else {
-                    ubo.clip1 = .{ cx, cy, hw, hh };
-                    ubo.radii[1] = r;
-                }
+            if (node.kind == .complex_mask) return error.UnsupportedClipKind;
+            if (!tw.world.isAxisAligned2D() or (node.kind == .rounded_rect and !node.shape.radii.isZero())) {
+                if (count >= ubo.slots.len) return error.UnsupportedClipNesting;
+                const inv = tw.world.inverseHomography2D() orelse return error.UnsupportedClipKind;
+                if (inv[6] != 0 or inv[7] != 0 or inv[8] != 1) return error.UnsupportedClipKind;
+                const rect = node.shape.rect;
+                const hw = rect.size.width * 0.5;
+                const hh = rect.size.height * 0.5;
+                const r = node.shape.radii.normalizeFor(rect.size.width, rect.size.height);
+                ubo.slots[count] = .{
+                    .{ (rect.origin.x + hw) * scale, (rect.origin.y + hh) * scale, hw * scale, hh * scale },
+                    .{ r.tl * scale, r.tr * scale, r.br * scale, r.bl * scale },
+                    .{ @floatCast(inv[0]), @floatCast(inv[1]), @floatCast(inv[2] * scale), 1 },
+                    .{ @floatCast(inv[3]), @floatCast(inv[4]), @floatCast(inv[5] * scale), 0 },
+                };
                 count += 1;
             }
             curr = node.parent;
         }
-        ubo.radii[2] = @floatFromInt(count);
         return ubo;
     }
 
@@ -450,7 +608,7 @@ pub const GpuRenderer = struct {
                 (last.binding != null and binding != null and last.binding.?.view == binding.?.view and last.binding.?.sampler == binding.?.sampler);
             const same_scissor = last.scissor.x == scissor.x and last.scissor.y == scissor.y and
                 last.scissor.width == scissor.width and last.scissor.height == scissor.height;
-            if (foil_ubo == null and last.foil_ubo == null and last.pipeline == pipe and same_scissor and same_bind and last.clip_ubo.eql(clip_ubo) and last.first_vertex + last.vertex_count == first_v) {
+            if (last.custom == null and foil_ubo == null and last.foil_ubo == null and last.pipeline == pipe and same_scissor and same_bind and last.clip_ubo.eql(clip_ubo) and last.first_vertex + last.vertex_count == first_v) {
                 last.vertex_count += count;
                 return;
             }
@@ -479,7 +637,7 @@ pub const GpuRenderer = struct {
     }
 
     /// Stage 1 (fallible preparation BEFORE acquire/beginPass): resolves transforms,
-    /// clips (up to 2 nested rounded clips), isolated opacity group passes in valid
+    /// clips (up to six affine rounded clips), isolated opacity group passes in valid
     /// child-before-parent order, vertex data, bindings, and target-matched pipelines.
     pub fn prepareSnapshot(
         self: *GpuRenderer,
@@ -502,19 +660,36 @@ pub const GpuRenderer = struct {
         const vp_full_px = scene.geometry.Rect.init(0, 0, vp_w_f, vp_h_f);
         const group_sig: TargetSignature = .{ .color_format = target.color_format, .depth_format = .none, .sample_count = 1 };
 
-        var pass_builds: std.ArrayList(PassBuild) = .empty;
-        defer {
-            for (pass_builds.items) |*pb| pb.deinit(self.allocator);
-            pass_builds.deinit(self.allocator);
-        }
-        try pass_builds.append(self.allocator, .{
-            .surface_idx = null,
-            .target_sig = target,
-            .clear_color = clear_color,
-        });
+        var pass_count: usize = 0;
+        const acquirePass = struct {
+            fn get(
+                r: *GpuRenderer,
+                count: *usize,
+                surface_idx: ?usize,
+                target_sig: TargetSignature,
+                clear: scene.color_space.LinearPremul,
+            ) !usize {
+                const idx = count.*;
+                if (idx < r.pass_builds_pool.items.len) {
+                    var pb = &r.pass_builds_pool.items[idx];
+                    pb.surface_idx = surface_idx;
+                    pb.target_sig = target_sig;
+                    pb.clear_color = clear;
+                    pb.packets.clearRetainingCapacity();
+                } else {
+                    try r.pass_builds_pool.append(r.allocator, .{
+                        .surface_idx = surface_idx,
+                        .target_sig = target_sig,
+                        .clear_color = clear,
+                    });
+                }
+                count.* += 1;
+                return idx;
+            }
+        }.get;
+        _ = try acquirePass(self, &pass_count, null, target, clear_color);
 
-        var group_stack: std.ArrayList(GroupFrame) = .empty;
-        defer group_stack.deinit(self.allocator);
+        self.group_stack_scratch.clearRetainingCapacity();
         var next_surface_idx: usize = 0;
 
         var recorded: u64 = 0;
@@ -526,14 +701,13 @@ pub const GpuRenderer = struct {
             if (op.kind == .group_push) {
                 const surf_idx = next_surface_idx;
                 next_surface_idx += 1;
-                try self.ensureGroupSurface(surf_idx, viewport_w, viewport_h, target.color_format);
-                const pass_idx = pass_builds.items.len;
-                try pass_builds.append(self.allocator, .{
-                    .surface_idx = surf_idx,
-                    .target_sig = group_sig,
-                    .clear_color = scene.color_space.LinearPremul.transparent,
-                });
-                try group_stack.append(self.allocator, .{
+                try self.ensureGroupSurface(surf_idx, viewport_w, viewport_h, group_sig);
+                const pass_idx = try acquirePass(self, &pass_count, surf_idx, group_sig, scene.color_space.LinearPremul.transparent);
+                try self.group_stack_scratch.append(self.allocator, .{
+                    .content_sigma = if (snap.effects.resolveConst(op.effect)) |effect| switch (effect.op) {
+                        .content_blur => |sigma| @floatCast(sigma * snap.scale_factor),
+                        else => 0,
+                    } else 0,
                     .pass_idx = pass_idx,
                     .surface_idx = surf_idx,
                     .opacity = std.math.clamp(op.group_opacity, 0.0, 1.0),
@@ -543,13 +717,16 @@ pub const GpuRenderer = struct {
                 continue;
             }
             if (op.kind == .group_pop) {
-                const grp = group_stack.pop() orelse return error.UnbalancedGroup;
-                const parent_pass_idx = if (group_stack.items.len > 0) group_stack.items[group_stack.items.len - 1].pass_idx else 0;
+                const grp = self.group_stack_scratch.pop() orelse return error.UnbalancedGroup;
+                try self.finishPass(&self.pass_builds_pool.items[grp.pass_idx], grp.surface_idx);
+                const parent_pass_idx = if (self.group_stack_scratch.items.len > 0) self.group_stack_scratch.items[self.group_stack_scratch.items.len - 1].pass_idx else 0;
                 const raw_bounds = grp.bounds_px orelse continue;
-                const clamped_bounds = raw_bounds.intersect(vp_full_px) orelse continue;
+                const halo = @ceil(grp.content_sigma * 2);
+                const expanded = scene.geometry.Rect.init(raw_bounds.origin.x - halo, raw_bounds.origin.y - halo, raw_bounds.size.width + halo * 2, raw_bounds.size.height + halo * 2);
+                const clamped_bounds = expanded.intersect(vp_full_px) orelse continue;
                 if (grp.opacity <= 0.0) continue;
 
-                const parent_pb = &pass_builds.items[parent_pass_idx];
+                const parent_pb = &self.pass_builds_pool.items[parent_pass_idx];
                 const clip_res = try snap.clips.resolveScreenClip(&snap.transforms, grp.clip);
                 if (clip_res.empty) continue;
                 const eff_clip = clip_res.scissor.intersect(vp_logical) orelse continue;
@@ -572,19 +749,19 @@ pub const GpuRenderer = struct {
                 const cy = clamped_bounds.origin.y + clamped_bounds.size.height * 0.5;
                 const hw = clamped_bounds.size.width * 0.5;
                 const hh = clamped_bounds.size.height * 0.5;
-                const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, parent_pb.target_sig, grp.blend_mode, .ui_quad);
-                const first = try self.appendQuad(clamped_bounds, uv, tint, .{ 0, 0, 0, 4 }, .{ cx, cy, hw, hh });
+                const pipe = try self.cache.getOrCreatePipeline(self.dev, if (grp.content_sigma > 0) self.sh_blur else self.sh_textured, parent_pb.target_sig, grp.blend_mode, .ui_quad);
+                const first = try self.appendQuad(clamped_bounds, uv, tint, .{ grp.content_sigma / vp_w_f, grp.content_sigma / vp_h_f, 0, 0 }, .{ cx, cy, hw, hh });
                 const bind: TextureBinding = .{
                     .view = self.group_targets.items[grp.surface_idx].sampled_view,
                     .sampler = self.sampler_linear,
                 };
                 try self.pushOrMergePacket(&parent_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
-                expandGroupBounds(group_stack.items, clamped_bounds);
+                expandGroupBounds(self.group_stack_scratch.items, clamped_bounds);
                 continue;
             }
 
-            const active_pass_idx = if (group_stack.items.len > 0) group_stack.items[group_stack.items.len - 1].pass_idx else 0;
-            const active_pb = &pass_builds.items[active_pass_idx];
+            const active_pass_idx = if (self.group_stack_scratch.items.len > 0) self.group_stack_scratch.items[self.group_stack_scratch.items.len - 1].pass_idx else 0;
+            const active_pb = &self.pass_builds_pool.items[active_pass_idx];
 
             const tw = try snap.transforms.ensureWorld(op.transform);
             if (tw.singular) {
@@ -637,6 +814,8 @@ pub const GpuRenderer = struct {
             const hw = world_px.size.width * 0.5;
             const hh = world_px.size.height * 0.5;
 
+            const corners = op.radii.normalizeFor(world_px.size.width / scale, world_px.size.height / scale);
+            const radii = [4]f32{ corners.tl * scale, corners.tr * scale, corners.br * scale, corners.bl * scale };
             switch (op.kind) {
                 .rect => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
@@ -653,30 +832,124 @@ pub const GpuRenderer = struct {
                         break :blk start;
                     };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
-                    expandGroupBounds(group_stack.items, world_px);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
+                },
+                .backdrop_blur => {
+                    if (active_pb.target_sig.sample_count != 1) return error.UnsupportedMultisampleBlur;
+                    const effect = snap.effects.resolveConst(op.effect) orelse return error.StaleGeneration;
+                    const sigma: f32 = @floatCast(snap.scale_factor * switch (effect.op) {
+                        .glass => |glass| glass.blur_sigma_logical,
+                        .backdrop_blur => |amount| amount,
+                        else => op.blur_sigma,
+                    });
+                    // Finish the prefix in a sampleable image before resuming this pass.
+                    const surface = next_surface_idx;
+                    next_surface_idx += 1;
+                    try self.ensureGroupSurface(surface, viewport_w, viewport_h, active_pb.target_sig);
+                    try self.finishPass(active_pb, surface);
+                    active_pb.packets.clearRetainingCapacity();
+                    active_pb.clear_color = .transparent;
+                    const bind = TextureBinding{ .view = self.group_targets.items[surface].sampled_view, .sampler = self.sampler_linear };
+                    const copy_pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, .source_over, .ui_quad);
+                    const copy = try self.appendQuad(vp_full_px, scene.geometry.Rect.init(0, 0, 1, 1), .white_opaque, @splat(0), .{ vp_w_f / 2, vp_h_f / 2, vp_w_f / 2, vp_h_f / 2 });
+                    try self.pushOrMergePacket(&active_pb.packets, copy_pipe, .{ .width = @intCast(viewport_w), .height = @intCast(viewport_h) }, .{}, copy, 6, bind);
+                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_blur, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const uv = scene.geometry.Rect.init(world_px.origin.x / vp_w_f, world_px.origin.y / vp_h_f, world_px.size.width / vp_w_f, world_px.size.height / vp_h_f);
+                    const first = try self.appendQuad(world_px, uv, .white_opaque, .{ sigma / vp_w_f, sigma / vp_h_f, 0, 0 }, .{ cx, cy, hw, hh });
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
+                    if (effect.op == .glass) {
+                        const glass_pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, .source_over, .ui_quad);
+                        const tint = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 1, 0, 0), effect.op.glass.tint, radii, .{ cx, cy, hw, hh });
+                        try self.pushOrMergePacket(&active_pb.packets, glass_pipe, scissor, clip_ubo, tint, 6, null);
+                    }
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
+                },
+                .path_fill, .path_stroke => {
+                    const path = op.path orelse return error.MissingPath;
+                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const start: u32 = @intCast(self.vertices.items.len);
+                    try self.appendPath(path, op, tw.world, scale, draw_rect_px.intersect(sc_rect).?);
+                    const count: u32 = @intCast(self.vertices.items.len - start);
+                    if (count != 0) try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, start, count, null);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
+                },
+                .particle_batch => {
+                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    for (op.particles) |particle| {
+                        const rect = mapWorldRect(tw.world, particle.bounds, scale) orelse continue;
+                        if (rect.intersect(sc_rect) == null) continue;
+                        const x = rect.size.width * 0.5;
+                        const y = rect.size.height * 0.5;
+                        const radius = std.math.clamp(particle.radius * scale, 0, @min(x, y));
+                        const first = try self.appendQuad(rect, scene.geometry.Rect.init(0, 1, 0, 0), particle.color, @splat(radius), .{ rect.origin.x + x, rect.origin.y + y, x, y });
+                        try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
+                        expandGroupBounds(self.group_stack_scratch.items, rect);
+                    }
+                },
+                .gradient => {
+                    const fill = op.gradient orelse return error.MissingGradient;
+                    var data: GradientBlock = @splat(@splat(0));
+                    const mode: f32 = switch (fill) {
+                        .linear => 0,
+                        .radial => 1,
+                        .mesh => 2,
+                    };
+                    switch (fill) {
+                        .mesh => |colors| for (colors, 0..) |c, i| {
+                            data[i] = .{ c.r, c.g, c.b, c.a };
+                        },
+                        inline .linear, .radial => |g| {
+                            if (g.stops.len == 0 or g.stops.len > 8) return error.InvalidGradient;
+                            for (0..8) |i| {
+                                const stop = g.stops[@min(i, g.stops.len - 1)];
+                                if (i > 0 and stop.position < data[8 + (i - 1) / 4][(i - 1) % 4]) return error.InvalidGradient;
+                                const c = stop.color;
+                                data[i] = .{ c.r, c.g, c.b, c.a };
+                                data[8 + i / 4][i % 4] = stop.position;
+                            }
+                        },
+                    }
+                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const first = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 0, 1, 1), op.color, .{ mode, 0, 0, 0 }, .{ cx, cy, hw, hh });
+                    for (self.vertices.items[first..]) |*vertex| {
+                        const uv = vertex.uv;
+                        switch (fill) {
+                            .linear => |g| {
+                                const dx = g.end[0] - g.start[0];
+                                const dy = g.end[1] - g.start[1];
+                                const denom = dx * dx + dy * dy;
+                                if (!(denom > 0)) return error.InvalidGradient;
+                                vertex.uv[0] = ((uv[0] - g.start[0]) * dx + (uv[1] - g.start[1]) * dy) / denom;
+                            },
+                            .radial => |g| {
+                                if (!(g.radius > 0)) return error.InvalidGradient;
+                                vertex.uv = .{ (uv[0] - g.center[0]) / g.radius, (uv[1] - g.center[1]) / g.radius };
+                            },
+                            .mesh => {},
+                        }
+                    }
+                    try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = data, .scissor = scissor, .clip_ubo = clip_ubo, .first_vertex = first, .vertex_count = 6, .binding = null });
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .rounded_rect => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const r = op.radii.maxRadius() * scale;
-                    const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ r, 0, 0, 1 }, .{ cx, cy, hw, hh });
+                    const first = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 1, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
-                    expandGroupBounds(group_stack.items, world_px);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .border => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const r = op.radii.maxRadius() * scale;
                     const bw = op.border_width * scale;
-                    const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ r, bw, 0, 2 }, .{ cx, cy, hw, hh });
+                    const first = try self.appendQuad(world_px, scene.geometry.Rect.init(bw, 2, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
-                    expandGroupBounds(group_stack.items, world_px);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .shadow => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const r = op.radii.maxRadius() * scale;
                     const sigma: f32 = @floatCast(@max(op.blur_sigma, 0.5) * snap.scale_factor);
-                    const first = try self.appendQuad(draw_rect_px, op.source_uv, op.color, .{ r, 0, sigma, 3 }, .{ cx, cy, hw, hh });
+                    const first = try self.appendQuad(draw_rect_px, scene.geometry.Rect.init(sigma, 3, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
-                    expandGroupBounds(group_stack.items, draw_rect_px);
+                    expandGroupBounds(self.group_stack_scratch.items, draw_rect_px);
                 },
                 .image => {
                     const resolver = textures orelse {
@@ -690,9 +963,9 @@ pub const GpuRenderer = struct {
                         continue;
                     };
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ 0, 0, 0, 4 }, .{ cx, cy, hw, hh });
+                    const first = try self.appendQuad(world_px, op.source_uv, op.color, radii, .{ cx, cy, hw, hh });
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
-                    expandGroupBounds(group_stack.items, world_px);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .glyph_run => {
                     const resolver = textures orelse {
@@ -708,9 +981,26 @@ pub const GpuRenderer = struct {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_glyph, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ 0, 0, 0, 5 }, .{ cx, cy, hw, hh });
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
-                    expandGroupBounds(group_stack.items, world_px);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .material => {
+                    if (self.custom_materials) |resolver| {
+                        if (try resolver.resolve(resolver.ctx, op, active_pb.target_sig)) |custom| {
+                            if (custom.views.len > gpu.max_views or custom.samplers.len > gpu.max_samplers or custom.uniforms.len > 6 or custom.pipeline == .invalid) return error.InvalidMaterial;
+                            const first = try self.appendQuad(world_px, op.source_uv, op.color, radii, .{ cx, cy, hw, hh });
+                            try active_pb.packets.append(self.allocator, .{
+                                .pipeline = custom.pipeline,
+                                .custom = custom,
+                                .scissor = scissor,
+                                .clip_ubo = clip_ubo,
+                                .first_vertex = first,
+                                .vertex_count = 6,
+                                .binding = null,
+                            });
+                            expandGroupBounds(self.group_stack_scratch.items, world_px);
+                            continue;
+                        }
+                    }
                     const resolver = self.materials orelse {
                         unsupported += 1;
                         if (self.strict_ops) return error.UnsupportedPaintOp;
@@ -725,31 +1015,27 @@ pub const GpuRenderer = struct {
                     const r = op.radii.maxRadius() * scale;
                     const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ r, 0, 0, 6 }, .{ cx, cy, hw, hh });
                     try self.pushPacketWithMaterial(&active_pb.packets, pipe, scissor, clip_ubo, fparams, first, 6, null);
-                    expandGroupBounds(group_stack.items, world_px);
+                    expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
-                else => {
-                    unsupported += 1;
-                    if (self.strict_ops) return error.UnsupportedPaintOp;
-                },
+                .group_push, .group_pop => unreachable,
             }
         }
 
-        if (group_stack.items.len != 0) return error.UnbalancedGroup;
+        if (self.group_stack_scratch.items.len != 0) return error.UnbalancedGroup;
 
-        // Emit passes strictly in reverse creation order so every child offscreen
-        // pass finishes before its parent composites it.
-        var idx = pass_builds.items.len;
-        while (idx > 0) {
-            idx -= 1;
-            const pb = &pass_builds.items[idx];
-            const start = self.packets.items.len;
-            try self.packets.appendSlice(self.allocator, pb.packets.items);
-            try self.passes.append(self.allocator, .{
-                .surface_idx = pb.surface_idx,
-                .clear_color = pb.clear_color,
-                .packet_start = start,
-                .packet_len = pb.packets.items.len,
+        try self.finishPass(&self.pass_builds_pool.items[0], null);
+
+        // Grow once per frame, keeping the previous allocation on failure.
+        if (self.vertices.items.len > self.max_vertices) {
+            const capacity = @max(self.max_vertices *| 2, self.vertices.items.len);
+            const replacement = try self.dev.createBuffer(.{
+                .size = try std.math.mul(usize, capacity, @sizeOf(abi.UiVertex)),
+                .usage = .{ .vertex = true, .writes = .transient },
+                .label = "zer0_ui_vbuf",
             });
+            self.dev.destroy(self.vbuf);
+            self.vbuf = replacement;
+            self.max_vertices = capacity;
         }
 
         return .{
@@ -830,7 +1116,13 @@ pub const GpuRenderer = struct {
                     current_pipe = pkt.pipeline;
                     self.stats.pipeline_changes += 1;
                 }
-                if (pkt.binding) |b| {
+                if (pkt.custom) |custom| {
+                    pass.setBindings(.{
+                        .vertex_buffers = &.{.{ .buffer = self.vbuf }},
+                        .views = custom.views,
+                        .samplers = custom.samplers,
+                    });
+                } else if (pkt.binding) |b| {
                     pass.setBindings(.{
                         .vertex_buffers = &.{.{ .buffer = self.vbuf }},
                         .views = &.{b.view},
@@ -843,6 +1135,10 @@ pub const GpuRenderer = struct {
                 }
                 pass.setUniforms(0, &frame_ubo);
                 pass.setUniforms(1, &pkt.clip_ubo);
+                if (pkt.custom) |custom| {
+                    for (custom.uniforms, 2..) |bytes, slot| pass.setUniforms(@intCast(slot), bytes);
+                }
+                if (pkt.gradient) |*gradient| pass.setUniforms(2, gradient);
                 if (pkt.foil_ubo) |*fu| {
                     pass.setUniforms(2, fu);
                 }
@@ -942,7 +1238,7 @@ pub const OffscreenTarget = struct {
     }
 };
 
-test "pure-Zig GpuRenderer batches quads, isolates opacity groups, and rejects overflow/unbalanced groups before beginPass" {
+test "pure-Zig GpuRenderer batches quads, isolates opacity groups, and grows storage and rejects unbalanced groups before beginPass" {
     var dev = try gpu.Device.init(std.testing.allocator, .{
         .backend = .dummy,
         .defaults = .{ .color_format = .rgba8, .depth_format = .depth },
@@ -991,7 +1287,7 @@ test "pure-Zig GpuRenderer batches quads, isolates opacity groups, and rejects o
     try std.testing.expectError(error.UnbalancedGroup, renderer.prepareSnapshot(&snap, sig, 840, 640, scene.color_space.LinearPremul.black_opaque, null));
     try std.testing.expectEqual(@as(u64, 1), renderer.stats.frames_rendered);
 
-    // Close the group and add 2 quads -> overflows 18-vertex limit cleanly before beginPass.
+    // The group composite exceeds the initial 18 vertices.
     try snap.paint.emitSolidRect(p1, snap.clips.root_id, snap.effects.root_id, scene.geometry.Rect.init(0, 0, 10, 10), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(3, 1));
     try snap.paint.emit(.{
         .kind = .group_pop,
@@ -1002,7 +1298,9 @@ test "pure-Zig GpuRenderer batches quads, isolates opacity groups, and rejects o
         .ink_bounds = .{ .rect = scene.geometry.Rect.zero },
         .group_opacity = 0.5,
     });
-    try std.testing.expectError(error.VertexBufferFull, renderer.prepareSnapshot(&snap, sig, 840, 640, scene.color_space.LinearPremul.black_opaque, null));
+    const grown = try renderer.prepareSnapshot(&snap, sig, 840, 640, scene.color_space.LinearPremul.black_opaque, null);
+    try std.testing.expect(grown.vertices.len > 18);
+    try std.testing.expect(renderer.max_vertices >= grown.vertices.len);
     try std.testing.expectEqual(@as(u64, 1), renderer.stats.frames_rendered);
 }
 

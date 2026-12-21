@@ -1,4 +1,7 @@
 //! zer0 desktop UI foundation.
+pub const desktop = @import("desktop.zig");
+pub const cozmic = @import("cozmic");
+pub const wio = @import("wio");
 const geo = @import("geometry.zig");
 pub const core = @import("core/root.zig");
 pub const utils = @import("utils/root.zig");

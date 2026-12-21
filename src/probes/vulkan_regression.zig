@@ -134,7 +134,7 @@ fn runMilestoneA(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
 
         var snap = try scene.snapshot.SceneSnapshot.init(
             allocator,
-            @enumFromInt(1),
+            @fromBackingInt(@intCast(1)),
             .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 },
             scene.geometry.Rect.init(0, 0, 840, 640),
             1.0,
@@ -163,7 +163,7 @@ fn runMilestoneA(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
 
         var snap = try scene.snapshot.SceneSnapshot.init(
             allocator,
-            @enumFromInt(2),
+            @fromBackingInt(@intCast(2)),
             .{ .device = 1, .surface = 1, .scene = 2, .sequence = 0 },
             scene.geometry.Rect.init(0, 0, 400, 300),
             1.0,
@@ -196,7 +196,7 @@ fn runMilestoneA(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
 
         var snap = try scene.snapshot.SceneSnapshot.init(
             allocator,
-            @enumFromInt(3),
+            @fromBackingInt(@intCast(3)),
             .{ .device = 1, .surface = 1, .scene = 3, .sequence = 0 },
             scene.geometry.Rect.init(0, 0, 320, 240),
             2.0,
@@ -224,7 +224,7 @@ fn runMilestoneA(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
 
         var snap = try scene.snapshot.SceneSnapshot.init(
             allocator,
-            @enumFromInt(4),
+            @fromBackingInt(@intCast(4)),
             .{ .device = 1, .surface = 1, .scene = 4, .sequence = 0 },
             scene.geometry.Rect.init(0, 0, 300, 200),
             1.0,
@@ -266,7 +266,7 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 140, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(10), .{ .scene = 10, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 140), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(10)), .{ .scene = 10, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 140), 1.0);
         defer snap.deinit();
         try snap.paint.emitRoundedRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, .{
             .rect = scene.geometry.Rect.init(20, 20, 120, 80),
@@ -286,7 +286,7 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 140, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(11), .{ .scene = 11, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 140), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(11)), .{ .scene = 11, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 140), 1.0);
         defer snap.deinit();
         try snap.paint.emit(.{
             .kind = .border,
@@ -312,7 +312,7 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 240, 220, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(12), .{ .scene = 12, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 240, 220), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(12)), .{ .scene = 12, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 240, 220), 1.0);
         defer snap.deinit();
         try snap.paint.emit(.{
             .kind = .shadow,
@@ -337,11 +337,148 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
         std.debug.print("PASS [B_shadow]: near={d}, mid={d}, far={d}\n", .{ near_e, mid_e, far_e });
     }
 
-    // 4. Two nested rounded clips clipping a full-viewport white rect.
+    // Exercise the public PaintOp paths against actual framebuffer pixels.
+    {
+        const Rect = scene.geometry.Rect;
+        const Color = scene.color_space.LinearPremul;
+        const bounds = Rect.init(0, 0, 128, 128);
+        var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 128, 128, sig_d);
+        defer target.deinit();
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(33)), .{ .scene = 33, .sequence = 0 }, bounds, 1);
+        defer snap.deinit();
+        const stops = [_]scene.gradient.Stop{
+            .{ .position = 0, .color = Color.black_opaque },
+            .{ .position = 0.5, .color = Color.white_opaque },
+            .{ .position = 1, .color = Color.black_opaque },
+        };
+        var op = scene.paint_record.PaintOp{
+            .kind = .gradient,
+            .transform = snap.transforms.root_id,
+            .clip = snap.clips.root_id,
+            .effect = snap.effects.root_id,
+            .local_bounds = bounds,
+            .ink_bounds = .{ .rect = bounds },
+            .color = Color.white_opaque,
+            .gradient = .{ .linear = .{ .start = .{ 0, 0 }, .end = .{ 1, 0 }, .stops = &stops } },
+        };
+        try snap.paint.emit(op);
+        const ramp = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(ramp);
+        try expectPixelNear(ramp, 128, 63, 64, 253, 253, 253, 255, 2, "linear middle");
+        try expectPixelNear(ramp, 128, 31, 64, 126, 126, 126, 255, 2, "linear quarter");
+        snap.paint.clear();
+        op.gradient = .{ .radial = .{ .center = .{ 0.5, 0.5 }, .radius = 0.5, .stops = &stops } };
+        try snap.paint.emit(op);
+        const radial = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(radial);
+        try std.testing.expect(readPixel(radial, 128, 64, 95).r > 240 and readPixel(radial, 128, 64, 64).r < 10);
+        snap.paint.clear();
+        op.gradient = .{ .mesh = .{ Color.black_opaque, Color.white_opaque, Color.black_opaque, Color.white_opaque } };
+        try snap.paint.emit(op);
+        const mesh = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(mesh);
+        try expectPixelNear(mesh, 128, 64, 64, 128, 128, 128, 255, 2, "bilinear mesh");
+        snap.paint.clear();
+        var path = scene.Path2D.init(allocator);
+        defer path.deinit();
+        try path.moveTo(10, 10);
+        try path.lineTo(64, 10);
+        try path.lineTo(64, 100);
+        try path.lineTo(10, 100);
+        try path.close();
+        op.gradient = null;
+        op.path = &path;
+        op.kind = .path_fill;
+        try snap.paint.emit(op);
+        op.kind = .path_stroke;
+        op.border_width = 4;
+        try snap.paint.emit(op);
+        op.kind = .particle_batch;
+        op.particles = &.{.{ .bounds = Rect.init(90, 20, 20, 20), .color = Color.white_opaque, .radius = 10 }};
+        try snap.paint.emit(op);
+        op.kind = .backdrop_blur;
+        op.blur_sigma = 4;
+        op.local_bounds = Rect.init(40, 40, 48, 48);
+        try snap.paint.emit(op);
+        const px = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(px);
+        try std.testing.expect(readPixel(px, 128, 32, 30).isWhite());
+        try std.testing.expect(readPixel(px, 128, 65, 30).isWhite());
+        try std.testing.expect(readPixel(px, 128, 100, 30).isWhite() and readPixel(px, 128, 90, 20).isBlack());
+        const edge = readPixel(px, 128, 67, 64).r;
+        try std.testing.expect(edge > 0 and edge < 255);
+        snap.paint.clear();
+        op.kind = .group_push;
+        op.effect = try snap.effects.add(snap.effects.root_id, .{ .content_blur = 3 });
+        try snap.paint.emit(op);
+        op.kind = .rect;
+        try snap.paint.emit(op);
+        op.kind = .group_pop;
+        try snap.paint.emit(op);
+        op.kind = .backdrop_blur;
+        op.effect = try snap.effects.add(snap.effects.root_id, .{ .glass = .{ .tint = Color.fromSrgbHex(0xff0000, 0.5) } });
+        op.local_bounds = Rect.init(0, 0, 20, 20);
+        try snap.paint.emit(op);
+        const effects = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(effects);
+        const halo = readPixel(effects, 128, 38, 64).r;
+        try std.testing.expect(halo > 0 and halo < 255);
+        try expectPixelNear(effects, 128, 10, 10, 128, 0, 0, 255, 2, "glass tint");
+        op.effect = snap.effects.root_id;
+        std.debug.print("PASS [content blur and glass]\n", .{});
+        // Render a white texture, then sample it with independent image radii.
+        var source = try renderer_mod.gpu_renderer.GroupSurface.init(dev, 128, 128, .rgba8);
+        defer source.deinit();
+        snap.paint.clear();
+        op.kind = .rect;
+        op.local_bounds = bounds;
+        try snap.paint.emit(op);
+        const white = try renderAndRead(allocator, dev, renderer, &snap, &source.target);
+        defer allocator.free(white);
+        const gr = renderer_mod.gpu_renderer;
+        const Resolver = struct {
+            binding: gr.TextureBinding,
+            pipeline: gpu.Pipeline,
+            fn texture(ctx: ?*anyopaque, _: u32) ?gr.TextureBinding {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                return self.binding;
+            }
+            fn material(ctx: ?*anyopaque, _: scene.paint_record.PaintOp, _: gr.TargetSignature) anyerror!?gr.CustomMaterial {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                return .{ .pipeline = self.pipeline };
+            }
+        };
+        var resolver = Resolver{
+            .binding = .{ .view = source.sampled_view, .sampler = renderer.sampler_linear },
+            .pipeline = try renderer.cache.getOrCreatePipeline(dev, renderer.sh_solid, sig_d, .source_over, .ui_quad),
+        };
+        renderer.custom_materials = .{ .ctx = &resolver, .resolve = Resolver.material };
+        defer renderer.custom_materials = null;
+        snap.paint.clear();
+        op.kind = .image;
+        op.radii = .{ .tl = 28, .br = 28 };
+        try snap.paint.emit(op);
+        op.kind = .material;
+        op.color = Color.fromSrgbHex(0xff0000, 1);
+        op.local_bounds = Rect.init(50, 50, 28, 28);
+        try snap.paint.emit(op);
+        const frame = try renderer.prepareSnapshot(&snap, sig_d, 128, 128, .black_opaque, .{ .ctx = &resolver, .resolve_fn = Resolver.texture });
+        renderer.executePass(frame, .{ .attachments = target.attachments() }, true);
+        const out = try allocator.alloc(u8, 128 * 128 * 4);
+        defer allocator.free(out);
+        try dev.readImage(target.color_img, .{}, out, .{});
+        try std.testing.expect(readPixel(out, 128, 1, 1).isBlack() and readPixel(out, 128, 126, 126).isBlack());
+        try std.testing.expect(readPixel(out, 128, 126, 1).isWhite() and readPixel(out, 128, 1, 126).isWhite());
+        try expectPixelNear(out, 128, 64, 64, 255, 0, 0, 255, 0, "custom material");
+        std.debug.print("PASS [asymmetric rounded image and custom material]\n", .{});
+        std.debug.print("PASS [gradients, paths, particles, backdrop blur]\n", .{});
+    }
+
+    // Three nested clips, including a rotated local rectangle.
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 180, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(13), .{ .scene = 13, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 180), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(13)), .{ .scene = 13, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 180), 1.0);
         defer snap.deinit();
         const c1 = try snap.clips.add(snap.clips.root_id, snap.transforms.root_id, .rounded_rect, .{
             .rect = scene.geometry.Rect.init(20, 20, 120, 100),
@@ -351,7 +488,12 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
             .rect = scene.geometry.Rect.init(60, 40, 100, 100),
             .radii = scene.geometry.CornerRadii.uniform(24),
         });
-        try snap.paint.emitSolidRect(snap.transforms.root_id, c2, snap.effects.root_id, scene.geometry.Rect.init(0, 0, 200, 180), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1));
+        const rotated = try snap.transforms.add(snap.transforms.root_id, scene.geometry.Mat4.rotationZ(0.1));
+        const c3 = try snap.clips.add(c2, rotated, .rounded_rect, .{
+            .rect = scene.geometry.Rect.init(80, 20, 100, 120),
+            .radii = .{ .tl = 12 },
+        });
+        try snap.paint.emitSolidRect(snap.transforms.root_id, c3, snap.effects.root_id, scene.geometry.Rect.init(0, 0, 200, 180), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1));
         const px = try renderAndRead(allocator, dev, renderer, &snap, &target);
         defer allocator.free(px);
         try expectPixelNear(px, 200, 100, 80, 255, 255, 255, 255, 0, "B_nested_clip_inside_both");
@@ -359,14 +501,16 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
         try expectPixelNear(px, 200, 150, 80, 0, 0, 0, 255, 0, "B_nested_clip_inner_only");
         try expectPixelNear(px, 200, 61, 41, 0, 0, 0, 255, 0, "B_nested_clip_inner_tl_corner");
         try expectPixelNear(px, 200, 139, 119, 0, 0, 0, 255, 0, "B_nested_clip_outer_br_corner");
-        std.debug.print("PASS [B_two_nested_clips]\n", .{});
+        try expectPixelNear(px, 200, 69, 80, 0, 0, 0, 255, 0, "B_rotated_outside");
+        try expectPixelNear(px, 200, 75, 80, 255, 255, 255, 255, 0, "B_rotated_inside");
+        std.debug.print("PASS [B_three_nested_clips]\n", .{});
     }
 
     // 5. Translated siblings under shared parent transform.
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 300, 120, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(14), .{ .scene = 14, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 300, 120), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(14)), .{ .scene = 14, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 300, 120), 1.0);
         defer snap.deinit();
         const pt = try snap.transforms.add(snap.transforms.root_id, scene.geometry.Mat4.translation(20, 30, 0));
         const s1 = try snap.transforms.add(pt, scene.geometry.Mat4.translation(10, 10, 0));
@@ -387,7 +531,7 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 480, 360, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(15), .{ .scene = 15, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 320, 240), 1.5);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(15)), .{ .scene = 15, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 320, 240), 1.5);
         defer snap.deinit();
         try snap.paint.emitSolidRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, scene.geometry.Rect.init(10, 20, 100, 40), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1));
         const px = try renderAndRead(allocator, dev, renderer, &snap, &target);
@@ -401,7 +545,7 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 120, sig_d);
         defer target.deinit();
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(16), .{ .scene = 16, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 120), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(16)), .{ .scene = 16, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 120), 1.0);
         defer snap.deinit();
         const red: scene.color_space.LinearPremul = .{ .r = 1, .g = 0, .b = 0, .a = 1 };
         const green: scene.color_space.LinearPremul = .{ .r = 0, .g = 1, .b = 0, .a = 1 };
@@ -443,14 +587,14 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 100, sig_d);
         defer target.deinit();
-        var s1 = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(17), .{ .scene = 17, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 100), 1.0);
+        var s1 = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(17)), .{ .scene = 17, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 100), 1.0);
         defer s1.deinit();
         try s1.paint.emitSolidRect(s1.transforms.root_id, s1.clips.root_id, s1.effects.root_id, scene.geometry.Rect.init(20, 20, 40, 40), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1));
         const px1 = try renderAndRead(allocator, dev, renderer, &s1, &target);
         defer allocator.free(px1);
         try expectPixelNear(px1, 200, 40, 40, 255, 255, 255, 255, 0, "B_move_f1_old");
 
-        var s2 = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(18), .{ .scene = 18, .sequence = 1 }, scene.geometry.Rect.init(0, 0, 200, 100), 1.0);
+        var s2 = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(18)), .{ .scene = 18, .sequence = 1 }, scene.geometry.Rect.init(0, 0, 200, 100), 1.0);
         defer s2.deinit();
         try s2.paint.emitSolidRect(s2.transforms.root_id, s2.clips.root_id, s2.effects.root_id, scene.geometry.Rect.init(100, 20, 40, 40), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1));
         const px2 = try renderAndRead(allocator, dev, renderer, &s2, &target);
@@ -489,6 +633,53 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     _ = try te.loadFontFile(io, "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "Noto Sans", false);
     _ = try te.loadFontFile(io, "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf", "Noto Sans Arabic", false);
 
+    {
+        var small = try renderer_mod.TextEngine.init(allocator, dev, 32, 32);
+        defer small.deinit();
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", allocator, .limited(32 * 1024 * 1024));
+        defer allocator.free(bytes);
+        _ = try small.loadFontMemory(bytes, .{ .family = "Probe", .weight = 600 });
+        var probe = try renderer_mod.ShapedLabel.init(allocator, 16, 22);
+        defer probe.deinit();
+        _ = try probe.update(&small, .{ .text = "a long wrapping test for truncation", .max_width = 65, .max_lines = 1, .overflow = .ellipsis, .alignment = .center, .letter_spacing = 0.5, .weight = 600, .family = "Probe" });
+        try std.testing.expectEqual(@as(usize, 1), probe.line_count);
+        _ = try probe.update(&small, .{ .text = "ABCDEabcde12345", .weight = 600, .family = "Probe" });
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(34)), .{ .scene = 34, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 40), 1);
+        defer snap.deinit();
+        _ = try probe.emitToSnapshot(&small, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 0, 0, .white_opaque, scene.ids.MountId.init(1, 1), 1);
+        try std.testing.expect(small.pages.items.len > 0);
+        var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 40, .{ .color_format = .rgba8, .depth_format = .none, .sample_count = 1 });
+        defer target.deinit();
+        const pixels = try renderAndReadWithTex(allocator, dev, renderer, &snap, &target, &small);
+        defer allocator.free(pixels);
+        try std.testing.expect(small.atlas_uploads > 1);
+        try std.testing.expect(try small.loadSystemFonts(io) > 0);
+        var red = zer0.cozmic.Attrs.init(allocator);
+        defer red.deinit();
+        _ = red.with_color(zer0.cozmic.Color.rgb(255, 0, 0));
+        snap.paint.clear();
+        _ = try probe.update(&small, .{ .text = "Red", .spans = &.{.{ .text = "Red", .attrs = red }} });
+        _ = try probe.emitToSnapshot(&small, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 0, 0, .white_opaque, scene.ids.MountId.init(1, 1), 2);
+        try std.testing.expect(snap.paint.ops.items.len > 0 and snap.paint.ops.items[0].color.g == 0);
+        const emoji_path = "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf";
+        if (renderer_mod.TextEngine.supports_colrv1) if (std.Io.Dir.cwd().access(io, emoji_path, .{})) |_| {
+            _ = try small.loadFontFile(io, emoji_path, "Probe Emoji", false);
+            snap.paint.clear();
+            _ = try probe.update(&small, .{ .text = "😀", .family = "Probe Emoji", .font_size = 24, .line_height = 32 });
+            _ = try probe.emitToSnapshot(&small, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 0, 0, .white_opaque, scene.ids.MountId.init(1, 1), 3);
+            try std.testing.expect(snap.paint.ops.items.len > 0 and snap.paint.ops.items[0].kind == .image);
+            const emoji = try renderAndReadWithTex(allocator, dev, renderer, &snap, &target, &small);
+            defer allocator.free(emoji);
+            var colored: usize = 0;
+            for (0..40) |y| for (0..50) |x| {
+                const pixel = readPixel(emoji, 200, @intCast(x), @intCast(y));
+                if (pixel.r > pixel.b +| 20) colored += 1;
+            };
+            try std.testing.expect(colored > 10);
+            std.debug.print("PASS [color emoji]\n", .{});
+        } else |_| {};
+        std.debug.print("PASS [embedded face, ellipsis, atlas paging, system fonts]\n", .{});
+    }
     // 1. Cozmic-shaped non-ASCII + Arabic fallback label measured by Zafi next to a rect.
     var label = try renderer_mod.ShapedLabel.init(allocator, 24.0, 32.0);
     defer label.deinit();
@@ -570,7 +761,7 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
 
     const shapes_before = label.shape_count;
     {
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(20), .{ .scene = 20, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 560, 140), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(20)), .{ .scene = 20, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 560, 140), 1.0);
         defer snap.deinit();
         try snap.paint.emitSolidRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, scene.geometry.Rect.init(0, 0, 40, 32), scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1));
         const red: scene.color_space.LinearPremul = .{ .r = 1, .g = 0, .b = 0, .a = 1 };
@@ -593,7 +784,7 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
 
     // 3. Color-only change -> ZERO reshaping, pixels flip to blue!
     {
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(21), .{ .scene = 21, .sequence = 1 }, scene.geometry.Rect.init(0, 0, 560, 140), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(21)), .{ .scene = 21, .sequence = 1 }, scene.geometry.Rect.init(0, 0, 560, 140), 1.0);
         defer snap.deinit();
         const blue: scene.color_space.LinearPremul = .{ .r = 0, .g = 0, .b = 1, .a = 1 };
         _ = try label.emitToSnapshot(&te, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, lbl_rect.origin.x, lbl_rect.origin.y, blue, lbl_mount, 2);
@@ -648,7 +839,7 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
             .wrap = .none,
             .family = "Noto Sans",
         });
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(22), .{ .scene = 22, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 80), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(22)), .{ .scene = 22, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 80), 1.0);
         defer snap.deinit();
         _ = try bl_lbl.emitToSnapshot(&te, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 10, 10, scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1), 3);
         if (snap.paint.ops.items.len < 2) return error.TestUnexpectedResult;
@@ -857,7 +1048,7 @@ fn runMilestoneF(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
 
     // 2e. Opacity animation updates op.group_opacity on real Vulkan isolated opacity groups!
     {
-        var grp_snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(29), .{ .scene = 29, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 120), 1.0);
+        var grp_snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(29)), .{ .scene = 29, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 120), 1.0);
         defer grp_snap.deinit();
         const grp_mount = ui.ids.MountId.init(9, 1);
         _ = try grp_snap.addLayer(.{ .id = scene.ids.SceneNodeId.init(0, 1), .mount = grp_mount, .transform_id = grp_snap.transforms.root_id, .width = 200, .height = 120, .opacity = 1.0 });
@@ -925,7 +1116,7 @@ fn runMilestoneG(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     const sig_d: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
     var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 300, 180, sig_d);
     defer target.deinit();
-    var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(30), .{ .scene = 30, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 300, 180), 1.0);
+    var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(30)), .{ .scene = 30, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 300, 180), 1.0);
     defer snap.deinit();
 
     const list_t = try snap.transforms.add(snap.transforms.root_id, scene.geometry.Mat4.translation(20, 20, 0));
@@ -1007,7 +1198,7 @@ fn runMilestoneH(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     defer target.deinit();
     const base_col: scene.color_space.LinearPremul = .{ .r = 0.06, .g = 0.07, .b = 0.11, .a = 1.0 };
 
-    var snap1 = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(40), .{ .scene = 40, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 320, 360), 1.0);
+    var snap1 = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(40)), .{ .scene = 40, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 320, 360), 1.0);
     defer snap1.deinit();
     try snap1.paint.emit(.{
         .kind = .material,
@@ -1023,7 +1214,7 @@ fn runMilestoneH(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     const px1 = try renderAndRead(allocator, dev, renderer, &snap1, &target);
     defer allocator.free(px1);
 
-    var snap2 = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(41), .{ .scene = 41, .sequence = 1 }, scene.geometry.Rect.init(0, 0, 320, 360), 1.0);
+    var snap2 = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(41)), .{ .scene = 41, .sequence = 1 }, scene.geometry.Rect.init(0, 0, 320, 360), 1.0);
     defer snap2.deinit();
     try snap2.paint.emit(.{
         .kind = .material,
@@ -1145,7 +1336,7 @@ fn runMilestoneI(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 640, 340, sig_d);
     defer target.deinit();
 
-    var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(50), .{ .scene = 50, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 640, 340), 1.0);
+    var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(50)), .{ .scene = 50, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 640, 340), 1.0);
     defer snap.deinit();
     const base_colors = [_]scene.color_space.LinearPremul{
         .{ .r = 0.08, .g = 0.06, .b = 0.04, .a = 1.0 },
@@ -1300,7 +1491,7 @@ fn runMilestoneJ(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     var t_win1 = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 800, 520, sig_d);
     defer t_win1.deinit();
     {
-        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(60), .{ .scene = 60, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 800, 520), 1.0);
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(60)), .{ .scene = 60, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 800, 520), 1.0);
         defer snap.deinit();
         // Sidebar + main pane + divider + composer box + palette popup.
         try snap.paint.emitSolidRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, scene.geometry.Rect.init(0, 0, sb_w, 520), .{ .r = 0.08, .g = 0.09, .b = 0.12, .a = 1.0 }, scene.ids.MountId.init(1, 1));
@@ -1331,7 +1522,7 @@ fn runMilestoneJ(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     var t_win2 = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 320, 200, sig_d);
     defer t_win2.deinit();
     {
-        var snap2 = try scene.snapshot.SceneSnapshot.init(allocator, @enumFromInt(61), .{ .scene = 61, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 320, 200), 1.0);
+        var snap2 = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(61)), .{ .scene = 61, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 320, 200), 1.0);
         defer snap2.deinit();
         try snap2.paint.emitRoundedRect(snap2.transforms.root_id, snap2.clips.root_id, snap2.effects.root_id, .{
             .rect = scene.geometry.Rect.init(16, 16, 288, 168),

@@ -1,7 +1,7 @@
 //! A client-decorated window whose titlebar doubles as the palette switcher.
 const std = @import("std");
 const z = @import("zer0");
-const wio = @import("wio");
+const wio = z.wio;
 const vk = z.renderer.vulkan;
 const scene = z.scene;
 const Snapshot = scene.snapshot.SceneSnapshot;
@@ -194,10 +194,7 @@ pub const Canvas = struct {
         _ = try c.label.emitToSnapshot(c.engine, s, s.transforms.root_id, s.clips.root_id, s.effects.root_id, x, y, rgba(rgb), owner, c.frame);
     }
     pub fn startMove(c: *Canvas) void {
-        switch (wio.backend.active) {
-            .wayland => c.window.backend.wayland.startMove(),
-            .x11 => c.window.backend.x11.startMove(),
-        }
+        c.window.startMove();
     }
     pub fn toggleMaximize(c: *Canvas) void {
         c.maximized = !c.maximized;
@@ -235,7 +232,7 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
         .wayland => .wayland,
     }, .any);
     defer ctx.deinit();
-    var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{});
+    var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{ .linear_blending = false });
     defer surface.deinit();
     var dev = try z.gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
     defer dev.deinit();

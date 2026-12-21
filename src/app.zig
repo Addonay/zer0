@@ -29,6 +29,10 @@ pub const MotionRequest = struct {
 };
 
 pub const WindowOptions = struct {
+    transparent: bool = false,
+    custom_chrome: bool = false,
+    linear_blending: bool = true,
+    system_fallback: bool = true,
     title: []const u8,
     app_id: [:0]const u8 = "zer0",
     width: u16 = 520,
@@ -1430,6 +1434,8 @@ pub fn runWindow(comptime App: type, allocator: std.mem.Allocator, io: std.Io, o
 
     var window = try wio.Window.create(.{
         .title = options.title,
+        .transparent = options.transparent,
+        .custom_chrome = options.custom_chrome,
         .app_id = options.app_id,
         .size = logical,
         .scale = 1,
@@ -1447,7 +1453,7 @@ pub fn runWindow(comptime App: type, allocator: std.mem.Allocator, io: std.Io, o
     }, .any);
     defer ctx.deinit();
 
-    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{});
+    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{ .transparent = options.transparent, .linear_blending = options.linear_blending });
     defer surface.deinit();
 
     var dev = try gpu.Device.init(allocator, .{
@@ -1465,6 +1471,7 @@ pub fn runWindow(comptime App: type, allocator: std.mem.Allocator, io: std.Io, o
         core.geometry.Size.init(@floatFromInt(logical.width), @floatFromInt(logical.height)),
     );
     defer runtime.destroy();
+    if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
     if (options.reduce_motion) runtime.setReduceMotion(true);
     for (options.initial_motions) |req| {
         if (!try runtime.startSpringOn(req)) return error.MotionTargetNotFound;
@@ -1486,6 +1493,7 @@ pub fn runWindow(comptime App: type, allocator: std.mem.Allocator, io: std.Io, o
         last = now;
 
         while (events.pop()) |event| {
+            if (@hasDecl(App, "onNativeEvent")) try runtime.app.onNativeEvent(&window, event);
             switch (event) {
                 .close => {
                     if (options.trace) printTrace(runtime);

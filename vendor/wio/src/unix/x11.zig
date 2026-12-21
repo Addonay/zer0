@@ -27,6 +27,8 @@ var imports: extern struct {
     XCreateWindow: *const fn (?*h.Display, h.Window, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint, [*c]h.Visual, c_ulong, [*c]h.XSetWindowAttributes) callconv(.c) h.Window,
     XDestroyWindow: *const fn (?*h.Display, h.Window) callconv(.c) c_int,
     XQueryPointer: *const fn (?*h.Display, h.Window, *h.Window, *h.Window, *c_int, *c_int, *c_int, *c_int, *c_uint) callconv(.c) c_int,
+    XMatchVisualInfo: *const fn (?*h.Display, c_int, c_int, c_int, *h.XVisualInfo) callconv(.c) c_int,
+    XUnmapWindow: *const fn (?*h.Display, h.Window) callconv(.c) c_int,
     XMapWindow: *const fn (?*h.Display, h.Window) callconv(.c) c_int,
     XChangeProperty: *const fn (?*h.Display, h.Window, h.Atom, h.Atom, c_int, c_int, [*c]const u8, c_int) callconv(.c) c_int,
     XVaCreateNestedList: *const fn (c_int, ...) callconv(.c) h.XVaNestedList,
@@ -271,6 +273,7 @@ pub fn update() void {
 }
 
 pub const Window = struct {
+    mapped: bool = true,
     event_fn_data: ?*anyopaque,
     window: h.Window,
     ic: h.XIC,
@@ -296,8 +299,8 @@ pub const Window = struct {
     } else struct {},
     opengl: if (build_options.opengl) struct {
         config: h.GLXFBConfig,
-        colormap: h.Colormap,
     } else struct {},
+    colormap: h.Colormap,
 
     pub fn create(options: wio.CreateWindowOptions) !*Window {
         var attributes: h.XSetWindowAttributes = undefined;
@@ -335,11 +338,19 @@ pub const Window = struct {
                 errdefer _ = c.XFreeColormap(globals.display, attributes.colormap);
             }
         }
-        errdefer if (build_options.opengl) {
-            if (options.gl_options != null) {
-                _ = c.XFreeColormap(globals.display, attributes.colormap);
-            }
+        errdefer if (attributes.colormap != h.CopyFromParent) {
+            _ = c.XFreeColormap(globals.display, attributes.colormap);
         };
+        if (options.transparent and visual == null) {
+            var info: h.XVisualInfo = undefined;
+            if (c.XMatchVisualInfo(globals.display, h.DefaultScreen(globals.display), 32, h.TrueColor, &info) == 0)
+                return error.NoTransparentVisual;
+            visual = info.visual;
+            depth = info.depth;
+            attributes.colormap = c.XCreateColormap(globals.display, h.DefaultRootWindow(globals.display), visual, h.AllocNone);
+        }
+        if (options.transparent and depth != 32) return error.NoTransparentVisual;
+        attributes.border_pixel = 0;
 
         const position: wio.Position = options.position orelse .{ .x = 0, .y = 0 };
         const size = if (options.scale) |base| options.size.multiply(globals.scale / base) else options.size;
@@ -354,7 +365,7 @@ pub const Window = struct {
             depth,
             h.InputOutput,
             visual,
-            h.CWEventMask | h.CWColormap,
+            h.CWEventMask | h.CWColormap | h.CWBorderPixel,
             &attributes,
         );
         errdefer _ = c.XDestroyWindow(globals.display, window);
@@ -407,7 +418,8 @@ pub const Window = struct {
             .ic = ic,
             .position = position,
             .size = options.size,
-            .opengl = if (build_options.opengl) .{ .config = config, .colormap = attributes.colormap } else .{},
+            .opengl = if (build_options.opengl) .{ .config = config } else .{},
+            .colormap = attributes.colormap,
             .drop = if (build_options.drop) .{ .callback = options.drop_callback } else .{},
         };
 
@@ -436,9 +448,7 @@ pub const Window = struct {
 
         _ = globals.windows.remove(self.window);
 
-        if (build_options.opengl) {
-            if (self.opengl.colormap != h.CopyFromParent) _ = c.XFreeColormap(globals.display, self.opengl.colormap);
-        }
+        if (self.colormap != h.CopyFromParent) _ = c.XFreeColormap(globals.display, self.colormap);
 
         _ = c.XDestroyIC(self.ic);
         _ = c.XDestroyWindow(globals.display, self.window);
@@ -493,7 +503,22 @@ pub const Window = struct {
         }
     }
 
+    pub fn setVisible(self: *Window, visible: bool) void {
+        if (self.mapped == visible) return;
+        self.mapped = visible;
+        _ = if (visible) c.XMapWindow(globals.display, self.window) else c.XUnmapWindow(globals.display, self.window);
+        internal.sendEvent(self.event_fn_data, if (visible) .visible else .hidden);
+    }
+
     pub fn startMove(self: *Window) void {
+        self.moveResize(8);
+    }
+
+    pub fn startResize(self: *Window, edge: wio.ResizeEdge) void {
+        self.moveResize(@backingInt(edge));
+    }
+
+    fn moveResize(self: *Window, direction: c_long) void {
         var root: h.Window = undefined;
         var child: h.Window = undefined;
         var rx: c_int = undefined;
@@ -508,7 +533,7 @@ pub const Window = struct {
             .message_type = atoms._NET_WM_MOVERESIZE,
             .format = 32,
         }) };
-        event.xclient.data.l = .{ rx, ry, 8, 1, 1 };
+        event.xclient.data.l = .{ rx, ry, direction, 1, 1 };
         _ = c.XUngrabPointer(globals.display, h.CurrentTime);
         _ = c.XSendEvent(globals.display, root, h.False, h.SubstructureRedirectMask | h.SubstructureNotifyMask, &event);
     }

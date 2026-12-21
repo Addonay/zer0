@@ -23,9 +23,29 @@ pub const OpKind = enum(u8) {
     group_push,
     group_pop,
     particle_batch,
+    gradient,
+};
+
+/// Coordinates are normalized to the operation bounds. Mesh colors are TL, TR, BR, BL.
+/// Stop storage must remain valid until frame preparation finishes.
+pub const GradientFill = union(enum) {
+    linear: struct { start: [2]f32, end: [2]f32, stops: []const @import("gradient.zig").Stop },
+    radial: struct { center: [2]f32, radius: f32, stops: []const @import("gradient.zig").Stop },
+    mesh: [4]color_space.LinearPremul,
+};
+
+pub const Particle = struct {
+    bounds: geometry.Rect,
+    color: color_space.LinearPremul,
+    radius: f32 = 0,
 };
 
 pub const PaintOp = struct {
+    /// Borrowed through prepareSnapshot. Stroke width uses border_width.
+    path: ?*const @import("path.zig").Path2D = null,
+    fill_rule: @import("path.zig").FillRule = .nonzero,
+    particles: []const Particle = &.{},
+    gradient: ?GradientFill = null,
     kind: OpKind,
     transform: ids.TransformId,
     clip: ids.ClipId,

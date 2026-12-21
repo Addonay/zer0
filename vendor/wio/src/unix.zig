@@ -285,6 +285,27 @@ pub const Window = union {
         }
     }
 
+    pub fn startMove(self: *Window) void {
+        switch (active) {
+            .x11 => self.x11.startMove(),
+            .wayland => self.wayland.startMove(),
+        }
+    }
+
+    pub fn startResize(self: *Window, edge: wio.ResizeEdge) void {
+        switch (active) {
+            .x11 => self.x11.startResize(edge),
+            .wayland => self.wayland.startResize(edge),
+        }
+    }
+
+    pub fn setVisible(self: *Window, visible: bool) void {
+        switch (active) {
+            .x11 => self.x11.setVisible(visible),
+            .wayland => self.wayland.setVisible(visible),
+        }
+    }
+
     pub fn setMode(self: *Window, mode: wio.WindowMode) void {
         switch (active) {
             .x11 => self.x11.setMode(mode),
