@@ -5,6 +5,14 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const params = .{ .target = target, .optimize = optimize };
+    const wuffs = b.addModule("wuffs", .{
+        .root_source_file = b.path("src/images/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const image_tests = b.addTest(.{ .name = "wuffs", .root_module = wuffs });
+    const test_images = b.step("test-images", "Run the standalone Wuffs tests");
+    test_images.dependOn(&b.addRunArtifact(image_tests).step);
     const wio_mod = try buildWioModule(b, target, optimize);
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
     const opts = b.addOptions();
@@ -17,6 +25,7 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "wuffs", .module = wuffs },
             .{ .name = "wio", .module = wio_mod },
             .{ .name = "zafi", .module = b.dependency("zafi", params).module("zafi") },
             .{ .name = "cozmic", .module = b.dependency("cozmic", .{ .target = target, .optimize = optimize, .@"system-libs" = system_fonts }).module("cozmic") },
@@ -151,8 +160,11 @@ pub fn build(b: *std.Build) !void {
     });
     const run_tests = b.addRunArtifact(tests);
     run_tests.addPassthruArgs();
-    b.step("test", "Run library tests").dependOn(&run_tests.step);
+    const test_all = b.step("test", "Run library tests");
+    test_all.dependOn(&run_tests.step);
+    test_all.dependOn(test_images);
     const check = b.step("check", "Check library, tests and demos");
+    check.dependOn(&image_tests.step);
     const chrome = b.addExecutable(.{
         .name = "zer0-chrome-probe",
         .root_module = b.createModule(.{
