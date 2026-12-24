@@ -474,6 +474,232 @@ fn runMilestoneB(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
         std.debug.print("PASS [gradients, paths, particles, backdrop blur]\n", .{});
     }
 
+    // Regression #17: large-sigma (14 px) backdrop_blur and content_blur produce smooth
+    // unimodal diffusion with zero discrete 5x5 ghost copies.
+    {
+        const Rect = scene.geometry.Rect;
+        var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 256, 256, sig_d);
+        defer target.deinit();
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(35)), .{ .scene = 35, .sequence = 0 }, Rect.init(0, 0, 256, 256), 1);
+        defer snap.deinit();
+        const blur_fx = try snap.effects.add(snap.effects.root_id, .{ .backdrop_blur = 14.0 });
+        try snap.paint.emitSolidRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, Rect.init(126, 20, 4, 216), .white_opaque, scene.ids.MountId.init(1, 1));
+        try snap.paint.emit(.{
+            .kind = .backdrop_blur,
+            .transform = snap.transforms.root_id,
+            .clip = snap.clips.root_id,
+            .effect = blur_fx,
+            .local_bounds = Rect.init(40, 40, 176, 176),
+            .ink_bounds = .{ .rect = Rect.init(40, 40, 176, 176) },
+        });
+        const px = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(px);
+        const center_r = readPixel(px, 256, 128, 128).r;
+        const mid_r = readPixel(px, 256, 142, 128).r;
+        const far_r = readPixel(px, 256, 168, 128).r;
+        if (!(center_r >= 15 and center_r <= 120 and mid_r > 5 and mid_r < center_r and far_r < mid_r)) {
+            std.debug.print("FAIL [issue17_backdrop_blur_14]: center={d}, +14={d}, +40={d}\n", .{ center_r, mid_r, far_r });
+            return error.PixelMismatch;
+        }
+        // Strict unimodal anti-ghosting check walking outward from x=128 in both directions.
+        var max_up_jump: i32 = 0;
+        var prev: i32 = @intCast(center_r);
+        var x: u32 = 129;
+        while (x <= 192) : (x += 1) {
+            const cur: i32 = @intCast(readPixel(px, 256, x, 128).r);
+            max_up_jump = @max(max_up_jump, cur - prev);
+            prev = cur;
+        }
+        prev = @intCast(center_r);
+        x = 127;
+        while (x >= 64) : (x -= 1) {
+            const cur: i32 = @intCast(readPixel(px, 256, x, 128).r);
+            max_up_jump = @max(max_up_jump, cur - prev);
+            prev = cur;
+        }
+        if (max_up_jump > 1) {
+            std.debug.print("FAIL [issue17_ghosting]: non-monotonic spike +{d} at sigma=14\n", .{max_up_jump});
+            return error.PixelMismatch;
+        }
+
+        // Also check large content_blur (sigma=14) on an isolated group.
+        snap.paint.clear();
+        const cb_fx = try snap.effects.add(snap.effects.root_id, .{ .content_blur = 14.0 });
+        try snap.paint.emit(.{ .kind = .group_push, .transform = snap.transforms.root_id, .clip = snap.clips.root_id, .effect = cb_fx, .local_bounds = .zero, .ink_bounds = .{ .rect = .zero } });
+        try snap.paint.emitSolidRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, Rect.init(126, 40, 4, 176), .white_opaque, scene.ids.MountId.init(1, 1));
+        try snap.paint.emit(.{ .kind = .group_pop, .transform = snap.transforms.root_id, .clip = snap.clips.root_id, .effect = cb_fx, .local_bounds = .zero, .ink_bounds = .{ .rect = .zero } });
+        const cb_px = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(cb_px);
+        const cb_center = readPixel(cb_px, 256, 128, 128).r;
+        const cb_mid = readPixel(cb_px, 256, 142, 128).r;
+        if (!(cb_center >= 15 and cb_center <= 120 and cb_mid > 5 and cb_mid < cb_center)) {
+            std.debug.print("FAIL [issue17_content_blur_14]: center={d}, +14={d}\n", .{ cb_center, cb_mid });
+            return error.PixelMismatch;
+        }
+        std.debug.print("PASS [issue17_large_sigma_no_ghosting]: center={d}, +14={d}, +40={d}, max_up={d}\n", .{ center_r, mid_r, far_r, max_up_jump });
+    }
+
+    // Regression #18: PaintOp.gradient and PaintOp.backdrop_blur honor asymmetric op.radii natively
+    // without consuming a rounded clip slot (tested on both large-sigma pyramid and small-sigma k=0 paths).
+    {
+        const Rect = scene.geometry.Rect;
+        const Color = scene.color_space.LinearPremul;
+        var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 128, 128, sig_d);
+        defer target.deinit();
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(36)), .{ .scene = 36, .sequence = 0 }, Rect.init(0, 0, 128, 128), 1);
+        defer snap.deinit();
+
+        const stops = [_]scene.gradient.Stop{
+            .{ .position = 0, .color = Color.white_opaque },
+            .{ .position = 1, .color = Color.fromSrgbHex(0xff0000, 1) },
+        };
+        try snap.paint.emit(.{
+            .kind = .gradient,
+            .transform = snap.transforms.root_id,
+            .clip = snap.clips.root_id,
+            .effect = snap.effects.root_id,
+            .local_bounds = Rect.init(0, 0, 128, 128),
+            .ink_bounds = .{ .rect = Rect.init(0, 0, 128, 128) },
+            .radii = .{ .tl = 28, .br = 28 },
+            .gradient = .{ .linear = .{ .start = .{ 0, 0 }, .end = .{ 1, 0 }, .stops = &stops } },
+        });
+        const grad_px = try renderAndRead(allocator, dev, renderer, &snap, &target);
+        defer allocator.free(grad_px);
+        try std.testing.expect(readPixel(grad_px, 128, 1, 1).isBlack());
+        try std.testing.expect(readPixel(grad_px, 128, 126, 126).isBlack());
+        try std.testing.expect(readPixel(grad_px, 128, 126, 1).r > 240 and readPixel(grad_px, 128, 126, 1).g < 15);
+        const bl_px = readPixel(grad_px, 128, 1, 126);
+        try std.testing.expect(bl_px.r > 240 and bl_px.g > 240 and bl_px.b > 240);
+
+        // Rounded backdrop_blur at both sigma=2.0 (k=0 sh_blur) and sigma=14.0 (k=2 sh_textured).
+        for ([_]f64{ 2.0, 14.0 }) |sigma| {
+            snap.paint.clear();
+            // High-contrast 2px alternating white/black stripes behind the blur box.
+            var sx: f32 = 0;
+            while (sx < 128) : (sx += 4) {
+                try snap.paint.emitSolidRect(snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, Rect.init(sx, 0, 2, 128), .white_opaque, scene.ids.MountId.init(1, 1));
+            }
+            const fx = try snap.effects.add(snap.effects.root_id, .{ .backdrop_blur = sigma });
+            try snap.paint.emit(.{
+                .kind = .backdrop_blur,
+                .transform = snap.transforms.root_id,
+                .clip = snap.clips.root_id,
+                .effect = fx,
+                .local_bounds = Rect.init(16, 16, 96, 96),
+                .ink_bounds = .{ .rect = Rect.init(16, 16, 96, 96) },
+                .radii = .{ .tl = 32, .br = 32 },
+            });
+            const bpx = try renderAndRead(allocator, dev, renderer, &snap, &target);
+            defer allocator.free(bpx);
+            // Center (64, 64) is blurred into mid-gray.
+            const mid = readPixel(bpx, 128, 64, 64).r;
+            // Sharp TR corner (109, 18) is inside rounded rect -> blurred mid-gray.
+            const tr_in = readPixel(bpx, 128, 109, 18).r;
+            // Outside TL rounded corner (17, 17) lies on white stripe x=16..18 -> stays crisp 255!
+            const tl_out_w = readPixel(bpx, 128, 17, 17).r;
+            // Outside TL rounded corner (19, 17) lies on black stripe x=18..20 -> stays crisp 0!
+            const tl_out_b = readPixel(bpx, 128, 19, 17).r;
+            // Outside BR rounded corner (109, 110) lies on white stripe x=108..110 -> stays crisp 255!
+            const br_out_w = readPixel(bpx, 128, 109, 110).r;
+            if (!(mid > 80 and mid < 180 and tr_in > 80 and tr_in < 180 and tl_out_w == 255 and tl_out_b == 0 and br_out_w == 255)) {
+                std.debug.print("FAIL [issue18_backdrop_radii sigma={d:.1}]: mid={d} tr={d} tl_w={d} tl_b={d} br_w={d}\n", .{ sigma, mid, tr_in, tl_out_w, tl_out_b, br_out_w });
+                return error.PixelMismatch;
+            }
+        }
+        std.debug.print("PASS [issue18_gradient_and_backdrop_blur_radii]\n", .{});
+    }
+
+    // Regression #19: sRGB linear_blending=true R8 glyphs compensate coverage by foreground luminance
+    // (no light-on-dark bloat, symmetric dark-on-light weight, unchanged on UNORM targets).
+    {
+        const Rect = scene.geometry.Rect;
+        const sig_srgb: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .srgb8a8, .depth_format = .none, .sample_count = 1 };
+        const sig_unorm: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .none, .sample_count = 1 };
+        var t_srgb = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 32, 32, sig_srgb);
+        defer t_srgb.deinit();
+        var t_unorm = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 32, 32, sig_unorm);
+        defer t_unorm.deinit();
+
+        // Create two 4x4 R8 masks: cov=64/255 (~0.25) and cov=128/255 (~0.50).
+        const mask_vals = [_]u8{ 64, 128 };
+        var imgs: [2]gpu.Image = undefined;
+        var views: [2]gpu.View = undefined;
+        for (mask_vals, 0..) |val, i| {
+            imgs[i] = try dev.createImage(.{ .width = 4, .height = 4, .format = .r8, .usage = .{ .writes = .copy } });
+            const stg = try dev.createBuffer(.{ .size = 16, .usage = .{ .staging = true, .copy_src = true, .writes = .transient } });
+            defer dev.destroy(stg);
+            const data: [16]u8 = @splat(val);
+            dev.writeBuffer(stg, 0, &data);
+            dev.copyBufferToImage(.{ .src = stg, .dst = imgs[i], .region = .{ .width = 4, .height = 4 }, .layout = .{ .bytes_per_row = 4 } });
+            views[i] = try dev.createView(.{ .texture = .{ .image = imgs[i] } });
+        }
+        defer for (0..2) |i| {
+            dev.destroy(views[i]);
+            dev.destroy(imgs[i]);
+        };
+
+        const MaskResolver = struct {
+            views: [2]gpu.View,
+            sampler: gpu.Sampler,
+            fn resolve(ctx: ?*anyopaque, id: u32) ?renderer_mod.gpu_renderer.TextureBinding {
+                const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+                if (id < 1 or id > 2) return null;
+                return .{ .view = self.views[id - 1], .sampler = self.sampler };
+            }
+        };
+        var mres = MaskResolver{ .views = views, .sampler = renderer.sampler_linear };
+        const tres = renderer_mod.gpu_renderer.TextureResolver{ .ctx = &mres, .resolve_fn = MaskResolver.resolve };
+
+        var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(37)), .{ .scene = 37, .sequence = 0 }, Rect.init(0, 0, 32, 32), 1);
+        defer snap.deinit();
+
+        // White glyphs (cov=0.25 at left, cov=0.50 at right) over black on sRGB target.
+        try snap.paint.emit(.{ .kind = .glyph_run, .transform = snap.transforms.root_id, .clip = snap.clips.root_id, .effect = snap.effects.root_id, .local_bounds = Rect.init(2, 2, 10, 10), .ink_bounds = .{ .rect = Rect.init(2, 2, 10, 10) }, .color = .white_opaque, .texture_id = 1 });
+        try snap.paint.emit(.{ .kind = .glyph_run, .transform = snap.transforms.root_id, .clip = snap.clips.root_id, .effect = snap.effects.root_id, .local_bounds = Rect.init(18, 2, 10, 10), .ink_bounds = .{ .rect = Rect.init(18, 2, 10, 10) }, .color = .white_opaque, .texture_id = 2 });
+
+        const srgb_w_frame = try renderer.prepareSnapshot(&snap, sig_srgb, 32, 32, .black_opaque, tres);
+        renderer.executePass(srgb_w_frame, .{ .attachments = t_srgb.attachments() }, true);
+        const srgb_w_px = try allocator.alloc(u8, 32 * 32 * 4);
+        defer allocator.free(srgb_w_px);
+        try dev.readImage(t_srgb.color_img, .{}, srgb_w_px, .{});
+        const w25 = readPixel(srgb_w_px, 32, 7, 7).r;
+        const w50 = readPixel(srgb_w_px, 32, 23, 7).r;
+        // Uncompensated linear-blending would output w25~137 (+112% bloat) and w50~188 (+46% bloat).
+        // Compensated sRGB outputs w25~71 and w50~137, closely matching perceptual 64 and 128.
+        if (!(w25 >= 58 and w25 <= 82 and w50 >= 122 and w50 <= 148)) {
+            std.debug.print("FAIL [issue19_srgb_white_on_black]: w25={d} (expect ~71), w50={d} (expect ~137)\n", .{ w25, w50 });
+            return error.PixelMismatch;
+        }
+
+        // Same scene on UNORM target -> exact uncompensated 64 and 128!
+        const unorm_frame = try renderer.prepareSnapshot(&snap, sig_unorm, 32, 32, .black_opaque, tres);
+        renderer.executePass(unorm_frame, .{ .attachments = t_unorm.attachments() }, true);
+        const unorm_px = try allocator.alloc(u8, 32 * 32 * 4);
+        defer allocator.free(unorm_px);
+        try dev.readImage(t_unorm.color_img, .{}, unorm_px, .{});
+        const unorm25 = readPixel(unorm_px, 32, 7, 7).r;
+        const unorm50 = readPixel(unorm_px, 32, 23, 7).r;
+        if (!(@abs(@as(i32, unorm25) - 64) <= 1 and @abs(@as(i32, unorm50) - 128) <= 1)) {
+            std.debug.print("FAIL [issue19_unorm_unchanged]: unorm25={d}, unorm50={d}\n", .{ unorm25, unorm50 });
+            return error.PixelMismatch;
+        }
+
+        // Black glyph (cov=0.50) over white on sRGB target -> symmetric ~136 (not ~188 washed out!).
+        snap.paint.clear();
+        try snap.paint.emit(.{ .kind = .glyph_run, .transform = snap.transforms.root_id, .clip = snap.clips.root_id, .effect = snap.effects.root_id, .local_bounds = Rect.init(8, 8, 16, 16), .ink_bounds = .{ .rect = Rect.init(8, 8, 16, 16) }, .color = .black_opaque, .texture_id = 2 });
+        const srgb_b_frame = try renderer.prepareSnapshot(&snap, sig_srgb, 32, 32, .white_opaque, tres);
+        renderer.executePass(srgb_b_frame, .{ .attachments = t_srgb.attachments() }, true);
+        const srgb_b_px = try allocator.alloc(u8, 32 * 32 * 4);
+        defer allocator.free(srgb_b_px);
+        try dev.readImage(t_srgb.color_img, .{}, srgb_b_px, .{});
+        const b50 = readPixel(srgb_b_px, 32, 16, 16).r;
+        if (!(b50 >= 122 and b50 <= 148)) {
+            std.debug.print("FAIL [issue19_srgb_black_on_white]: b50={d} (expect ~136)\n", .{b50});
+            return error.PixelMismatch;
+        }
+        std.debug.print("PASS [issue19_srgb_glyph_compensation]: srgb_w25={d} srgb_w50={d} srgb_b50={d} unorm=({d},{d})\n", .{ w25, w50, b50, unorm25, unorm50 });
+    }
+
     // Three nested clips, including a rotated local rectangle.
     {
         var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 200, 180, sig_d);

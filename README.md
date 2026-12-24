@@ -131,8 +131,9 @@ Swapchains default to sRGB attachments for linear premultiplied paint colors. In
 
 - `.gradient` uses normalized bounds coordinates, up to eight sorted stops for linear or radial fills, or four mesh colors in clockwise order from top left.
 - `.path_fill` and `.path_stroke` borrow a `Path2D`. Include the stroke in the supplied bounds. Fills use scanline winding and strokes use round joins and caps with pixel-center coverage. `.particle_batch` takes a slice of colored rectangles with an optional radius. Keep all borrowed data alive through `prepareSnapshot`.
-- `.backdrop_blur` samples earlier draws in its current pass. A `.glass` effect adds tint. Set `.content_blur` on a group push to filter the group on composition. The filter uses a fixed 5×5 kernel. Backdrop capture requires a single-sample target.
-- Rounded fills, borders, shadows and images carry four radii. Six affine clips fit in the fragment uniform block. Perspective clips and complex masks remain unsupported.
+- `.backdrop_blur` samples earlier draws in its current pass. A `.glass` effect adds tint. Set `.content_blur` on a group push to filter the group on composition. Blurs use a separable 17-tap (9-fetch bilinear) Gaussian kernel with a progressive 5-tap Dual-Kawase downsample pyramid for `sigma > 3.5` px (eliminating large-sigma ghosting). Backdrop capture requires a single-sample target.
+- Rounded fills, borders, shadows, images, gradients, and backdrop blurs carry four independent corner radii natively (without consuming clip slots). Six affine clips fit in the fragment uniform block. Perspective clips and complex masks remain unsupported.
+- When rendering R8 alpha-mask glyphs onto sRGB linear-blending targets (`linear_blending = true`), `fs_ui_glyph` applies foreground-luminance gamma compensation so light-on-dark text does not bloat and dark-on-light text retains perceptual weight; UNORM targets (`linear_blending = false`) pass raw coverage through unchanged.
 - Assign `GpuRenderer.custom_materials` to handle `.material` operations by pipeline ID. The resolver receives the target signature. Return a compatible UI quad pipeline with frame and clip uniforms in slots 0 and 1, optional uniform blocks starting at 2, views and samplers. Keep bindings alive through execution. Returning null falls back to the foil resolver.
 
 ### Fonts

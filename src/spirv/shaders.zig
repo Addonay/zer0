@@ -293,7 +293,7 @@ fn buildFillFrag(allocator: std.mem.Allocator, comptime gradient: bool) ![]align
     const clip_d = try declareClipUbo(&mb, f32_t, bool_t, v2f_t, v4f_t, fc_var);
 
     const block = if (gradient) blk: {
-        const members: [10]types.TypeId = @splat(v4f_t);
+        const members: [11]types.TypeId = @splat(v4f_t);
         const ty = try mb.typeStruct(&members);
         try mb.decorate(ty.raw(), .block, &.{});
         for (0..members.len) |i| try mb.memberDecorate(ty, @intCast(i), .offset, &.{@intCast(i * 16)});
@@ -306,7 +306,7 @@ fn buildFillFrag(allocator: std.mem.Allocator, comptime gradient: bool) ![]align
     const main_fn = try mb.beginFunction(void_t, fn_t);
     _ = try mb.label();
     const col = if (!gradient) try mb.load(v4f_t, in_col.raw()) else blk: {
-        var data: [10]types.Id = undefined;
+        var data: [11]types.Id = undefined;
         for (&data, 0..) |*item, i| {
             const idx = try mb.constI32(@intCast(i));
             item.* = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, block.raw(), &.{idx.raw()})).raw());
@@ -314,7 +314,7 @@ fn buildFillFrag(allocator: std.mem.Allocator, comptime gradient: bool) ![]align
         const uv = try mb.load(v2f_t, in_uv.raw());
         const x = try mb.compositeExtract(f32_t, uv.raw(), 0);
         const y = try mb.compositeExtract(f32_t, uv.raw(), 1);
-        const mode = try mb.compositeExtract(f32_t, (try mb.load(v4f_t, in_params.raw())).raw(), 0);
+        const mode = try mb.compositeExtract(f32_t, data[10].raw(), 0);
         const radial = try mb.emitResult(.f_ord_greater_than, bool_t, &.{ mode.raw(), clip_d.c_half.raw() });
         const distance = try mb.extGlsl(f32_t, .length, &.{uv.raw()});
         const t = try mb.emitResult(.select, f32_t, &.{ radial.raw(), distance.raw(), x.raw() });
@@ -336,7 +336,13 @@ fn buildFillFrag(allocator: std.mem.Allocator, comptime gradient: bool) ![]align
         const mesh = try mixColor(&mb, clip_d, top, bottom, y);
         const use_mesh = try mb.emitResult(.f_ord_greater_than, bool_t, &.{ mode.raw(), clip_d.c_15.raw() });
         const factor = try mb.emitResult(.select, f32_t, &.{ use_mesh.raw(), clip_d.c_1f.raw(), clip_d.c_0f.raw() });
-        break :blk try mixColor(&mb, clip_d, result, mesh, factor);
+        const grad_col = try mixColor(&mb, clip_d, result, mesh, factor);
+        const fc = try mb.load(v4f_t, fc_var.raw());
+        const xy = try mb.vectorShuffle(v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
+        const rect = try mb.load(v4f_t, in_rect.raw());
+        const radius = try cornerRadius(&mb, clip_d, xy, rect, try mb.load(v4f_t, in_params.raw()));
+        const cov = try emitSingleRoundedClipCov(&mb, clip_d, xy, rect, radius);
+        break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ grad_col.raw(), cov.raw() });
     };
     const out_col = try emitRoundedClipMultiply(&mb, clip_d, col);
     try mb.store(out_var.raw(), out_col.raw());
@@ -481,18 +487,30 @@ pub fn buildUiShapeFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
     return mb.finalizeBytes(allocator);
 }
 
+const SampledMode = enum { textured, glyph, blur, downsample };
+
 /// Pure-Zig fragment shader for separate-image/sampler bindings expected by
 /// `src/gpu/backends/vulkan/descriptor_sets.zig` (`set=1, b0` image, `set=1, b1` sampler).
-/// When `alpha_mask_only` is true, uses `.r` channel as glyph coverage multiplying `loc 1` color.
+/// When `alpha_mask_only` is true, uses `.r` channel as glyph coverage multiplying `loc 1` color,
+/// with perceptual foreground-luminance gamma compensation when `in_params.x > 0.5` (sRGB linear target).
 pub fn buildUiSampledFrag(allocator: std.mem.Allocator, alpha_mask_only: bool) ![]align(4) u8 {
-    return buildSampled(allocator, alpha_mask_only, false);
+    return if (alpha_mask_only) buildSampled(allocator, .glyph) else buildSampled(allocator, .textured);
 }
 
+/// Pure-Zig separable 17-tap (9 hardware-bilinear fetches) 1D Gaussian blur shader
+/// reading `BlurKernelUniforms` at `set=0, binding=2` and applying native corner radii SDF
+/// from `in_params` / `in_rect`.
 pub fn buildUiBlurFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
-    return buildSampled(allocator, false, true);
+    return buildSampled(allocator, .blur);
 }
 
-fn buildSampled(allocator: std.mem.Allocator, alpha_mask_only: bool, comptime blur: bool) ![]align(4) u8 {
+/// Pure-Zig 5-tap Dual-Kawase (`[1,3,3,1]/8` B-spline) 2× prefilter downsample shader
+/// reading `(1/src_w, 1/src_h)` from `in_params.xy`.
+pub fn buildUiDownsampleFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
+    return buildSampled(allocator, .downsample);
+}
+
+fn buildSampled(allocator: std.mem.Allocator, comptime mode: SampledMode) ![]align(4) u8 {
     var mb = module.ModuleBuilder.init(allocator);
     defer mb.deinit();
 
@@ -505,6 +523,7 @@ fn buildSampled(allocator: std.mem.Allocator, alpha_mask_only: bool, comptime bl
     const f32_t = try mb.typeFloat(32);
     const bool_t = try mb.typeBool();
     const v2f_t = try mb.typeVector(f32_t, 2);
+    const v3f_t = if (mode == .glyph) try mb.typeVector(f32_t, 3) else {};
     const v4f_t = try mb.typeVector(f32_t, 4);
     const img_t = try mb.typeImage2D(f32_t, .unknown);
     const smp_t = try mb.typeSampler();
@@ -538,6 +557,18 @@ fn buildSampled(allocator: std.mem.Allocator, alpha_mask_only: bool, comptime bl
 
     const clip_d = try declareClipUbo(&mb, f32_t, bool_t, v2f_t, v4f_t, fc_var);
 
+    const blur_ubo = if (mode == .blur) blk: {
+        const members: [3]types.TypeId = @splat(v4f_t);
+        const ty = try mb.typeStruct(&members);
+        try mb.decorate(ty.raw(), .block, &.{});
+        for (0..members.len) |i| try mb.memberDecorate(ty, @intCast(i), .offset, &.{@intCast(i * 16)});
+        const ptr = try mb.typePointer(.uniform, ty);
+        const variable = try mb.globalVar(ptr, .uniform);
+        try mb.decorate(variable.raw(), .descriptor_set, &.{0});
+        try mb.decorate(variable.raw(), .binding, &.{2});
+        break :blk variable;
+    } else {};
+
     const main_fn = try mb.beginFunction(void_t, fn_t);
     _ = try mb.label();
     const uv = try mb.load(v2f_t, in_uv.raw());
@@ -546,37 +577,107 @@ fn buildSampled(allocator: std.mem.Allocator, alpha_mask_only: bool, comptime bl
     const smp = try mb.load(smp_t, smp_var.raw());
     const combined = try mb.emitResult(.sampled_image, simp_t, &.{ img.raw(), smp.raw() });
     const texel = try mb.emitResult(.image_sample_implicit_lod, v4f_t, &.{ combined.raw(), uv.raw() });
-    const raw_col = if (blur) blk: {
-        // 5x5 binomial approximation. The input step is sigma in texture coordinates.
-        const params = try mb.load(v4f_t, in_params.raw());
-        const step = try mb.vectorShuffle(v2f_t, params.raw(), params.raw(), &.{ 0, 1 });
-        const weights = [_]f32{ 1, 4, 6, 4, 1 };
-        var sum = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ texel.raw(), (try mb.constF32(36.0 / 256.0)).raw() });
-        for (weights, 0..) |wy, iy| {
-            for (weights, 0..) |wx, ix| {
-                if (ix == 2 and iy == 2) continue;
-                const dx = try mb.constF32(@as(f32, @floatFromInt(ix)) - 2);
-                const dy = try mb.constF32(@as(f32, @floatFromInt(iy)) - 2);
-                const offset = try mb.constComposite(v2f_t, &.{ dx, dy });
-                const delta = try mb.emitResult(.f_mul, v2f_t, &.{ offset.raw(), step.raw() });
+    const raw_col = switch (mode) {
+        .blur => blk: {
+            // Separable 17-tap (9 hardware-bilinear fetches) 1D Gaussian blur + native corner radii SDF.
+            const dir_w0 = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, blur_ubo.raw(), &.{(try mb.constI32(0)).raw()})).raw());
+            const offsets = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, blur_ubo.raw(), &.{(try mb.constI32(1)).raw()})).raw());
+            const weights = try mb.load(v4f_t, (try mb.accessChain(clip_d.ptr_ubo_v4f, blur_ubo.raw(), &.{(try mb.constI32(2)).raw()})).raw());
+            const dir_xy = try mb.vectorShuffle(v2f_t, dir_w0.raw(), dir_w0.raw(), &.{ 0, 1 });
+            const w0 = try mb.compositeExtract(f32_t, dir_w0.raw(), 2);
+            var sum = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ texel.raw(), w0.raw() });
+            inline for (0..4) |i| {
+                const off = try mb.compositeExtract(f32_t, offsets.raw(), i);
+                const wt = try mb.compositeExtract(f32_t, weights.raw(), i);
+                const delta = try mb.emitResult(.vector_times_scalar, v2f_t, &.{ dir_xy.raw(), off.raw() });
+                const uv_pos = try mb.emitResult(.f_add, v2f_t, &.{ uv.raw(), delta.raw() });
+                const uv_neg = try mb.emitResult(.f_sub, v2f_t, &.{ uv.raw(), delta.raw() });
+                const s_pos = try mb.emitResult(.image_sample_implicit_lod, v4f_t, &.{ combined.raw(), uv_pos.raw() });
+                const s_neg = try mb.emitResult(.image_sample_implicit_lod, v4f_t, &.{ combined.raw(), uv_neg.raw() });
+                const pair = try mb.emitResult(.f_add, v4f_t, &.{ s_pos.raw(), s_neg.raw() });
+                const term = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ pair.raw(), wt.raw() });
+                sum = try mb.emitResult(.f_add, v4f_t, &.{ sum.raw(), term.raw() });
+            }
+            const tinted = try mb.emitResult(.f_mul, v4f_t, &.{ sum.raw(), col.raw() });
+            const fc = try mb.load(v4f_t, fc_var.raw());
+            const xy = try mb.vectorShuffle(v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
+            const rect = try mb.load(v4f_t, in_rect.raw());
+            const radius = try cornerRadius(&mb, clip_d, xy, rect, try mb.load(v4f_t, in_params.raw()));
+            const cov = try emitSingleRoundedClipCov(&mb, clip_d, xy, rect, radius);
+            break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ tinted.raw(), cov.raw() });
+        },
+        .downsample => blk: {
+            // 5-tap Dual-Kawase prefilter: 0.5 * center + 0.125 * sum of 4 diagonal ±step corners.
+            const params = try mb.load(v4f_t, in_params.raw());
+            const sx = try mb.compositeExtract(f32_t, params.raw(), 0);
+            const sy = try mb.compositeExtract(f32_t, params.raw(), 1);
+            const nsx = try mb.emitResult(.f_negate, f32_t, &.{sx.raw()});
+            const nsy = try mb.emitResult(.f_negate, f32_t, &.{sy.raw()});
+            const c_0125 = try mb.constF32(0.125);
+            var sum = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ texel.raw(), clip_d.c_half.raw() });
+            const corners = [4][2]types.Id{
+                .{ nsx, nsy },
+                .{ sx, nsy },
+                .{ nsx, sy },
+                .{ sx, sy },
+            };
+            for (corners) |c| {
+                const delta = try mb.compositeConstruct(v2f_t, &.{ c[0].raw(), c[1].raw() });
                 const coord = try mb.emitResult(.f_add, v2f_t, &.{ uv.raw(), delta.raw() });
                 const sample = try mb.emitResult(.image_sample_implicit_lod, v4f_t, &.{ combined.raw(), coord.raw() });
-                const value = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ sample.raw(), (try mb.constF32(wx * wy / 256)).raw() });
-                sum = try mb.emitResult(.f_add, v4f_t, &.{ sum.raw(), value.raw() });
+                const term = try mb.emitResult(.vector_times_scalar, v4f_t, &.{ sample.raw(), c_0125.raw() });
+                sum = try mb.emitResult(.f_add, v4f_t, &.{ sum.raw(), term.raw() });
             }
-        }
-        break :blk try mb.emitResult(.f_mul, v4f_t, &.{ sum.raw(), col.raw() });
-    } else if (alpha_mask_only) blk: {
-        const cov = try mb.compositeExtract(f32_t, texel.raw(), 0);
-        break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ col.raw(), cov.raw() });
-    } else blk: {
-        const fc = try mb.load(v4f_t, fc_var.raw());
-        const xy = try mb.vectorShuffle(v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
-        const rect = try mb.load(v4f_t, in_rect.raw());
-        const radius = try cornerRadius(&mb, clip_d, xy, rect, try mb.load(v4f_t, in_params.raw()));
-        const cov = try emitSingleRoundedClipCov(&mb, clip_d, xy, rect, radius);
-        const tinted = try mb.emitResult(.f_mul, v4f_t, &.{ texel.raw(), col.raw() });
-        break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ tinted.raw(), cov.raw() });
+            break :blk try mb.emitResult(.f_mul, v4f_t, &.{ sum.raw(), col.raw() });
+        },
+        .glyph => blk: {
+            // R8 alpha-mask coverage. When targeting an sRGB linear-blending surface (in_params.x > 0.5),
+            // apply foreground-luminance gamma compensation so light-on-dark glyphs do not bloat and
+            // dark-on-light glyphs do not thin out relative to perceptual sRGB compositing.
+            const cov = try mb.compositeExtract(f32_t, texel.raw(), 0);
+            const params = try mb.load(v4f_t, in_params.raw());
+            const srgb_flag = try mb.compositeExtract(f32_t, params.raw(), 0);
+            const is_srgb = try mb.emitResult(.f_ord_greater_than, bool_t, &.{ srgb_flag.raw(), clip_d.c_half.raw() });
+
+            const col_a = try mb.compositeExtract(f32_t, col.raw(), 3);
+            const safe_a = try mb.extGlsl(f32_t, .f_max, &.{ col_a.raw(), (try mb.constF32(0.0001)).raw() });
+            const inv_a = try mb.emitResult(.f_div, f32_t, &.{ clip_d.c_1f.raw(), safe_a.raw() });
+            const col_rgb = try mb.vectorShuffle(v3f_t, col.raw(), col.raw(), &.{ 0, 1, 2 });
+            const fg_rgb = try mb.emitResult(.vector_times_scalar, v3f_t, &.{ col_rgb.raw(), inv_a.raw() });
+            const luma_w = try mb.constComposite(v3f_t, &.{
+                try mb.constF32(0.2126),
+                try mb.constF32(0.7152),
+                try mb.constF32(0.0722),
+            });
+            const y_raw = try mb.emitResult(.dot, f32_t, &.{ fg_rgb.raw(), luma_w.raw() });
+            const y_lin = try mb.extGlsl(f32_t, .f_clamp, &.{ y_raw.raw(), clip_d.c_0f.raw(), clip_d.c_1f.raw() });
+            const luma = try mb.extGlsl(f32_t, .sqrt, &.{y_lin.raw()});
+            const w = try mb.extGlsl(f32_t, .smooth_step, &.{
+                (try mb.constF32(0.15)).raw(),
+                (try mb.constF32(0.65)).raw(),
+                luma.raw(),
+            });
+            // cov_adj = mix(1 - (1 - cov)^2, cov^2, w) = cov * (1 + (1 - 2*w) * (1 - cov))
+            const two_w = try mb.emitResult(.f_add, f32_t, &.{ w.raw(), w.raw() });
+            const bias = try mb.emitResult(.f_sub, f32_t, &.{ clip_d.c_1f.raw(), two_w.raw() });
+            const one_minus_cov = try mb.emitResult(.f_sub, f32_t, &.{ clip_d.c_1f.raw(), cov.raw() });
+            const scale_f = try mb.emitResult(.f_add, f32_t, &.{
+                clip_d.c_1f.raw(),
+                (try mb.emitResult(.f_mul, f32_t, &.{ bias.raw(), one_minus_cov.raw() })).raw(),
+            });
+            const cov_adj = try mb.emitResult(.f_mul, f32_t, &.{ cov.raw(), scale_f.raw() });
+            const eff_cov = try mb.emitResult(.select, f32_t, &.{ is_srgb.raw(), cov_adj.raw(), cov.raw() });
+            break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ col.raw(), eff_cov.raw() });
+        },
+        .textured => blk: {
+            const fc = try mb.load(v4f_t, fc_var.raw());
+            const xy = try mb.vectorShuffle(v2f_t, fc.raw(), fc.raw(), &.{ 0, 1 });
+            const rect = try mb.load(v4f_t, in_rect.raw());
+            const radius = try cornerRadius(&mb, clip_d, xy, rect, try mb.load(v4f_t, in_params.raw()));
+            const cov = try emitSingleRoundedClipCov(&mb, clip_d, xy, rect, radius);
+            const tinted = try mb.emitResult(.f_mul, v4f_t, &.{ texel.raw(), col.raw() });
+            break :blk try mb.emitResult(.vector_times_scalar, v4f_t, &.{ tinted.raw(), cov.raw() });
+        },
     };
     const out_col = try emitRoundedClipMultiply(&mb, clip_d, raw_col);
     try mb.store(out_var.raw(), out_col.raw());
@@ -1216,9 +1317,12 @@ test "all pure-Zig emitted SPIR-V shaders pass structural validator and reflecti
     const built = [_]struct { name: []const u8, bytes: []align(4) u8, model: spec.ExecutionModel, entry: []const u8 }{
         .{ .name = "ui_quad.vert", .bytes = try buildUiQuadVert(alloc), .model = .vertex, .entry = "main" },
         .{ .name = "ui_solid.frag", .bytes = try buildUiSolidFrag(alloc), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_gradient.frag", .bytes = try buildGradientFrag(alloc), .model = .fragment, .entry = "main" },
         .{ .name = "ui_shape.frag", .bytes = try buildUiShapeFrag(alloc), .model = .fragment, .entry = "main" },
         .{ .name = "ui_textured.frag", .bytes = try buildUiSampledFrag(alloc, false), .model = .fragment, .entry = "main" },
         .{ .name = "ui_glyph.frag", .bytes = try buildUiSampledFrag(alloc, true), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_blur.frag", .bytes = try buildUiBlurFrag(alloc), .model = .fragment, .entry = "main" },
+        .{ .name = "ui_downsample.frag", .bytes = try buildUiDownsampleFrag(alloc), .model = .fragment, .entry = "main" },
         .{ .name = "ui_foil.frag", .bytes = try buildUiFoilFrag(alloc), .model = .fragment, .entry = "main" },
         .{ .name = "fullscreen.vert", .bytes = try buildFullscreenVert(alloc), .model = .vertex, .entry = "main" },
         .{ .name = "solid.frag", .bytes = try buildSolidColorFrag(alloc), .model = .fragment, .entry = "main" },
@@ -1242,7 +1346,7 @@ test "all pure-Zig emitted SPIR-V shaders pass structural validator and reflecti
     }
 
     // Verify foil shader reflects exact spec/44 descriptor sets 2 & 3!
-    const foil_words = std.mem.bytesAsSlice(u32, built[11].bytes);
+    const foil_words = std.mem.bytesAsSlice(u32, built[14].bytes);
     var foil_info = try reflect.reflect(alloc, foil_words);
     defer foil_info.deinit();
     try std.testing.expect(foil_info.findBinding(2, 0) != null); // art

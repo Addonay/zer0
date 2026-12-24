@@ -31,6 +31,56 @@ pub const BlurUniforms = extern struct {
     weights: [4]f32, // (w0, w1, w2, w3)
 };
 
+/// Separable 17-tap (9 hardware-bilinear fetches) 1D Gaussian blur kernel
+/// matching `spirv.shaders.buildUiBlurFrag` (`set=0, binding=2`, 48 B std140).
+pub const BlurKernelUniforms = extern struct {
+    /// `(dir_x, dir_y, w0, 0)` where `dir_xy` is the 1-texel UV step along the pass axis.
+    dir_w0: [4]f32,
+    /// Bilinear tap offsets (in source texels) for symmetric pairs `(1,2), (3,4), (5,6), (7,8)`.
+    offsets: [4]f32,
+    /// Combined weights for each symmetric pair (applied to both `+offset` and `-offset`).
+    weights: [4]f32,
+
+    pub fn gaussian17(sigma: f32, dir_x: f32, dir_y: f32) BlurKernelUniforms {
+        if (!(sigma > 1e-4) or !std.math.isFinite(sigma)) {
+            return .{
+                .dir_w0 = .{ dir_x, dir_y, 1.0, 0.0 },
+                .offsets = .{ 1.0, 3.0, 5.0, 7.0 },
+                .weights = .{ 0.0, 0.0, 0.0, 0.0 },
+            };
+        }
+        const inv_2s2: f64 = 1.0 / (2.0 * @as(f64, sigma) * @as(f64, sigma));
+        var g: [9]f64 = undefined;
+        g[0] = 1.0;
+        var sum: f64 = 1.0;
+        for (1..9) |k| {
+            const kf: f64 = @floatFromInt(k);
+            g[k] = @exp(-(kf * kf) * inv_2s2);
+            sum += 2.0 * g[k];
+        }
+        const inv_sum = 1.0 / sum;
+        for (&g) |*v| v.* *= inv_sum;
+
+        var offsets: [4]f32 = undefined;
+        var weights: [4]f32 = undefined;
+        for (0..4) |p| {
+            const k1 = 2 * p + 1;
+            const k2 = 2 * p + 2;
+            const w = g[k1] + g[k2];
+            weights[p] = @floatCast(w);
+            offsets[p] = if (w > 1e-12)
+                @floatCast((@as(f64, @floatFromInt(k1)) * g[k1] + @as(f64, @floatFromInt(k2)) * g[k2]) / w)
+            else
+                @floatFromInt(k1);
+        }
+        return .{
+            .dir_w0 = .{ dir_x, dir_y, @floatCast(g[0]), 0.0 },
+            .offsets = offsets,
+            .weights = weights,
+        };
+    }
+};
+
 pub const GradientUniforms = extern struct {
     axis_xyxy: [4]f32,
     color_a: [4]f32,
@@ -84,6 +134,7 @@ comptime {
     spirv.types.assertStd140(RoundedRectUniforms, 48);
     spirv.types.assertStd140(TexturedQuadUniforms, 16);
     spirv.types.assertStd140(BlurUniforms, 32);
+    spirv.types.assertStd140(BlurKernelUniforms, 48);
     spirv.types.assertStd140(GradientUniforms, 64);
     spirv.types.assertStd140(FrameUniforms, 16);
     spirv.types.assertStd140(ClipUniforms, 384);
@@ -106,4 +157,21 @@ test "GPU ABI structs match spec/44 offsets and std140 alignment" {
     try std.testing.expectEqual(@as(usize, 48), std.mem.asBytes(&fp).len);
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(FoilParams, "tint_opacity"));
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(&fp) % 16);
+}
+
+test "BlurKernelUniforms.gaussian17 conserves energy and stays bounded for all sigma" {
+    const sigmas = [_]f32{ 0.0, -1.0, 0.25, 1.0, 2.0, 3.5, 8.0 };
+    for (sigmas) |s| {
+        const k = BlurKernelUniforms.gaussian17(s, 0.01, 0.0);
+        var total: f32 = k.dir_w0[2];
+        for (0..4) |i| {
+            try std.testing.expect(std.math.isFinite(k.offsets[i]));
+            try std.testing.expect(std.math.isFinite(k.weights[i]));
+            try std.testing.expect(k.weights[i] >= 0.0);
+            try std.testing.expect(k.offsets[i] >= @as(f32, @floatFromInt(2 * i + 1)) - 1e-4);
+            try std.testing.expect(k.offsets[i] <= @as(f32, @floatFromInt(2 * i + 2)) + 1e-4);
+            total += 2.0 * k.weights[i];
+        }
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), total, 1e-5);
+    }
 }
