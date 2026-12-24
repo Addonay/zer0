@@ -82,6 +82,15 @@ const ActionKey = struct {
     event: ui.descriptor.HandlerEvent,
 };
 
+pub const dark_theme = ui.ids.ThemeId.init(0, 1);
+pub const light_theme = ui.ids.ThemeId.init(1, 1);
+
+const OwnedTexture = struct {
+    image: gpu.Image,
+    view: gpu.View,
+    staging: gpu.Buffer,
+};
+
 const PortalRecord = struct {
     mount: ui.ids.MountId,
     overlay_id: ui.ids.OverlayId,
@@ -106,6 +115,16 @@ pub fn UiRuntime(comptime App: type) type {
         labels: scene_prep.LabelCache,
         fields: editing_mod.FieldRegistry,
         scroll: input_mod.ScrollController,
+        themes: ui.style_tokens.ThemeRegistry,
+        dark_theme_id: ui.ids.ThemeId = ui.ids.ThemeId.invalid(),
+        light_theme_id: ui.ids.ThemeId = ui.ids.ThemeId.invalid(),
+        user_textures: std.AutoHashMapUnmanaged(u32, renderer_mod.gpu_renderer.TextureBinding) = .empty,
+        owned_textures: std.AutoHashMapUnmanaged(u32, OwnedTexture) = .empty,
+        external_textures: ?renderer_mod.gpu_renderer.TextureResolver = null,
+        canvases: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.descriptor.StagedCanvas) = .empty,
+        canvas_paint_scratch: ui.custom_paint.PaintList,
+        frame_arena: std.heap.ArenaAllocator,
+        active_slider: ui.ids.MountId = ui.ids.MountId.invalid(),
         actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty,
         action_owner: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.ids.MountId) = .empty,
         virtual_host: virtual_host_mod.VirtualHost,
@@ -182,6 +201,24 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.fields.deinit();
             self.scroll = input_mod.ScrollController.init(allocator);
             errdefer self.scroll.deinit();
+            self.themes = ui.style_tokens.ThemeRegistry.init(allocator);
+            errdefer self.themes.deinit();
+            self.dark_theme_id = try self.themes.publishDark();
+            self.light_theme_id = try self.themes.publishLight();
+            std.debug.assert(self.dark_theme_id.eql(dark_theme));
+            std.debug.assert(self.light_theme_id.eql(light_theme));
+            self.user_textures = .empty;
+            errdefer self.user_textures.deinit(self.allocator);
+            self.owned_textures = .empty;
+            errdefer self.deinitOwnedTextures();
+            self.external_textures = null;
+            self.canvases = .empty;
+            errdefer self.canvases.deinit(self.allocator);
+            self.canvas_paint_scratch = ui.custom_paint.PaintList.init(allocator, core.geometry.Rect.zero, 1.0);
+            errdefer self.canvas_paint_scratch.deinit();
+            self.frame_arena = std.heap.ArenaAllocator.init(allocator);
+            errdefer self.frame_arena.deinit();
+            self.active_slider = ui.ids.MountId.invalid();
 
             self.actions = .empty;
             errdefer self.actions.deinit(self.allocator);
@@ -251,6 +288,12 @@ pub fn UiRuntime(comptime App: type) type {
             self.action_owner.deinit(self.allocator);
             self.actions.deinit(self.allocator);
             self.scroll.deinit();
+            self.frame_arena.deinit();
+            self.canvas_paint_scratch.deinit();
+            self.canvases.deinit(self.allocator);
+            self.deinitOwnedTextures();
+            self.user_textures.deinit(self.allocator);
+            self.themes.deinit();
             self.fields.deinit();
             self.labels.deinit();
             self.text.deinit();
@@ -262,6 +305,113 @@ pub fn UiRuntime(comptime App: type) type {
             self.graph.deinit();
             const alloc = self.allocator;
             alloc.destroy(self);
+        }
+
+        fn deinitOwnedTextures(self: *Self) void {
+            var it = self.owned_textures.valueIterator();
+            while (it.next()) |ot| {
+                if (ot.view != .invalid) self.dev.destroy(ot.view);
+                if (ot.staging != .invalid) self.dev.destroy(ot.staging);
+                if (ot.image != .invalid) self.dev.destroy(ot.image);
+            }
+            self.owned_textures.deinit(self.allocator);
+        }
+
+        pub fn darkTheme(self: *const Self) ui.ids.ThemeId {
+            return self.dark_theme_id;
+        }
+
+        pub fn lightTheme(self: *const Self) ui.ids.ThemeId {
+            return self.light_theme_id;
+        }
+
+        pub fn publishTheme(
+            self: *Self,
+            parent: ?ui.ids.ThemeId,
+            defs: []const ui.style_tokens.TokenDef,
+        ) !ui.ids.ThemeId {
+            return self.themes.publish(parent, defs);
+        }
+
+        pub fn registerTexture(self: *Self, id: u32, binding: renderer_mod.gpu_renderer.TextureBinding) !void {
+            try self.user_textures.put(self.allocator, id, binding);
+            self.needs_paint = true;
+        }
+
+        pub fn unregisterTexture(self: *Self, id: u32) void {
+            _ = self.user_textures.remove(id);
+            if (self.owned_textures.fetchRemove(id)) |kv| {
+                if (kv.value.view != .invalid) self.dev.destroy(kv.value.view);
+                if (kv.value.staging != .invalid) self.dev.destroy(kv.value.staging);
+                if (kv.value.image != .invalid) self.dev.destroy(kv.value.image);
+            }
+            self.needs_paint = true;
+        }
+
+        /// Upload an RGBA8 pixel buffer to the GPU and bind it to `id` for `v.image(...)`.
+        pub fn createRgbaTexture(
+            self: *Self,
+            id: u32,
+            width: u32,
+            height: u32,
+            pixels_rgba: []const u8,
+        ) !void {
+            if (width == 0 or height == 0) return error.InvalidExtent;
+            const expected_len = try std.math.mul(usize, try std.math.mul(usize, width, height), 4);
+            if (pixels_rgba.len < expected_len) return error.InvalidExtent;
+
+            const img = try self.dev.createImage(.{
+                .width = width,
+                .height = height,
+                .format = .rgba8,
+                .usage = .{ .writes = .copy },
+                .label = "zer0_user_rgba_tex",
+            });
+            errdefer self.dev.destroy(img);
+            const staging = try self.dev.createBuffer(.{
+                .size = expected_len,
+                .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
+                .label = "zer0_user_rgba_staging",
+            });
+            errdefer self.dev.destroy(staging);
+            const view = try self.dev.createView(.{ .texture = .{ .image = img } });
+            errdefer self.dev.destroy(view);
+
+            try self.owned_textures.ensureUnusedCapacity(self.allocator, 1);
+            try self.user_textures.ensureUnusedCapacity(self.allocator, 1);
+
+            self.dev.writeBuffer(staging, 0, pixels_rgba[0..expected_len]);
+            self.dev.copyBufferToImage(.{
+                .src = staging,
+                .dst = img,
+                .region = .{ .width = width, .height = height },
+                .layout = .{ .bytes_per_row = width * 4 },
+            });
+
+            if (self.owned_textures.fetchRemove(id)) |old| {
+                if (old.value.view != .invalid) self.dev.destroy(old.value.view);
+                if (old.value.staging != .invalid) self.dev.destroy(old.value.staging);
+                if (old.value.image != .invalid) self.dev.destroy(old.value.image);
+            }
+            self.owned_textures.putAssumeCapacity(id, .{ .image = img, .view = view, .staging = staging });
+            self.user_textures.putAssumeCapacity(id, .{ .view = view, .sampler = self.renderer.sampler_linear });
+            self.needs_paint = true;
+        }
+
+        fn combinedTextureResolver(self: *Self) renderer_mod.gpu_renderer.TextureResolver {
+            const Fn = struct {
+                fn resolve(raw: ?*anyopaque, tex_id: u32) ?renderer_mod.gpu_renderer.TextureBinding {
+                    const rt: *Self = @ptrCast(@alignCast(raw.?));
+                    if (tex_id >= renderer_mod.text_system.atlas_texture_id) {
+                        const tr = rt.text.resolver();
+                        return tr.resolve_fn(tr.ctx, tex_id);
+                    }
+                    if (rt.user_textures.get(tex_id)) |b| return b;
+                    if (rt.external_textures) |ext| return ext.resolve_fn(ext.ctx, tex_id);
+                    return null;
+                }
+            };
+            return .{ .ctx = self, .resolve_fn = Fn.resolve };
         }
 
         fn loadDefaultFonts(self: *Self) void {
@@ -304,9 +454,10 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        /// Transactionally register staged virtual lists and child `v.scope(...)`
-        /// entries. On error, rolls back newly appended scopes and restores the
-        /// previous `virtual_host.lists` snapshot so live state never diverges.
+        /// Transactionally register staged virtual lists, canvases, and child
+        /// `v.scope(...)` entries. On error, rolls back newly appended scopes,
+        /// frees temporary Fenwick builders, and restores the previous
+        /// `virtual_host.lists` snapshot so live state never diverges.
         fn registerStagedScopesAndVirtualLists(
             self: *Self,
             staged: *const ui.descriptor.StagedTree,
@@ -316,10 +467,37 @@ pub fn UiRuntime(comptime App: type) type {
             self.virtual_host.backup_lists.clearRetainingCapacity();
             try self.virtual_host.backup_lists.appendSlice(self.allocator, self.virtual_host.lists.items);
 
+            const PendingFenwick = struct { mount: ui.ids.MountId, fh: ui.virtual_list.FenwickHeights };
+            var pending_fenwicks: std.ArrayList(PendingFenwick) = .empty;
+            var pending_fenwicks_committed = false;
+            defer {
+                if (!pending_fenwicks_committed) {
+                    for (pending_fenwicks.items) |*pf| pf.fh.deinit();
+                }
+                pending_fenwicks.deinit(self.allocator);
+            }
+
             errdefer {
                 self.scheduler.rollbackAppended(prev_scope_len, &self.graph);
                 self.virtual_host.lists.clearRetainingCapacity();
                 self.virtual_host.lists.appendSliceAssumeCapacity(self.virtual_host.backup_lists.items);
+            }
+
+            // Build any variable-height Fenwick trees up front before touching live state.
+            for (staged.virtual_lists.items) |svl| {
+                const vm = self.staged_to_mount.get(svl.node_index) orelse continue;
+                if (svl.row_heights) |rh| {
+                    var fh = ui.virtual_list.FenwickHeights.init(self.allocator);
+                    errdefer fh.deinit();
+                    try fh.buildFromF32(rh);
+                    try pending_fenwicks.append(self.allocator, .{ .mount = vm, .fh = fh });
+                }
+            }
+            if (pending_fenwicks.items.len > 0) {
+                try self.virtual_host.fenwicks.ensureUnusedCapacity(self.allocator, @intCast(pending_fenwicks.items.len));
+            }
+            if (staged.canvases.items.len > 0) {
+                try self.canvases.ensureUnusedCapacity(self.allocator, @intCast(staged.canvases.items.len));
             }
 
             // Build replacement list preserving runtime range/selection state for
@@ -340,12 +518,15 @@ pub fn UiRuntime(comptime App: type) type {
                     i += 1;
                 }
             }
+            var pf_cursor: usize = 0;
             for (staged.virtual_lists.items) |svl| {
                 const vm = self.staged_to_mount.get(svl.node_index) orelse continue;
+                const is_var = svl.row_heights != null;
                 var entry: virtual_host_mod.VirtualListEntry = .{
                     .mount = vm,
                     .item_count = svl.item_count,
                     .row_height = svl.row_height,
+                    .has_variable_heights = is_var,
                     .overscan = svl.overscan,
                     .ctx = svl.ctx,
                     .build_row_fn = svl.build_row_fn,
@@ -360,7 +541,11 @@ pub fn UiRuntime(comptime App: type) type {
                 };
                 virtual_host_mod.preserveExistingState(self.virtual_host.backup_lists.items, &entry);
                 const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, vm);
-                const total_h = @as(f32, @floatFromInt(svl.item_count)) * svl.row_height + insets.top + insets.bottom;
+                const total_h: f32 = if (is_var) blk: {
+                    const th = pending_fenwicks.items[pf_cursor].fh.totalHeight();
+                    pf_cursor += 1;
+                    break :blk @floatCast(th + insets.top + insets.bottom);
+                } else @as(f32, @floatFromInt(svl.item_count)) * svl.row_height + insets.top + insets.bottom;
                 try self.scroll.virtual_totals.put(self.allocator, vm, total_h);
                 try self.virtual_host.lists.append(self.allocator, entry);
             }
@@ -378,6 +563,24 @@ pub fn UiRuntime(comptime App: type) type {
                 try self.scheduler.commitReads(&self.graph, bsc, self.reusable_sreads.items);
                 bsc.build_runs += 1;
                 bsc.commits += 1;
+            }
+
+            // Infallible commit point for Fenwick trees and canvases!
+            for (pending_fenwicks.items) |pf| {
+                if (self.virtual_host.fenwicks.fetchRemove(pf.mount)) |old| {
+                    var old_fh = old.value;
+                    old_fh.deinit();
+                }
+                self.virtual_host.fenwicks.putAssumeCapacity(pf.mount, pf.fh);
+            }
+            pending_fenwicks_committed = true;
+
+            if (owner_scope_mount == null) {
+                self.canvases.clearRetainingCapacity();
+            }
+            for (staged.canvases.items) |sc| {
+                const cm = self.staged_to_mount.get(sc.node_index) orelse continue;
+                self.canvases.putAssumeCapacity(cm, sc);
             }
         }
 
@@ -405,6 +608,22 @@ pub fn UiRuntime(comptime App: type) type {
             self.host.input.sanitize(&self.host.tree);
             self.scroll.pruneDead(&self.host.tree);
             self.fields.pruneDead(&self.host.tree);
+            if (self.active_slider.isValid() and !self.host.tree.isAlive(self.active_slider)) {
+                self.active_slider = ui.ids.MountId.invalid();
+            }
+            while (true) {
+                var dead_canvas: ?ui.ids.MountId = null;
+                var cit = self.canvases.keyIterator();
+                while (cit.next()) |kp| {
+                    if (!self.host.tree.isAlive(kp.*)) {
+                        dead_canvas = kp.*;
+                        break;
+                    }
+                }
+                if (dead_canvas) |dm| {
+                    _ = self.canvases.remove(dm);
+                } else break;
+            }
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
             self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, &self.graph);
@@ -749,7 +968,11 @@ pub fn UiRuntime(comptime App: type) type {
                 const view_h = virtual_host_mod.constrainedViewHeight(&self.host.tree, vl.mount, self.host.viewport.height);
                 const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, vl.mount);
                 const inner_h = @max(1.0, view_h - insets.top - insets.bottom);
-                const total_h = @as(f32, @floatFromInt(vl.item_count)) * vl.row_height + insets.top + insets.bottom;
+                const fh_opt = if (vl.has_variable_heights) self.virtual_host.fenwicks.getPtr(vl.mount) else null;
+                const total_h: f32 = if (fh_opt) |fh|
+                    @floatCast(fh.totalHeight() + insets.top + insets.bottom)
+                else
+                    @as(f32, @floatFromInt(vl.item_count)) * vl.row_height + insets.top + insets.bottom;
                 if (self.scroll.virtual_totals.getPtr(vl.mount)) |existing_t| {
                     existing_t.* = total_h;
                 } else {
@@ -772,7 +995,10 @@ pub fn UiRuntime(comptime App: type) type {
                 const need_reveal = (eff.reveal_seq != vl.last_reveal_seq and eff.active_index != null) or
                     (vl.reveal_on_resize and vl.last_inner_h > 0.0 and @abs(inner_h - vl.last_inner_h) > 0.5 and eff.active_index != null);
                 if (need_reveal) {
-                    const next_s = virtual_host_mod.revealOffsetForRow(scroll_y, inner_h, vl.row_height, vl.item_count, eff.active_index.?);
+                    const next_s = if (fh_opt) |fh|
+                        virtual_host_mod.revealOffsetForVariableRow(scroll_y, inner_h, fh, eff.active_index.?)
+                    else
+                        virtual_host_mod.revealOffsetForRow(scroll_y, inner_h, vl.row_height, vl.item_count, eff.active_index.?);
                     if (@abs(next_s - scroll_y) > 0.01) {
                         scroll_y = next_s;
                         if (self.scroll.offsets.getPtr(vl.mount)) |op| {
@@ -792,13 +1018,16 @@ pub fn UiRuntime(comptime App: type) type {
                 }
                 vl.last_inner_h = inner_h;
 
-                const range = ui.virtual_list.fixedVisibleRange(
-                    vl.item_count,
-                    vl.row_height,
-                    scroll_y,
-                    inner_h,
-                    vl.overscan,
-                ) catch continue;
+                const range = if (fh_opt) |fh|
+                    fh.visibleRange(scroll_y, inner_h, vl.overscan)
+                else
+                    ui.virtual_list.fixedVisibleRange(
+                        vl.item_count,
+                        vl.row_height,
+                        scroll_y,
+                        inner_h,
+                        vl.overscan,
+                    ) catch continue;
 
                 const need_reconcile = vl.dirty or
                     range.start != vl.last_start or
@@ -961,9 +1190,52 @@ pub fn UiRuntime(comptime App: type) type {
             return self.scroll.getOffset(mid);
         }
 
+        pub fn scrollOffsetXOf(self: *const Self, key: anytype) !f32 {
+            const mid = (try self.resolveMountByKey(key)) orelse return 0;
+            return self.scroll.getOffsetX(mid);
+        }
+
         pub fn maxScrollOf(self: *const Self, key: anytype) !f32 {
             const mid = (try self.resolveMountByKey(key)) orelse return 0;
             return self.scroll.maxScrollFor(&self.host.tree, &self.motions, mid);
+        }
+
+        pub fn maxScrollXOf(self: *const Self, key: anytype) !f32 {
+            const mid = (try self.resolveMountByKey(key)) orelse return 0;
+            return self.scroll.maxScrollXFor(&self.host.tree, &self.motions, mid);
+        }
+
+        /// Resolve the desired native mouse cursor shape for the current hover/capture/drag state.
+        pub fn cursorShape(self: *const Self) ui.props.CursorShape {
+            if (self.hasActiveDrag()) return .grabbing;
+            const target = if (self.host.input.captured.isValid())
+                self.host.input.captured
+            else
+                self.host.input.hovered;
+            if (!target.isValid()) return .default;
+            const hn = self.host.tree.resolveConst(target) orelse return .default;
+            if (self.host.tree.getPropsConst(target)) |np| {
+                for (np.items.items) |prop| {
+                    if (prop.tag == .cursor_shape and prop.value == .cursor_val) {
+                        return prop.value.cursor_val;
+                    }
+                }
+            }
+            const kind = hn.kindId();
+            if (!hn.isEnabled()) {
+                return switch (kind) {
+                    .button, .option_row, .checkbox, .toggle_switch, .radio, .slider, .tab, .input, .control => .not_allowed,
+                    .panel => if (self.host.tree.getPropsConst(target)) |np| (if (np.actionable) .not_allowed else .default) else .default,
+                    else => .default,
+                };
+            }
+            return switch (kind) {
+                .input => .text,
+                .slider => if (self.host.input.captured.eql(target)) .grabbing else .pointer,
+                .button, .option_row, .checkbox, .toggle_switch, .radio, .tab, .control => if (self.isDraggableMount(target)) .grab else .pointer,
+                .panel => if (self.host.tree.getPropsConst(target)) |np| (if (np.actionable) .pointer else .default) else .default,
+                else => .default,
+            };
         }
 
         pub fn spanInScrollAncestor(self: *const Self, target: ui.ids.MountId, ancestor: ui.ids.MountId) ?input_mod.ScrollSpan {
@@ -1041,6 +1313,109 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_paint = true;
         }
 
+        const SliderConfig = struct {
+            value: f32 = 0.0,
+            min: f32 = 0.0,
+            max: f32 = 1.0,
+            step: f32 = 0.05,
+        };
+
+        fn readSliderConfig(self: *const Self, mount: ui.ids.MountId) SliderConfig {
+            var cfg: SliderConfig = .{};
+            if (self.host.tree.getPropsConst(mount)) |np| {
+                for (np.items.items) |prop| {
+                    switch (prop.tag) {
+                        .slider_value => cfg.value = prop.value.f32_val,
+                        .slider_min => cfg.min = prop.value.f32_val,
+                        .slider_max => cfg.max = prop.value.f32_val,
+                        .slider_step => cfg.step = prop.value.f32_val,
+                        else => {},
+                    }
+                }
+            }
+            return cfg;
+        }
+
+        fn quantizeSliderValue(raw: f32, cfg: SliderConfig) f32 {
+            var v = std.math.clamp(raw, cfg.min, cfg.max);
+            if (cfg.step > 0.0 and std.math.isFinite(cfg.step)) {
+                const steps = @round((v - cfg.min) / cfg.step);
+                v = std.math.clamp(cfg.min + steps * cfg.step, cfg.min, cfg.max);
+            }
+            return v;
+        }
+
+        fn setSliderValueAndDispatch(self: *Self, mount: ui.ids.MountId, next: f32) !void {
+            const cur = self.readSliderConfig(mount).value;
+            if (@abs(next - cur) < 1e-6) return;
+            if (self.host.tree.getProps(mount)) |np| {
+                var found = false;
+                for (np.items.items) |*prop| {
+                    if (prop.tag == .slider_value) {
+                        prop.value = .{ .f32_val = next };
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    try np.items.append(self.allocator, .{ .tag = .slider_value, .value = .{ .f32_val = next } });
+                }
+                ui.invalidation.markDirty(&self.host.tree, mount, ui.props.PropTag.slider_value.dirtyMask());
+            }
+            self.needs_paint = true;
+            if (@hasDecl(App, "onValueChange")) {
+                if (self.actions.get(.{ .mount = mount, .event = .value_change })) |act| {
+                    self.stats.actions_dispatched += 1;
+                    try self.app.onValueChange(act, next);
+                    _ = try self.graph.flushBindings();
+                    if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+                }
+            }
+        }
+
+        fn updateSliderFromLocalX(self: *Self, mount: ui.ids.MountId, local_x: f32) !void {
+            const hn = self.host.tree.resolveConst(mount) orelse return;
+            if (!hn.isEnabled()) return;
+            const cfg = self.readSliderConfig(mount);
+            const track_w = @max(hn.rect.size.width - 16.0, 1.0);
+            const t = std.math.clamp((local_x - 8.0) / track_w, 0.0, 1.0);
+            const raw = cfg.min + t * (cfg.max - cfg.min);
+            try self.setSliderValueAndDispatch(mount, quantizeSliderValue(raw, cfg));
+        }
+
+        fn moveTabBarFocus(self: *Self, tab_mount: ui.ids.MountId, code: ui.input_router.KeyCode) bool {
+            const hn = self.host.tree.resolveConst(tab_mount) orelse return false;
+            if (hn.parent == ui.hot_node.none_slot) return false;
+            const pn = self.host.tree.hot.items[hn.parent];
+            var siblings: [64]ui.ids.MountId = undefined;
+            var count: usize = 0;
+            var cur_idx: ?usize = null;
+            var scan = pn.first_child;
+            while (scan != ui.hot_node.none_slot and count < siblings.len) {
+                const cn = self.host.tree.hot.items[scan];
+                const cm = ui.ids.MountId.init(scan, cn.generation);
+                if (cn.isAlive() and cn.isVisible() and cn.isEnabled() and cn.kindId() == .tab) {
+                    if (cm.eql(tab_mount)) cur_idx = count;
+                    siblings[count] = cm;
+                    count += 1;
+                }
+                scan = cn.next_sibling;
+            }
+            if (count <= 1 or cur_idx == null) return false;
+            const ci = cur_idx.?;
+            const next_idx: usize = switch (code) {
+                .arrow_left => if (ci == 0) count - 1 else ci - 1,
+                .arrow_right => (ci + 1) % count,
+                .home => 0,
+                .end => count - 1,
+                else => return false,
+            };
+            _ = self.host.focus.setFocus(&self.host.tree, siblings[next_idx]);
+            self.keyboard_focus_visible = true;
+            self.needs_paint = true;
+            return true;
+        }
+
         fn isDraggableMount(self: *const Self, mount: ui.ids.MountId) bool {
             const np = self.host.tree.getPropsConst(mount) orelse return false;
             for (np.items.items) |prop| {
@@ -1110,7 +1485,9 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handlePointerLeave(self: *Self) void {
+            const prev = self.host.input.hovered;
             if (self.host.input.onPointerLeave()) {
+                if (prev.isValid()) _ = self.dispatchAction(prev, .pointer_leave) catch {};
                 self.needs_paint = true;
             }
         }
@@ -1202,22 +1579,41 @@ pub fn UiRuntime(comptime App: type) type {
 
             switch (ev.kind) {
                 .down => {
-                    if (out.captured and self.host.tree.resolveConst(out.captured_target) != null and self.host.tree.resolveConst(out.captured_target).?.kindId() == .input) {
-                        _ = try self.fields.handlePointerDown(&self.host.tree, out.captured_target, out.local_point.x, false);
-                        self.needs_paint = true;
-                        self.drag = .{};
-                    } else if (out.captured and self.isDraggableMount(out.captured_target)) {
-                        self.drag = .{
-                            .mount = out.captured_target,
-                            .item_key = self.host.tree.keyOf(out.captured_target),
-                            .press_pos = ev.position,
-                            .last_pos = ev.position,
-                        };
+                    self.active_slider = ui.ids.MountId.invalid();
+                    if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
+                        const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
+                        if (cap_kind == .input) {
+                            _ = try self.fields.handlePointerDown(&self.host.tree, out.captured_target, out.local_point.x, false);
+                            self.needs_paint = true;
+                            self.drag = .{};
+                        } else if (cap_kind == .slider) {
+                            self.active_slider = out.captured_target;
+                            self.drag = .{};
+                            try self.updateSliderFromLocalX(out.captured_target, out.local_point.x);
+                        } else if (self.isDraggableMount(out.captured_target)) {
+                            self.drag = .{
+                                .mount = out.captured_target,
+                                .item_key = self.host.tree.keyOf(out.captured_target),
+                                .press_pos = ev.position,
+                                .last_pos = ev.position,
+                            };
+                        } else {
+                            self.drag = .{};
+                        }
                     } else {
                         self.drag = .{};
                     }
                 },
                 .move => {
+                    if (out.hover_left.isValid()) {
+                        _ = try self.dispatchAction(out.hover_left, .pointer_leave);
+                    }
+                    if (out.hover_entered.isValid()) {
+                        _ = try self.dispatchAction(out.hover_entered, .pointer_enter);
+                    }
+                    if (self.active_slider.isValid() and self.host.input.captured.eql(self.active_slider)) {
+                        try self.updateSliderFromLocalX(self.active_slider, out.local_point.x);
+                    }
                     if (self.host.input.captured.isValid() and self.fields.handlePointerMove(self.host.input.captured, out.local_point.x)) {
                         self.needs_paint = true;
                     }
@@ -1266,6 +1662,11 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                 },
                 .up => {
+                    self.active_slider = ui.ids.MountId.invalid();
+                    if (out.secondary_activated.isValid()) {
+                        _ = try self.dispatchAction(out.secondary_activated, .secondary_activate);
+                        return;
+                    }
                     if (out.captured_target.isValid()) {
                         self.fields.handlePointerUp(out.captured_target);
                     }
@@ -1298,11 +1699,26 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                 },
                 .wheel => {
-                    _ = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
+                    var consumed_y: f32 = 0;
+                    if (ev.wheel_dy != 0) {
+                        consumed_y = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
+                    }
+                    if (ev.wheel_dx != 0) {
+                        _ = try self.scroll.scrollChainXFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dx * 40.0);
+                    } else if (ev.wheel_dy != 0 and @abs(consumed_y) < 0.001) {
+                        // Convenience: mouse wheel over a horizontal-only `.scroll` container scrolls it on X.
+                        if (input_mod.ScrollController.nearestScrollAncestor(&self.host.tree, out.hit)) |sm| {
+                            if (input_mod.ScrollController.scrollDirectionOf(&self.host.tree, sm) == .horizontal) {
+                                _ = try self.scroll.scrollChainXFrom(&self.host.tree, &self.motions, sm, ev.wheel_dy * 40.0);
+                            }
+                        }
+                    }
                     self.stats.scroll_events = self.scroll.scroll_events;
                     self.needs_paint = true;
                 },
-                .cancel => {},
+                .cancel => {
+                    self.active_slider = ui.ids.MountId.invalid();
+                },
             }
         }
 
@@ -1311,6 +1727,14 @@ pub fn UiRuntime(comptime App: type) type {
             if (ev.code == .escape and self.drag.mount.isValid()) {
                 try self.cancelActiveDrag();
                 return;
+            }
+            if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
+                if (try self.app.onKeyEvent(ev)) {
+                    _ = try self.graph.flushBindings();
+                    if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+                    self.needs_paint = true;
+                    return;
+                }
             }
 
             // Active text field gets first crack at editing keys, IME guards,
@@ -1393,6 +1817,28 @@ pub fn UiRuntime(comptime App: type) type {
             }
             const focused = self.host.focus.current();
             if (!focused.isValid()) return;
+            if (self.host.tree.resolveConst(focused)) |fhn| {
+                if (fhn.isEnabled() and fhn.kindId() == .slider) {
+                    const cfg = self.readSliderConfig(focused);
+                    const step = if (cfg.step > 0) cfg.step else (cfg.max - cfg.min) * 0.05;
+                    const next_opt: ?f32 = switch (ev.code) {
+                        .arrow_left, .arrow_down => quantizeSliderValue(cfg.value - step, cfg),
+                        .arrow_right, .arrow_up => quantizeSliderValue(cfg.value + step, cfg),
+                        .page_down => quantizeSliderValue(cfg.value - step * 5.0, cfg),
+                        .page_up => quantizeSliderValue(cfg.value + step * 5.0, cfg),
+                        .home => cfg.min,
+                        .end => cfg.max,
+                        else => null,
+                    };
+                    if (next_opt) |nv| {
+                        self.keyboard_focus_visible = true;
+                        try self.setSliderValueAndDispatch(focused, nv);
+                        return;
+                    }
+                } else if (fhn.isEnabled() and fhn.kindId() == .tab) {
+                    if (self.moveTabBarFocus(focused, ev.code)) return;
+                }
+            }
             if (self.isDraggableMount(focused) and @hasDecl(App, "onDragEvent")) {
                 const step: f32 = 12.0;
                 const d: ?struct { x: f32, y: f32 } = switch (ev.code) {
@@ -1431,22 +1877,69 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleWindowUnfocused(self: *Self) void {
+            self.active_slider = ui.ids.MountId.invalid();
             if (self.drag.mount.isValid()) self.cancelActiveDrag() catch {};
             self.fields.cancelAllPreeditExcept(ui.ids.MountId.invalid());
             self.host.handleWindowUnfocused();
             self.needs_paint = true;
         }
 
-        fn measureCallback(raw: ?*anyopaque, mount: ui.ids.MountId, _: ?f32, _: ?f32) core.geometry.Size {
+        fn measureCallback(raw: ?*anyopaque, mount: ui.ids.MountId, known_w: ?f32, _: ?f32) core.geometry.Size {
             const self: *Self = @ptrCast(@alignCast(raw.?));
             const hn = self.host.tree.resolveConst(mount) orelse return core.geometry.Size.zero;
-            if (hn.kindId() == .input) {
-                return core.geometry.Size.init(220.0, 38.0);
+            const kind = hn.kindId();
+            switch (kind) {
+                .input => return core.geometry.Size.init(220.0, 38.0),
+                .slider => return core.geometry.Size.init(180.0, 28.0),
+                .progress => return core.geometry.Size.init(180.0, 8.0),
+                .divider => {
+                    var axis: ui.props.DividerAxis = .horizontal;
+                    if (self.host.tree.getPropsConst(mount)) |np| {
+                        for (np.items.items) |prop| {
+                            if (prop.tag == .divider_axis and prop.value == .divider_axis_val) axis = prop.value.divider_axis_val;
+                        }
+                    }
+                    return if (axis == .horizontal) core.geometry.Size.init(40.0, 1.0) else core.geometry.Size.init(1.0, 40.0);
+                },
+                .label, .heading => {
+                    if (known_w != null) {
+                        return self.labels.measureLabel(&self.text, &self.host.tree, mount, self.primary_family, known_w);
+                    }
+                    if (self.labels.get(mount)) |entry| {
+                        return core.geometry.Size.init(@max(@ceil(entry.label.measured_width) + 2.0, 4.0), @max(@ceil(entry.label.measured_height), 16.0));
+                    }
+                    return core.geometry.Size.zero;
+                },
+                .checkbox, .radio => {
+                    if (self.labels.get(mount)) |entry| {
+                        return core.geometry.Size.init(26.0 + @ceil(entry.label.measured_width) + 4.0, @max(@ceil(entry.label.measured_height) + 4.0, 24.0));
+                    }
+                    return core.geometry.Size.init(20.0, 20.0);
+                },
+                .toggle_switch => {
+                    if (self.labels.get(mount)) |entry| {
+                        return core.geometry.Size.init(46.0 + @ceil(entry.label.measured_width) + 4.0, @max(@ceil(entry.label.measured_height) + 4.0, 26.0));
+                    }
+                    return core.geometry.Size.init(38.0, 22.0);
+                },
+                .tab => {
+                    if (self.labels.get(mount)) |entry| {
+                        return core.geometry.Size.init(@max(@ceil(entry.label.measured_width) + 28.0, 56.0), @max(@ceil(entry.label.measured_height) + 16.0, 36.0));
+                    }
+                    return core.geometry.Size.init(56.0, 36.0);
+                },
+                .badge => {
+                    if (self.labels.get(mount)) |entry| {
+                        return core.geometry.Size.init(@max(@ceil(entry.label.measured_width) + 16.0, 28.0), @max(@ceil(entry.label.measured_height) + 6.0, 22.0));
+                    }
+                    return core.geometry.Size.init(28.0, 22.0);
+                },
+                else => {},
             }
             if (self.labels.get(mount)) |entry| {
                 const w = @ceil(entry.label.measured_width);
                 const h = @ceil(entry.label.measured_height);
-                if (hn.kindId() == .button or hn.kindId() == .option_row) {
+                if (kind == .button or kind == .option_row) {
                     return core.geometry.Size.init(@max(w + 28.0, 48.0), @max(h + 16.0, 34.0));
                 }
                 return core.geometry.Size.init(@max(w + 2.0, 4.0), @max(h, 16.0));
@@ -1465,7 +1958,9 @@ pub fn UiRuntime(comptime App: type) type {
             clear_color: scene.color_space.LinearPremul,
         ) !renderer_mod.gpu_renderer.PreparedFrame {
             try self.flushDirtyScopes();
-            _ = try self.motions.tick(dt_s);
+            if (self.motions.tracks.items.len > 0) {
+                _ = try self.motions.tick(dt_s);
+            }
             try self.syncVirtualLists();
             try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
             self.stats.text_reshapes = self.labels.text_reshapes;
@@ -1478,9 +1973,19 @@ pub fn UiRuntime(comptime App: type) type {
             const needs_layout = root_dirty.contains(.measure) or root_dirty.contains(.layout) or self.host.layout.stats.layout_runs == 0;
             if (needs_layout) {
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+                self.scroll.invalidateExtents();
             }
             _ = self.host.exits.retireFinished(now);
-            _ = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+            const needs_a11y = !self.host.a11y.has_published or
+                needs_layout or
+                self.host.tree.version != self.host.a11y.last_tree_version or
+                self.host.tree.dirty_summary.contains(.semantics) or
+                self.host.tree.dirty_summary.contains(.visibility) or
+                !self.host.focus.current().eql(self.host.a11y.last_focus) or
+                !self.host.focus.activeDescendant().eql(self.host.a11y.last_active_descendant);
+            if (needs_a11y) {
+                _ = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+            }
             ui.invalidation.clearAll(&self.host.tree);
             self.host.frame_number += 1;
             self.stats.layout_runs = self.host.layout.stats.layout_runs;
@@ -1514,6 +2019,7 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer if (snap_owned) snap.deinit();
 
             const target_is_srgb = scene_prep.isSrgbFormat(target_sig.color_format);
+            _ = self.frame_arena.reset(.retain_capacity);
             self.portal_scratch.clearRetainingCapacity();
             const ec: scene_prep.EmitContext = .{
                 .tree = &self.host.tree,
@@ -1524,6 +2030,10 @@ pub fn UiRuntime(comptime App: type) type {
                 .labels = &self.labels,
                 .fields = &self.fields,
                 .text = &self.text,
+                .themes = &self.themes,
+                .canvases = &self.canvases,
+                .canvas_paint = &self.canvas_paint_scratch,
+                .frame_arena = self.frame_arena.allocator(),
                 .portal_mounts = &self.portal_scratch,
                 .keyboard_focus_visible = self.keyboard_focus_visible,
                 .frame_num = self.host.frame_number,
@@ -1554,7 +2064,9 @@ pub fn UiRuntime(comptime App: type) type {
                 try scene_prep.emitTree(&ec, &snap, pm, pt, snap.clips.root_id, snap.effects.root_id, true);
             }
 
-            try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);
+            if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
+                try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);
+            }
 
             if (self.candidate_snap) |*old| {
                 old.deinit();
@@ -1573,7 +2085,7 @@ pub fn UiRuntime(comptime App: type) type {
                 viewport_w,
                 viewport_h,
                 scene_prep.encodeForTarget(clear_color, target_is_srgb),
-                self.text.resolver(),
+                self.combinedTextureResolver(),
             );
         }
 

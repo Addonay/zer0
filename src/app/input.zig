@@ -38,11 +38,20 @@ pub const ScrollSpan = struct {
     max_scroll: f32,
 };
 
+const CachedMaxExtent = struct {
+    tree_version: u64,
+    view_dim: f32,
+    val: f32,
+};
+
 pub const ScrollController = struct {
     allocator: std.mem.Allocator,
     offsets: std.AutoHashMapUnmanaged(ui.ids.MountId, f32) = .empty,
+    offsets_x: std.AutoHashMapUnmanaged(ui.ids.MountId, f32) = .empty,
     /// Total virtual content height override per `.virtual_list` mount.
     virtual_totals: std.AutoHashMapUnmanaged(ui.ids.MountId, f32) = .empty,
+    /// Cached vertical scroll extents for static (non-motion, clean-layout) `.scroll` containers.
+    cached_max_y: std.AutoHashMapUnmanaged(ui.ids.MountId, CachedMaxExtent) = .empty,
     scroll_events: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) ScrollController {
@@ -50,12 +59,19 @@ pub const ScrollController = struct {
     }
 
     pub fn deinit(self: *ScrollController) void {
+        self.cached_max_y.deinit(self.allocator);
         self.virtual_totals.deinit(self.allocator);
+        self.offsets_x.deinit(self.allocator);
         self.offsets.deinit(self.allocator);
         self.* = undefined;
     }
 
+    pub fn invalidateExtents(self: *ScrollController) void {
+        self.cached_max_y.clearRetainingCapacity();
+    }
+
     pub fn pruneDead(self: *ScrollController, tree: *const ui.tree.MountTree) void {
+        self.cached_max_y.clearRetainingCapacity();
         while (true) {
             var dead: ?ui.ids.MountId = null;
             var it = self.offsets.keyIterator();
@@ -67,7 +83,21 @@ pub const ScrollController = struct {
             }
             if (dead) |dm| {
                 _ = self.offsets.remove(dm);
+                _ = self.offsets_x.remove(dm);
                 _ = self.virtual_totals.remove(dm);
+            } else break;
+        }
+        while (true) {
+            var dead: ?ui.ids.MountId = null;
+            var it = self.offsets_x.keyIterator();
+            while (it.next()) |kp| {
+                if (!tree.isAlive(kp.*)) {
+                    dead = kp.*;
+                    break;
+                }
+            }
+            if (dead) |dm| {
+                _ = self.offsets_x.remove(dm);
             } else break;
         }
         while (true) {
@@ -87,6 +117,19 @@ pub const ScrollController = struct {
 
     pub fn isScrollableKind(kind: ui.ids.ComponentKindId) bool {
         return kind == .scroll or kind == .virtual_list;
+    }
+
+    pub fn scrollDirectionOf(tree: *const ui.tree.MountTree, mount: ui.ids.MountId) ui.props.ScrollDirection {
+        const hn = tree.resolveConst(mount) orelse return .vertical;
+        if (hn.kindId() == .virtual_list) return .vertical;
+        if (tree.getPropsConst(mount)) |np| {
+            for (np.items.items) |prop| {
+                if (prop.tag == .scroll_direction and prop.value == .scroll_dir_val) {
+                    return prop.value.scroll_dir_val;
+                }
+            }
+        }
+        return .vertical;
     }
 
     pub fn localPropOffsetOf(
@@ -131,6 +174,7 @@ pub const ScrollController = struct {
     ) f32 {
         const hn = tree.resolveConst(mount) orelse return 0;
         if (!isScrollableKind(hn.kindId())) return 0;
+        if (scrollDirectionOf(tree, mount) == .horizontal) return 0;
         if (self.virtual_totals.get(mount)) |vt| {
             return @max(0.0, vt - hn.rect.size.height);
         }
@@ -164,8 +208,148 @@ pub const ScrollController = struct {
         return @max(0.0, content_bottom + pad_bottom - hn.rect.size.height);
     }
 
+    /// Cached version of `maxScrollFor` avoiding O(children) scans across warm
+    /// scroll/hover frames when topology, layout, and motion state are unchanged.
+    pub fn maxScrollForCached(
+        self: *ScrollController,
+        tree: *const ui.tree.MountTree,
+        motions: *const motion.engine.MotionEngine,
+        mount: ui.ids.MountId,
+    ) f32 {
+        const hn = tree.resolveConst(mount) orelse return 0;
+        if (!isScrollableKind(hn.kindId())) return 0;
+        if (self.virtual_totals.get(mount)) |vt| {
+            if (scrollDirectionOf(tree, mount) == .horizontal) return 0;
+            return @max(0.0, vt - hn.rect.size.height);
+        }
+        const can_cache = motions.tracks.items.len == 0 and
+            motions.settled_poses.count() == 0 and
+            !tree.dirty_summary.contains(.layout) and
+            !tree.dirty_summary.contains(.measure) and
+            !tree.dirty_summary.contains(.composite) and
+            !tree.dirty_summary.contains(.visibility);
+        if (can_cache) {
+            if (self.cached_max_y.get(mount)) |c| {
+                if (c.tree_version == tree.version and @abs(c.view_dim - hn.rect.size.height) < 0.01) {
+                    return c.val;
+                }
+            }
+        }
+        const computed = self.maxScrollFor(tree, motions, mount);
+        if (can_cache) {
+            self.cached_max_y.put(self.allocator, mount, .{
+                .tree_version = tree.version,
+                .view_dim = hn.rect.size.height,
+                .val = computed,
+            }) catch {};
+        }
+        return computed;
+    }
+
+    pub fn maxScrollXFor(
+        self: *const ScrollController,
+        tree: *const ui.tree.MountTree,
+        motions: *const motion.engine.MotionEngine,
+        mount: ui.ids.MountId,
+    ) f32 {
+        _ = self;
+        const hn = tree.resolveConst(mount) orelse return 0;
+        if (hn.kindId() != .scroll) return 0;
+        if (scrollDirectionOf(tree, mount) == .vertical) return 0;
+        var pad_right: f32 = 0;
+        if (tree.getPropsConst(mount)) |np| {
+            for (np.items.items) |prop| {
+                if (prop.tag == .padding and prop.value == .insets) pad_right = prop.value.insets.right;
+            }
+        }
+        const has_motion = motions.tracks.items.len > 0 or motions.settled_poses.count() > 0;
+        var content_right: f32 = 0;
+        var child = hn.first_child;
+        while (child != ui.hot_node.none_slot) {
+            const cn = tree.hot.items[child];
+            if (cn.isVisible() and (cn.flags & ui.hot_node.HotNode.flag_portal) == 0) {
+                const cid = ui.ids.MountId.init(child, cn.generation);
+                const off_x = if (has_motion) localPropOffsetOf(tree, motions, cid).x else blk: {
+                    var tx: f32 = 0;
+                    if (tree.getPropsConst(cid)) |np| {
+                        for (np.items.items) |prop| {
+                            if (prop.tag == .translate_x and prop.value == .f32_val) tx += prop.value.f32_val;
+                        }
+                    }
+                    break :blk tx;
+                };
+                const right = cn.rect.origin.x + off_x + cn.rect.size.width;
+                if (right > content_right) content_right = right;
+            }
+            child = cn.next_sibling;
+        }
+        return @max(0.0, content_right + pad_right - hn.rect.size.width);
+    }
+
     pub fn getOffset(self: *const ScrollController, mount: ui.ids.MountId) f32 {
         return self.offsets.get(mount) orelse 0.0;
+    }
+
+    pub fn getOffsetX(self: *const ScrollController, mount: ui.ids.MountId) f32 {
+        return self.offsets_x.get(mount) orelse 0.0;
+    }
+
+    pub fn setOffsetXClamped(
+        self: *ScrollController,
+        tree: *const ui.tree.MountTree,
+        motions: *const motion.engine.MotionEngine,
+        mount: ui.ids.MountId,
+        raw_offset: f32,
+    ) !bool {
+        const max_s = self.maxScrollXFor(tree, motions, mount);
+        const cur = self.getOffsetX(mount);
+        const next = std.math.clamp(raw_offset, 0.0, max_s);
+        if (@abs(next - cur) < 0.001) return false;
+        try self.offsets_x.put(self.allocator, mount, next);
+        self.scroll_events += 1;
+        return true;
+    }
+
+    pub fn scrollByX(
+        self: *ScrollController,
+        tree: *const ui.tree.MountTree,
+        motions: *const motion.engine.MotionEngine,
+        scroll_mount: ui.ids.MountId,
+        delta_x: f32,
+    ) !f32 {
+        const max_s = self.maxScrollXFor(tree, motions, scroll_mount);
+        const cur = self.getOffsetX(scroll_mount);
+        const next = std.math.clamp(cur + delta_x, 0.0, max_s);
+        const consumed = next - cur;
+        if (@abs(consumed) < 0.001) return 0.0;
+        try self.offsets_x.put(self.allocator, scroll_mount, next);
+        self.scroll_events += 1;
+        return consumed;
+    }
+
+    pub fn scrollChainXFrom(
+        self: *ScrollController,
+        tree: *const ui.tree.MountTree,
+        motions: *const motion.engine.MotionEngine,
+        start: ui.ids.MountId,
+        delta_x: f32,
+    ) !f32 {
+        var remaining = delta_x;
+        var total_consumed: f32 = 0;
+        var cur = start;
+        var guard: usize = 0;
+        while (cur.isValid() and @abs(remaining) > 0.001 and guard < 128) : (guard += 1) {
+            const hn = tree.resolveConst(cur) orelse break;
+            if (hn.kindId() == .scroll) {
+                const c = try self.scrollByX(tree, motions, cur, remaining);
+                remaining -= c;
+                total_consumed += c;
+            }
+            if (hn.parent == ui.hot_node.none_slot) break;
+            const p = tree.hot.items[hn.parent];
+            cur = ui.ids.MountId.init(hn.parent, p.generation);
+        }
+        return total_consumed;
     }
 
     pub fn setOffsetClamped(
@@ -191,7 +375,7 @@ pub const ScrollController = struct {
         scroll_mount: ui.ids.MountId,
         delta_y: f32,
     ) !f32 {
-        const max_s = self.maxScrollFor(tree, motions, scroll_mount);
+        const max_s = self.maxScrollForCached(tree, motions, scroll_mount);
         const cur = self.getOffset(scroll_mount);
         const next = std.math.clamp(cur + delta_y, 0.0, max_s);
         const consumed = next - cur;

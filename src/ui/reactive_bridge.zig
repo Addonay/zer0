@@ -36,17 +36,37 @@ pub fn attachPropBinding(
                 if (rec.value.asConstPtr(i64)) |val_ptr| {
                     try upsertMountProp(s.tree, s.mount, .{ .tag = .number_value, .value = .{ .int_val = val_ptr.* } });
                 }
-            } else if (s.prop == .foreground_color or s.prop == .background_color) {
+            } else if (s.prop == .foreground_color or s.prop == .background_color or s.prop == .border_color) {
                 if (rec.value.asConstPtr(core.color.Rgba)) |col_ptr| {
                     try upsertMountProp(s.tree, s.mount, .{ .tag = s.prop, .value = .{ .color = col_ptr.* } });
                 }
-            } else if (s.prop == .translate_x or s.prop == .translate_y) {
+            } else if (s.prop == .translate_x or s.prop == .translate_y or s.prop == .opacity or s.prop == .scale or s.prop == .rotation or s.prop == .slider_value or s.prop == .progress_value) {
                 if (rec.value.asConstPtr(f32)) |f_ptr| {
                     try upsertMountProp(s.tree, s.mount, .{ .tag = s.prop, .value = .{ .f32_val = f_ptr.* } });
                 }
             } else if (s.prop == .checked) {
                 if (rec.value.asConstPtr(bool)) |b_ptr| {
+                    const hot_mod = @import("hot_node.zig");
+                    if (s.tree.resolve(s.mount)) |hn| {
+                        if (b_ptr.*) hn.flags |= hot_mod.HotNode.flag_checked else hn.flags &= ~hot_mod.HotNode.flag_checked;
+                    }
                     try upsertMountProp(s.tree, s.mount, .{ .tag = .checked, .value = .{ .bool_val = b_ptr.* } });
+                }
+            } else if (s.prop == .selected) {
+                if (rec.value.asConstPtr(bool)) |b_ptr| {
+                    const hot_mod = @import("hot_node.zig");
+                    if (s.tree.resolve(s.mount)) |hn| {
+                        if (b_ptr.*) hn.flags |= hot_mod.HotNode.flag_selected else hn.flags &= ~hot_mod.HotNode.flag_selected;
+                    }
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = .selected, .value = .{ .bool_val = b_ptr.* } });
+                }
+            } else if (s.prop == .visible) {
+                if (rec.value.asConstPtr(bool)) |b_ptr| {
+                    const hot_mod = @import("hot_node.zig");
+                    if (s.tree.resolve(s.mount)) |hn| {
+                        if (b_ptr.*) hn.flags |= hot_mod.HotNode.flag_visible else hn.flags &= ~hot_mod.HotNode.flag_visible;
+                    }
+                    try upsertMountProp(s.tree, s.mount, .{ .tag = .visible, .value = .{ .bool_val = b_ptr.* } });
                 }
             } else if (s.prop == .enabled) {
                 if (rec.value.asConstPtr(bool)) |b_ptr| {
@@ -54,8 +74,11 @@ pub fn attachPropBinding(
                     if (s.tree.resolve(s.mount)) |hn| {
                         if (b_ptr.*) {
                             hn.flags |= hot_mod.HotNode.flag_enabled;
-                            if (hn.kindId() == .button or hn.kindId() == .control or hn.kindId() == .input) {
-                                hn.flags |= hot_mod.HotNode.flag_focusable;
+                            switch (hn.kindId()) {
+                                .button, .control, .input, .checkbox, .toggle_switch, .radio, .slider, .tab, .option_row => {
+                                    hn.flags |= hot_mod.HotNode.flag_focusable;
+                                },
+                                else => {},
                             }
                         } else {
                             hn.flags &= ~(hot_mod.HotNode.flag_enabled | hot_mod.HotNode.flag_focusable);

@@ -33,11 +33,48 @@ pub const Length = union(enum) {
 
 pub const Align = enum(u8) { start, center, end, stretch, baseline };
 pub const Justify = enum(u8) { start, center, end, space_between, space_around, space_evenly };
+pub const FlexWrap = enum(u8) { no_wrap, wrap, wrap_reverse };
+pub const PositionMode = enum(u8) { relative, absolute };
 pub const ClipMode = enum(u8) { none, bounds, rounded };
 pub const ButtonVariant = enum(u8) { primary, secondary, quiet, destructive };
-pub const ControlBehavior = enum(u8) { none, button, toggle, checkbox, radio, input, combobox, option, dialog, tab };
+pub const BadgeVariant = enum(u8) { neutral, accent, success, warning, destructive };
+pub const ControlBehavior = enum(u8) { none, button, toggle, checkbox, radio, input, combobox, option, dialog, tab, slider, progress };
 pub const TextRole = enum(u8) { body, caption, title, heading1, heading2, heading3, mono, number };
+pub const TextWrap = enum(u8) { none, word, glyph };
+pub const TextAlign = enum(u8) { left, center, right };
+pub const TextOverflow = enum(u8) { clip, ellipsis };
+pub const ScrollDirection = enum(u8) { vertical, horizontal, both };
+pub const DividerAxis = enum(u8) { horizontal, vertical };
 pub const ImageFit = enum(u8) { contain, cover, fill, none };
+pub const GradientKind = enum(u8) { linear, radial, mesh };
+pub const CursorShape = enum(u8) { default, pointer, text, grab, grabbing, ew_resize, ns_resize, not_allowed, crosshair };
+
+/// Optional per-edge inset (`NaN` = auto/unset so partial top/right positioning works cleanly).
+pub const OptionalInsets = struct {
+    top: ?f32 = null,
+    right: ?f32 = null,
+    bottom: ?f32 = null,
+    left: ?f32 = null,
+
+    pub fn toRaw(self: OptionalInsets) [4]f32 {
+        const nan = std.math.nan(f32);
+        return .{
+            self.top orelse nan,
+            self.right orelse nan,
+            self.bottom orelse nan,
+            self.left orelse nan,
+        };
+    }
+
+    pub fn fromRaw(raw: [4]f32) OptionalInsets {
+        return .{
+            .top = if (std.math.isNan(raw[0])) null else raw[0],
+            .right = if (std.math.isNan(raw[1])) null else raw[1],
+            .bottom = if (std.math.isNan(raw[2])) null else raw[2],
+            .left = if (std.math.isNan(raw[3])) null else raw[3],
+        };
+    }
+};
 
 /// Property identifiers owning their invalidation classification.
 pub const PropTag = enum(ids.PropId) {
@@ -92,13 +129,69 @@ pub const PropTag = enum(ids.PropId) {
     read_only = 49,
     password = 50,
     max_bytes = 51,
+    flex_grow = 52,
+    flex_shrink = 53,
+    flex_basis = 54,
+    flex_wrap = 55,
+    align_self = 56,
+    margin = 57,
+    position_mode = 58,
+    inset = 59,
+    aspect_ratio = 60,
+    scroll_direction = 61,
+    divider_axis = 62,
+    corner_radii = 63,
+    backdrop_blur = 64,
+    glass_tint = 65,
+    content_blur = 66,
+    gradient_kind = 67,
+    gradient_start_color = 68,
+    gradient_end_color = 69,
+    gradient_extra_a = 70,
+    gradient_extra_b = 71,
+    gradient_axis = 72,
+    source_uv = 73,
+    badge_variant = 74,
+    cursor_shape = 75,
+    text_wrap = 76,
+    text_align = 77,
+    max_lines = 78,
+    text_overflow = 79,
+    font_weight = 80,
+    font_italic = 81,
+    letter_spacing = 82,
+    slider_value = 83,
+    slider_min = 84,
+    slider_max = 85,
+    slider_step = 86,
+    progress_value = 87,
+    indeterminate = 88,
+    track_color = 89,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
     pub fn dirtyMask(self: PropTag) DirtySet {
         var mask = DirtySet.empty;
         switch (self) {
-            .background_color, .foreground_color, .border_color, .button_variant, .image_id, .image_fit, .token_bg, .token_fg, .token_border => {
+            .background_color,
+            .foreground_color,
+            .border_color,
+            .button_variant,
+            .badge_variant,
+            .image_id,
+            .image_fit,
+            .source_uv,
+            .token_bg,
+            .token_fg,
+            .token_border,
+            .gradient_kind,
+            .gradient_start_color,
+            .gradient_end_color,
+            .gradient_extra_a,
+            .gradient_extra_b,
+            .gradient_axis,
+            .track_color,
+            => {
                 mask.insert(.paint);
             },
             .opacity, .translate_x, .translate_y, .scale, .rotation, .z_index => {
@@ -106,11 +199,35 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.hit);
                 mask.insert(.semantics);
             },
-            .clip_mode, .clip_radius, .blur_radius, .shadow_radius => {
+            .clip_mode, .clip_radius, .blur_radius, .shadow_radius, .backdrop_blur, .glass_tint, .content_blur => {
                 mask.insert(.composite);
                 mask.insert(.paint);
             },
-            .border_width, .gap, .padding, .width, .height, .min_width, .max_width, .min_height, .max_height, .align_items, .justify_content, .corner_radius => {
+            .border_width,
+            .gap,
+            .padding,
+            .margin,
+            .width,
+            .height,
+            .min_width,
+            .max_width,
+            .min_height,
+            .max_height,
+            .align_items,
+            .align_self,
+            .justify_content,
+            .flex_grow,
+            .flex_shrink,
+            .flex_basis,
+            .flex_wrap,
+            .position_mode,
+            .inset,
+            .aspect_ratio,
+            .scroll_direction,
+            .divider_axis,
+            .corner_radius,
+            .corner_radii,
+            => {
                 mask.insert(.measure);
                 mask.insert(.layout);
                 mask.insert(.paint);
@@ -123,7 +240,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.paint);
                 mask.insert(.semantics);
             },
-            .text_role, .font_size => {
+            .text_role, .font_size, .text_wrap, .text_align, .max_lines, .text_overflow, .font_weight, .font_italic, .letter_spacing => {
                 mask.insert(.text);
                 mask.insert(.measure);
                 mask.insert(.layout);
@@ -137,11 +254,11 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.hit);
                 mask.insert(.semantics);
             },
-            .accessible_name, .checked, .selected, .active, .busy, .control_behavior => {
+            .accessible_name, .checked, .indeterminate, .selected, .active, .busy, .control_behavior, .slider_value, .slider_min, .slider_max, .slider_step, .progress_value => {
                 mask.insert(.semantics);
                 mask.insert(.paint);
             },
-            .enabled, .focusable, .pointer_transparent, .draggable => {
+            .enabled, .focusable, .pointer_transparent, .draggable, .cursor_shape => {
                 mask.insert(.hit);
                 mask.insert(.semantics);
                 mask.insert(.paint);
@@ -172,19 +289,37 @@ pub const PropValue = union(enum) {
     int_val: i64,
     u32_val: u32,
     f32_val: f32,
+    f32x4: [4]f32,
     color: core.color.Rgba,
     length: Length,
     insets: core.geometry.Insets,
+    rect: core.geometry.Rect,
+    radii: core.geometry.CornerRadii,
     text: ids.TextId,
     token: ids.StyleTokenId,
     theme: ids.ThemeId,
     align_val: Align,
     justify_val: Justify,
+    flex_wrap_val: FlexWrap,
+    position_val: PositionMode,
     clip_val: ClipMode,
     variant_val: ButtonVariant,
+    badge_variant_val: BadgeVariant,
     behavior_val: ControlBehavior,
     text_role_val: TextRole,
+    text_wrap_val: TextWrap,
+    text_align_val: TextAlign,
+    text_overflow_val: TextOverflow,
+    scroll_dir_val: ScrollDirection,
+    divider_axis_val: DividerAxis,
     image_fit_val: ImageFit,
+    gradient_kind_val: GradientKind,
+    cursor_val: CursorShape,
+
+    fn f32Eql(a: f32, b: f32) bool {
+        if (std.math.isNan(a) and std.math.isNan(b)) return true;
+        return (if (a == 0) @as(f32, 0) else a) == (if (b == 0) @as(f32, 0) else b);
+    }
 
     pub fn eql(a: PropValue, b: PropValue) bool {
         if (@as(std.meta.Tag(PropValue), a) != @as(std.meta.Tag(PropValue), b)) return false;
@@ -193,20 +328,33 @@ pub const PropValue = union(enum) {
             .bool_val => |v| v == b.bool_val,
             .int_val => |v| v == b.int_val,
             .u32_val => |v| v == b.u32_val,
-            .f32_val => |v| (if (v == 0) @as(f32, 0) else v) == (if (b.f32_val == 0) @as(f32, 0) else b.f32_val),
+            .f32_val => |v| f32Eql(v, b.f32_val),
+            .f32x4 => |v| f32Eql(v[0], b.f32x4[0]) and f32Eql(v[1], b.f32x4[1]) and f32Eql(v[2], b.f32x4[2]) and f32Eql(v[3], b.f32x4[3]),
             .color => |c| c.eql(b.color),
             .length => |l| l.eql(b.length),
             .insets => |in| in.top == b.insets.top and in.right == b.insets.right and in.bottom == b.insets.bottom and in.left == b.insets.left,
+            .rect => |r| r.origin.x == b.rect.origin.x and r.origin.y == b.rect.origin.y and r.size.width == b.rect.size.width and r.size.height == b.rect.size.height,
+            .radii => |r| r.tl == b.radii.tl and r.tr == b.radii.tr and r.br == b.radii.br and r.bl == b.radii.bl,
             .text => |t| t.eql(b.text),
             .token => |tk| tk == b.token,
             .theme => |th| th.eql(b.theme),
             .align_val => |v| v == b.align_val,
             .justify_val => |v| v == b.justify_val,
+            .flex_wrap_val => |v| v == b.flex_wrap_val,
+            .position_val => |v| v == b.position_val,
             .clip_val => |v| v == b.clip_val,
             .variant_val => |v| v == b.variant_val,
+            .badge_variant_val => |v| v == b.badge_variant_val,
             .behavior_val => |v| v == b.behavior_val,
             .text_role_val => |v| v == b.text_role_val,
+            .text_wrap_val => |v| v == b.text_wrap_val,
+            .text_align_val => |v| v == b.text_align_val,
+            .text_overflow_val => |v| v == b.text_overflow_val,
+            .scroll_dir_val => |v| v == b.scroll_dir_val,
+            .divider_axis_val => |v| v == b.divider_axis_val,
             .image_fit_val => |v| v == b.image_fit_val,
+            .gradient_kind_val => |v| v == b.gradient_kind_val,
+            .cursor_val => |v| v == b.cursor_val,
         };
     }
 };

@@ -41,6 +41,7 @@ pub const DamageTracker = struct {
 pub fn markDirty(tree: *tree_mod.MountTree, id: ids.MountId, dirty: core.flags.DirtySet) void {
     const node = tree.resolve(id) orelse return;
     node.mergeDirty(dirty);
+    tree.dirty_summary = tree.dirty_summary.unionWith(dirty);
 
     const bubbles_up = dirty.contains(.measure) or dirty.contains(.layout);
     if (!bubbles_up) return;
@@ -63,9 +64,11 @@ pub fn markDirty(tree: *tree_mod.MountTree, id: ids.MountId, dirty: core.flags.D
 
 /// Clear dirty bits across all live mounts after a frame/commit completes.
 pub fn clearAll(tree: *tree_mod.MountTree) void {
+    if (tree.dirty_summary.bits.mask == 0) return;
     for (tree.hot.items) |*n| {
         if (n.isAlive()) n.clearDirty();
     }
+    tree.dirty_summary = core.flags.DirtySet.empty;
 }
 
 /// Count how many live mounts currently have any dirty bit set.

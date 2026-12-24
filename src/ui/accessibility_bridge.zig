@@ -33,6 +33,10 @@ pub const AccessibilityBridge = struct {
     seen: std.AutoHashMapUnmanaged(u32, void) = .empty,
     patches_buf: std.ArrayList(semantics.SemanticPatch) = .empty,
     stale_actions: u64 = 0,
+    last_tree_version: u64 = 0,
+    last_focus: ids.MountId = ids.MountId.invalid(),
+    last_active_descendant: ids.MountId = ids.MountId.invalid(),
+    has_published: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) AccessibilityBridge {
         return .{ .allocator = allocator };
@@ -70,6 +74,10 @@ pub const AccessibilityBridge = struct {
         std.mem.swap(std.ArrayList(semantics.SemanticNode), &self.prev_snapshot, &self.next_snapshot);
         self.snapshot_version +%= 1;
         if (self.snapshot_version == 0) self.snapshot_version = 1;
+        self.last_tree_version = tree.version;
+        self.last_focus = focus.current();
+        self.last_active_descendant = focus.activeDescendant();
+        self.has_published = true;
         return self.patches_buf.items;
     }
 
@@ -122,11 +130,29 @@ pub const AccessibilityBridge = struct {
         if (role != .none or (np != null and np.?.actionable)) {
             const focused = focus.current().eql(mount);
             var num_val: ?i64 = null;
+            var num_f32: ?f32 = null;
+            var num_min: f32 = 0.0;
+            var num_max: f32 = 1.0;
+            var is_indeterminate = false;
             if (np) |p| {
                 for (p.items.items) |prop| {
-                    if (prop.tag == .number_value and prop.value == .int_val) {
-                        num_val = prop.value.int_val;
-                        break;
+                    switch (prop.tag) {
+                        .number_value => if (prop.value == .int_val) {
+                            num_val = prop.value.int_val;
+                        },
+                        .slider_value, .progress_value => if (prop.value == .f32_val) {
+                            num_f32 = prop.value.f32_val;
+                        },
+                        .slider_min => if (prop.value == .f32_val) {
+                            num_min = prop.value.f32_val;
+                        },
+                        .slider_max => if (prop.value == .f32_val) {
+                            num_max = prop.value.f32_val;
+                        },
+                        .indeterminate => if (prop.value == .bool_val) {
+                            is_indeterminate = prop.value.bool_val;
+                        },
+                        else => {},
                     }
                 }
             }
@@ -142,6 +168,9 @@ pub const AccessibilityBridge = struct {
                 else
                     ids.TextId.invalid(),
                 .numeric_value = num_val,
+                .numeric_f32 = num_f32,
+                .numeric_min = num_min,
+                .numeric_max = num_max,
                 .flags = .{
                     .hidden = !hn.isVisible(),
                     .disabled = !hn.isEnabled(),
@@ -150,6 +179,7 @@ pub const AccessibilityBridge = struct {
                     .focusable = hn.isFocusable(),
                     .selected = (hn.flags & hot_node.HotNode.flag_selected) != 0,
                     .checked = (hn.flags & hot_node.HotNode.flag_checked) != 0,
+                    .indeterminate = is_indeterminate,
                     .actionable = if (np) |p| p.actionable else false,
                 },
                 .bounds = hn.rect,

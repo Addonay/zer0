@@ -12,6 +12,7 @@ pub const VirtualListEntry = struct {
     mount: ui.ids.MountId,
     item_count: usize,
     row_height: f32,
+    has_variable_heights: bool = false,
     overscan: usize,
     ctx: ?*anyopaque,
     build_row_fn: ui.descriptor.VirtualRowBuildFn,
@@ -105,6 +106,34 @@ pub fn revealOffsetForRow(
     return std.math.clamp(next_s, 0.0, max_s);
 }
 
+/// Compute minimal scroll offset for a variable-height Fenwick-indexed row so
+/// `row_idx` is fully visible inside `[scroll_y, scroll_y + inner_h]`.
+pub fn revealOffsetForVariableRow(
+    scroll_y: f32,
+    inner_h: f32,
+    fh: *const ui.virtual_list.FenwickHeights,
+    row_idx: usize,
+) f32 {
+    const n = fh.count();
+    if (n == 0 or row_idx >= n) return 0.0;
+    const total_inner = fh.totalHeight();
+    const max_s = @max(0.0, total_inner - @as(f64, inner_h));
+    const clamped_cur = std.math.clamp(@as(f64, scroll_y), 0.0, max_s);
+    const row_top = fh.prefixSum(row_idx);
+    const row_h = fh.heightAt(row_idx);
+    const row_bottom = row_top + row_h;
+    const margin = @min(4.0, @max(0.0, (@as(f64, inner_h) - row_h) * 0.5));
+    var next_s = clamped_cur;
+    if (row_h >= inner_h) {
+        next_s = row_top;
+    } else if (row_top - margin < clamped_cur) {
+        next_s = row_top - margin;
+    } else if (row_bottom + margin > clamped_cur + @as(f64, inner_h)) {
+        next_s = row_bottom + margin - @as(f64, inner_h);
+    }
+    return @floatCast(std.math.clamp(next_s, 0.0, max_s));
+}
+
 /// Carry forward runtime-only scroll/selection/range state when a parent scope
 /// re-registers the same `.virtual_list` mount so overlapping rows stay cached
 /// and ordinary range/selection tracking continues seamlessly.
@@ -163,6 +192,7 @@ pub const VirtualHost = struct {
     allocator: std.mem.Allocator,
     lists: std.ArrayList(VirtualListEntry) = .empty,
     row_offsets: std.AutoHashMapUnmanaged(ui.ids.MountId, f32) = .empty,
+    fenwicks: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.virtual_list.FenwickHeights) = .empty,
     backup_lists: std.ArrayList(VirtualListEntry) = .empty,
     row_builds: u64 = 0,
     reveals_applied: u64 = 0,
@@ -172,6 +202,9 @@ pub const VirtualHost = struct {
     }
 
     pub fn deinit(self: *VirtualHost) void {
+        var fit = self.fenwicks.valueIterator();
+        while (fit.next()) |fh| fh.deinit();
+        self.fenwicks.deinit(self.allocator);
         self.backup_lists.deinit(self.allocator);
         self.row_offsets.deinit(self.allocator);
         self.lists.deinit(self.allocator);
@@ -190,6 +223,22 @@ pub const VirtualHost = struct {
             }
             if (dead) |dm| {
                 _ = self.row_offsets.remove(dm);
+            } else break;
+        }
+        while (true) {
+            var dead: ?ui.ids.MountId = null;
+            var it = self.fenwicks.keyIterator();
+            while (it.next()) |kp| {
+                if (!tree.isAlive(kp.*)) {
+                    dead = kp.*;
+                    break;
+                }
+            }
+            if (dead) |dm| {
+                if (self.fenwicks.fetchRemove(dm)) |kv| {
+                    var fh = kv.value;
+                    fh.deinit();
+                }
             } else break;
         }
     }
@@ -229,13 +278,17 @@ pub const VirtualHost = struct {
         pad_top: f32,
     ) !bool {
         const refreshed_hn = tree.resolveConst(vl.mount) orelse return false;
+        const fh_opt = if (vl.has_variable_heights) self.fenwicks.getPtr(vl.mount) else null;
         var changed = false;
         var child_slot = refreshed_hn.first_child;
         var row_cursor = start;
         while (child_slot != ui.hot_node.none_slot and row_cursor < end) : (row_cursor += 1) {
             const cn = tree.hot.items[child_slot];
             const cm = ui.ids.MountId.init(child_slot, cn.generation);
-            const y_rel: f32 = @floatCast(@as(f64, @floatFromInt(row_cursor)) * @as(f64, vl.row_height) - @as(f64, scroll_y) + @as(f64, pad_top));
+            const y_rel: f32 = if (fh_opt) |fh|
+                fh.localOffsetF32(row_cursor, @as(f64, scroll_y) - @as(f64, pad_top))
+            else
+                @floatCast(@as(f64, @floatFromInt(row_cursor)) * @as(f64, vl.row_height) - @as(f64, scroll_y) + @as(f64, pad_top));
             if (self.row_offsets.getPtr(cm)) |existing| {
                 if (@abs(existing.* - y_rel) > 0.001) {
                     existing.* = y_rel;

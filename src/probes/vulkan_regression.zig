@@ -111,6 +111,17 @@ fn renderAndReadWithTex(
     return pixels;
 }
 
+fn readbackTarget(
+    allocator: std.mem.Allocator,
+    dev: *gpu.Device,
+    target: *const renderer_mod.gpu_renderer.OffscreenTarget,
+) ![]u8 {
+    const pixels = try allocator.alloc(u8, @as(usize, target.width) * @as(usize, target.height) * 4);
+    errdefer allocator.free(pixels);
+    try dev.readImage(target.color_img, .{}, pixels, .{});
+    return pixels;
+}
+
 fn renderAndRead(
     allocator: std.mem.Allocator,
     dev: *gpu.Device,
@@ -1765,6 +1776,137 @@ fn runMilestoneJ(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     });
 }
 
+fn runMilestoneK(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dev: *gpu.Device,
+) !void {
+    const app_mod = zer0.app;
+    const core = zer0.core;
+    const ui = zer0.ui;
+    const reactive = zer0.reactive;
+    const KApp = struct {
+        pub const Action = enum { noop };
+        graph: *reactive.Graph,
+        light: reactive.Cell(bool),
+
+        pub fn init(graph: *reactive.Graph) !@This() {
+            return .{
+                .graph = graph,
+                .light = try reactive.Cell(bool).create(graph, false),
+            };
+        }
+
+        fn paintCanvas(_: ?*anyopaque, paint: *ui.custom_paint.PaintList) anyerror!void {
+            try paint.fillRect(core.geometry.Rect.init(4, 4, 40, 24), core.color.Rgba.fromHex(0x22c55eff), 4);
+            try paint.line(core.geometry.Point.init(4, 34), core.geometry.Point.init(56, 8), core.color.Rgba.fromHex(0xfacc15ff), 3.0);
+        }
+
+        pub fn view(self: *@This(), v: *ui.View(Action)) !void {
+            const is_light = try v.read(self.light);
+            var th = try v.theme(.th, if (is_light) app_mod.light_theme else app_mod.dark_theme);
+            var root = try th.column(.root_box, .{
+                .width = .fill,
+                .height = .fill,
+                .padding = core.geometry.Insets.all(12),
+                .gap = 10,
+                .background = .{ .fixed = if (is_light) core.color.Rgba.fromHex(0xf8fafcff) else core.color.Rgba.fromHex(0x0b1120ff) },
+            });
+            var row1 = try root.row(.r1, .{ .gap = 12, .align_items = .center });
+            try row1.button(.qbtn, .{ .label = "Quiet", .variant = .quiet, .width = .{ .px = 90 }, .height = .{ .px = 34 } });
+            try row1.checkbox(.cb, .{ .label = "Check", .checked = true });
+            try row1.toggleSwitch(.sw, .{ .label = "On", .checked = true });
+            try row1.badge(.bdg, "OK", .{ .variant = .success });
+
+            var row2 = try root.row(.r2, .{ .gap = 12, .align_items = .center });
+            try row2.slider(.sl, .{ .value = 0.6, .width = .{ .px = 120 }, .height = .{ .px = 28 } });
+            try row2.progress(.pr, .{ .value = .{ .fixed = 0.75 }, .width = .{ .px = 120 }, .height = .{ .px = 10 } });
+            try row2.image(.img, .{ .texture_id = 7, .width = .{ .px = 40 }, .height = .{ .px = 40 }, .corner_radius = 6 });
+            try row2.canvasWith(.cv, .{ .width = .{ .px = 64 }, .height = .{ .px = 40 }, .paint_fn = paintCanvas });
+
+            var g = try root.gradient(.grad, .{
+                .kind = .linear,
+                .start_color = core.color.Rgba.fromHex(0x2563ebff),
+                .end_color = core.color.Rgba.fromHex(0xec4899ff),
+                .container = .{
+                    .width = .{ .px = 260 },
+                    .height = .{ .px = 64 },
+                    .padding = core.geometry.Insets.all(10),
+                    .corner_radii = .{ .tl = 16, .tr = 4, .br = 16, .bl = 4 },
+                },
+            });
+            _ = try g.panel(.glass, .{
+                .width = .{ .px = 120 },
+                .height = .{ .px = 36 },
+                .corner_radius = 8,
+                .backdrop_blur = 6.0,
+                .glass_tint = core.color.Rgba.rgbHex(0xffffff, 0.25),
+            });
+        }
+
+        pub fn onAction(_: *@This(), _: Action) !void {}
+    };
+
+    const rt = try app_mod.UiRuntime(KApp).create(allocator, io, dev, 1, core.geometry.Size.init(420, 220));
+    defer rt.destroy();
+
+    // Solid bright magenta RGBA8 texture (4x4).
+    var tex_px: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| {
+        tex_px[i * 4 + 0] = 250;
+        tex_px[i * 4 + 1] = 20;
+        tex_px[i * 4 + 2] = 220;
+        tex_px[i * 4 + 3] = 255;
+    }
+    try rt.createRgbaTexture(7, 4, 4, &tex_px);
+
+    const sig_d: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
+    var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 420, 220, sig_d);
+    defer target.deinit();
+
+    // 1. Render Dark Theme.
+    try rt.renderOffscreen(core.time.Instant.fromNs(0), 0.0, 1.0, &target, scene.color_space.LinearPremul.black_opaque);
+    const dark_px = try readbackTarget(allocator, dev, &target);
+    defer allocator.free(dark_px);
+
+    const qbtn = (try rt.resolveMountByKey(.qbtn)).?;
+    const qbtn_r = rt.host.layout.worldRectOf(&rt.host.tree, qbtn).?;
+    const dark_btn_px = readPixel(dark_px, 420, @intFromFloat(qbtn_r.origin.x + 8), @intFromFloat(qbtn_r.origin.y + 8));
+
+    // Verify magenta RGBA texture pixel inside `.img` center.
+    const img_m = (try rt.resolveMountByKey(.img)).?;
+    const img_r = rt.host.layout.worldRectOf(&rt.host.tree, img_m).?;
+    const img_px = readPixel(dark_px, 420, @intFromFloat(img_r.origin.x + 20), @intFromFloat(img_r.origin.y + 20));
+    if (!(img_px.r > 200 and img_px.g < 60 and img_px.b > 180)) {
+        std.debug.print("FAIL [K_controls_visuals]: img pixel ({d},{d},{d})\n", .{ img_px.r, img_px.g, img_px.b });
+        return error.PixelMismatch;
+    }
+
+    // Verify green canvas fill_rect pixel inside `.cv`.
+    const cv_m = (try rt.resolveMountByKey(.cv)).?;
+    const cv_r = rt.host.layout.worldRectOf(&rt.host.tree, cv_m).?;
+    const cv_px = readPixel(dark_px, 420, @intFromFloat(cv_r.origin.x + 14), @intFromFloat(cv_r.origin.y + 14));
+    if (!(cv_px.g > 150 and cv_px.g > cv_px.r + 60)) {
+        std.debug.print("FAIL [K_controls_visuals]: canvas pixel ({d},{d},{d})\n", .{ cv_px.r, cv_px.g, cv_px.b });
+        return error.PixelMismatch;
+    }
+
+    // 2. Switch to Light Theme and verify quiet button + background pixels become bright!
+    _ = try reactive.batch.setAndFlush(&rt.graph, rt.app.light, true);
+    try rt.renderOffscreen(core.time.Instant.fromNs(16_000_000), 0.0, 1.0, &target, scene.color_space.LinearPremul.black_opaque);
+    const light_px = try readbackTarget(allocator, dev, &target);
+    defer allocator.free(light_px);
+    const light_btn_px = readPixel(light_px, 420, @intFromFloat(qbtn_r.origin.x + 8), @intFromFloat(qbtn_r.origin.y + 8));
+    if (!(light_btn_px.r > 200 and light_btn_px.r > dark_btn_px.r + 120)) {
+        std.debug.print("FAIL [K_controls_visuals]: theme diff dark_r={d} light_r={d}\n", .{ dark_btn_px.r, light_btn_px.r });
+        return error.PixelMismatch;
+    }
+
+    std.debug.print("PASS [K_controls_visuals]: dark_btn_r={d} light_btn_r={d} img=({d},{d},{d}) canvas_g={d}\n", .{
+        dark_btn_px.r, light_btn_px.r, img_px.r, img_px.g, img_px.b, cv_px.g,
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
@@ -1790,6 +1932,7 @@ pub fn main(init: std.process.Init) !void {
     try runMilestoneH(allocator, &dev, &renderer);
     try runMilestoneI(allocator, &dev, &renderer);
     try runMilestoneJ(allocator, init.io, &dev, &renderer);
+    try runMilestoneK(allocator, init.io, &dev);
     std.debug.print("ALL VULKAN REGRESSION CHECKS PASSED (frames={d}, passes={d}, draws={d}, spirv_bytes={d})\n", .{
         renderer.stats.frames_rendered,
         renderer.stats.passes_executed,

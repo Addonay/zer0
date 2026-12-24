@@ -42,6 +42,7 @@ pub const ZafiBridge = struct {
     allocator: std.mem.Allocator,
     ztree: zafi.Tree,
     map: utils.dense_map.SecondaryMap(ids.MountId, ZafiEntry),
+    zafi_to_mount: std.AutoHashMapUnmanaged(zafi.NodeId, ids.MountId) = .empty,
     stack: std.ArrayList(ids.MountId) = .empty,
     child_ids: std.ArrayList(ids.MountId) = .empty,
     z_children: std.ArrayList(zafi.NodeId) = .empty,
@@ -62,6 +63,7 @@ pub const ZafiBridge = struct {
         self.stack.deinit(self.allocator);
         self.child_ids.deinit(self.allocator);
         self.z_children.deinit(self.allocator);
+        self.zafi_to_mount.deinit(self.allocator);
         self.map.deinit();
         self.ztree.deinit();
         self.* = undefined;
@@ -108,14 +110,19 @@ pub const ZafiBridge = struct {
 
     /// Translate a mount's `HotNode` flags + `NodeProps` into a concrete `zafi.Style`.
     pub fn buildStyle(tree: *const tree_mod.MountTree, mount: ids.MountId) zafi.Style {
-        var style: zafi.Style = .{};
+        var style: zafi.Style = .{
+            // Match `ContainerOptions.position = .relative` and `emitTree`'s
+            // parent-relative transform hierarchy so `position = .absolute`
+            // children always resolve against their parent container.
+            .position = .relative,
+        };
         const hn = tree.resolveConst(mount) orelse return style;
         if (!hn.isVisible()) {
             style.display = .none;
             return style;
         }
         switch (hn.kindId()) {
-            .column, .panel, .dialog, .overlay, .layer => style.flex_direction = .column,
+            .column, .panel, .dialog, .overlay, .layer, .gradient, .theme => style.flex_direction = .column,
             .portal => {
                 style.flex_direction = .column;
                 style.position = .absolute;
@@ -124,7 +131,11 @@ pub const ZafiBridge = struct {
                 style.flex_direction = .column;
                 style.overflow = .{ .x = .hidden, .y = .scroll };
             },
-            .row, .combobox => style.flex_direction = .row,
+            .row, .combobox, .tabs => style.flex_direction = .row,
+            .checkbox, .toggle_switch, .radio, .tab, .badge => {
+                style.flex_direction = .row;
+                style.align_items = .center;
+            },
             .root => {
                 style.flex_direction = .column;
                 style.size = .{
@@ -156,6 +167,15 @@ pub const ZafiBridge = struct {
                         .left = zafi.LengthPercentage.length(p.left),
                     };
                 },
+                .margin => {
+                    const m = prop.value.insets;
+                    style.margin = .{
+                        .top = zafi.LengthPercentageAuto.length(m.top),
+                        .right = zafi.LengthPercentageAuto.length(m.right),
+                        .bottom = zafi.LengthPercentageAuto.length(m.bottom),
+                        .left = zafi.LengthPercentageAuto.length(m.left),
+                    };
+                },
                 .border_width => {
                     const b = zafi.LengthPercentage.length(prop.value.f32_val);
                     style.border = .{ .top = b, .right = b, .bottom = b, .left = b };
@@ -166,7 +186,49 @@ pub const ZafiBridge = struct {
                 .max_width => style.max_size.width = toZafiLP(prop.value.length),
                 .min_height => style.min_size.height = toZafiLP(prop.value.length),
                 .max_height => style.max_size.height = toZafiLP(prop.value.length),
+                .flex_grow => style.flex_grow = prop.value.f32_val,
+                .flex_shrink => style.flex_shrink = prop.value.f32_val,
+                .flex_basis => style.flex_basis = toZafiDim(prop.value.length),
+                .flex_wrap => style.flex_wrap = switch (prop.value.flex_wrap_val) {
+                    .no_wrap => .no_wrap,
+                    .wrap => .wrap,
+                    .wrap_reverse => .wrap_reverse,
+                },
+                .aspect_ratio => style.aspect_ratio = prop.value.f32_val,
+                .position_mode => style.position = switch (prop.value.position_val) {
+                    .relative => .relative,
+                    .absolute => .absolute,
+                },
+                .inset => {
+                    const ins = props_mod.OptionalInsets.fromRaw(prop.value.f32x4);
+                    style.inset = .{
+                        .top = if (ins.top) |v| zafi.LengthPercentageAuto.length(v) else zafi.LengthPercentageAuto.auto(),
+                        .right = if (ins.right) |v| zafi.LengthPercentageAuto.length(v) else zafi.LengthPercentageAuto.auto(),
+                        .bottom = if (ins.bottom) |v| zafi.LengthPercentageAuto.length(v) else zafi.LengthPercentageAuto.auto(),
+                        .left = if (ins.left) |v| zafi.LengthPercentageAuto.length(v) else zafi.LengthPercentageAuto.auto(),
+                    };
+                },
+                .scroll_direction => switch (prop.value.scroll_dir_val) {
+                    .vertical => {
+                        style.flex_direction = .column;
+                        style.overflow = .{ .x = .hidden, .y = .scroll };
+                    },
+                    .horizontal => {
+                        style.flex_direction = .row;
+                        style.overflow = .{ .x = .scroll, .y = .hidden };
+                    },
+                    .both => {
+                        style.overflow = .{ .x = .scroll, .y = .scroll };
+                    },
+                },
                 .align_items => style.align_items = switch (prop.value.align_val) {
+                    .start => .start,
+                    .center => .center,
+                    .end => .end,
+                    .stretch => .stretch,
+                    .baseline => .baseline,
+                },
+                .align_self => style.align_self = switch (prop.value.align_val) {
                     .start => .start,
                     .center => .center,
                     .end => .end,
@@ -185,6 +247,65 @@ pub const ZafiBridge = struct {
             }
         }
         return style;
+    }
+
+    fn leafNeedsDynamicMeasure(tree: *const tree_mod.MountTree, mount: ids.MountId, style: *const zafi.Style) bool {
+        const hn = tree.resolveConst(mount) orelse return false;
+        if (hn.first_child != hot_node.none_slot) return false;
+        if (!style.size.width.is_auto() and !style.size.height.is_auto()) return false;
+        const kind = hn.kindId();
+        if (kind == .label or kind == .heading) {
+            if (tree.getPropsConst(mount)) |np| {
+                for (np.items.items) |prop| {
+                    if (prop.tag == .text_wrap and prop.value == .text_wrap_val and prop.value.text_wrap_val != .none) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    const DynamicMeasureBundle = struct {
+        bridge: *ZafiBridge,
+        mount: ids.MountId,
+    };
+
+    fn zafiSizeMeasure(
+        raw_ctx: ?*anyopaque,
+        known_dimensions: zafi.Size(?f32),
+        available_space: zafi.Size(zafi.AvailableSpace),
+    ) zafi.Size(f32) {
+        const bundle: *const DynamicMeasureBundle = @ptrCast(@alignCast(raw_ctx orelse return .{ .width = 0, .height = 0 }));
+        const cb = bundle.bridge.measure_fn orelse return .{ .width = 0, .height = 0 };
+        const avail_w: ?f32 = known_dimensions.width orelse switch (available_space.width) {
+            .definite => |v| v,
+            else => null,
+        };
+        const avail_h: ?f32 = known_dimensions.height orelse switch (available_space.height) {
+            .definite => |v| v,
+            else => null,
+        };
+        const measured = cb(bundle.bridge.measure_ctx, bundle.mount, avail_w, avail_h);
+        bundle.bridge.stats.intrinsic_measured += 1;
+        return .{ .width = measured.width, .height = measured.height };
+    }
+
+    fn zafiMeasureTrampoline(
+        ctx: ?*anyopaque,
+        inputs: zafi.LayoutInput,
+        node_id: zafi.NodeId,
+        node_style: *const zafi.Style,
+    ) zafi.LayoutOutput {
+        if (ctx == null) {
+            return zafi.compute_leaf_layout(inputs, node_style, null, null);
+        }
+        const self: *ZafiBridge = @ptrCast(@alignCast(ctx.?));
+        const mount = self.zafi_to_mount.get(node_id) orelse {
+            return zafi.compute_leaf_layout(inputs, node_style, null, null);
+        };
+        var bundle: DynamicMeasureBundle = .{ .bridge = self, .mount = mount };
+        return zafi.compute_leaf_layout(inputs, node_style, &bundle, zafiSizeMeasure);
     }
 
     fn applyMeasureFallback(self: *ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId, style: *zafi.Style) void {
@@ -206,8 +327,15 @@ pub const ZafiBridge = struct {
     fn ensureEntry(self: *ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId) !*ZafiEntry {
         if (self.map.get(mount)) |existing| return existing;
         var style = buildStyle(tree, mount);
-        self.applyMeasureFallback(tree, mount, &style);
-        const zid = try self.ztree.new_leaf(style);
+        const dynamic_measure = self.measure_fn != null and leafNeedsDynamicMeasure(tree, mount, &style);
+        if (!dynamic_measure) self.applyMeasureFallback(tree, mount, &style);
+        const zid = if (dynamic_measure)
+            try self.ztree.new_leaf_with_context(style, self)
+        else
+            try self.ztree.new_leaf(style);
+        errdefer _ = self.ztree.remove(zid) catch {};
+        try self.zafi_to_mount.put(self.allocator, zid, mount);
+        errdefer _ = self.zafi_to_mount.remove(zid);
         _ = try self.map.insert(mount, .{ .node = zid });
         self.stats.nodes_created += 1;
         return self.map.get(mount).?;
@@ -223,6 +351,7 @@ pub const ZafiBridge = struct {
             if (entry.generation == 0) continue;
             const mid = ids.MountId.init(@intCast(slot), entry.generation);
             if (!tree.isAlive(mid)) {
+                _ = self.zafi_to_mount.remove(entry.value.node);
                 _ = self.ztree.remove(entry.value.node) catch {};
                 entry.generation = 0;
                 entry.value = undefined;
@@ -246,7 +375,15 @@ pub const ZafiBridge = struct {
                 const ds = hn.dirtySet();
                 if (ds.contains(.measure) or ds.contains(.layout) or ds.contains(.visibility) or ds.contains(.text)) {
                     var style = buildStyle(tree, mid);
-                    self.applyMeasureFallback(tree, mid, &style);
+                    const dynamic_measure = self.measure_fn != null and leafNeedsDynamicMeasure(tree, mid, &style);
+                    if (dynamic_measure) {
+                        try self.ztree.set_node_context(entry.node, self);
+                    } else {
+                        if (self.ztree.get_node_context(entry.node) != null) {
+                            try self.ztree.set_node_context(entry.node, null);
+                        }
+                        self.applyMeasureFallback(tree, mid, &style);
+                    }
                     try self.ztree.set_style(entry.node, style);
                     self.stats.styles_updated += 1;
                     changed = true;
@@ -294,10 +431,17 @@ pub const ZafiBridge = struct {
             return;
         }
 
-        try self.ztree.compute_layout(res.root, .{
-            .width = .{ .definite = viewport.width },
-            .height = .{ .definite = viewport.height },
-        });
+        if (self.measure_fn != null) {
+            try self.ztree.compute_layout_with_measure(res.root, .{
+                .width = .{ .definite = viewport.width },
+                .height = .{ .definite = viewport.height },
+            }, zafiMeasureTrampoline);
+        } else {
+            try self.ztree.compute_layout(res.root, .{
+                .width = .{ .definite = viewport.width },
+                .height = .{ .definite = viewport.height },
+            });
+        }
         self.last_viewport = viewport;
         self.stats.layout_runs += 1;
 

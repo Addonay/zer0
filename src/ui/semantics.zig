@@ -26,6 +26,10 @@ pub const Role = enum(u8) {
     image,
     canvas,
     scroll_area,
+    slider,
+    progressbar,
+    separator,
+    badge,
 };
 
 pub const SemanticFlags = packed struct(u16) {
@@ -50,6 +54,9 @@ pub const SemanticNode = struct {
     description: ids.TextId = ids.TextId.invalid(),
     value_text: ids.TextId = ids.TextId.invalid(),
     numeric_value: ?i64 = null,
+    numeric_f32: ?f32 = null,
+    numeric_min: f32 = 0.0,
+    numeric_max: f32 = 1.0,
     flags: SemanticFlags = .{},
     bounds: core.geometry.Rect = core.geometry.Rect.zero,
     /// Optional active-descendant mount (e.g. combobox input -> highlighted row).
@@ -112,7 +119,7 @@ pub fn diffSnapshotsReusable(
         if (!old.name.eql(n.name) or !old.description.eql(n.description) or !old.value_text.eql(n.value_text)) {
             try patches.append(allocator, .{ .mount = n.mount, .group = .name_changed });
         }
-        if (old.numeric_value != n.numeric_value) {
+        if (old.numeric_value != n.numeric_value or old.numeric_f32 != n.numeric_f32) {
             try patches.append(allocator, .{ .mount = n.mount, .group = .value_changed });
         }
         if (@as(u16, @bitCast(old.flags)) != @as(u16, @bitCast(n.flags)) or old.role != n.role) {

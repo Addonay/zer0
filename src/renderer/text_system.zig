@@ -55,9 +55,18 @@ const AtlasPage = struct {
     }
 };
 
+pub const CachedGlyph = struct {
+    rect: atlas_mod.AtlasRect,
+    left: i32,
+    top: i32,
+    texture: u32,
+    color: bool,
+};
+
 pub const TextEngine = struct {
     pub const supports_colrv1 = @import("build_options").bundled_fonts;
     pages: std.ArrayList(AtlasPage) = .empty,
+    glyph_lookup: std.AutoHashMapUnmanaged(u64, CachedGlyph) = .empty,
     allocator: std.mem.Allocator,
     dev: *gpu.Device,
     fsys: cozmic.FontSystem,
@@ -123,6 +132,7 @@ pub const TextEngine = struct {
     }
 
     pub fn deinit(self: *TextEngine) void {
+        self.glyph_lookup.deinit(self.allocator);
         for (self.pages.items) |*page| page.deinit(self.dev);
         self.pages.deinit(self.allocator);
         self.swash.deinit();
@@ -240,9 +250,11 @@ pub const TextEngine = struct {
         self: *TextEngine,
         cache_key: cozmic.CacheKey,
         frame_num: u64,
-    ) !?struct { rect: atlas_mod.AtlasRect, left: i32, top: i32, texture: u32, color: bool } {
-        self.bindRaster();
+    ) !?CachedGlyph {
         const key = hashCacheKey(cache_key);
+        if (self.glyph_lookup.get(key)) |cached| return cached;
+
+        self.bindRaster();
         const view = (try self.swash.getImage(cache_key)) orelse return null;
         const w = view.placement.width;
         const h = view.placement.height;
@@ -278,7 +290,15 @@ pub const TextEngine = struct {
                 self.glyphs_rasterized += 1;
                 break :blk rect;
             };
-            return .{ .rect = rect, .left = view.placement.left, .top = view.placement.top, .texture = atlas_texture_id + @as(u32, @intCast(index)), .color = bpp == 4 };
+            const res: CachedGlyph = .{
+                .rect = rect,
+                .left = view.placement.left,
+                .top = view.placement.top,
+                .texture = atlas_texture_id + @as(u32, @intCast(index)),
+                .color = bpp == 4,
+            };
+            self.glyph_lookup.put(self.allocator, key, res) catch {};
+            return res;
         }
         return error.InvalidGlyph;
     }
@@ -304,11 +324,25 @@ pub const LabelConfig = struct {
     family: ?[]const u8 = null,
 };
 
+pub const CachedGlyphQuad = struct {
+    local_bounds: scene.geometry.Rect,
+    source_uv: scene.geometry.Rect,
+    texture_id: u32,
+    color_glyph: bool,
+    explicit_color: ?scene.color_space.LinearPremul,
+};
+
 pub const ShapedLabel = struct {
     allocator: std.mem.Allocator,
     buffer: cozmic.Buffer,
-    text_owned: []u8 = &.{},
-    family_owned: ?[]u8 = null,
+    text_buf: std.ArrayList(u8) = .empty,
+    family_buf: std.ArrayList(u8) = .empty,
+    has_family: bool = false,
+    cached_quads: std.ArrayList(CachedGlyphQuad) = .empty,
+    cached_quads_shape: u64 = 0,
+    cached_quads_scale: f32 = 0,
+    cached_quads_ox: f32 = 0,
+    cached_quads_oy: f32 = 0,
     alignment: ?cozmic.Align = null,
     max_lines: ?usize = null,
     overflow: Overflow = .clip,
@@ -332,20 +366,21 @@ pub const ShapedLabel = struct {
     }
 
     pub fn deinit(self: *ShapedLabel) void {
-        if (self.family_owned) |f| self.allocator.free(f);
-        if (self.text_owned.len > 0) self.allocator.free(self.text_owned);
+        self.cached_quads.deinit(self.allocator);
+        self.family_buf.deinit(self.allocator);
+        self.text_buf.deinit(self.allocator);
         self.buffer.deinit();
         self.* = undefined;
     }
 
-    fn configMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
+    pub fn configMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
         const same_w = (self.max_width == null and cfg.max_width == null) or
             (self.max_width != null and cfg.max_width != null and @abs(self.max_width.? - cfg.max_width.?) < 0.01);
-        const same_fam = (self.family_owned == null and cfg.family == null) or
-            (self.family_owned != null and cfg.family != null and std.mem.eql(u8, self.family_owned.?, cfg.family.?));
+        const same_fam = (!self.has_family and cfg.family == null) or
+            (self.has_family and cfg.family != null and std.mem.eql(u8, self.family_buf.items, cfg.family.?));
         return !self.rich and cfg.spans.len == 0 and self.shape_count > 0 and
             self.alignment == cfg.alignment and self.max_lines == cfg.max_lines and self.overflow == cfg.overflow and
-            std.mem.eql(u8, self.text_owned, cfg.text) and
+            std.mem.eql(u8, self.text_buf.items, cfg.text) and
             self.weight == cfg.weight and self.style == cfg.style and self.letter_spacing == cfg.letter_spacing and
             self.font_size == cfg.font_size and
             self.line_height == cfg.line_height and
@@ -358,35 +393,38 @@ pub const ShapedLabel = struct {
     pub fn update(self: *ShapedLabel, engine: *TextEngine, cfg: LabelConfig) !bool {
         if (self.configMatches(cfg)) return false;
 
-        const text_copy = try self.allocator.dupe(u8, cfg.text);
-        errdefer self.allocator.free(text_copy);
-        const fam_copy: ?[]u8 = if (cfg.family) |f| try self.allocator.dupe(u8, f) else null;
-        errdefer if (fam_copy) |f| self.allocator.free(f);
+        if (cfg.max_lines == 0) return error.InvalidLineLimit;
+        if (cfg.spans.len != 0) {
+            var remaining: []const u8 = cfg.text;
+            for (cfg.spans) |span| {
+                if (!std.mem.startsWith(u8, remaining, span.text)) return error.InvalidSpans;
+                remaining = remaining[span.text.len..];
+            }
+            if (remaining.len != 0) return error.InvalidSpans;
+        }
+
+        try self.text_buf.ensureTotalCapacity(self.allocator, cfg.text.len);
+        if (cfg.family) |f| {
+            try self.family_buf.ensureTotalCapacity(self.allocator, f.len);
+        }
 
         var attrs = cozmic.Attrs.init(self.allocator);
         defer attrs.deinit();
         attrs.weight = .{ .value = cfg.weight };
         attrs.style = cfg.style;
         _ = attrs.with_letter_spacing(cfg.letter_spacing);
-        if (fam_copy) |f| attrs.family = .{ .name = f };
+        if (cfg.family) |f| attrs.family = .{ .name = f };
 
         try self.buffer.setMetrics(cozmic.Metrics.new(cfg.font_size, cfg.line_height));
         self.buffer.setWrap(cfg.wrap);
         self.buffer.setSize(cfg.max_width orelse 10_000.0, 10_000.0);
-        if (cfg.max_lines == 0) return error.InvalidLineLimit;
         self.buffer.setEllipsize(if (cfg.overflow == .ellipsis)
             .{ .end = .{ .lines = cfg.max_lines orelse 1 } }
         else
             .{ .none = {} });
         if (cfg.spans.len == 0) {
-            try self.buffer.setText(text_copy, &attrs, .advanced, cfg.alignment);
+            try self.buffer.setText(cfg.text, &attrs, .advanced, cfg.alignment);
         } else {
-            var remaining: []const u8 = text_copy;
-            for (cfg.spans) |span| {
-                if (!std.mem.startsWith(u8, remaining, span.text)) return error.InvalidSpans;
-                remaining = remaining[span.text.len..];
-            }
-            if (remaining.len != 0) return error.InvalidSpans;
             try self.buffer.setRichText(cfg.spans, &attrs, .advanced, cfg.alignment);
         }
         try self.buffer.shapeUntilScroll(&engine.fsys, false);
@@ -402,10 +440,15 @@ pub const ShapedLabel = struct {
             lines += 1;
         }
 
-        if (self.family_owned) |f| self.allocator.free(f);
-        if (self.text_owned.len > 0) self.allocator.free(self.text_owned);
-        self.text_owned = text_copy;
-        self.family_owned = fam_copy;
+        self.text_buf.clearRetainingCapacity();
+        self.text_buf.appendSliceAssumeCapacity(cfg.text);
+        self.family_buf.clearRetainingCapacity();
+        if (cfg.family) |f| {
+            self.family_buf.appendSliceAssumeCapacity(f);
+            self.has_family = true;
+        } else {
+            self.has_family = false;
+        }
         self.rich = cfg.spans.len != 0;
         self.alignment = cfg.alignment;
         self.max_lines = cfg.max_lines;
@@ -428,8 +471,8 @@ pub const ShapedLabel = struct {
     /// Return the logical x position of the caret for `byte_offset` using real
     /// shaped glyph advances and cluster byte spans (single-line LTR/bidi run).
     pub fn caretXForByteOffset(self: *const ShapedLabel, byte_offset: usize) f32 {
-        if (self.text_owned.len == 0 or byte_offset == 0) return 0.0;
-        const clamped = @min(byte_offset, self.text_owned.len);
+        if (self.text_buf.items.len == 0 or byte_offset == 0) return 0.0;
+        const clamped = @min(byte_offset, self.text_buf.items.len);
         var it = self.buffer.layoutRuns();
         const run = it.next() orelse return 0.0;
         var last_end_x: f32 = 0.0;
@@ -448,14 +491,109 @@ pub const ShapedLabel = struct {
     /// Map a local logical x coordinate to the nearest grapheme-safe UTF-8 byte
     /// offset using shaped glyph midpoints.
     pub fn byteOffsetForX(self: *const ShapedLabel, local_x: f32) usize {
-        if (self.text_owned.len == 0 or local_x <= 0.0) return 0;
+        if (self.text_buf.items.len == 0 or local_x <= 0.0) return 0;
         var it = self.buffer.layoutRuns();
         const run = it.next() orelse return 0;
         for (run.glyphs) |g| {
             const mid = g.x + g.w * 0.5;
-            if (local_x < mid) return @min(g.start, self.text_owned.len);
+            if (local_x < mid) return @min(g.start, self.text_buf.items.len);
         }
-        return self.text_owned.len;
+        return self.text_buf.items.len;
+    }
+
+    /// Fast cached emission path: caches resolved glyph quads on `ShapedLabel`
+    /// keyed by `(shape_count, scale, origin_x, origin_y)` so warm frames emit
+    /// directly without re-iterating Cozmic runs, hashing keys, or querying maps.
+    pub fn emitToSnapshotCached(
+        self: *ShapedLabel,
+        engine: *TextEngine,
+        snap: *scene.snapshot.SceneSnapshot,
+        transform: scene.ids.TransformId,
+        clip: scene.ids.ClipId,
+        effect: scene.ids.EffectId,
+        origin_x: f32,
+        origin_y: f32,
+        color: scene.color_space.LinearPremul,
+        mount: scene.ids.MountId,
+        frame_num: u64,
+    ) !usize {
+        const scale: f32 = @floatCast(snap.scale_factor);
+        const cache_hit = self.shape_count > 0 and
+            self.cached_quads_shape == self.shape_count and
+            self.cached_quads_scale == scale and
+            @abs(self.cached_quads_ox - origin_x) < 0.001 and
+            @abs(self.cached_quads_oy - origin_y) < 0.001;
+        if (!cache_hit) {
+            self.cached_quads.clearRetainingCapacity();
+            var it = self.buffer.layoutRuns();
+            var remaining = self.line_count;
+            while (it.next()) |run| {
+                if (remaining == 0) break;
+                remaining -= 1;
+                for (run.glyphs) |g| {
+                    if (g.w <= 0 or g.glyph_id == 0) continue;
+                    const pg = g.physical(origin_x * scale, (origin_y + run.line_y) * scale, scale);
+                    const cached = (try engine.ensureGlyphInAtlas(pg.cache_key, frame_num)) orelse continue;
+
+                    const gx_px: f32 = @floatFromInt(pg.x + cached.left);
+                    const gy_px: f32 = @floatFromInt(pg.y - cached.top);
+                    const gw_px: f32 = @floatFromInt(cached.rect.w);
+                    const gh_px: f32 = @floatFromInt(cached.rect.h);
+                    const rect_logical = scene.geometry.Rect.init(
+                        gx_px / scale,
+                        gy_px / scale,
+                        gw_px / scale,
+                        gh_px / scale,
+                    );
+                    const uv = scene.geometry.Rect.init(
+                        cached.rect.u0,
+                        cached.rect.v0,
+                        cached.rect.u1 - cached.rect.u0,
+                        cached.rect.v1 - cached.rect.v0,
+                    );
+                    const explicit_col: ?scene.color_space.LinearPremul = if (g.color_opt) |c|
+                        scene.color_space.LinearPremul.fromSrgbHex(
+                            (@as(u32, c.r()) << 16) | (@as(u32, c.g()) << 8) | c.b(),
+                            @as(f32, @floatFromInt(c.a())) / 255.0,
+                        )
+                    else
+                        null;
+                    try self.cached_quads.append(self.allocator, .{
+                        .local_bounds = rect_logical,
+                        .source_uv = uv,
+                        .texture_id = cached.texture,
+                        .color_glyph = cached.color,
+                        .explicit_color = explicit_col,
+                    });
+                }
+            }
+            self.cached_quads_shape = self.shape_count;
+            self.cached_quads_scale = scale;
+            self.cached_quads_ox = origin_x;
+            self.cached_quads_oy = origin_y;
+        }
+
+        const quads = self.cached_quads.items;
+        if (quads.len == 0) return 0;
+        try snap.paint.ops.ensureUnusedCapacity(snap.paint.allocator, quads.len);
+        for (quads) |q| {
+            try snap.paint.emit(.{
+                .kind = if (q.color_glyph) .image else .glyph_run,
+                .transform = transform,
+                .clip = clip,
+                .effect = effect,
+                .local_bounds = q.local_bounds,
+                .ink_bounds = scene.geometry.InkBounds.fromRect(q.local_bounds),
+                .color = if (q.color_glyph)
+                    scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a)
+                else
+                    (q.explicit_color orelse color),
+                .texture_id = q.texture_id,
+                .source_uv = q.source_uv,
+                .mount = mount,
+            });
+        }
+        return quads.len;
     }
 
     /// Emit mask and color glyphs with bindings for the corresponding atlas page.

@@ -1,8 +1,9 @@
-//! Visual tree emission, OOM-safe shaped label caching, editable `TextField`
-//! rendering (selection, caret, horizontal reveal, distinct IME preedit
-//! underline), virtualized list row positioning, and frontmost unclipped portal
-//! pass for `UiRuntime`.
+//! Visual tree emission, theme palette resolution, OOM-safe shaped label caching,
+//! standard interactive control rendering, custom canvas/gradient/image/glass
+//! emission, editable `TextField` rendering, 2D scrollbars, virtualized list row
+//! positioning, and frontmost unclipped portal pass for `UiRuntime`.
 const std = @import("std");
+const cozmic = @import("cozmic");
 const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const scene = @import("../scene/root.zig");
@@ -11,41 +12,158 @@ const renderer_mod = @import("../renderer/root.zig");
 const editing_mod = @import("editing.zig");
 const input_mod = @import("input.zig");
 
+const LinearPremul = scene.color_space.LinearPremul;
+
 pub const Palette = struct {
-    pub const text_primary = scene.color_space.LinearPremul.fromSrgbHex(0xf1f5f9, 1.0);
-    pub const text_muted = scene.color_space.LinearPremul.fromSrgbHex(0x94a3b8, 1.0);
-    pub const text_disabled = scene.color_space.LinearPremul.fromSrgbHex(0x64748b, 1.0);
-    pub const focus_ring = scene.color_space.LinearPremul.fromSrgbHex(0x38bdf8, 1.0);
-    pub const caret_col = scene.color_space.LinearPremul.fromSrgbHex(0x38bdf8, 1.0);
-    pub const selection_bg = scene.color_space.LinearPremul.fromSrgbHex(0x2563eb, 0.45);
-    pub const preedit_underline = scene.color_space.LinearPremul.fromSrgbHex(0xfbbf24, 1.0);
+    pub const text_primary = LinearPremul.fromSrgbHex(0xf1f5f9, 1.0);
+    pub const text_muted = LinearPremul.fromSrgbHex(0x94a3b8, 1.0);
+    pub const text_disabled = LinearPremul.fromSrgbHex(0x64748b, 1.0);
+    pub const focus_ring = LinearPremul.fromSrgbHex(0x38bdf8, 1.0);
+    pub const caret_col = LinearPremul.fromSrgbHex(0x38bdf8, 1.0);
+    pub const selection_bg = LinearPremul.fromSrgbHex(0x2563eb, 0.45);
+    pub const preedit_underline = LinearPremul.fromSrgbHex(0xfbbf24, 1.0);
 
-    pub const primary_bg = scene.color_space.LinearPremul.fromSrgbHex(0x2563eb, 1.0);
-    pub const primary_hover = scene.color_space.LinearPremul.fromSrgbHex(0x3b82f6, 1.0);
-    pub const primary_press = scene.color_space.LinearPremul.fromSrgbHex(0x1d4ed8, 1.0);
+    pub const primary_bg = LinearPremul.fromSrgbHex(0x2563eb, 1.0);
+    pub const primary_hover = LinearPremul.fromSrgbHex(0x3b82f6, 1.0);
+    pub const primary_press = LinearPremul.fromSrgbHex(0x1d4ed8, 1.0);
 
-    pub const secondary_bg = scene.color_space.LinearPremul.fromSrgbHex(0x334155, 1.0);
-    pub const secondary_hover = scene.color_space.LinearPremul.fromSrgbHex(0x475569, 1.0);
-    pub const secondary_press = scene.color_space.LinearPremul.fromSrgbHex(0x1e293b, 1.0);
+    pub const secondary_bg = LinearPremul.fromSrgbHex(0x334155, 1.0);
+    pub const secondary_hover = LinearPremul.fromSrgbHex(0x475569, 1.0);
+    pub const secondary_press = LinearPremul.fromSrgbHex(0x1e293b, 1.0);
 
-    pub const selected_bg = scene.color_space.LinearPremul.fromSrgbHex(0x1d4ed8, 0.65);
-    pub const selected_border = scene.color_space.LinearPremul.fromSrgbHex(0x60a5fa, 1.0);
+    pub const selected_bg = LinearPremul.fromSrgbHex(0x1d4ed8, 0.65);
+    pub const selected_border = LinearPremul.fromSrgbHex(0x60a5fa, 1.0);
 
-    pub const quiet_bg = scene.color_space.LinearPremul.fromSrgbHex(0x1e293b, 1.0);
-    pub const quiet_hover = scene.color_space.LinearPremul.fromSrgbHex(0x334155, 1.0);
-    pub const quiet_press = scene.color_space.LinearPremul.fromSrgbHex(0x0f172a, 1.0);
-    pub const quiet_border = scene.color_space.LinearPremul.fromSrgbHex(0x475569, 1.0);
+    pub const quiet_bg = LinearPremul.fromSrgbHex(0x1e293b, 1.0);
+    pub const quiet_hover = LinearPremul.fromSrgbHex(0x334155, 1.0);
+    pub const quiet_press = LinearPremul.fromSrgbHex(0x0f172a, 1.0);
+    pub const quiet_border = LinearPremul.fromSrgbHex(0x475569, 1.0);
 
-    pub const input_bg = scene.color_space.LinearPremul.fromSrgbHex(0x0f172a, 1.0);
-    pub const input_border = scene.color_space.LinearPremul.fromSrgbHex(0x334155, 1.0);
-    pub const input_focus_border = scene.color_space.LinearPremul.fromSrgbHex(0x38bdf8, 1.0);
+    pub const input_bg = LinearPremul.fromSrgbHex(0x0f172a, 1.0);
+    pub const input_border = LinearPremul.fromSrgbHex(0x334155, 1.0);
+    pub const input_focus_border = LinearPremul.fromSrgbHex(0x38bdf8, 1.0);
 
-    pub const destructive_bg = scene.color_space.LinearPremul.fromSrgbHex(0xdc2626, 1.0);
-    pub const destructive_hover = scene.color_space.LinearPremul.fromSrgbHex(0xef4444, 1.0);
-    pub const destructive_press = scene.color_space.LinearPremul.fromSrgbHex(0xb91c1c, 1.0);
+    pub const destructive_bg = LinearPremul.fromSrgbHex(0xdc2626, 1.0);
+    pub const destructive_hover = LinearPremul.fromSrgbHex(0xef4444, 1.0);
+    pub const destructive_press = LinearPremul.fromSrgbHex(0xb91c1c, 1.0);
 
-    pub const disabled_bg = scene.color_space.LinearPremul.fromSrgbHex(0x1e293b, 0.55);
-    pub const disabled_border = scene.color_space.LinearPremul.fromSrgbHex(0x334155, 0.7);
+    pub const disabled_bg = LinearPremul.fromSrgbHex(0x1e293b, 0.55);
+    pub const disabled_border = LinearPremul.fromSrgbHex(0x334155, 0.7);
+
+    pub const background_dark = LinearPremul.fromSrgbHex(0x0b1120, 1.0);
+    pub const on_accent = LinearPremul.fromSrgbHex(0xf8fafc, 1.0);
+    pub const success = LinearPremul.fromSrgbHex(0x16a34a, 1.0);
+    pub const warning = LinearPremul.fromSrgbHex(0xd97706, 1.0);
+    pub const track_bg = LinearPremul.fromSrgbHex(0x334155, 1.0);
+    pub const scrollbar_track = LinearPremul.fromSrgbHex(0x1e293b, 0.7);
+    pub const scrollbar_thumb = LinearPremul.fromSrgbHex(0x64748b, 0.9);
+};
+
+/// Resolved linear-premultiplied palette cascading through `v.theme(...)` subtrees.
+pub const ThemePalette = struct {
+    background: LinearPremul = Palette.background_dark,
+    surface: LinearPremul = Palette.quiet_bg,
+    surface_raised: LinearPremul = Palette.secondary_bg,
+    text_primary: LinearPremul = Palette.text_primary,
+    text_muted: LinearPremul = Palette.text_muted,
+    text_disabled: LinearPremul = Palette.text_disabled,
+    on_accent: LinearPremul = Palette.on_accent,
+    focus_ring: LinearPremul = Palette.focus_ring,
+    caret_col: LinearPremul = Palette.caret_col,
+    selection_bg: LinearPremul = Palette.selection_bg,
+    preedit_underline: LinearPremul = Palette.preedit_underline,
+
+    primary_bg: LinearPremul = Palette.primary_bg,
+    primary_hover: LinearPremul = Palette.primary_hover,
+    primary_press: LinearPremul = Palette.primary_press,
+
+    secondary_bg: LinearPremul = Palette.secondary_bg,
+    secondary_hover: LinearPremul = Palette.secondary_hover,
+    secondary_press: LinearPremul = Palette.secondary_press,
+
+    selected_bg: LinearPremul = Palette.selected_bg,
+    selected_border: LinearPremul = Palette.selected_border,
+
+    quiet_bg: LinearPremul = Palette.quiet_bg,
+    quiet_hover: LinearPremul = Palette.quiet_hover,
+    quiet_press: LinearPremul = Palette.quiet_press,
+    quiet_border: LinearPremul = Palette.quiet_border,
+
+    input_bg: LinearPremul = Palette.input_bg,
+    input_border: LinearPremul = Palette.input_border,
+    input_focus_border: LinearPremul = Palette.input_focus_border,
+
+    destructive_bg: LinearPremul = Palette.destructive_bg,
+    destructive_hover: LinearPremul = Palette.destructive_hover,
+    destructive_press: LinearPremul = Palette.destructive_press,
+
+    success: LinearPremul = Palette.success,
+    warning: LinearPremul = Palette.warning,
+    track_bg: LinearPremul = Palette.track_bg,
+    subtle_border: LinearPremul = Palette.quiet_border,
+
+    disabled_bg: LinearPremul = Palette.disabled_bg,
+    disabled_border: LinearPremul = Palette.disabled_border,
+
+    scrollbar_track: LinearPremul = Palette.scrollbar_track,
+    scrollbar_thumb: LinearPremul = Palette.scrollbar_thumb,
+    default_radius: f32 = 8.0,
+
+    pub fn dark() ThemePalette {
+        return .{};
+    }
+
+    fn rgbaToLin(c: core.color.Rgba) LinearPremul {
+        return LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+    }
+
+    pub fn fromTheme(theme: *const ui.style_tokens.Theme) ThemePalette {
+        const bt = ui.style_tokens.builtin_tokens;
+        var p = ThemePalette.dark();
+        if (theme.getColor(bt.background)) |c| p.background = rgbaToLin(c);
+        if (theme.getColor(bt.surface)) |c| p.surface = rgbaToLin(c);
+        if (theme.getColor(bt.surface_raised)) |c| p.surface_raised = rgbaToLin(c);
+        if (theme.getColor(bt.foreground)) |c| p.text_primary = rgbaToLin(c);
+        if (theme.getColor(bt.muted_foreground)) |c| p.text_muted = rgbaToLin(c);
+        if (theme.getColor(bt.text_disabled)) |c| p.text_disabled = rgbaToLin(c);
+        if (theme.getColor(bt.accent)) |c| p.primary_bg = rgbaToLin(c);
+        if (theme.getColor(bt.accent_hover)) |c| p.primary_hover = rgbaToLin(c);
+        if (theme.getColor(bt.accent_press)) |c| p.primary_press = rgbaToLin(c);
+        if (theme.getColor(bt.subtle_border)) |c| p.subtle_border = rgbaToLin(c);
+        if (theme.getColor(bt.focus_ring)) |c| {
+            p.focus_ring = rgbaToLin(c);
+            p.caret_col = p.focus_ring;
+            p.input_focus_border = p.focus_ring;
+        }
+        if (theme.getColor(bt.danger)) |c| p.destructive_bg = rgbaToLin(c);
+        if (theme.getColor(bt.success)) |c| p.success = rgbaToLin(c);
+        if (theme.getColor(bt.warning)) |c| p.warning = rgbaToLin(c);
+        if (theme.getColor(bt.input_bg)) |c| p.input_bg = rgbaToLin(c);
+        if (theme.getColor(bt.track_bg)) |c| p.track_bg = rgbaToLin(c);
+        if (theme.get(bt.corner_radius)) |tv| {
+            if (tv == .length) p.default_radius = tv.length;
+        }
+
+        const bg_lum = 0.2126 * p.background.r + 0.7152 * p.background.g + 0.0722 * p.background.b;
+        const is_light = bg_lum > 0.3;
+        p.quiet_bg = p.surface;
+        p.quiet_hover = p.surface_raised;
+        p.quiet_press = p.background;
+        p.quiet_border = p.subtle_border;
+        p.secondary_bg = p.surface_raised;
+        p.secondary_hover = if (is_light) p.subtle_border else Palette.secondary_hover;
+        p.secondary_press = p.surface;
+        p.input_border = p.subtle_border;
+        if (is_light) {
+            p.selected_bg = LinearPremul.fromSrgbHex(0x2563eb, 0.16);
+            p.selected_border = p.primary_bg;
+            p.disabled_bg = LinearPremul.fromSrgbHex(0xe2e8f0, 0.7);
+            p.disabled_border = LinearPremul.fromSrgbHex(0xcbd5e1, 0.9);
+            p.scrollbar_track = LinearPremul.fromSrgbHex(0xe2e8f0, 0.75);
+            p.scrollbar_thumb = LinearPremul.fromSrgbHex(0x94a3b8, 0.9);
+        }
+        return p;
+    }
 };
 
 pub fn isSrgbFormat(fmt: gpu.PixelFormat) bool {
@@ -55,7 +173,7 @@ pub fn isSrgbFormat(fmt: gpu.PixelFormat) bool {
 /// Encode working linear-premultiplied color to sRGB-premultiplied bytes when
 /// rendering into a UNORM swapchain/target that does not apply hardware sRGB
 /// encoding on write.
-pub fn encodeForTarget(c: scene.color_space.LinearPremul, target_is_srgb: bool) scene.color_space.LinearPremul {
+pub fn encodeForTarget(c: LinearPremul, target_is_srgb: bool) LinearPremul {
     if (target_is_srgb) return c;
     const s = c.toSrgbStraight();
     return .{ .r = s[0] * s[3], .g = s[1] * s[3], .b = s[2] * s[3], .a = s[3] };
@@ -76,14 +194,24 @@ pub fn defaultFontSizeFor(role: ui.props.TextRole, explicit: ?f32) f32 {
 
 pub const CachedLabel = struct {
     label: renderer_mod.ShapedLabel,
+    dynamic_max_width: ?f32 = null,
 };
+
+fn isTextCarryingKind(kind: ui.ids.ComponentKindId) bool {
+    return switch (kind) {
+        .label, .heading, .number, .button, .option_row, .checkbox, .toggle_switch, .radio, .tab, .badge => true,
+        else => false,
+    };
+}
 
 pub const LabelCache = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(ui.ids.MountId, CachedLabel) = .empty,
+    free_labels: std.ArrayList(renderer_mod.ShapedLabel) = .empty,
     stack: std.ArrayList(ui.ids.MountId) = .empty,
     dead: std.ArrayList(ui.ids.MountId) = .empty,
     last_prune_version: u64 = 0,
+    last_sync_version: u64 = 0,
     text_reshapes: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) LabelCache {
@@ -94,13 +222,46 @@ pub const LabelCache = struct {
         var it = self.entries.valueIterator();
         while (it.next()) |e| e.label.deinit();
         self.entries.deinit(self.allocator);
+        for (self.free_labels.items) |*fl| fl.deinit();
+        self.free_labels.deinit(self.allocator);
         self.stack.deinit(self.allocator);
         self.dead.deinit(self.allocator);
         self.* = undefined;
     }
 
+    fn acquireLabelFor(self: *LabelCache, cfg: renderer_mod.text_system.LabelConfig) !renderer_mod.ShapedLabel {
+        // Content-aware LRU hit: if a recently retired mount had the exact same
+        // text/metrics/wrap/family config, revive its shaped buffer & glyph cache
+        // with zero Cozmic reshaping and zero allocations!
+        var idx = self.free_labels.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.free_labels.items[idx].configMatches(cfg)) {
+                return self.free_labels.swapRemove(idx);
+            }
+        }
+        if (self.free_labels.items.len >= 64) {
+            // Pool reached bounded capacity: evict oldest retired entry (FIFO) to reuse its Cozmic buffer capacity.
+            var reused = self.free_labels.orderedRemove(0);
+            reused.shape_count = 0;
+            return reused;
+        }
+        return renderer_mod.ShapedLabel.init(self.allocator, cfg.font_size, cfg.line_height) catch |err| {
+            if (self.free_labels.items.len > 0) {
+                var reused = self.free_labels.orderedRemove(0);
+                reused.shape_count = 0;
+                return reused;
+            }
+            return err;
+        };
+    }
+
     pub fn get(self: *const LabelCache, mount: ui.ids.MountId) ?CachedLabel {
         return self.entries.get(mount);
+    }
+
+    pub fn getPtr(self: *LabelCache, mount: ui.ids.MountId) ?*CachedLabel {
+        return self.entries.getPtr(mount);
     }
 
     pub fn pruneDead(self: *LabelCache, tree: *const ui.tree.MountTree) void {
@@ -115,7 +276,13 @@ pub const LabelCache = struct {
         for (self.dead.items) |mid| {
             if (self.entries.fetchRemove(mid)) |kv| {
                 var cl = kv.value;
-                cl.label.deinit();
+                if (self.free_labels.items.len >= 64) {
+                    var evicted = self.free_labels.orderedRemove(0);
+                    evicted.deinit();
+                }
+                self.free_labels.append(self.allocator, cl.label) catch {
+                    cl.label.deinit();
+                };
             }
         }
         self.last_prune_version = tree.version;
@@ -133,14 +300,145 @@ pub const LabelCache = struct {
             return "0";
         }
         if (np.label_text.isValid()) {
-            return tree.texts.get(np.label_text);
+            const slice = tree.texts.get(np.label_text) orelse return null;
+            if (slice.len == 0 and (hn.kindId() == .checkbox or hn.kindId() == .toggle_switch or hn.kindId() == .radio)) {
+                return null;
+            }
+            return slice;
         }
         return null;
     }
 
-    /// Walk live visible mounts and shape any new/changed text, numbers, or
-    /// editable inputs using persistent scratch buffers (zero steady-state
-    /// allocations when unchanged).
+    pub fn labelConfigForMount(
+        tree: *const ui.tree.MountTree,
+        mount: ui.ids.MountId,
+        txt: []const u8,
+        default_family: ?[]const u8,
+        override_max_w: ?f32,
+        cached_dyn_w: ?f32,
+    ) renderer_mod.text_system.LabelConfig {
+        const hn = tree.resolveConst(mount).?;
+        const kind = hn.kindId();
+        var role: ui.props.TextRole = if (kind == .number) .number else if (kind == .badge) .caption else .body;
+        var explicit_fs: ?f32 = null;
+        var wrap_mode: ui.props.TextWrap = .none;
+        var text_align: ui.props.TextAlign = .left;
+        var max_lines: ?usize = null;
+        var overflow: renderer_mod.text_system.Overflow = .clip;
+        var weight: u16 = if (kind == .heading) 600 else 400;
+        var italic = false;
+        var letter_spacing: f32 = 0;
+        var explicit_max_w: ?f32 = null;
+        var fam_override: ?[]const u8 = null;
+
+        if (tree.getPropsConst(mount)) |np| {
+            if (np.font_family_text.isValid()) {
+                fam_override = tree.texts.get(np.font_family_text);
+            }
+            for (np.items.items) |prop| {
+                switch (prop.tag) {
+                    .text_role => role = prop.value.text_role_val,
+                    .font_size => explicit_fs = prop.value.f32_val,
+                    .text_wrap => wrap_mode = prop.value.text_wrap_val,
+                    .text_align => text_align = prop.value.text_align_val,
+                    .max_lines => if (prop.value.u32_val > 0) {
+                        max_lines = @intCast(prop.value.u32_val);
+                    },
+                    .text_overflow => overflow = switch (prop.value.text_overflow_val) {
+                        .clip => .clip,
+                        .ellipsis => .ellipsis,
+                    },
+                    .font_weight => weight = @intCast(@min(prop.value.u32_val, 1000)),
+                    .font_italic => italic = prop.value.bool_val,
+                    .letter_spacing => letter_spacing = prop.value.f32_val,
+                    .max_width => switch (prop.value.length) {
+                        .px, .dp => |v| if (v > 0) {
+                            explicit_max_w = v;
+                        },
+                        else => {},
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        const fs = defaultFontSizeFor(role, explicit_fs);
+        const lh = fs * 1.25;
+        var max_w: ?f32 = null;
+        if (override_max_w) |ow| {
+            max_w = if (explicit_max_w) |ew| @min(ow, ew) else ow;
+        } else if (explicit_max_w) |ew| {
+            max_w = ew;
+        } else if (cached_dyn_w) |dw| {
+            max_w = dw;
+        } else if ((wrap_mode != .none or text_align != .left or overflow == .ellipsis) and hn.rect.size.width > 0) {
+            max_w = hn.rect.size.width;
+        }
+
+        const cozmic_align: ?cozmic.Align = if (max_w != null) switch (text_align) {
+            .left => null,
+            .center => .center,
+            .right => .right,
+        } else null;
+
+        const cozmic_wrap: cozmic.Wrap = switch (wrap_mode) {
+            .none => .none,
+            .word => .word,
+            .glyph => .glyph,
+        };
+
+        return .{
+            .text = txt,
+            .alignment = cozmic_align,
+            .max_lines = max_lines,
+            .overflow = overflow,
+            .weight = weight,
+            .style = if (italic) .italic else .normal,
+            .letter_spacing = letter_spacing,
+            .font_size = fs,
+            .line_height = lh,
+            .max_width = max_w,
+            .wrap = cozmic_wrap,
+            .family = fam_override orelse default_family,
+        };
+    }
+
+    /// Dynamic parent-constrained measurement for wrapping labels invoked from
+    /// `ZafiBridge`'s `compute_layout_with_measure` callback.
+    pub fn measureLabel(
+        self: *LabelCache,
+        text_engine: *renderer_mod.TextEngine,
+        tree: *const ui.tree.MountTree,
+        mount: ui.ids.MountId,
+        default_family: ?[]const u8,
+        known_w: ?f32,
+    ) core.geometry.Size {
+        var tmp_buf: [64]u8 = undefined;
+        const txt = readMountText(tree, mount, &tmp_buf) orelse return core.geometry.Size.zero;
+        const constrained_w: ?f32 = if (known_w) |w| (if (w > 0 and std.math.isFinite(w)) w else null) else null;
+        const cfg = labelConfigForMount(tree, mount, txt, default_family, constrained_w, null);
+        const gop = self.entries.getOrPut(self.allocator, mount) catch return core.geometry.Size.zero;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .label = self.acquireLabelFor(cfg) catch {
+                    _ = self.entries.remove(mount);
+                    return core.geometry.Size.zero;
+                },
+                .dynamic_max_width = cfg.max_width,
+            };
+        }
+        const reshaped = gop.value_ptr.label.update(text_engine, cfg) catch return core.geometry.Size.zero;
+        if (reshaped) self.text_reshapes += 1;
+        gop.value_ptr.dynamic_max_width = cfg.max_width;
+        return core.geometry.Size.init(
+            @max(@ceil(gop.value_ptr.label.measured_width) + 2.0, 4.0),
+            @max(@ceil(gop.value_ptr.label.measured_height), 16.0),
+        );
+    }
+
+    /// Walk live visible mounts and shape any new/changed text, numbers,
+    /// controls, or editable inputs using persistent scratch buffers (zero
+    /// steady-state allocations when unchanged).
     pub fn sync(
         self: *LabelCache,
         text_engine: *renderer_mod.TextEngine,
@@ -150,6 +448,32 @@ pub const LabelCache = struct {
     ) !void {
         self.pruneDead(tree);
         fields.pruneDead(tree);
+
+        // O(1) clean-frame fast path: when neither tree topology nor any text or
+        // visibility dirty bit changed since last sync, only refresh live inputs.
+        if (self.last_sync_version == tree.version and
+            !tree.dirty_summary.contains(.text) and
+            !tree.dirty_summary.contains(.visibility))
+        {
+            var fit = fields.entries.keyIterator();
+            while (fit.next()) |kp| {
+                const mid = kp.*;
+                const hn = tree.resolveConst(mid) orelse continue;
+                if (!hn.isVisible()) continue;
+                var explicit_fs: ?f32 = null;
+                if (tree.getPropsConst(mid)) |np| {
+                    for (np.items.items) |prop| {
+                        if (prop.tag == .font_size) explicit_fs = prop.value.f32_val;
+                    }
+                }
+                const fs = defaultFontSizeFor(.body, explicit_fs);
+                const inner_w = @max(hn.rect.size.width - 20.0, 16.0);
+                if (try fields.shapeField(text_engine, tree, mid, family, fs, inner_w)) {
+                    self.text_reshapes += 1;
+                }
+            }
+            return;
+        }
 
         self.stack.clearRetainingCapacity();
         try self.stack.append(self.allocator, tree.root_id);
@@ -170,38 +494,24 @@ pub const LabelCache = struct {
                 if (try fields.shapeField(text_engine, tree, mid, family, fs, inner_w)) {
                     self.text_reshapes += 1;
                 }
-            } else if (kind == .label or kind == .heading or kind == .number or kind == .button or kind == .option_row) {
+            } else if (isTextCarryingKind(kind)) {
                 var tmp_buf: [64]u8 = undefined;
                 if (readMountText(tree, mid, &tmp_buf)) |txt| {
-                    var role: ui.props.TextRole = if (kind == .number) .number else .body;
-                    var explicit_fs: ?f32 = null;
-                    if (tree.getPropsConst(mid)) |np| {
-                        for (np.items.items) |prop| {
-                            if (prop.tag == .text_role) role = prop.value.text_role_val;
-                            if (prop.tag == .font_size) explicit_fs = prop.value.f32_val;
-                        }
-                    }
-                    const fs = defaultFontSizeFor(role, explicit_fs);
-                    const lh = fs * 1.25;
+                    const existing_dyn = if (self.entries.get(mid)) |cl| cl.dynamic_max_width else null;
+                    const cfg = labelConfigForMount(tree, mid, txt, family, null, existing_dyn);
                     const gop = try self.entries.getOrPut(self.allocator, mid);
                     if (!gop.found_existing) {
-                        // OOM-safe: remove map entry immediately if ShapedLabel.init fails
+                        // OOM-safe: remove map entry immediately if ShapedLabel acquisition fails
                         // so no undefined CachedLabel is ever retained.
                         gop.value_ptr.* = .{
-                            .label = renderer_mod.ShapedLabel.init(self.allocator, fs, lh) catch |err| {
+                            .label = self.acquireLabelFor(cfg) catch |err| {
                                 _ = self.entries.remove(mid);
                                 return err;
                             },
+                            .dynamic_max_width = existing_dyn,
                         };
                     }
-                    const reshaped = try gop.value_ptr.label.update(text_engine, .{
-                        .text = txt,
-                        .font_size = fs,
-                        .line_height = lh,
-                        .max_width = null,
-                        .wrap = .none,
-                        .family = family,
-                    });
+                    const reshaped = try gop.value_ptr.label.update(text_engine, cfg);
                     if (reshaped) self.text_reshapes += 1;
                 }
             }
@@ -213,6 +523,7 @@ pub const LabelCache = struct {
                 child = cn.next_sibling;
             }
         }
+        self.last_sync_version = tree.version;
     }
 };
 
@@ -222,15 +533,40 @@ pub const EmitContext = struct {
     focus: *const ui.focus.FocusManager,
     scroll: *input_mod.ScrollController,
     motions: *const @import("../motion/root.zig").engine.MotionEngine,
-    labels: *const LabelCache,
+    labels: *LabelCache,
     fields: *const editing_mod.FieldRegistry,
     text: *renderer_mod.TextEngine,
+    themes: *const ui.style_tokens.ThemeRegistry,
+    canvases: *const std.AutoHashMapUnmanaged(ui.ids.MountId, ui.descriptor.StagedCanvas),
+    canvas_paint: *ui.custom_paint.PaintList,
+    frame_arena: std.mem.Allocator,
     portal_mounts: *std.ArrayList(ui.ids.MountId),
     keyboard_focus_visible: bool,
     frame_num: u64,
     target_is_srgb: bool,
     virtual_row_offsets: ?*const std.AutoHashMapUnmanaged(ui.ids.MountId, f32) = null,
 };
+
+fn zIndexOf(tree: *const ui.tree.MountTree, mount: ui.ids.MountId) i32 {
+    const np = tree.getPropsConst(mount) orelse return 0;
+    for (np.items.items) |prop| {
+        if (prop.tag == .z_index and prop.value == .int_val) {
+            return @intCast(std.math.clamp(prop.value.int_val, std.math.minInt(i32), std.math.maxInt(i32)));
+        }
+    }
+    return 0;
+}
+
+fn hasTransformOrShadowProp(tree: *const ui.tree.MountTree, mount: ui.ids.MountId) bool {
+    const np = tree.getPropsConst(mount) orelse return false;
+    for (np.items.items) |prop| {
+        switch (prop.tag) {
+            .translate_x, .translate_y, .scale, .rotation, .shadow_radius => return true,
+            else => {},
+        }
+    }
+    return false;
+}
 
 pub fn emitTree(
     ec: *const EmitContext,
@@ -240,6 +576,19 @@ pub fn emitTree(
     parent_c: scene.ids.ClipId,
     parent_e: scene.ids.EffectId,
     in_portal_pass: bool,
+) !void {
+    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, ThemePalette.dark());
+}
+
+fn emitTreeWithTheme(
+    ec: *const EmitContext,
+    snap: *scene.snapshot.SceneSnapshot,
+    mount: ui.ids.MountId,
+    parent_t: scene.ids.TransformId,
+    parent_c: scene.ids.ClipId,
+    parent_e: scene.ids.EffectId,
+    in_portal_pass: bool,
+    parent_palette: ThemePalette,
 ) !void {
     const hn = ec.tree.resolveConst(mount) orelse return;
     if (!hn.isVisible()) return;
@@ -251,6 +600,15 @@ pub fn emitTree(
         return;
     }
 
+    var palette = parent_palette;
+    if (ec.tree.getPropsConst(mount)) |np| {
+        if (np.theme_id.isValid()) {
+            if (ec.themes.get(np.theme_id)) |th| {
+                palette = ThemePalette.fromTheme(th);
+            }
+        }
+    }
+
     var local_x = hn.rect.origin.x;
     var local_y = hn.rect.origin.y;
     if (ec.virtual_row_offsets) |vro| {
@@ -260,53 +618,129 @@ pub fn emitTree(
     var clip_id = parent_c;
     var eff_id = parent_e;
 
-    var bg_col = scene.color_space.LinearPremul.transparent;
-    var fg_col = Palette.text_primary;
-    var border_col = scene.color_space.LinearPremul.transparent;
+    var bg_col = LinearPremul.transparent;
+    var fg_col = palette.text_primary;
+    var has_explicit_fg = false;
+    var border_col = LinearPremul.transparent;
     var border_w: f32 = 0;
     var radius: f32 = 0;
+    var explicit_radii: ?scene.geometry.CornerRadii = null;
     var clip_mode: ui.props.ClipMode = .none;
     var clip_radius: f32 = 0;
     var opacity: f32 = 1.0;
     var shadow_sigma: f64 = 0;
+    var backdrop_blur: f64 = 0;
+    var glass_tint: ?LinearPremul = null;
+    var content_blur: f64 = 0;
     var variant: ui.props.ButtonVariant = .primary;
+    var badge_variant: ui.props.BadgeVariant = .neutral;
     var pointer_transparent = false;
     var prop_tx: f32 = 0;
     var prop_ty: f32 = 0;
+    var prop_scale: f32 = 1.0;
+    var prop_rot: f32 = 0.0;
+    var image_id: u32 = 0;
+    var source_uv = scene.geometry.Rect.init(0, 0, 1, 1);
+    var grad_kind: ui.props.GradientKind = .linear;
+    var grad_start = LinearPremul.transparent;
+    var grad_end = LinearPremul.transparent;
+    var grad_extra_a: ?LinearPremul = null;
+    var grad_extra_b: ?LinearPremul = null;
+    var grad_axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
+    var slider_val: f32 = 0.0;
+    var slider_min: f32 = 0.0;
+    var slider_max: f32 = 1.0;
+    var progress_val: f32 = 0.0;
+    var track_col_override: ?LinearPremul = null;
+    var indeterminate = false;
 
     if (ec.tree.getPropsConst(mount)) |np| {
         for (np.items.items) |prop| {
             switch (prop.tag) {
                 .background_color => {
                     const c = prop.value.color;
-                    bg_col = scene.color_space.LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                    bg_col = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
                 },
                 .foreground_color => {
                     const c = prop.value.color;
-                    fg_col = scene.color_space.LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                    fg_col = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                    has_explicit_fg = true;
                 },
                 .border_color => {
                     const c = prop.value.color;
-                    border_col = scene.color_space.LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                    border_col = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                },
+                .track_color => {
+                    const c = prop.value.color;
+                    track_col_override = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
                 },
                 .border_width => border_w = prop.value.f32_val,
                 .corner_radius => radius = prop.value.f32_val,
+                .corner_radii => {
+                    const r = prop.value.radii;
+                    explicit_radii = .{ .tl = r.tl, .tr = r.tr, .br = r.br, .bl = r.bl };
+                },
                 .opacity => opacity = prop.value.f32_val,
                 .translate_x => prop_tx = prop.value.f32_val,
                 .translate_y => prop_ty = prop.value.f32_val,
+                .scale => prop_scale = prop.value.f32_val,
+                .rotation => prop_rot = prop.value.f32_val,
                 .clip_mode => clip_mode = prop.value.clip_val,
                 .clip_radius => clip_radius = prop.value.f32_val,
                 .shadow_radius => shadow_sigma = prop.value.f32_val,
+                .backdrop_blur => backdrop_blur = prop.value.f32_val,
+                .glass_tint => {
+                    const c = prop.value.color;
+                    glass_tint = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                },
+                .content_blur => content_blur = prop.value.f32_val,
                 .button_variant => variant = prop.value.variant_val,
+                .badge_variant => badge_variant = prop.value.badge_variant_val,
                 .pointer_transparent => pointer_transparent = prop.value.bool_val,
+                .image_id => image_id = prop.value.u32_val,
+                .source_uv => source_uv = prop.value.rect,
+                .gradient_kind => grad_kind = prop.value.gradient_kind_val,
+                .gradient_start_color => {
+                    const c = prop.value.color;
+                    grad_start = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                },
+                .gradient_end_color => {
+                    const c = prop.value.color;
+                    grad_end = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                },
+                .gradient_extra_a => {
+                    const c = prop.value.color;
+                    grad_extra_a = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                },
+                .gradient_extra_b => {
+                    const c = prop.value.color;
+                    grad_extra_b = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                },
+                .gradient_axis => grad_axis = prop.value.f32x4,
+                .slider_value => slider_val = prop.value.f32_val,
+                .slider_min => slider_min = prop.value.f32_val,
+                .slider_max => slider_max = prop.value.f32_val,
+                .progress_value => progress_val = prop.value.f32_val,
+                .indeterminate => indeterminate = prop.value.bool_val,
                 else => {},
             }
         }
     }
-    if (prop_tx != 0 or prop_ty != 0) {
+
+    if (prop_tx != 0 or prop_ty != 0 or prop_scale != 1.0 or prop_rot != 0.0) {
         local_x += prop_tx;
         local_y += prop_ty;
-        try snap.transforms.setLocal(tx, scene.geometry.Mat4.translation(local_x, local_y, 0));
+        if (prop_scale != 1.0 or prop_rot != 0.0) {
+            const pcx: f64 = @as(f64, hn.rect.size.width) * 0.5;
+            const pcy: f64 = @as(f64, hn.rect.size.height) * 0.5;
+            var m = scene.geometry.Mat4.translation(@as(f64, local_x) + pcx, @as(f64, local_y) + pcy, 0);
+            if (prop_rot != 0.0) m = m.mul(scene.geometry.Mat4.rotationZ(prop_rot));
+            if (prop_scale != 1.0) m = m.mul(scene.geometry.Mat4.scaling(prop_scale, prop_scale, 1.0));
+            m = m.mul(scene.geometry.Mat4.translation(-pcx, -pcy, 0));
+            try snap.transforms.setLocal(tx, m);
+        } else {
+            try snap.transforms.setLocal(tx, scene.geometry.Mat4.translation(local_x, local_y, 0));
+        }
     }
 
     const kind = hn.kindId();
@@ -314,67 +748,122 @@ pub fn emitTree(
     const is_pressed = ec.input.captured.eql(mount) and is_hovered;
     const is_focused = ec.focus.current().eql(mount);
     const is_selected = (hn.flags & ui.hot_node.HotNode.flag_selected) != 0;
+    const is_checked = (hn.flags & ui.hot_node.HotNode.flag_checked) != 0;
 
     if (kind == .button or kind == .option_row) {
         if (!hn.isEnabled()) {
-            bg_col = Palette.disabled_bg;
-            border_col = Palette.disabled_border;
+            bg_col = palette.disabled_bg;
+            border_col = palette.disabled_border;
             border_w = 1.0;
-            fg_col = Palette.text_disabled;
+            fg_col = palette.text_disabled;
         } else if (is_selected) {
-            bg_col = Palette.selected_bg;
-            border_col = Palette.selected_border;
+            bg_col = palette.selected_bg;
+            border_col = palette.selected_border;
             border_w = 1.0;
-            fg_col = Palette.text_primary;
+            fg_col = palette.text_primary;
         } else {
             switch (variant) {
-                .primary => bg_col = if (is_pressed) Palette.primary_press else if (is_hovered) Palette.primary_hover else Palette.primary_bg,
-                .secondary => bg_col = if (is_pressed) Palette.secondary_press else if (is_hovered) Palette.secondary_hover else Palette.secondary_bg,
-                .quiet => {
-                    bg_col = if (is_pressed) Palette.quiet_press else if (is_hovered) Palette.quiet_hover else Palette.quiet_bg;
-                    border_col = Palette.quiet_border;
-                    border_w = 1.0;
+                .primary => {
+                    bg_col = if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg;
+                    fg_col = palette.on_accent;
                 },
-                .destructive => bg_col = if (is_pressed) Palette.destructive_press else if (is_hovered) Palette.destructive_hover else Palette.destructive_bg,
+                .secondary => {
+                    bg_col = if (is_pressed) palette.secondary_press else if (is_hovered) palette.secondary_hover else palette.secondary_bg;
+                    fg_col = palette.text_primary;
+                },
+                .quiet => {
+                    bg_col = if (is_pressed) palette.quiet_press else if (is_hovered) palette.quiet_hover else palette.quiet_bg;
+                    border_col = palette.quiet_border;
+                    border_w = 1.0;
+                    fg_col = palette.text_primary;
+                },
+                .destructive => {
+                    bg_col = if (is_pressed) palette.destructive_press else if (is_hovered) palette.destructive_hover else palette.destructive_bg;
+                    fg_col = palette.on_accent;
+                },
             }
-            fg_col = Palette.text_primary;
         }
-        if (radius == 0) radius = 8.0;
+        if (radius == 0 and explicit_radii == null) radius = palette.default_radius;
     } else if (kind == .input) {
-        bg_col = if (hn.isEnabled()) Palette.input_bg else Palette.disabled_bg;
-        border_col = if (!hn.isEnabled()) Palette.disabled_border else if (is_focused) Palette.input_focus_border else Palette.input_border;
+        bg_col = if (hn.isEnabled()) palette.input_bg else palette.disabled_bg;
+        border_col = if (!hn.isEnabled()) palette.disabled_border else if (is_focused) palette.input_focus_border else palette.input_border;
         border_w = if (is_focused) 1.5 else 1.0;
-        fg_col = if (hn.isEnabled()) Palette.text_primary else Palette.text_disabled;
-        if (radius == 0) radius = 8.0;
+        fg_col = if (hn.isEnabled()) palette.text_primary else palette.text_disabled;
+        if (radius == 0 and explicit_radii == null) radius = palette.default_radius;
+    } else if (kind == .tab) {
+        if (!hn.isEnabled()) {
+            fg_col = palette.text_disabled;
+        } else {
+            if (is_hovered and !is_selected) bg_col = palette.surface_raised.scaleAlpha(0.5);
+            fg_col = if (is_selected) palette.text_primary else palette.text_muted;
+        }
+        if (radius == 0 and explicit_radii == null) radius = 6.0;
+    } else if (kind == .badge) {
+        switch (badge_variant) {
+            .neutral => {
+                bg_col = palette.surface_raised;
+                fg_col = palette.text_primary;
+            },
+            .accent => {
+                bg_col = palette.primary_bg;
+                fg_col = palette.on_accent;
+            },
+            .success => {
+                bg_col = palette.success;
+                fg_col = palette.on_accent;
+            },
+            .warning => {
+                bg_col = palette.warning;
+                fg_col = palette.on_accent;
+            },
+            .destructive => {
+                bg_col = palette.destructive_bg;
+                fg_col = palette.on_accent;
+            },
+        }
+        if (radius == 0 and explicit_radii == null) radius = 10.0;
+    } else if (kind == .divider) {
+        if (bg_col.a <= 0) bg_col = palette.subtle_border;
+    } else if (kind == .checkbox or kind == .toggle_switch or kind == .radio) {
+        if (!hn.isEnabled()) fg_col = palette.text_disabled;
     }
 
+    const radii = explicit_radii orelse scene.geometry.CornerRadii.uniform(radius);
     const local_rect = scene.geometry.Rect.init(0, 0, hn.rect.size.width, hn.rect.size.height);
     const is_scroll = kind == .scroll or kind == .virtual_list;
     const is_virtual = kind == .virtual_list;
     if (clip_mode != .none or is_scroll) {
-        const eff_r = if (clip_radius > 0) clip_radius else radius;
-        const ckind: scene.clip_tree.ClipKind = if (clip_mode == .rounded or (clip_mode != .none and eff_r > 0)) .rounded_rect else .rect;
+        const eff_radii = if (clip_radius > 0) scene.geometry.CornerRadii.uniform(clip_radius) else radii;
+        const ckind: scene.clip_tree.ClipKind = if (clip_mode == .rounded or (clip_mode != .none and !eff_radii.isZero())) .rounded_rect else .rect;
         clip_id = try snap.clips.add(parent_c, tx, ckind, .{
             .rect = local_rect,
-            .radii = scene.geometry.CornerRadii.uniform(if (ckind == .rounded_rect) eff_r else 0),
+            .radii = if (ckind == .rounded_rect) eff_radii else .zero,
         });
     }
     var child_tx = tx;
     var scroll_max: f32 = 0;
     var scroll_y: f32 = 0;
+    var scroll_max_x: f32 = 0;
+    var scroll_x: f32 = 0;
     if (is_scroll) {
-        scroll_max = ec.scroll.maxScrollFor(ec.tree, ec.motions, mount);
+        scroll_max = ec.scroll.maxScrollForCached(ec.tree, ec.motions, mount);
         scroll_y = std.math.clamp(ec.scroll.getOffset(mount), 0.0, scroll_max);
-        // Virtual rows already carry viewport-relative Y coordinates from `virtual_row_offsets`,
-        // so only plain `.scroll` containers shift `child_tx` by `-scroll_y`.
-        if (!is_virtual and scroll_y != 0) {
-            child_tx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(0, -scroll_y, 0));
+        if (!is_virtual) {
+            scroll_max_x = ec.scroll.maxScrollXFor(ec.tree, ec.motions, mount);
+            scroll_x = std.math.clamp(ec.scroll.getOffsetX(mount), 0.0, scroll_max_x);
+            if (scroll_x != 0 or scroll_y != 0) {
+                child_tx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(-scroll_x, -scroll_y, 0));
+            }
         }
     }
 
-    const has_group = opacity < 0.9999;
+    const has_group = opacity < 0.9999 or content_blur > 0.0;
     if (has_group) {
-        eff_id = try snap.effects.add(eff_id, .{ .opacity = opacity });
+        if (content_blur > 0.0) {
+            eff_id = try snap.effects.add(eff_id, .{ .content_blur = content_blur });
+        } else {
+            eff_id = try snap.effects.add(eff_id, .{ .opacity = opacity });
+        }
         try snap.paint.emit(.{
             .kind = .group_push,
             .transform = tx,
@@ -409,23 +898,342 @@ pub fn emitTree(
             .effect = eff_id,
             .local_bounds = local_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(scene.geometry.InkBounds.blurHaloPx(shadow_sigma, snap.scale_factor)),
-            .radii = scene.geometry.CornerRadii.uniform(radius),
+            .radii = radii,
             .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.4 },
             .blur_sigma = shadow_sigma,
             .mount = mount,
         });
     }
+    if (backdrop_blur > 0) {
+        const blur_eff = if (glass_tint) |gt|
+            try snap.effects.add(eff_id, .{ .glass = .{
+                .blur_sigma_logical = backdrop_blur,
+                .tint = encodeForTarget(gt, ec.target_is_srgb),
+            } })
+        else
+            try snap.effects.add(eff_id, .{ .backdrop_blur = backdrop_blur });
+        try snap.paint.emit(.{
+            .kind = .backdrop_blur,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = blur_eff,
+            .local_bounds = local_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(scene.geometry.InkBounds.blurHaloPx(backdrop_blur, snap.scale_factor)),
+            .radii = radii,
+            .blur_sigma = backdrop_blur,
+            .mount = mount,
+        });
+    }
+    if (kind == .gradient) {
+        const c0 = encodeForTarget(grad_start, ec.target_is_srgb);
+        const c1 = encodeForTarget(grad_end, ec.target_is_srgb);
+        const grad_fill: scene.paint_record.GradientFill = switch (grad_kind) {
+            .linear => blk: {
+                const stops = try ec.frame_arena.dupe(scene.gradient.Stop, &.{
+                    .{ .position = 0.0, .color = c0 },
+                    .{ .position = 1.0, .color = c1 },
+                });
+                break :blk .{ .linear = .{
+                    .start = .{ grad_axis[0], grad_axis[1] },
+                    .end = .{ grad_axis[2], grad_axis[3] },
+                    .stops = stops,
+                } };
+            },
+            .radial => blk: {
+                const stops = try ec.frame_arena.dupe(scene.gradient.Stop, &.{
+                    .{ .position = 0.0, .color = c0 },
+                    .{ .position = 1.0, .color = c1 },
+                });
+                break :blk .{ .radial = .{
+                    .center = .{ grad_axis[0], grad_axis[1] },
+                    .radius = @max(grad_axis[2], 1e-3),
+                    .stops = stops,
+                } };
+            },
+            .mesh => .{ .mesh = .{
+                c0,
+                c1,
+                encodeForTarget(grad_extra_a orelse grad_end, ec.target_is_srgb),
+                encodeForTarget(grad_extra_b orelse grad_start, ec.target_is_srgb),
+            } },
+        };
+        try snap.paint.emit(.{
+            .kind = .gradient,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = eff_id,
+            .local_bounds = local_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(1.0),
+            .radii = radii,
+            .color = LinearPremul.white_opaque,
+            .gradient = grad_fill,
+            .mount = mount,
+        });
+    }
     if (bg_col.a > 0) {
         const out_bg = encodeForTarget(bg_col, ec.target_is_srgb);
-        if (radius > 0) {
+        if (!radii.isZero()) {
             try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
                 .rect = local_rect,
-                .radii = scene.geometry.CornerRadii.uniform(radius),
+                .radii = radii,
             }, out_bg, mount);
         } else {
             try snap.paint.emitSolidRect(tx, clip_id, eff_id, local_rect, out_bg, mount);
         }
     }
+    if (kind == .image and image_id != 0) {
+        try snap.paint.emit(.{
+            .kind = .image,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = eff_id,
+            .local_bounds = local_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect),
+            .radii = radii,
+            .color = encodeForTarget(if (has_explicit_fg) fg_col else LinearPremul.white_opaque, ec.target_is_srgb),
+            .texture_id = image_id,
+            .source_uv = source_uv,
+            .mount = mount,
+        });
+    }
+    if (kind == .canvas) {
+        if (ec.canvases.get(mount)) |sc| {
+            ec.canvas_paint.commands.clearRetainingCapacity();
+            ec.canvas_paint.clip_depth = 0;
+            ec.canvas_paint.clip_bounds = local_rect;
+            ec.canvas_paint.scale = @floatCast(snap.scale_factor);
+            try sc.paint_fn(sc.ctx, ec.canvas_paint);
+
+            var cstack: [16]scene.ids.ClipId = undefined;
+            const base_clip = try snap.clips.add(clip_id, tx, if (radii.isZero()) .rect else .rounded_rect, .{
+                .rect = local_rect,
+                .radii = radii,
+            });
+            cstack[0] = base_clip;
+            var cdepth: usize = 1;
+            for (ec.canvas_paint.commands.items) |cmd| {
+                const active_c = cstack[cdepth - 1];
+                switch (cmd) {
+                    .fill_rect => |fr| {
+                        const col = encodeForTarget(LinearPremul.fromSrgb(fr.color.r, fr.color.g, fr.color.b, fr.color.a), ec.target_is_srgb);
+                        if (fr.radius > 0) {
+                            try snap.paint.emitRoundedRect(tx, active_c, eff_id, .{
+                                .rect = fr.rect,
+                                .radii = scene.geometry.CornerRadii.uniform(fr.radius),
+                            }, col, mount);
+                        } else {
+                            try snap.paint.emitSolidRect(tx, active_c, eff_id, fr.rect, col, mount);
+                        }
+                    },
+                    .stroke_rect => |sr| {
+                        const col = encodeForTarget(LinearPremul.fromSrgb(sr.color.r, sr.color.g, sr.color.b, sr.color.a), ec.target_is_srgb);
+                        try snap.paint.emit(.{
+                            .kind = .border,
+                            .transform = tx,
+                            .clip = active_c,
+                            .effect = eff_id,
+                            .local_bounds = sr.rect,
+                            .ink_bounds = scene.geometry.InkBounds.fromRect(sr.rect).expand(1.0),
+                            .border_width = sr.width,
+                            .color = col,
+                            .mount = mount,
+                        });
+                    },
+                    .line => |ln| {
+                        const dx = ln.to.x - ln.from.x;
+                        const dy = ln.to.y - ln.from.y;
+                        const len = @sqrt(dx * dx + dy * dy);
+                        if (len > 0.001) {
+                            const w = @max(ln.width, 1.0);
+                            const col = encodeForTarget(LinearPremul.fromSrgb(ln.color.r, ln.color.g, ln.color.b, ln.color.a), ec.target_is_srgb);
+                            const ang = std.math.atan2(@as(f64, dy), @as(f64, dx));
+                            const ltx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(ln.from.x, ln.from.y, 0).mul(scene.geometry.Mat4.rotationZ(ang)));
+                            try snap.paint.emitSolidRect(ltx, active_c, eff_id, scene.geometry.Rect.init(0, -w * 0.5, len, w), col, mount);
+                        }
+                    },
+                    .push_clip => |cr| {
+                        const next_c = try snap.clips.add(active_c, tx, .rect, .{ .rect = cr });
+                        if (cdepth < cstack.len) {
+                            cstack[cdepth] = next_c;
+                            cdepth += 1;
+                        }
+                    },
+                    .pop_clip => {
+                        if (cdepth > 1) cdepth -= 1;
+                    },
+                }
+            }
+        }
+    }
+
+    // Standard interactive controls vector chrome.
+    if (kind == .checkbox) {
+        const box_y = @max(0.0, (hn.rect.size.height - 18.0) * 0.5);
+        const box_rect = scene.geometry.Rect.init(0, box_y, 18.0, 18.0);
+        const active_box = is_checked or indeterminate;
+        const fill = if (!hn.isEnabled())
+            palette.disabled_bg
+        else if (active_box)
+            (if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg)
+        else
+            palette.input_bg;
+        const bcol = if (!hn.isEnabled())
+            palette.disabled_border
+        else if (active_box)
+            palette.primary_bg
+        else if (is_hovered)
+            palette.focus_ring
+        else
+            palette.subtle_border;
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = box_rect,
+            .radii = scene.geometry.CornerRadii.uniform(4.0),
+        }, encodeForTarget(fill, ec.target_is_srgb), mount);
+        try snap.paint.emit(.{
+            .kind = .border,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = eff_id,
+            .local_bounds = box_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(box_rect).expand(1.0),
+            .radii = scene.geometry.CornerRadii.uniform(4.0),
+            .border_width = 1.5,
+            .color = encodeForTarget(bcol, ec.target_is_srgb),
+            .mount = mount,
+        });
+        const mark_col = encodeForTarget(if (hn.isEnabled()) palette.on_accent else palette.text_disabled, ec.target_is_srgb);
+        if (indeterminate) {
+            try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+                .rect = scene.geometry.Rect.init(4.0, box_y + 7.75, 10.0, 2.5),
+                .radii = scene.geometry.CornerRadii.uniform(1.25),
+            }, mark_col, mount);
+        } else if (is_checked) {
+            const t1 = try snap.transforms.add(tx, scene.geometry.Mat4.translation(4.2, box_y + 9.2, 0).mul(scene.geometry.Mat4.rotationZ(0.785)));
+            try snap.paint.emitSolidRect(t1, clip_id, eff_id, scene.geometry.Rect.init(0, -1.1, 4.8, 2.2), mark_col, mount);
+            const t2 = try snap.transforms.add(tx, scene.geometry.Mat4.translation(7.3, box_y + 12.2, 0).mul(scene.geometry.Mat4.rotationZ(-0.785)));
+            try snap.paint.emitSolidRect(t2, clip_id, eff_id, scene.geometry.Rect.init(0, -1.1, 8.4, 2.2), mark_col, mount);
+        }
+    } else if (kind == .toggle_switch) {
+        const track_y = @max(0.0, (hn.rect.size.height - 22.0) * 0.5);
+        const track_rect = scene.geometry.Rect.init(0, track_y, 38.0, 22.0);
+        const track_fill = if (!hn.isEnabled())
+            palette.disabled_bg
+        else if (is_checked)
+            (if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg)
+        else
+            (if (is_hovered) palette.subtle_border else palette.track_bg);
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = track_rect,
+            .radii = scene.geometry.CornerRadii.uniform(11.0),
+        }, encodeForTarget(track_fill, ec.target_is_srgb), mount);
+        const thumb_x: f32 = if (is_checked) 19.0 else 3.0;
+        const thumb_fill = if (hn.isEnabled()) palette.on_accent else palette.text_disabled;
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = scene.geometry.Rect.init(thumb_x, track_y + 3.0, 16.0, 16.0),
+            .radii = scene.geometry.CornerRadii.uniform(8.0),
+        }, encodeForTarget(thumb_fill, ec.target_is_srgb), mount);
+    } else if (kind == .radio) {
+        const box_y = @max(0.0, (hn.rect.size.height - 18.0) * 0.5);
+        const box_rect = scene.geometry.Rect.init(0, box_y, 18.0, 18.0);
+        const bcol = if (!hn.isEnabled())
+            palette.disabled_border
+        else if (is_selected or is_checked)
+            palette.primary_bg
+        else if (is_hovered)
+            palette.focus_ring
+        else
+            palette.subtle_border;
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = box_rect,
+            .radii = scene.geometry.CornerRadii.uniform(9.0),
+        }, encodeForTarget(if (hn.isEnabled()) palette.input_bg else palette.disabled_bg, ec.target_is_srgb), mount);
+        try snap.paint.emit(.{
+            .kind = .border,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = eff_id,
+            .local_bounds = box_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(box_rect).expand(1.0),
+            .radii = scene.geometry.CornerRadii.uniform(9.0),
+            .border_width = 1.5,
+            .color = encodeForTarget(bcol, ec.target_is_srgb),
+            .mount = mount,
+        });
+        if (is_selected or is_checked) {
+            const dot_col = if (hn.isEnabled()) palette.primary_bg else palette.text_disabled;
+            try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+                .rect = scene.geometry.Rect.init(5.0, box_y + 5.0, 8.0, 8.0),
+                .radii = scene.geometry.CornerRadii.uniform(4.0),
+            }, encodeForTarget(dot_col, ec.target_is_srgb), mount);
+        }
+    } else if (kind == .slider) {
+        const span = @max(slider_max - slider_min, 1e-6);
+        const t = std.math.clamp((slider_val - slider_min) / span, 0.0, 1.0);
+        const track_x: f32 = 8.0;
+        const track_w: f32 = @max(hn.rect.size.width - 16.0, 4.0);
+        const track_y: f32 = (hn.rect.size.height - 6.0) * 0.5;
+        const track_rect = scene.geometry.Rect.init(track_x, track_y, track_w, 6.0);
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = track_rect,
+            .radii = scene.geometry.CornerRadii.uniform(3.0),
+        }, encodeForTarget(track_col_override orelse palette.track_bg, ec.target_is_srgb), mount);
+        const fill_w = track_w * t;
+        if (fill_w > 0.5) {
+            const fill_col = if (hn.isEnabled()) palette.primary_bg else palette.disabled_border;
+            try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+                .rect = scene.geometry.Rect.init(track_x, track_y, fill_w, 6.0),
+                .radii = scene.geometry.CornerRadii.uniform(3.0),
+            }, encodeForTarget(fill_col, ec.target_is_srgb), mount);
+        }
+        const thumb_cx = track_x + fill_w;
+        const thumb_cy = hn.rect.size.height * 0.5;
+        const thumb_rect = scene.geometry.Rect.init(thumb_cx - 8.0, thumb_cy - 8.0, 16.0, 16.0);
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = thumb_rect,
+            .radii = scene.geometry.CornerRadii.uniform(8.0),
+        }, encodeForTarget(if (hn.isEnabled()) palette.on_accent else palette.disabled_bg, ec.target_is_srgb), mount);
+        const thumb_border = if (!hn.isEnabled())
+            palette.disabled_border
+        else if (is_pressed or is_hovered)
+            palette.primary_hover
+        else
+            palette.primary_bg;
+        try snap.paint.emit(.{
+            .kind = .border,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = eff_id,
+            .local_bounds = thumb_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(thumb_rect).expand(1.0),
+            .radii = scene.geometry.CornerRadii.uniform(8.0),
+            .border_width = 2.0,
+            .color = encodeForTarget(thumb_border, ec.target_is_srgb),
+            .mount = mount,
+        });
+    } else if (kind == .progress) {
+        const t = std.math.clamp(progress_val, 0.0, 1.0);
+        const pradii = if (radii.isZero()) scene.geometry.CornerRadii.uniform(hn.rect.size.height * 0.5) else radii;
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = local_rect,
+            .radii = pradii,
+        }, encodeForTarget(track_col_override orelse palette.track_bg, ec.target_is_srgb), mount);
+        const fill_w = hn.rect.size.width * t;
+        if (fill_w > 0.5) {
+            const bar_col = if (has_explicit_fg) fg_col else palette.primary_bg;
+            try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+                .rect = scene.geometry.Rect.init(0, 0, fill_w, hn.rect.size.height),
+                .radii = pradii,
+            }, encodeForTarget(bar_col, ec.target_is_srgb), mount);
+        }
+    } else if (kind == .tab and is_selected) {
+        const bar_h: f32 = 2.5;
+        const bar_rect = scene.geometry.Rect.init(4.0, @max(0.0, hn.rect.size.height - bar_h), @max(0.0, hn.rect.size.width - 8.0), bar_h);
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = bar_rect,
+            .radii = scene.geometry.CornerRadii.uniform(1.25),
+        }, encodeForTarget(palette.primary_bg, ec.target_is_srgb), mount);
+    }
+
     if (border_w > 0 and border_col.a > 0) {
         try snap.paint.emit(.{
             .kind = .border,
@@ -434,7 +1242,7 @@ pub fn emitTree(
             .effect = eff_id,
             .local_bounds = local_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(1.0),
-            .radii = scene.geometry.CornerRadii.uniform(radius),
+            .radii = radii,
             .border_width = border_w,
             .color = encodeForTarget(border_col, ec.target_is_srgb),
             .mount = mount,
@@ -449,9 +1257,14 @@ pub fn emitTree(
             .effect = eff_id,
             .local_bounds = ring_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(ring_rect).expand(1.0),
-            .radii = scene.geometry.CornerRadii.uniform(radius + 3.0),
+            .radii = .{
+                .tl = radii.tl + 3.0,
+                .tr = radii.tr + 3.0,
+                .br = radii.br + 3.0,
+                .bl = radii.bl + 3.0,
+            },
             .border_width = 2.5,
-            .color = encodeForTarget(Palette.focus_ring, ec.target_is_srgb),
+            .color = encodeForTarget(palette.focus_ring, ec.target_is_srgb),
             .mount = mount,
         });
     }
@@ -475,15 +1288,15 @@ pub fn emitTree(
                     const sx0 = sh.caretXForByteOffset(entry.displayOffsetFor(sel.start));
                     const sx1 = sh.caretXForByteOffset(entry.displayOffsetFor(sel.end));
                     const sel_rect = scene.geometry.Rect.init(ox + sx0, oy + 2.0, @max(0.0, sx1 - sx0), @max(1.0, sh.measured_height - 4.0));
-                    try snap.paint.emitSolidRect(tx, text_clip, eff_id, sel_rect, encodeForTarget(Palette.selection_bg, ec.target_is_srgb), mount);
+                    try snap.paint.emitSolidRect(tx, text_clip, eff_id, sel_rect, encodeForTarget(palette.selection_bg, ec.target_is_srgb), mount);
                 }
 
                 const txt_col = if (!hn.isEnabled())
-                    Palette.text_disabled
+                    palette.text_disabled
                 else if (has_content)
-                    Palette.text_primary
+                    palette.text_primary
                 else
-                    Palette.text_muted;
+                    palette.text_muted;
                 _ = try sh.emitToSnapshot(ec.text, snap, tx, text_clip, eff_id, ox, oy, encodeForTarget(txt_col, ec.target_is_srgb), mount, ec.frame_num);
 
                 // Distinct underline under active IME preedit span.
@@ -491,28 +1304,29 @@ pub fn emitTree(
                     const px0 = sh.caretXForByteOffset(entry.display_preedit_start);
                     const px1 = sh.caretXForByteOffset(entry.display_preedit_end);
                     const urect = scene.geometry.Rect.init(ox + px0, oy + sh.measured_height - 2.0, @max(4.0, px1 - px0), 2.0);
-                    try snap.paint.emitSolidRect(tx, text_clip, eff_id, urect, encodeForTarget(Palette.preedit_underline, ec.target_is_srgb), mount);
+                    try snap.paint.emitSolidRect(tx, text_clip, eff_id, urect, encodeForTarget(palette.preedit_underline, ec.target_is_srgb), mount);
                 }
             }
             if (is_focused and hn.isEnabled() and entry.caret_visible) {
                 const caret_h = if (entry.shaped) |sh| @max(14.0, sh.measured_height - 2.0) else @max(14.0, hn.rect.size.height - 14.0);
                 const caret_y = (hn.rect.size.height - caret_h) * 0.5;
                 const crect = scene.geometry.Rect.init(entry.pad_x + entry.caret_x - entry.scroll_x, caret_y, 1.5, caret_h);
-                try snap.paint.emitSolidRect(tx, text_clip, eff_id, crect, encodeForTarget(Palette.caret_col, ec.target_is_srgb), mount);
+                try snap.paint.emitSolidRect(tx, text_clip, eff_id, crect, encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
             }
         }
-    } else if (ec.labels.get(mount)) |entry| {
-        const ox: f32 = if (kind == .button)
-            @max(0.0, (hn.rect.size.width - entry.label.measured_width) * 0.5)
-        else if (kind == .option_row)
-            10.0
-        else
-            0.0;
-        const oy: f32 = if (kind == .button or kind == .option_row)
-            @max(0.0, (hn.rect.size.height - entry.label.measured_height) * 0.5)
-        else
-            0.0;
-        _ = try entry.label.emitToSnapshot(
+    } else if (ec.labels.getPtr(mount)) |entry| {
+        const ox: f32 = switch (kind) {
+            .button, .tab, .badge => @max(0.0, (hn.rect.size.width - entry.label.measured_width) * 0.5),
+            .option_row => 10.0,
+            .checkbox, .radio => 26.0,
+            .toggle_switch => 46.0,
+            else => 0.0,
+        };
+        const oy: f32 = switch (kind) {
+            .button, .option_row, .tab, .badge, .checkbox, .radio, .toggle_switch => @max(0.0, (hn.rect.size.height - entry.label.measured_height) * 0.5),
+            else => 0.0,
+        };
+        _ = try entry.label.emitToSnapshotCached(
             ec.text,
             snap,
             tx,
@@ -526,11 +1340,76 @@ pub fn emitTree(
         );
     }
 
-    var child = hn.first_child;
-    while (child != ui.hot_node.none_slot) {
-        const cn = ec.tree.hot.items[child];
-        try emitTree(ec, snap, ui.ids.MountId.init(child, cn.generation), child_tx, clip_id, eff_id, in_portal_pass);
-        child = cn.next_sibling;
+    // Emit children in DOM order (zero-alloc fast path) or stable `z_index` order
+    // when any direct child specifies a non-zero `z_index`.
+    const can_scroll_cull = is_scroll and !is_virtual and
+        ec.motions.tracks.items.len == 0 and ec.motions.settled_poses.count() == 0;
+    const cull_top = scroll_y - 4.0;
+    const cull_bottom = scroll_y + hn.rect.size.height + 4.0;
+    const cull_left = scroll_x - 4.0;
+    const cull_right = scroll_x + hn.rect.size.width + 4.0;
+
+    var has_nonzero_z = false;
+    var child_count: usize = 0;
+    if (ec.tree.has_nonzero_z) {
+        var scan = hn.first_child;
+        while (scan != ui.hot_node.none_slot) {
+            const cn = ec.tree.hot.items[scan];
+            const cm = ui.ids.MountId.init(scan, cn.generation);
+            if (!has_nonzero_z and zIndexOf(ec.tree, cm) != 0) has_nonzero_z = true;
+            child_count += 1;
+            scan = cn.next_sibling;
+        }
+    }
+    if (!has_nonzero_z or child_count <= 1) {
+        var child = hn.first_child;
+        while (child != ui.hot_node.none_slot) {
+            const cn = ec.tree.hot.items[child];
+            const cm = ui.ids.MountId.init(child, cn.generation);
+            if (can_scroll_cull and cn.first_child == ui.hot_node.none_slot and
+                (cn.flags & ui.hot_node.HotNode.flag_portal) == 0 and
+                !hasTransformOrShadowProp(ec.tree, cm))
+            {
+                if (cn.rect.origin.y + cn.rect.size.height < cull_top or
+                    cn.rect.origin.y > cull_bottom or
+                    cn.rect.origin.x + cn.rect.size.width < cull_left or
+                    cn.rect.origin.x > cull_right)
+                {
+                    child = cn.next_sibling;
+                    continue;
+                }
+            }
+            try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, in_portal_pass, palette);
+            child = cn.next_sibling;
+        }
+    } else {
+        const ZItem = struct { mount: ui.ids.MountId, z: i32 };
+        var stack_buf: [64]ZItem = undefined;
+        const items: []ZItem = if (child_count <= stack_buf.len)
+            stack_buf[0..child_count]
+        else
+            try ec.frame_arena.alloc(ZItem, child_count);
+        var idx: usize = 0;
+        var scan = hn.first_child;
+        while (scan != ui.hot_node.none_slot) : (idx += 1) {
+            const cn = ec.tree.hot.items[scan];
+            const cm = ui.ids.MountId.init(scan, cn.generation);
+            items[idx] = .{ .mount = cm, .z = zIndexOf(ec.tree, cm) };
+            scan = cn.next_sibling;
+        }
+        // Stable insertion sort preserves authored order for equal z_index.
+        var i: usize = 1;
+        while (i < items.len) : (i += 1) {
+            const key_item = items[i];
+            var j = i;
+            while (j > 0 and items[j - 1].z > key_item.z) : (j -= 1) {
+                items[j] = items[j - 1];
+            }
+            items[j] = key_item;
+        }
+        for (items) |it| {
+            try emitTreeWithTheme(ec, snap, it.mount, child_tx, clip_id, eff_id, in_portal_pass, palette);
+        }
     }
 
     if (is_scroll and scroll_max > 0 and hn.rect.size.height > 8) {
@@ -544,11 +1423,28 @@ pub fn emitTree(
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = track_rect,
             .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(scene.color_space.LinearPremul.fromSrgbHex(0x1e293b, 0.7), ec.target_is_srgb), mount);
+        }, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), mount);
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = thumb_rect,
             .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(scene.color_space.LinearPremul.fromSrgbHex(0x64748b, 0.9), ec.target_is_srgb), mount);
+        }, encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb), mount);
+    }
+    if (is_scroll and !is_virtual and scroll_max_x > 0 and hn.rect.size.width > 8) {
+        const vw = hn.rect.size.width;
+        const total_w = vw + scroll_max_x;
+        const thumb_w = @max(24.0, vw * (vw / total_w));
+        const thumb_x = (scroll_x / scroll_max_x) * (vw - thumb_w);
+        const track_y = @max(0.0, hn.rect.size.height - 7.0);
+        const track_rect = scene.geometry.Rect.init(2.0, track_y, @max(0.0, vw - 4.0), 4.0);
+        const thumb_rect = scene.geometry.Rect.init(thumb_x, track_y, thumb_w, 4.0);
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = track_rect,
+            .radii = scene.geometry.CornerRadii.uniform(2.0),
+        }, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), mount);
+        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+            .rect = thumb_rect,
+            .radii = scene.geometry.CornerRadii.uniform(2.0),
+        }, encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb), mount);
     }
 
     if (has_group) {

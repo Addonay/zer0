@@ -6,6 +6,7 @@ const ids = @import("ids.zig");
 const source_loc = @import("source_loc.zig");
 const props_mod = @import("props.zig");
 const semantics_mod = @import("semantics.zig");
+const custom_paint = @import("custom_paint.zig");
 const reactive = @import("../reactive/root.zig");
 
 pub const none_index: u32 = std.math.maxInt(u32);
@@ -44,6 +45,7 @@ pub const HandlerEvent = enum(u8) {
     scroll,
     nav_up,
     nav_down,
+    value_change,
     custom,
 };
 
@@ -66,10 +68,22 @@ pub const StagedScope = struct {
 /// uses `v.virtualListItems(...)`.
 pub const VirtualRowBuildFn = *const fn (ctx: ?*anyopaque, staged: *StagedTree, graph: *reactive.Graph, diag: *anyopaque, parent_index: u32, row_index: usize, recorder_ctx: ?*anyopaque, recorder_fn: ?*const fn (?*anyopaque, u32, HandlerEvent, []const u8) anyerror!void) anyerror!void;
 
+/// Opaque custom canvas paint callback recorded on `StagedTree` when an app uses `v.canvasWith(...)`.
+pub const CanvasPaintFn = *const fn (ctx: ?*anyopaque, paint: *custom_paint.PaintList) anyerror!void;
+
+pub const StagedCanvas = struct {
+    node_index: u32,
+    ctx: ?*anyopaque = null,
+    paint_fn: CanvasPaintFn,
+};
+
 pub const StagedVirtualList = struct {
     node_index: u32,
     item_count: usize,
     row_height: f32,
+    /// Optional per-item heights for variable-height Fenwick-indexed virtualization.
+    /// Copied into `StagedTree.text_arena` during staging so caller slices can be transient.
+    row_heights: ?[]const f32 = null,
     overscan: usize = 2,
     ctx: ?*anyopaque = null,
     build_row_fn: VirtualRowBuildFn,
@@ -106,6 +120,7 @@ pub const StagedNode = struct {
 
     label_slice: ?[]const u8 = null,
     accessible_name_slice: ?[]const u8 = null,
+    font_family_slice: ?[]const u8 = null,
     role: semantics_mod.Role = .none,
     actionable: bool = false,
     visible: bool = true,
@@ -141,6 +156,8 @@ pub const StagedTree = struct {
     scopes: std.ArrayList(StagedScope) = .empty,
     /// Virtual lists registered during this build epoch.
     virtual_lists: std.ArrayList(StagedVirtualList) = .empty,
+    /// Custom canvas paint callbacks registered during this build epoch.
+    canvases: std.ArrayList(StagedCanvas) = .empty,
     /// Active read-collection target (0 = root `reads`, >0 = index+1 into `scopes`).
     active_scope_target: usize = 0,
     /// Whether this build called a live `read(...)` creating structural dependencies.
@@ -163,6 +180,7 @@ pub const StagedTree = struct {
         self.scope_reads.deinit(self.allocator);
         self.scopes.deinit(self.allocator);
         self.virtual_lists.deinit(self.allocator);
+        self.canvases.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -178,6 +196,7 @@ pub const StagedTree = struct {
         self.scope_reads.clearRetainingCapacity();
         self.scopes.clearRetainingCapacity();
         self.virtual_lists.clearRetainingCapacity();
+        self.canvases.clearRetainingCapacity();
         self.active_scope_target = 0;
         self.structural_reads = 0;
 
@@ -198,6 +217,10 @@ pub const StagedTree = struct {
     /// previously returned slices.
     pub fn copyString(self: *StagedTree, bytes: []const u8) ![]const u8 {
         return self.text_arena.allocator().dupe(u8, bytes);
+    }
+
+    pub fn copyF32Slice(self: *StagedTree, values: []const f32) ![]const f32 {
+        return self.text_arena.allocator().dupe(f32, values);
     }
 
     /// Return the stable copied key for `node_index`.

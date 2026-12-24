@@ -10,29 +10,93 @@ const renderer_mod = @import("../renderer/root.zig");
 const vk = renderer_mod.vulkan;
 const runtime_mod = @import("runtime.zig");
 
+pub fn mapCursor(shape: ui.props.CursorShape) wio.Cursor {
+    return switch (shape) {
+        .default => .default,
+        .pointer => .pointer,
+        .text => .text,
+        .grab => .grab,
+        .grabbing => .grabbing,
+        .ew_resize => .ew_resize,
+        .ns_resize => .ns_resize,
+        .not_allowed => .not_allowed,
+        .crosshair => .crosshair,
+    };
+}
+
 pub fn translateKey(key: wio.Key, mods: wio.Modifiers) ?ui.input_router.KeyEvent {
-    return switch (key) {
-        .tab => .{ .code = .tab, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .space => .{ .code = .space, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .enter, .kp_enter => .{ .code = .enter, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .escape => .{ .code = .escape, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .backspace => .{ .code = .backspace, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .delete => .{ .code = .delete, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .up => .{ .code = .arrow_up, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .down => .{ .code = .arrow_down, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .left => .{ .code = .arrow_left, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .right => .{ .code = .arrow_right, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .home => .{ .code = .home, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .end => .{ .code = .end, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .page_up => .{ .code = .page_up, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .page_down => .{ .code = .page_down, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .a => .{ .code = .key_a, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .c => .{ .code = .key_c, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .x => .{ .code = .key_x, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .v => .{ .code = .key_v, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .z => .{ .code = .key_z, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        .y => .{ .code = .key_y, .shift = mods.shift, .ctrl = mods.control, .down = true },
-        else => null,
+    const code: ui.input_router.KeyCode = switch (key) {
+        .tab => .tab,
+        .space => .space,
+        .enter, .kp_enter => .enter,
+        .escape => .escape,
+        .backspace => .backspace,
+        .delete => .delete,
+        .up => .arrow_up,
+        .down => .arrow_down,
+        .left => .arrow_left,
+        .right => .arrow_right,
+        .home => .home,
+        .end => .end,
+        .page_up => .page_up,
+        .page_down => .page_down,
+        .a => .key_a,
+        .b => .key_b,
+        .c => .key_c,
+        .d => .key_d,
+        .e => .key_e,
+        .f => .key_f,
+        .g => .key_g,
+        .h => .key_h,
+        .i => .key_i,
+        .j => .key_j,
+        .k => .key_k,
+        .l => .key_l,
+        .m => .key_m,
+        .n => .key_n,
+        .o => .key_o,
+        .p => .key_p,
+        .q => .key_q,
+        .r => .key_r,
+        .s => .key_s,
+        .t => .key_t,
+        .u => .key_u,
+        .v => .key_v,
+        .w => .key_w,
+        .x => .key_x,
+        .y => .key_y,
+        .z => .key_z,
+        .@"0", .kp_0 => .digit_0,
+        .@"1", .kp_1 => .digit_1,
+        .@"2", .kp_2 => .digit_2,
+        .@"3", .kp_3 => .digit_3,
+        .@"4", .kp_4 => .digit_4,
+        .@"5", .kp_5 => .digit_5,
+        .@"6", .kp_6 => .digit_6,
+        .@"7", .kp_7 => .digit_7,
+        .@"8", .kp_8 => .digit_8,
+        .@"9", .kp_9 => .digit_9,
+        .f1 => .f1,
+        .f2 => .f2,
+        .f3 => .f3,
+        .f4 => .f4,
+        .f5 => .f5,
+        .f6 => .f6,
+        .f7 => .f7,
+        .f8 => .f8,
+        .f9 => .f9,
+        .f10 => .f10,
+        .f11 => .f11,
+        .f12 => .f12,
+        else => return null,
+    };
+    return .{
+        .code = code,
+        .shift = mods.shift,
+        .ctrl = mods.control,
+        .alt = mods.alt,
+        .super = mods.gui,
+        .down = true,
     };
 }
 
@@ -153,6 +217,7 @@ pub fn runWindowWith(
     var pointer_pos: core.geometry.Point = core.geometry.Point.zero;
     var pointer_inside = false;
     var visible = false;
+    var last_cursor: ui.props.CursorShape = .default;
     var last = std.Io.Clock.awake.now(io);
     const start_ns = last.nanoseconds;
 
@@ -206,15 +271,24 @@ pub fn runWindowWith(
                     if (btn == .left) {
                         pointer_inside = true;
                         try runtime.handlePointer(.{ .kind = .down, .position = pointer_pos, .button = 0, .in_window = true });
+                    } else if (btn == .right) {
+                        pointer_inside = true;
+                        try runtime.handlePointer(.{ .kind = .down, .position = pointer_pos, .button = 1, .in_window = true });
                     }
                 },
                 .mouse_release => |btn| {
                     if (btn == .left) {
                         try runtime.handlePointer(.{ .kind = .up, .position = pointer_pos, .button = 0, .in_window = pointer_inside });
+                    } else if (btn == .right) {
+                        try runtime.handlePointer(.{ .kind = .up, .position = pointer_pos, .button = 1, .in_window = pointer_inside });
                     }
                 },
                 .scroll_vertical => |dy| {
-                    try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dy = dy });
+                    if (mods.shift) {
+                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dy });
+                    } else {
+                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dy = dy });
+                    }
                 },
                 .scroll_horizontal => |dx| {
                     try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dx });
@@ -275,6 +349,12 @@ pub fn runWindowWith(
                     window.disableTextInput();
                     ime_enabled = false;
                 }
+            }
+
+            const desired_cursor = runtime.cursorShape();
+            if (desired_cursor != last_cursor) {
+                window.setCursor(mapCursor(desired_cursor));
+                last_cursor = desired_cursor;
             }
 
             if (options.trace and (runtime.stats.actions_dispatched > 0 or runtime.stats.drags_started > 0 or runtime.stats.drags_cancelled > 0 or runtime.stats.scroll_events > 0)) {

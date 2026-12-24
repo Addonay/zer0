@@ -45,17 +45,61 @@ pub const KeyCode = enum(u8) {
     page_up,
     page_down,
     key_a,
+    key_b,
     key_c,
-    key_x,
+    key_d,
+    key_e,
+    key_f,
+    key_g,
+    key_h,
+    key_i,
+    key_j,
+    key_k,
+    key_l,
+    key_m,
+    key_n,
+    key_o,
+    key_p,
+    key_q,
+    key_r,
+    key_s,
+    key_t,
+    key_u,
     key_v,
-    key_z,
+    key_w,
+    key_x,
     key_y,
+    key_z,
+    digit_0,
+    digit_1,
+    digit_2,
+    digit_3,
+    digit_4,
+    digit_5,
+    digit_6,
+    digit_7,
+    digit_8,
+    digit_9,
+    f1,
+    f2,
+    f3,
+    f4,
+    f5,
+    f6,
+    f7,
+    f8,
+    f9,
+    f10,
+    f11,
+    f12,
 };
 
 pub const KeyEvent = struct {
     code: KeyCode,
     shift: bool = false,
     ctrl: bool = false,
+    alt: bool = false,
+    super: bool = false,
     down: bool = true,
 };
 
@@ -84,6 +128,7 @@ pub const RouteOutcome = struct {
     release_swallowed: bool = false,
     press_outcome: ?press_guard.PressOutcome = null,
     activated: ids.MountId = ids.MountId.invalid(),
+    secondary_activated: ids.MountId = ids.MountId.invalid(),
     captured_target: ids.MountId = ids.MountId.invalid(),
     captured: bool = false,
 };
@@ -91,6 +136,7 @@ pub const RouteOutcome = struct {
 pub const InputRouter = struct {
     hovered: ids.MountId = ids.MountId.invalid(),
     captured: ids.MountId = ids.MountId.invalid(),
+    secondary_pressed: ids.MountId = ids.MountId.invalid(),
     press: press_guard.PressGuard = .{},
     pointer_events: u64 = 0,
     key_events: u64 = 0,
@@ -149,6 +195,9 @@ pub const InputRouter = struct {
         if (self.hovered.isValid() and !tree.isAlive(self.hovered)) {
             self.hovered = ids.MountId.invalid();
         }
+        if (self.secondary_pressed.isValid() and !tree.isAlive(self.secondary_pressed)) {
+            self.secondary_pressed = ids.MountId.invalid();
+        }
 
         const actual_target_id = if (resolved_hit) |h| h.mount.id else ids.MountId.invalid();
         const actual_local = if (resolved_hit) |h| h.local_point else ev.position;
@@ -180,6 +229,18 @@ pub const InputRouter = struct {
                         focus.popScope(tree, dismissed.focus_scope);
                     }
                     self.press.cancel();
+                    self.secondary_pressed = ids.MountId.invalid();
+                    return out;
+                }
+                if (ev.button == 1) {
+                    self.secondary_pressed = ids.MountId.invalid();
+                    if (actual_target_id.isValid()) {
+                        if (tree.resolveConst(actual_target_id)) |hn| {
+                            if (hn.isEnabled() and hn.isVisible() and !hn.isExiting()) {
+                                self.secondary_pressed = actual_target_id;
+                            }
+                        }
+                    }
                     return out;
                 }
                 if (target_id.isValid()) {
@@ -207,6 +268,23 @@ pub const InputRouter = struct {
                 }
             },
             .up => {
+                if (ev.button == 1) {
+                    const prev_sec = self.secondary_pressed;
+                    self.secondary_pressed = ids.MountId.invalid();
+                    if (overlays.consumeRelease()) {
+                        self.swallowed_releases += 1;
+                        out.release_swallowed = true;
+                        return out;
+                    }
+                    if (prev_sec.isValid() and prev_sec.eql(actual_target_id)) {
+                        if (tree.resolveConst(actual_target_id)) |hn| {
+                            if (hn.isEnabled() and hn.isVisible() and !hn.isExiting()) {
+                                out.secondary_activated = actual_target_id;
+                            }
+                        }
+                    }
+                    return out;
+                }
                 const had_capture = self.captured;
                 self.captured = ids.MountId.invalid();
                 out.captured = false;
@@ -236,6 +314,7 @@ pub const InputRouter = struct {
             },
             .cancel => {
                 self.captured = ids.MountId.invalid();
+                self.secondary_pressed = ids.MountId.invalid();
                 out.captured = false;
                 out.captured_target = ids.MountId.invalid();
                 self.press.cancel();
@@ -275,12 +354,14 @@ pub const InputRouter = struct {
     pub fn onWindowUnfocused(self: *InputRouter) void {
         self.hovered = ids.MountId.invalid();
         self.captured = ids.MountId.invalid();
+        self.secondary_pressed = ids.MountId.invalid();
         self.press.cancel();
     }
 
     /// Clear hover/capture/press references if a referenced mount disappeared.
     pub fn sanitize(self: *InputRouter, tree: *const tree_mod.MountTree) void {
         if (self.hovered.isValid() and !tree.isAlive(self.hovered)) self.hovered = ids.MountId.invalid();
+        if (self.secondary_pressed.isValid() and !tree.isAlive(self.secondary_pressed)) self.secondary_pressed = ids.MountId.invalid();
         if (self.captured.isValid() and !tree.isAlive(self.captured)) {
             self.captured = ids.MountId.invalid();
             self.press.cancel();

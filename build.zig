@@ -153,6 +153,20 @@ pub fn build(b: *std.Build) !void {
     run_quick_open.addPassthruArgs();
     b.step("run-quick-open", "Run the native Quick Open example").dependOn(&run_quick_open.step);
 
+    const controls_exe = b.addExecutable(.{
+        .name = "zer0-controls",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/controls.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    b.installArtifact(controls_exe);
+    const run_controls = b.addRunArtifact(controls_exe);
+    run_controls.addPassthruArgs();
+    b.step("run-controls", "Run the native Controls & Visuals gallery example").dependOn(&run_controls.step);
+
     const tests = b.addTest(.{
         .name = "zer0",
         .root_module = lib,
@@ -182,6 +196,7 @@ pub fn build(b: *std.Build) !void {
     check.dependOn(&b.addExecutable(.{ .name = "check-motion-probe", .root_module = motion_probe_exe.root_module }).step);
     check.dependOn(&b.addExecutable(.{ .name = "check-interact", .root_module = interact_exe.root_module }).step);
     check.dependOn(&b.addExecutable(.{ .name = "check-quick-open", .root_module = quick_open_exe.root_module }).step);
+    check.dependOn(&b.addExecutable(.{ .name = "check-controls", .root_module = controls_exe.root_module }).step);
 
     const probe_exe = b.addExecutable(.{
         .name = "vulkan-regression",

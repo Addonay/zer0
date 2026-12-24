@@ -18,6 +18,7 @@ pub const NodeProps = struct {
     items: std.ArrayList(props_mod.PropEntry) = .empty,
     label_text: ids.TextId = ids.TextId.invalid(),
     accessible_name_text: ids.TextId = ids.TextId.invalid(),
+    font_family_text: ids.TextId = ids.TextId.invalid(),
     role: semantics_mod.Role = .none,
     heading_level: u8 = 0,
     actionable: bool = false,
@@ -34,6 +35,10 @@ pub const NodeProps = struct {
     /// Pending rebuild ticket version (0 = clean).
     rebuild_ticket: u64 = 0,
 };
+
+const all_dirty: core.flags.DirtySet = core.flags.DirtySet.initMany(&.{
+    .style, .text, .measure, .layout, .paint, .composite, .hit, .semantics, .visibility, .subscription, .resource,
+});
 
 pub const MountTree = struct {
     allocator: std.mem.Allocator,
@@ -52,6 +57,14 @@ pub const MountTree = struct {
     graph: *reactive.Graph,
     scopes: *reactive.ScopeTree,
     version: u64 = 1,
+    /// Conservative flag set whenever any mounted node carries a non-zero `z_index`.
+    has_nonzero_z: bool = false,
+    /// Conservative union of dirty bits set since the last `invalidation.clearAll`.
+    dirty_summary: core.flags.DirtySet = all_dirty,
+    /// Reusable scratch buffers for `disposeSubtree` and pooled prop arrays.
+    dispose_stack: std.ArrayList(ids.MountId) = .empty,
+    dispose_order: std.ArrayList(ids.MountId) = .empty,
+    free_prop_lists: std.ArrayList(std.ArrayList(props_mod.PropEntry)) = .empty,
     /// Total allocations/bytes accounted by subsystems.
     peak_nodes: usize = 0,
 
@@ -80,9 +93,15 @@ pub const MountTree = struct {
         // Release all owned text refs, key copies, prop lists, and bindings.
         for (self.props_store.entries.items) |*entry| {
             if (entry.generation != 0) {
-                self.releaseNodeProps(&entry.value);
+                self.releaseNodeProps(&entry.value, false);
             }
         }
+        for (self.free_prop_lists.items) |*pl| {
+            pl.deinit(self.allocator);
+        }
+        self.free_prop_lists.deinit(self.allocator);
+        self.dispose_stack.deinit(self.allocator);
+        self.dispose_order.deinit(self.allocator);
         for (self.cold.entries.items) |*entry| {
             if (entry.generation != 0) {
                 if (entry.value.key_owned) |k| self.allocator.free(k);
@@ -97,17 +116,27 @@ pub const MountTree = struct {
         self.* = undefined;
     }
 
-    fn releaseNodeProps(self: *MountTree, np: *NodeProps) void {
-        np.items.deinit(self.allocator);
+    fn releaseNodeProps(self: *MountTree, np: *NodeProps, pool_items: bool) void {
+        if (pool_items and np.items.capacity > 0 and self.free_prop_lists.items.len < 64) {
+            np.items.clearRetainingCapacity();
+            self.free_prop_lists.append(self.allocator, np.items) catch {
+                np.items.deinit(self.allocator);
+            };
+            np.items = .empty;
+        } else {
+            np.items.deinit(self.allocator);
+        }
         for (np.bindings.items) |bid| {
             self.graph.disposeNode(reactive.ids.toNodeId(bid));
         }
         np.bindings.deinit(self.allocator);
         if (np.label_text.isValid()) self.texts.release(np.label_text);
         if (np.accessible_name_text.isValid()) self.texts.release(np.accessible_name_text);
+        if (np.font_family_text.isValid()) self.texts.release(np.font_family_text);
         if (np.scope_id.isValid()) self.scopes.disposeScope(np.scope_id);
         np.label_text = ids.TextId.invalid();
         np.accessible_name_text = ids.TextId.invalid();
+        np.font_family_text = ids.TextId.invalid();
         np.scope_id = ids.ScopeId.invalid();
     }
 
@@ -168,7 +197,9 @@ pub const MountTree = struct {
         }
         if (np.label_text.isValid()) self.texts.release(np.label_text);
         np.label_text = next_id;
-        node.mergeDirty(props_mod.PropTag.text.dirtyMask());
+        const mask = props_mod.PropTag.text.dirtyMask();
+        node.mergeDirty(mask);
+        self.dirty_summary = self.dirty_summary.unionWith(mask);
         return true;
     }
 
@@ -183,6 +214,31 @@ pub const MountTree = struct {
         if (np.accessible_name_text.isValid()) self.texts.release(np.accessible_name_text);
         np.accessible_name_text = next_id;
         node.addDirty(.semantics);
+        self.dirty_summary.insert(.semantics);
+        return true;
+    }
+
+    pub fn setFontFamily(self: *MountTree, id: ids.MountId, family: ?[]const u8) !bool {
+        const node = self.resolve(id) orelse return error.StaleMount;
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const mask = props_mod.PropTag.font_size.dirtyMask();
+        if (family) |fam| {
+            const next_id = try self.texts.retain(fam);
+            if (np.font_family_text.eql(next_id)) {
+                self.texts.release(next_id);
+                return false;
+            }
+            if (np.font_family_text.isValid()) self.texts.release(np.font_family_text);
+            np.font_family_text = next_id;
+            node.mergeDirty(mask);
+            self.dirty_summary = self.dirty_summary.unionWith(mask);
+            return true;
+        }
+        if (!np.font_family_text.isValid()) return false;
+        self.texts.release(np.font_family_text);
+        np.font_family_text = ids.TextId.invalid();
+        node.mergeDirty(mask);
+        self.dirty_summary = self.dirty_summary.unionWith(mask);
         return true;
     }
 
@@ -263,7 +319,13 @@ pub const MountTree = struct {
             }
         }
 
-        _ = try self.props_store.insert(id, .{});
+        const reused_items = self.free_prop_lists.pop() orelse std.ArrayList(props_mod.PropEntry).empty;
+        errdefer {
+            var tmp = reused_items;
+            tmp.deinit(self.allocator);
+        }
+        _ = try self.props_store.insert(id, .{ .items = reused_items });
+        self.dirty_summary = all_dirty;
         self.live_count += 1;
         if (self.live_count > self.peak_nodes) self.peak_nodes = self.live_count;
         return id;
@@ -301,6 +363,10 @@ pub const MountTree = struct {
             if (pe.value.accessible_name_text.isValid()) {
                 self.texts.release(pe.value.accessible_name_text);
                 pe.value.accessible_name_text = ids.TextId.invalid();
+            }
+            if (pe.value.font_family_text.isValid()) {
+                self.texts.release(pe.value.font_family_text);
+                pe.value.font_family_text = ids.TextId.invalid();
             }
             pe.generation = next_gen;
         }
@@ -391,61 +457,68 @@ pub const MountTree = struct {
         }
     }
 
+    fn disposeSingleLeaf(self: *MountTree, id: ids.MountId) void {
+        const n = self.resolve(id) orelse return;
+        n.flags = 0;
+        n.parent = hot_node.none_slot;
+        n.first_child = hot_node.none_slot;
+        n.last_child = hot_node.none_slot;
+        n.prev_sibling = hot_node.none_slot;
+        if (n.generation == std.math.maxInt(u32)) {
+            n.next_sibling = hot_node.none_slot;
+        } else {
+            n.generation += 1;
+            n.next_sibling = self.free_head;
+            self.free_head = id.slot;
+        }
+        _ = self.handlers.removeForMount(id);
+        if (self.props_store.remove(id)) |np_val| {
+            var np = np_val;
+            self.releaseNodeProps(&np, true);
+        }
+        if (self.cold.remove(id)) |meta| {
+            if (meta.key_owned) |k| self.allocator.free(k);
+            if (meta.debug_label) |d| self.allocator.free(d);
+        }
+        self.live_count -= 1;
+    }
+
     /// Recursively (iteratively) dispose a mount subtree: invalidate generations
     /// FIRST, remove handlers, release text/scopes/bindings, and recycle slots.
     pub fn disposeSubtree(self: *MountTree, root_id: ids.MountId) usize {
-        if (!self.isAlive(root_id)) return 0;
+        const root_node = self.resolve(root_id) orelse return 0;
         self.detach(root_id);
+        self.dirty_summary = all_dirty;
 
-        var stack: std.ArrayList(ids.MountId) = .empty;
-        defer stack.deinit(self.allocator);
-        var order: std.ArrayList(ids.MountId) = .empty;
-        defer order.deinit(self.allocator);
+        // Allocation-free O(1) fast path for leaf unmounts (virtual rows, buttons, labels).
+        if (root_node.first_child == hot_node.none_slot) {
+            self.disposeSingleLeaf(root_id);
+            return 1;
+        }
 
-        stack.append(self.allocator, root_id) catch return 0;
-        while (stack.pop()) |curr| {
+        self.dispose_stack.clearRetainingCapacity();
+        self.dispose_order.clearRetainingCapacity();
+
+        self.dispose_stack.append(self.allocator, root_id) catch return 0;
+        while (self.dispose_stack.pop()) |curr| {
             const n = self.resolveConst(curr) orelse continue;
-            order.append(self.allocator, curr) catch break;
+            self.dispose_order.append(self.allocator, curr) catch break;
             var child_slot = n.first_child;
             while (child_slot != hot_node.none_slot) {
                 const cn = self.hot.items[child_slot];
-                stack.append(self.allocator, ids.MountId.init(child_slot, cn.generation)) catch break;
+                self.dispose_stack.append(self.allocator, ids.MountId.init(child_slot, cn.generation)) catch break;
                 child_slot = cn.next_sibling;
             }
         }
 
         // Dispose leaves first.
         var disposed: usize = 0;
-        var idx = order.items.len;
+        var idx = self.dispose_order.items.len;
         while (idx > 0) {
             idx -= 1;
-            const id = order.items[idx];
-            const n = self.resolve(id) orelse continue;
-
-            // Invalidate generation immediately before running any cleanup!
-            n.flags = 0;
-            n.parent = hot_node.none_slot;
-            n.first_child = hot_node.none_slot;
-            n.last_child = hot_node.none_slot;
-            n.prev_sibling = hot_node.none_slot;
-            if (n.generation == std.math.maxInt(u32)) {
-                n.next_sibling = hot_node.none_slot;
-            } else {
-                n.generation += 1;
-                n.next_sibling = self.free_head;
-                self.free_head = id.slot;
-            }
-
-            _ = self.handlers.removeForMount(id);
-            if (self.props_store.remove(id)) |np_val| {
-                var np = np_val;
-                self.releaseNodeProps(&np);
-            }
-            if (self.cold.remove(id)) |meta| {
-                if (meta.key_owned) |k| self.allocator.free(k);
-                if (meta.debug_label) |d| self.allocator.free(d);
-            }
-            self.live_count -= 1;
+            const id = self.dispose_order.items[idx];
+            if (!self.isAlive(id)) continue;
+            self.disposeSingleLeaf(id);
             disposed += 1;
         }
         return disposed;

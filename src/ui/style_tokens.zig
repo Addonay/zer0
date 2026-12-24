@@ -55,6 +55,14 @@ pub const builtin_tokens = struct {
     pub const density: ids.StyleTokenId = 9;
     pub const spacing_unit: ids.StyleTokenId = 10;
     pub const corner_radius: ids.StyleTokenId = 11;
+    pub const surface_raised: ids.StyleTokenId = 12;
+    pub const accent_hover: ids.StyleTokenId = 13;
+    pub const accent_press: ids.StyleTokenId = 14;
+    pub const success: ids.StyleTokenId = 15;
+    pub const warning: ids.StyleTokenId = 16;
+    pub const input_bg: ids.StyleTokenId = 17;
+    pub const track_bg: ids.StyleTokenId = 18;
+    pub const text_disabled: ids.StyleTokenId = 19;
 };
 
 /// Immutable published theme snapshot with pre-resolved aliases.
@@ -111,6 +119,52 @@ pub const ThemeRegistry = struct {
         if (!id.isValid() or id.slot >= self.themes.items.len) return null;
         if (self.generations.items[id.slot] != id.generation) return null;
         return if (self.themes.items[id.slot]) |*t| t else null;
+    }
+
+    /// Publish the built-in dark theme preset.
+    pub fn publishDark(self: *ThemeRegistry) errors.Error!ids.ThemeId {
+        return self.publish(null, &.{
+            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0x0b1120ff) } },
+            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0x1e293bff) } },
+            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
+            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
+            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x64748bff) } },
+            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
+            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x3b82f6ff) } },
+            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
+            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
+            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x38bdf8ff) } },
+            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
+            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x16a34aff) } },
+            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xd97706ff) } },
+            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
+            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+        });
+    }
+
+    /// Publish the built-in light theme preset.
+    pub fn publishLight(self: *ThemeRegistry) errors.Error!ids.ThemeId {
+        return self.publish(null, &.{
+            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0xf8fafcff) } },
+            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
+            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0xe2e8f0ff) } },
+            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
+            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
+            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
+            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
+            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
+            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1e40afff) } },
+            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x0284c7ff) } },
+            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
+            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x15803dff) } },
+            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xb45309ff) } },
+            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0xffffffff) } },
+            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+        });
     }
 
     /// Publish a new theme optionally extending `parent`. Rejects alias cycles

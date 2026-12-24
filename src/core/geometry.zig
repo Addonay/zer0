@@ -125,6 +125,33 @@ pub const Edges = struct {
     }
 };
 
+/// Per-corner radii (`tl`, `tr`, `br`, `bl`), clockwise from top-left.
+pub const CornerRadii = struct {
+    tl: f32 = 0,
+    tr: f32 = 0,
+    br: f32 = 0,
+    bl: f32 = 0,
+
+    pub const zero: CornerRadii = .{};
+
+    pub fn uniform(r: f32) CornerRadii {
+        const c = @max(0.0, r);
+        return .{ .tl = c, .tr = c, .br = c, .bl = c };
+    }
+
+    pub fn isZero(self: CornerRadii) bool {
+        return self.tl <= 0 and self.tr <= 0 and self.br <= 0 and self.bl <= 0;
+    }
+
+    pub fn maxRadius(self: CornerRadii) f32 {
+        return @max(@max(self.tl, self.tr), @max(self.br, self.bl));
+    }
+
+    pub fn eql(a: CornerRadii, b: CornerRadii) bool {
+        return a.tl == b.tl and a.tr == b.tr and a.br == b.br and a.bl == b.bl;
+    }
+};
+
 /// Corner radii, clockwise from the top left.
 pub const Corners = struct {
     top_left: f32 = 0,

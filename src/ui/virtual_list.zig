@@ -71,6 +71,32 @@ pub const FenwickHeights = struct {
         }
     }
 
+    /// Build the Fenwick tree in O(N) time from an `f32` per-item height slice.
+    pub fn buildFromF32(self: *FenwickHeights, raw_heights: []const f32) errors.Error!void {
+        const n = raw_heights.len;
+        for (raw_heights) |h| {
+            if (h <= 0 or !std.math.isFinite(h)) return error.InvalidRange;
+        }
+        self.heights.clearRetainingCapacity();
+        self.bit.clearRetainingCapacity();
+        try self.heights.resize(self.allocator, n);
+        try self.bit.resize(self.allocator, n + 1);
+        @memset(self.bit.items, 0);
+        for (raw_heights, 0..) |h, idx| {
+            const hf: f64 = @floatCast(h);
+            self.heights.items[idx] = hf;
+            const i = idx + 1;
+            self.bit.items[i] += hf;
+            const parent = i + (i & (~i +% 1));
+            if (parent <= n) self.bit.items[parent] += self.bit.items[i];
+        }
+    }
+
+    pub fn heightAt(self: *const FenwickHeights, index: usize) f64 {
+        if (index >= self.heights.items.len) return 0;
+        return self.heights.items[index];
+    }
+
     pub fn setHeight(self: *FenwickHeights, index: usize, height: f64) errors.Error!void {
         if (height <= 0 or !std.math.isFinite(height)) return error.InvalidRange;
         if (index >= self.heights.items.len) return error.IndexOutOfBounds;

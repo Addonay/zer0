@@ -24,6 +24,26 @@ pub const Rgba = struct {
         };
     }
 
+    /// Construct from `0xRRGGBBAA` packed sRGB hex.
+    pub fn fromHex(rgba: u32) Rgba {
+        return fromBytes(
+            @truncate(rgba >> 24),
+            @truncate(rgba >> 16),
+            @truncate(rgba >> 8),
+            @truncate(rgba),
+        );
+    }
+
+    /// Construct from `0xRRGGBB` sRGB hex and alpha in `0..1`.
+    pub fn rgbHex(rgb: u24, alpha: f32) Rgba {
+        return .{
+            .r = @as(f32, @floatFromInt(@as(u8, @truncate(rgb >> 16)))) / 255,
+            .g = @as(f32, @floatFromInt(@as(u8, @truncate(rgb >> 8)))) / 255,
+            .b = @as(f32, @floatFromInt(@as(u8, @truncate(rgb)))) / 255,
+            .a = alpha,
+        };
+    }
+
     pub fn toBytes(self: Rgba) [4]u8 {
         const c = self.clamp();
         return .{ toByte(c.r), toByte(c.g), toByte(c.b), toByte(c.a) };

@@ -50,6 +50,11 @@ pub const Reconciler = struct {
     committed_reads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
     /// Mapping from `StagedTree` node index to live `MountId` populated during the latest successful commit.
     mounted_pairs: std.ArrayList(MountedPair) = .empty,
+    /// Persistent staging buffers reused across commits to minimize per-scroll allocations.
+    scratch_pairs: std.ArrayList(MountedPair) = .empty,
+    scratch_existing: std.ArrayList(keyed.ExistingSibling) = .empty,
+    scratch_desired: std.ArrayList(keyed.DesiredSibling) = .empty,
+    scratch_next_order: std.ArrayList(ids.MountId) = .empty,
 
     pub fn init(tree: *tree_mod.MountTree) Reconciler {
         return .{
@@ -71,6 +76,10 @@ pub const Reconciler = struct {
     }
 
     pub fn deinit(self: *Reconciler) void {
+        self.scratch_next_order.deinit(self.allocator);
+        self.scratch_desired.deinit(self.allocator);
+        self.scratch_existing.deinit(self.allocator);
+        self.scratch_pairs.deinit(self.allocator);
         self.mounted_pairs.deinit(self.allocator);
         self.patches.deinit();
         self.committed_reads.deinit(self.allocator);
@@ -116,20 +125,18 @@ pub const Reconciler = struct {
         }
 
         self.patches.clear();
-        var next_pairs: std.ArrayList(MountedPair) = .empty;
-        errdefer next_pairs.deinit(self.allocator);
+        self.scratch_pairs.clearRetainingCapacity();
 
         var journal = staging.CommitJournal.init(self.tree);
         defer journal.deinit();
         errdefer self.stats.rollbacks += 1;
 
-        try self.reconcileChildrenWithPairs(anchor, staged, 0, &journal, &next_pairs);
+        try self.reconcileChildrenWithPairs(anchor, staged, 0, &journal, &self.scratch_pairs);
 
         const unmounted = journal.commit();
         self.stats.mounts_unmounted += unmounted;
 
-        self.mounted_pairs.deinit(self.allocator);
-        self.mounted_pairs = next_pairs;
+        std.mem.swap(std.ArrayList(MountedPair), &self.mounted_pairs, &self.scratch_pairs);
         _ = self.tree.bumpVersion();
         self.stats.commits += 1;
     }
@@ -205,49 +212,62 @@ pub const Reconciler = struct {
         journal: *staging.CommitJournal,
         pairs: *std.ArrayList(MountedPair),
     ) errors.Error!void {
-        var existing_ids: std.ArrayList(ids.MountId) = .empty;
-        defer existing_ids.deinit(self.tree.allocator);
-        try self.tree.childrenOf(parent_id, &existing_ids);
-
-        var existing: std.ArrayList(keyed.ExistingSibling) = .empty;
-        defer existing.deinit(self.tree.allocator);
-        try existing.ensureTotalCapacity(self.tree.allocator, existing_ids.items.len);
-        for (existing_ids.items) |mid| {
-            const n = self.tree.resolveConst(mid) orelse continue;
-            const cold = self.tree.getCold(mid);
-            existing.appendAssumeCapacity(.{
-                .mount = mid,
-                .key = if (cold) |c| c.key else .none,
-                .kind = n.kindId(),
-                .loc = if (cold) |c| c.loc else .none,
-            });
-        }
-
-        var desired_idx: std.ArrayList(u32) = .empty;
-        defer desired_idx.deinit(self.tree.allocator);
-        try staged.childIndices(staged_parent, &desired_idx);
-
         // Preserve externally managed virtual-list row mounts when rebuilding a
         // parent/root scope that emits the `.virtual_list` placeholder with no
         // staged children. `VirtualHost` reconciles the exact visible window via
         // `commitSubtreeInto(tree, vl.mount, staged)` where `staged_parent == 0`.
-        if (staged_parent != 0 and desired_idx.items.len == 0) {
+        if (staged_parent != 0 and staged.nodes.items[staged_parent].first_child == descriptor.none_index) {
             if (self.tree.resolveConst(parent_id)) |pn| {
                 if (pn.kindId() == .virtual_list) return;
             }
         }
 
-        var desired: std.ArrayList(keyed.DesiredSibling) = .empty;
-        defer desired.deinit(self.tree.allocator);
-        try desired.ensureTotalCapacity(self.tree.allocator, desired_idx.items.len);
-        for (desired_idx.items) |sidx| {
-            const sn = staged.nodes.items[sidx];
-            desired.appendAssumeCapacity(.{
-                .staged_index = sidx,
-                .key = staged.resolveKey(sidx),
-                .kind = sn.kind,
-                .loc = sn.loc,
-            });
+        const use_scratch = staged_parent == 0;
+        var local_existing: std.ArrayList(keyed.ExistingSibling) = .empty;
+        defer local_existing.deinit(self.tree.allocator);
+        var local_desired: std.ArrayList(keyed.DesiredSibling) = .empty;
+        defer local_desired.deinit(self.tree.allocator);
+        var local_next_order: std.ArrayList(ids.MountId) = .empty;
+        defer local_next_order.deinit(self.tree.allocator);
+
+        const existing_alloc = if (use_scratch) self.allocator else self.tree.allocator;
+        const existing = if (use_scratch) &self.scratch_existing else &local_existing;
+        const desired = if (use_scratch) &self.scratch_desired else &local_desired;
+        const next_order = if (use_scratch) &self.scratch_next_order else &local_next_order;
+        if (use_scratch) {
+            existing.clearRetainingCapacity();
+            desired.clearRetainingCapacity();
+            next_order.clearRetainingCapacity();
+        }
+
+        if (self.tree.resolveConst(parent_id)) |pn| {
+            var cslot = pn.first_child;
+            while (cslot != hot_node.none_slot) {
+                const cn = self.tree.hot.items[cslot];
+                const mid = ids.MountId.init(cslot, cn.generation);
+                const cold = self.tree.getCold(mid);
+                try existing.append(existing_alloc, .{
+                    .mount = mid,
+                    .key = if (cold) |c| c.key else .none,
+                    .kind = cn.kindId(),
+                    .loc = if (cold) |c| c.loc else .none,
+                });
+                cslot = cn.next_sibling;
+            }
+        }
+
+        {
+            var sidx = staged.nodes.items[staged_parent].first_child;
+            while (sidx != descriptor.none_index) {
+                const sn = staged.nodes.items[sidx];
+                try desired.append(existing_alloc, .{
+                    .staged_index = sidx,
+                    .key = staged.resolveKey(sidx),
+                    .kind = sn.kind,
+                    .loc = sn.loc,
+                });
+                sidx = sn.next_sibling;
+            }
         }
 
         var plan_res = try keyed.plan(self.tree.allocator, parent_id, existing.items, desired.items, &self.diagnostic);
@@ -259,9 +279,7 @@ pub const Reconciler = struct {
             try self.patches.record(.{ .kind = .unmount, .mount = old_id, .parent = parent_id });
         }
 
-        var next_order: std.ArrayList(ids.MountId) = .empty;
-        defer next_order.deinit(self.tree.allocator);
-        try next_order.ensureTotalCapacity(self.tree.allocator, plan_res.actions.len);
+        try next_order.ensureTotalCapacity(existing_alloc, plan_res.actions.len);
 
         for (plan_res.actions) |act| {
             switch (act) {
@@ -274,7 +292,11 @@ pub const Reconciler = struct {
                     }
                     try self.applyNodeState(info.mount, staged, info.staged_index);
                     try pairs.append(self.allocator, .{ .staged_index = info.staged_index, .mount = info.mount });
-                    try self.reconcileChildrenWithPairs(info.mount, staged, info.staged_index, journal, pairs);
+                    const has_old_kids = if (self.tree.resolveConst(info.mount)) |mn| mn.first_child != hot_node.none_slot else false;
+                    const has_new_kids = staged.nodes.items[info.staged_index].first_child != descriptor.none_index;
+                    if (has_old_kids or has_new_kids) {
+                        try self.reconcileChildrenWithPairs(info.mount, staged, info.staged_index, journal, pairs);
+                    }
                     next_order.appendAssumeCapacity(info.mount);
                 },
                 .replace_kind => |info| {
@@ -322,12 +344,11 @@ pub const Reconciler = struct {
         try self.applyNodeState(mount, staged, staged_idx);
         try pairs.append(self.allocator, .{ .staged_index = staged_idx, .mount = mount });
 
-        var child_indices: std.ArrayList(u32) = .empty;
-        defer child_indices.deinit(self.tree.allocator);
-        try staged.childIndices(staged_idx, &child_indices);
-        for (child_indices.items) |cidx| {
+        var cidx = staged.nodes.items[staged_idx].first_child;
+        while (cidx != descriptor.none_index) {
             const child_mount = try self.createSubtreeWithPairs(staged, cidx, journal, pairs);
             try self.tree.appendChild(mount, child_mount);
+            cidx = staged.nodes.items[cidx].next_sibling;
         }
         return mount;
     }
@@ -351,7 +372,9 @@ pub const Reconciler = struct {
         const node = self.tree.resolve(mount) orelse return error.StaleMount;
         const np = self.tree.getProps(mount) orelse return error.StaleMount;
 
-        // Apply lifecycle/semantic flags.
+        // Apply lifecycle/semantic flags and mark dirty when flags or theme changed.
+        const prev_flags = node.flags;
+        const prev_theme = np.theme_id;
         var flags = hot_node.HotNode.flag_alive;
         if (sn.visible) flags |= hot_node.HotNode.flag_visible;
         if (sn.enabled) flags |= hot_node.HotNode.flag_enabled;
@@ -369,6 +392,18 @@ pub const Reconciler = struct {
         np.theme_id = sn.theme_id;
         np.commit_rev = self.tree.version;
 
+        if (prev_flags != flags or !prev_theme.eql(sn.theme_id)) {
+            var fd = core.flags.DirtySet.empty;
+            fd.insert(.paint);
+            fd.insert(.semantics);
+            if (((prev_flags ^ flags) & hot_node.HotNode.flag_visible) != 0) {
+                fd.insert(.visibility);
+                fd.insert(.layout);
+            }
+            if (!prev_theme.eql(sn.theme_id)) fd.insert(.style);
+            invalidation.markDirty(self.tree, mount, fd);
+        }
+
         // Copy text strings into immutable TextStore.
         if (sn.label_slice) |lbl| {
             if (try self.tree.setLabel(mount, lbl)) {
@@ -380,9 +415,17 @@ pub const Reconciler = struct {
                 try self.patches.record(.{ .kind = .update_semantics, .mount = mount, .dirty = props_mod.DirtySet.initOne(.semantics) });
             }
         }
+        if (try self.tree.setFontFamily(mount, sn.font_family_slice)) {
+            invalidation.markDirty(self.tree, mount, props_mod.PropTag.font_size.dirtyMask());
+        }
 
         // Diff concrete props and propagate narrow dirty masks only when changed.
         const new_props = staged.propsOf(staged_idx);
+        for (new_props) |sp| {
+            if (sp.tag == .z_index and sp.value == .int_val and sp.value.int_val != 0) {
+                self.tree.has_nonzero_z = true;
+            }
+        }
         const dirty = props_mod.diffPropsDirty(np.items.items, new_props);
         if (dirty.count() > 0) {
             np.items.clearRetainingCapacity();

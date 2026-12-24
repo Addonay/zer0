@@ -76,6 +76,7 @@ pub const DrawPacket = struct {
     custom: ?CustomMaterial = null,
     pipeline: gpu.Pipeline,
     scissor: gpu.Rect,
+    clip_id: scene.ids.ClipId = scene.ids.ClipId.invalid(),
     clip_ubo: abi.ClipUniforms = .{},
     foil_ubo: ?abi.FoilParams = null,
     first_vertex: u32,
@@ -773,6 +774,15 @@ pub const GpuRenderer = struct {
     }
 
     fn mapWorldRect(tw: scene.geometry.Mat4, local: scene.geometry.Rect, scale: f32) ?scene.geometry.Rect {
+        // Fast path for pure 2D translation (the dominant UI op case).
+        if (tw.m[0] == 1.0 and tw.m[5] == 1.0 and tw.m[1] == 0.0 and tw.m[4] == 0.0 and tw.m[3] == 0.0 and tw.m[7] == 0.0 and tw.m[15] == 1.0) {
+            return scene.geometry.Rect.init(
+                (@as(f32, @floatCast(tw.m[12])) + local.origin.x) * scale,
+                (@as(f32, @floatCast(tw.m[13])) + local.origin.y) * scale,
+                local.size.width * scale,
+                local.size.height * scale,
+            );
+        }
         const logical = tw.mapRectBounds(local) orelse return null;
         return scene.geometry.Rect.init(
             logical.origin.x * scale,
@@ -788,6 +798,7 @@ pub const GpuRenderer = struct {
         scale: f32,
     ) !abi.ClipUniforms {
         var ubo: abi.ClipUniforms = .{};
+        if (clip_id.eql(snap.clips.root_id)) return ubo;
         var count: usize = 0;
         var curr: ?scene.ids.ClipId = clip_id;
         var guard: usize = 0;
@@ -822,12 +833,13 @@ pub const GpuRenderer = struct {
         list: *std.ArrayList(DrawPacket),
         pipe: gpu.Pipeline,
         scissor: gpu.Rect,
+        clip_id: scene.ids.ClipId,
         clip_ubo: abi.ClipUniforms,
         first_v: u32,
         count: u32,
         binding: ?TextureBinding,
     ) !void {
-        return self.pushPacketWithMaterial(list, pipe, scissor, clip_ubo, null, first_v, count, binding);
+        return self.pushPacketWithMaterial(list, pipe, scissor, clip_id, clip_ubo, null, first_v, count, binding);
     }
 
     fn pushPacketWithMaterial(
@@ -835,6 +847,7 @@ pub const GpuRenderer = struct {
         list: *std.ArrayList(DrawPacket),
         pipe: gpu.Pipeline,
         scissor: gpu.Rect,
+        clip_id: scene.ids.ClipId,
         clip_ubo: abi.ClipUniforms,
         foil_ubo: ?abi.FoilParams,
         first_v: u32,
@@ -847,7 +860,9 @@ pub const GpuRenderer = struct {
                 (last.binding != null and binding != null and last.binding.?.view == binding.?.view and last.binding.?.sampler == binding.?.sampler);
             const same_scissor = last.scissor.x == scissor.x and last.scissor.y == scissor.y and
                 last.scissor.width == scissor.width and last.scissor.height == scissor.height;
-            if (last.custom == null and last.gradient == null and last.blur == null and foil_ubo == null and last.foil_ubo == null and last.pipeline == pipe and same_scissor and same_bind and last.clip_ubo.eql(clip_ubo) and last.first_vertex + last.vertex_count == first_v) {
+            if (last.custom == null and last.gradient == null and last.blur == null and foil_ubo == null and last.foil_ubo == null and last.pipeline == pipe and same_scissor and same_bind and last.first_vertex + last.vertex_count == first_v and
+                ((clip_id.isValid() and last.clip_id.eql(clip_id)) or last.clip_ubo.eql(clip_ubo)))
+            {
                 last.vertex_count += count;
                 return;
             }
@@ -855,6 +870,7 @@ pub const GpuRenderer = struct {
         try list.append(self.allocator, .{
             .pipeline = pipe,
             .scissor = scissor,
+            .clip_id = clip_id,
             .clip_ubo = clip_ubo,
             .foil_ubo = foil_ubo,
             .first_vertex = first_v,
@@ -936,6 +952,20 @@ pub const GpuRenderer = struct {
         var culled: u64 = 0;
         var unsupported: u64 = 0;
 
+        // Per-frame consecutive-op memoization: adjacent glyph quads and row ops
+        // share identical transform, clip, and pipeline states.
+        var cached_tx_id = scene.ids.TransformId.invalid();
+        var cached_tw: *const scene.transform_tree.TransformNode = undefined;
+        var cached_clip_id = scene.ids.ClipId.invalid();
+        var cached_clip_empty = false;
+        var cached_scissor: gpu.Rect = .{ .width = 0, .height = 0 };
+        var cached_sc_rect = scene.geometry.Rect.zero;
+        var cached_clip_ubo: abi.ClipUniforms = .{};
+        var cached_pipe_shader: gpu.Shader = .invalid;
+        var cached_pipe_blend: scene.color_space.BlendMode = .source_over;
+        var cached_pipe_sig: TargetSignature = .{ .color_format = .none, .depth_format = .none, .sample_count = 0 };
+        var cached_pipe: gpu.Pipeline = .invalid;
+
         for (snap.paint.ops.items) |op| {
             recorded += 1;
             if (op.kind == .group_push) {
@@ -995,7 +1025,7 @@ pub const GpuRenderer = struct {
                     .textured => |bind| {
                         const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, parent_pb.target_sig, grp.blend_mode, .ui_quad);
                         const first = try self.appendQuad(clamped_bounds, uv, tint, @splat(0), .{ cx, cy, hw, hh });
-                        try self.pushOrMergePacket(&parent_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
+                        try self.pushOrMergePacket(&parent_pb.packets, pipe, scissor, grp.clip, clip_ubo, first, 6, bind);
                     },
                     .vertical => |v| {
                         const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_blur, parent_pb.target_sig, grp.blend_mode, .ui_quad);
@@ -1018,36 +1048,50 @@ pub const GpuRenderer = struct {
             const active_pass_idx = if (self.group_stack_scratch.items.len > 0) self.group_stack_scratch.items[self.group_stack_scratch.items.len - 1].pass_idx else 0;
             const active_pb = &self.pass_builds_pool.items[active_pass_idx];
 
-            const tw = try snap.transforms.ensureWorld(op.transform);
+            if (!op.transform.eql(cached_tx_id)) {
+                cached_tw = try snap.transforms.ensureWorld(op.transform);
+                cached_tx_id = op.transform;
+            }
+            const tw = cached_tw;
             if (tw.singular) {
                 culled += 1;
                 continue;
             }
-            const clip_res = try snap.clips.resolveScreenClip(&snap.transforms, op.clip);
-            if (clip_res.empty) {
+            if (!op.clip.eql(cached_clip_id)) {
+                cached_clip_id = op.clip;
+                const clip_res = try snap.clips.resolveScreenClip(&snap.transforms, op.clip);
+                if (clip_res.empty) {
+                    cached_clip_empty = true;
+                } else if (clip_res.scissor.intersect(vp_logical)) |eff_clip| {
+                    if (clipToScissor(eff_clip, scale, viewport_w, viewport_h)) |sc| {
+                        cached_clip_empty = false;
+                        cached_scissor = sc;
+                        cached_sc_rect = scene.geometry.Rect.init(
+                            @floatFromInt(sc.x),
+                            @floatFromInt(sc.y),
+                            @floatFromInt(sc.width),
+                            @floatFromInt(sc.height),
+                        );
+                        cached_clip_ubo = try resolveRoundedClips(snap, op.clip, scale);
+                    } else {
+                        cached_clip_empty = true;
+                    }
+                } else {
+                    cached_clip_empty = true;
+                }
+            }
+            if (cached_clip_empty) {
                 culled += 1;
                 continue;
             }
-            const eff_clip = clip_res.scissor.intersect(vp_logical) orelse {
-                culled += 1;
-                continue;
-            };
-            const scissor = clipToScissor(eff_clip, scale, viewport_w, viewport_h) orelse {
-                culled += 1;
-                continue;
-            };
-            const clip_ubo = try resolveRoundedClips(snap, op.clip, scale);
+            const scissor = cached_scissor;
+            const sc_rect = cached_sc_rect;
+            const clip_ubo = cached_clip_ubo;
 
             const world_px = mapWorldRect(tw.world, op.local_bounds, scale) orelse {
                 culled += 1;
                 continue;
             };
-            const sc_rect = scene.geometry.Rect.init(
-                @floatFromInt(scissor.x),
-                @floatFromInt(scissor.y),
-                @floatFromInt(scissor.width),
-                @floatFromInt(scissor.height),
-            );
             const draw_rect_px = if (op.kind == .shadow) blk: {
                 const sigma: f32 = @floatCast(@max(op.blur_sigma, 0.5) * snap.scale_factor);
                 const halo: f32 = @ceil(3.0 * sigma);
@@ -1073,7 +1117,19 @@ pub const GpuRenderer = struct {
             const radii = [4]f32{ corners.tl * scale, corners.tr * scale, corners.br * scale, corners.bl * scale };
             switch (op.kind) {
                 .rect => {
-                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const pipe = if (cached_pipe_shader == self.sh_solid and cached_pipe_blend == op.blend_mode and
+                        cached_pipe_sig.color_format == active_pb.target_sig.color_format and
+                        cached_pipe_sig.depth_format == active_pb.target_sig.depth_format and
+                        cached_pipe_sig.sample_count == active_pb.target_sig.sample_count)
+                        cached_pipe
+                    else blk: {
+                        const p = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
+                        cached_pipe_shader = self.sh_solid;
+                        cached_pipe_blend = op.blend_mode;
+                        cached_pipe_sig = active_pb.target_sig;
+                        cached_pipe = p;
+                        break :blk p;
+                    };
                     // The projected bounding box is conservative for culling. Rotated
                     // and sheared solid fills need their actual corners for rasterization.
                     const first = if (tw.world.isAxisAligned2D())
@@ -1086,7 +1142,7 @@ pub const GpuRenderer = struct {
                         }
                         break :blk start;
                     };
-                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .backdrop_blur => {
@@ -1108,7 +1164,7 @@ pub const GpuRenderer = struct {
                     const captured_bind = TextureBinding{ .view = captured_view, .sampler = self.sampler_linear };
                     const copy_pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, .source_over, .ui_quad);
                     const copy = try self.appendQuad(vp_full_px, scene.geometry.Rect.init(0, 0, 1, 1), .white_opaque, @splat(0), .{ vp_w_f / 2, vp_h_f / 2, vp_w_f / 2, vp_h_f / 2 });
-                    try self.pushOrMergePacket(&active_pb.packets, copy_pipe, .{ .width = @intCast(viewport_w), .height = @intCast(viewport_h) }, .{}, copy, 6, captured_bind);
+                    try self.pushOrMergePacket(&active_pb.packets, copy_pipe, .{ .width = @intCast(viewport_w), .height = @intCast(viewport_h) }, scene.ids.ClipId.invalid(), .{}, copy, 6, captured_bind);
 
                     const blur_res = try self.prepareBlur(captured_view, viewport_w, viewport_h, sigma, world_px, group_sig);
                     const uv = scene.geometry.Rect.init(world_px.origin.x / vp_w_f, world_px.origin.y / vp_h_f, world_px.size.width / vp_w_f, world_px.size.height / vp_h_f);
@@ -1116,7 +1172,7 @@ pub const GpuRenderer = struct {
                         .textured => |bind| {
                             const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, op.blend_mode, .ui_quad);
                             const first = try self.appendQuad(world_px, uv, .white_opaque, radii, .{ cx, cy, hw, hh });
-                            try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
+                            try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                         },
                         .vertical => |v| {
                             const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_blur, active_pb.target_sig, op.blend_mode, .ui_quad);
@@ -1135,7 +1191,7 @@ pub const GpuRenderer = struct {
                     if (effect.op == .glass) {
                         const glass_pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, .source_over, .ui_quad);
                         const tint = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 1, 0, 0), effect.op.glass.tint, radii, .{ cx, cy, hw, hh });
-                        try self.pushOrMergePacket(&active_pb.packets, glass_pipe, scissor, clip_ubo, tint, 6, null);
+                        try self.pushOrMergePacket(&active_pb.packets, glass_pipe, scissor, op.clip, clip_ubo, tint, 6, null);
                     }
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
@@ -1145,7 +1201,7 @@ pub const GpuRenderer = struct {
                     const start: u32 = @intCast(self.vertices.items.len);
                     try self.appendPath(path, op, tw.world, scale, draw_rect_px.intersect(sc_rect).?);
                     const count: u32 = @intCast(self.vertices.items.len - start);
-                    if (count != 0) try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, start, count, null);
+                    if (count != 0) try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, start, count, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .particle_batch => {
@@ -1157,7 +1213,7 @@ pub const GpuRenderer = struct {
                         const y = rect.size.height * 0.5;
                         const radius = std.math.clamp(particle.radius * scale, 0, @min(x, y));
                         const first = try self.appendQuad(rect, scene.geometry.Rect.init(0, 1, 0, 0), particle.color, @splat(radius), .{ rect.origin.x + x, rect.origin.y + y, x, y });
-                        try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
+                        try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                         expandGroupBounds(self.group_stack_scratch.items, rect);
                     }
                 },
@@ -1208,23 +1264,47 @@ pub const GpuRenderer = struct {
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .rounded_rect => {
-                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const pipe = if (cached_pipe_shader == self.sh_shape and cached_pipe_blend == op.blend_mode and
+                        cached_pipe_sig.color_format == active_pb.target_sig.color_format and
+                        cached_pipe_sig.depth_format == active_pb.target_sig.depth_format and
+                        cached_pipe_sig.sample_count == active_pb.target_sig.sample_count)
+                        cached_pipe
+                    else blk: {
+                        const p = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
+                        cached_pipe_shader = self.sh_shape;
+                        cached_pipe_blend = op.blend_mode;
+                        cached_pipe_sig = active_pb.target_sig;
+                        cached_pipe = p;
+                        break :blk p;
+                    };
                     const first = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 1, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
-                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .border => {
-                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const pipe = if (cached_pipe_shader == self.sh_shape and cached_pipe_blend == op.blend_mode and
+                        cached_pipe_sig.color_format == active_pb.target_sig.color_format and
+                        cached_pipe_sig.depth_format == active_pb.target_sig.depth_format and
+                        cached_pipe_sig.sample_count == active_pb.target_sig.sample_count)
+                        cached_pipe
+                    else blk: {
+                        const p = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
+                        cached_pipe_shader = self.sh_shape;
+                        cached_pipe_blend = op.blend_mode;
+                        cached_pipe_sig = active_pb.target_sig;
+                        cached_pipe = p;
+                        break :blk p;
+                    };
                     const bw = op.border_width * scale;
                     const first = try self.appendQuad(world_px, scene.geometry.Rect.init(bw, 2, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
-                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .shadow => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const sigma: f32 = @floatCast(@max(op.blur_sigma, 0.5) * snap.scale_factor);
                     const first = try self.appendQuad(draw_rect_px, scene.geometry.Rect.init(sigma, 3, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
-                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, null);
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, draw_rect_px);
                 },
                 .image => {
@@ -1240,7 +1320,7 @@ pub const GpuRenderer = struct {
                     };
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const first = try self.appendQuad(world_px, op.source_uv, op.color, radii, .{ cx, cy, hw, hh });
-                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .glyph_run => {
@@ -1254,10 +1334,22 @@ pub const GpuRenderer = struct {
                         if (self.strict_ops) return error.UnsupportedPaintOp;
                         continue;
                     };
-                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_glyph, active_pb.target_sig, op.blend_mode, .ui_quad);
+                    const pipe = if (cached_pipe_shader == self.sh_glyph and cached_pipe_blend == op.blend_mode and
+                        cached_pipe_sig.color_format == active_pb.target_sig.color_format and
+                        cached_pipe_sig.depth_format == active_pb.target_sig.depth_format and
+                        cached_pipe_sig.sample_count == active_pb.target_sig.sample_count)
+                        cached_pipe
+                    else blk: {
+                        const p = try self.cache.getOrCreatePipeline(self.dev, self.sh_glyph, active_pb.target_sig, op.blend_mode, .ui_quad);
+                        cached_pipe_shader = self.sh_glyph;
+                        cached_pipe_blend = op.blend_mode;
+                        cached_pipe_sig = active_pb.target_sig;
+                        cached_pipe = p;
+                        break :blk p;
+                    };
                     const is_srgb = active_pb.target_sig.color_format == .srgb8a8 or active_pb.target_sig.color_format == .sbgr8a8;
                     const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ if (is_srgb) 1.0 else 0.0, 0, 0, 5 }, .{ cx, cy, hw, hh });
-                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, clip_ubo, first, 6, bind);
+                    try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .material => {
@@ -1291,7 +1383,7 @@ pub const GpuRenderer = struct {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_foil, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const r = op.radii.maxRadius() * scale;
                     const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ r, 0, 0, 6 }, .{ cx, cy, hw, hh });
-                    try self.pushPacketWithMaterial(&active_pb.packets, pipe, scissor, clip_ubo, fparams, first, 6, null);
+                    try self.pushPacketWithMaterial(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, fparams, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .group_push, .group_pop => unreachable,

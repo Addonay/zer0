@@ -36,21 +36,43 @@ pub fn Input(comptime T: type) type {
 pub const ContainerOptions = struct {
     gap: f32 = 0,
     padding: ?core.geometry.Insets = null,
+    margin: ?core.geometry.Insets = null,
     align_items: ?props_mod.Align = null,
+    align_self: ?props_mod.Align = null,
     justify_content: ?props_mod.Justify = null,
+    flex_grow: f32 = 0,
+    flex_shrink: ?f32 = null,
+    flex_basis: ?props_mod.Length = null,
+    flex_wrap: props_mod.FlexWrap = .no_wrap,
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
+    min_width: ?props_mod.Length = null,
     max_width: ?props_mod.Length = null,
+    min_height: ?props_mod.Length = null,
+    max_height: ?props_mod.Length = null,
+    aspect_ratio: ?f32 = null,
+    position: props_mod.PositionMode = .relative,
+    inset: ?props_mod.OptionalInsets = null,
+    z_index: i32 = 0,
     corner_radius: f32 = 0,
+    corner_radii: ?core.geometry.CornerRadii = null,
     border_width: f32 = 0,
     border_color: ?Input(core.color.Rgba) = null,
     shadow_radius: f32 = 0,
+    backdrop_blur: f32 = 0,
+    glass_tint: ?core.color.Rgba = null,
+    content_blur: f32 = 0,
     background: ?Input(core.color.Rgba) = null,
     opacity: ?Input(f32) = null,
+    translate_x: ?Input(f32) = null,
+    translate_y: ?Input(f32) = null,
+    scale: ?Input(f32) = null,
+    rotation: ?Input(f32) = null,
     clip: props_mod.ClipMode = .none,
     clip_radius: f32 = 0,
     visible: bool = true,
     pointer_transparent: bool = false,
+    cursor: ?props_mod.CursorShape = null,
     allow_layout_track: bool = false,
 };
 
@@ -60,6 +82,15 @@ pub const LabelOptions = struct {
     font_size: ?f32 = null,
     heading_level: u8 = 0,
     accessible_name: ?[]const u8 = null,
+    wrap: props_mod.TextWrap = .none,
+    text_align: props_mod.TextAlign = .left,
+    max_lines: ?usize = null,
+    overflow: props_mod.TextOverflow = .clip,
+    weight: u16 = 400,
+    italic: bool = false,
+    letter_spacing: f32 = 0,
+    max_width: ?f32 = null,
+    family: ?[]const u8 = null,
 };
 
 pub fn NumberOptions(comptime T: type) type {
@@ -82,16 +113,165 @@ pub fn ButtonOptions(comptime Action: type) type {
         enabled_from: ?reactive.Read(bool) = null,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
+        flex_grow: f32 = 0,
         corner_radius: f32 = 8,
         font_size: ?f32 = null,
         busy: bool = false,
         selected: bool = false,
+        selected_from: ?reactive.Read(bool) = null,
         draggable: bool = false,
+        cursor: ?props_mod.CursorShape = null,
         offset_x: ?Input(f32) = null,
         offset_y: ?Input(f32) = null,
         activate: ?Action = null,
+        secondary_activate: ?Action = null,
+        hover_enter: ?Action = null,
+        hover_leave: ?Action = null,
     };
 }
+
+pub fn InteractiveActions(comptime Action: type) type {
+    return struct {
+        accessible_name: ?[]const u8 = null,
+        enabled: bool = true,
+        focusable: bool = true,
+        selected: bool = false,
+        activate: ?Action = null,
+        secondary_activate: ?Action = null,
+        hover_enter: ?Action = null,
+        hover_leave: ?Action = null,
+    };
+}
+
+pub fn CheckboxOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8 = "",
+        accessible_name: ?[]const u8 = null,
+        checked: bool = false,
+        checked_from: ?reactive.Read(bool) = null,
+        indeterminate: bool = false,
+        enabled: bool = true,
+        enabled_from: ?reactive.Read(bool) = null,
+        font_size: ?f32 = null,
+        activate: ?Action = null,
+    };
+}
+
+pub fn SwitchOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8 = "",
+        accessible_name: ?[]const u8 = null,
+        checked: bool = false,
+        checked_from: ?reactive.Read(bool) = null,
+        enabled: bool = true,
+        enabled_from: ?reactive.Read(bool) = null,
+        font_size: ?f32 = null,
+        activate: ?Action = null,
+    };
+}
+
+pub fn RadioOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8 = "",
+        accessible_name: ?[]const u8 = null,
+        selected: bool = false,
+        selected_from: ?reactive.Read(bool) = null,
+        enabled: bool = true,
+        enabled_from: ?reactive.Read(bool) = null,
+        font_size: ?f32 = null,
+        activate: ?Action = null,
+    };
+}
+
+pub fn SliderOptions(comptime Action: type) type {
+    return struct {
+        accessible_name: ?[]const u8 = null,
+        value: f32 = 0.0,
+        value_from: ?reactive.Read(f32) = null,
+        min: f32 = 0.0,
+        max: f32 = 1.0,
+        step: f32 = 0.05,
+        width: ?props_mod.Length = .{ .px = 180 },
+        height: ?props_mod.Length = .{ .px = 28 },
+        flex_grow: f32 = 0,
+        enabled: bool = true,
+        enabled_from: ?reactive.Read(bool) = null,
+        /// Typed action fired via `App.onValueChange(action, new_value)`.
+        change: ?Action = null,
+    };
+}
+
+pub const ProgressOptions = struct {
+    accessible_name: ?[]const u8 = null,
+    value: Input(f32) = .{ .fixed = 0.0 },
+    width: ?props_mod.Length = .{ .px = 180 },
+    height: ?props_mod.Length = .{ .px = 8 },
+    flex_grow: f32 = 0,
+    corner_radius: f32 = 4,
+    color: ?core.color.Rgba = null,
+    track_color: ?core.color.Rgba = null,
+};
+
+pub fn TabOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8,
+        accessible_name: ?[]const u8 = null,
+        selected: bool = false,
+        selected_from: ?reactive.Read(bool) = null,
+        enabled: bool = true,
+        font_size: ?f32 = null,
+        activate: ?Action = null,
+    };
+}
+
+pub const DividerOptions = struct {
+    axis: props_mod.DividerAxis = .horizontal,
+    thickness: f32 = 1.0,
+    color: ?core.color.Rgba = null,
+    margin: ?core.geometry.Insets = null,
+};
+
+pub const BadgeOptions = struct {
+    variant: props_mod.BadgeVariant = .neutral,
+    font_size: f32 = 12.0,
+    corner_radius: f32 = 10.0,
+};
+
+pub const ImageOptions = struct {
+    texture_id: u32,
+    width: ?props_mod.Length = null,
+    height: ?props_mod.Length = null,
+    flex_grow: f32 = 0,
+    corner_radius: f32 = 0,
+    corner_radii: ?core.geometry.CornerRadii = null,
+    fit: props_mod.ImageFit = .fill,
+    tint: core.color.Rgba = core.color.Rgba.white,
+    source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
+    accessible_name: ?[]const u8 = null,
+};
+
+pub const GradientOptions = struct {
+    kind: props_mod.GradientKind = .linear,
+    start_color: core.color.Rgba,
+    end_color: core.color.Rgba,
+    /// Optional 3rd & 4th corner colors when `kind == .mesh` (clockwise: start=TL, end=TR, extra_a=BR, extra_b=BL).
+    extra_a: ?core.color.Rgba = null,
+    extra_b: ?core.color.Rgba = null,
+    /// Normalized gradient geometry: linear `(x0, y0, x1, y1)`, radial `(cx, cy, radius, 0)`.
+    axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 },
+    container: ContainerOptions = .{},
+};
+
+pub const CanvasOptions = struct {
+    width: ?props_mod.Length = null,
+    height: ?props_mod.Length = null,
+    flex_grow: f32 = 0,
+    corner_radius: f32 = 0,
+    background: ?core.color.Rgba = null,
+    accessible_name: []const u8 = "",
+    ctx: ?*anyopaque = null,
+    paint_fn: ?descriptor.CanvasPaintFn = null,
+};
 
 pub fn ControlOptions(comptime Action: type) type {
     return struct {
@@ -247,34 +427,57 @@ pub fn View(comptime Action: type) type {
         fn applyContainerOpts(self: *Self, node_idx: u32, opts: ContainerOptions) !void {
             if (opts.gap != 0) try self.staged.addProp(node_idx, .{ .tag = .gap, .value = .{ .f32_val = opts.gap } });
             if (opts.padding) |p| try self.staged.addProp(node_idx, .{ .tag = .padding, .value = .{ .insets = p } });
+            if (opts.margin) |m| try self.staged.addProp(node_idx, .{ .tag = .margin, .value = .{ .insets = m } });
             if (opts.align_items) |a| try self.staged.addProp(node_idx, .{ .tag = .align_items, .value = .{ .align_val = a } });
+            if (opts.align_self) |a| try self.staged.addProp(node_idx, .{ .tag = .align_self, .value = .{ .align_val = a } });
             if (opts.justify_content) |j| try self.staged.addProp(node_idx, .{ .tag = .justify_content, .value = .{ .justify_val = j } });
+            if (opts.flex_grow != 0) try self.staged.addProp(node_idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            if (opts.flex_shrink) |fs| try self.staged.addProp(node_idx, .{ .tag = .flex_shrink, .value = .{ .f32_val = fs } });
+            if (opts.flex_basis) |fb| try self.staged.addProp(node_idx, .{ .tag = .flex_basis, .value = .{ .length = fb } });
+            if (opts.flex_wrap != .no_wrap) try self.staged.addProp(node_idx, .{ .tag = .flex_wrap, .value = .{ .flex_wrap_val = opts.flex_wrap } });
             if (opts.width) |w| try self.staged.addProp(node_idx, .{ .tag = .width, .value = .{ .length = w } });
             if (opts.height) |h| try self.staged.addProp(node_idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.min_width) |mw| try self.staged.addProp(node_idx, .{ .tag = .min_width, .value = .{ .length = mw } });
             if (opts.max_width) |mw| try self.staged.addProp(node_idx, .{ .tag = .max_width, .value = .{ .length = mw } });
+            if (opts.min_height) |mh| try self.staged.addProp(node_idx, .{ .tag = .min_height, .value = .{ .length = mh } });
+            if (opts.max_height) |mh| try self.staged.addProp(node_idx, .{ .tag = .max_height, .value = .{ .length = mh } });
+            if (opts.aspect_ratio) |ar| try self.staged.addProp(node_idx, .{ .tag = .aspect_ratio, .value = .{ .f32_val = ar } });
+            if (opts.position != .relative) try self.staged.addProp(node_idx, .{ .tag = .position_mode, .value = .{ .position_val = opts.position } });
+            if (opts.inset) |ins| try self.staged.addProp(node_idx, .{ .tag = .inset, .value = .{ .f32x4 = ins.toRaw() } });
+            if (opts.z_index != 0) try self.staged.addProp(node_idx, .{ .tag = .z_index, .value = .{ .int_val = opts.z_index } });
             if (opts.corner_radius > 0) try self.staged.addProp(node_idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
+            if (opts.corner_radii) |cr| try self.staged.addProp(node_idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
             if (opts.border_width > 0) try self.staged.addProp(node_idx, .{ .tag = .border_width, .value = .{ .f32_val = opts.border_width } });
             if (opts.border_color) |bc| switch (bc) {
                 .fixed => |c| try self.staged.addProp(node_idx, .{ .tag = .border_color, .value = .{ .color = c } }),
-                .cell => |src| try self.staged.addBinding(node_idx, .{
-                    .node_index = node_idx,
-                    .prop = .border_color,
-                    .source_node = src.node,
-                    .is_memo = src.kind == .memo,
-                }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .border_color, .value = .{ .color = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{
+                        .node_index = node_idx,
+                        .prop = .border_color,
+                        .source_node = src.node,
+                        .is_memo = src.kind == .memo,
+                    });
+                },
                 .track => {},
             };
             if (opts.shadow_radius > 0) try self.staged.addProp(node_idx, .{ .tag = .shadow_radius, .value = .{ .f32_val = opts.shadow_radius } });
+            if (opts.backdrop_blur > 0) try self.staged.addProp(node_idx, .{ .tag = .backdrop_blur, .value = .{ .f32_val = opts.backdrop_blur } });
+            if (opts.glass_tint) |gt| try self.staged.addProp(node_idx, .{ .tag = .glass_tint, .value = .{ .color = gt } });
+            if (opts.content_blur > 0) try self.staged.addProp(node_idx, .{ .tag = .content_blur, .value = .{ .f32_val = opts.content_blur } });
             if (opts.clip != .none) try self.staged.addProp(node_idx, .{ .tag = .clip_mode, .value = .{ .clip_val = opts.clip } });
             if (opts.clip_radius != 0) try self.staged.addProp(node_idx, .{ .tag = .clip_radius, .value = .{ .f32_val = opts.clip_radius } });
             if (opts.background) |bg| switch (bg) {
                 .fixed => |c| try self.staged.addProp(node_idx, .{ .tag = .background_color, .value = .{ .color = c } }),
-                .cell => |src| try self.staged.addBinding(node_idx, .{
-                    .node_index = node_idx,
-                    .prop = .background_color,
-                    .source_node = src.node,
-                    .is_memo = src.kind == .memo,
-                }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .background_color, .value = .{ .color = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{
+                        .node_index = node_idx,
+                        .prop = .background_color,
+                        .source_node = src.node,
+                        .is_memo = src.kind == .memo,
+                    });
+                },
                 .track => {
                     if (!opts.allow_layout_track and props_mod.PropTag.background_color.affectsLayout()) {
                         self.diagnostic.recordLayoutTrack(@intFromEnum(props_mod.PropTag.background_color));
@@ -284,14 +487,50 @@ pub fn View(comptime Action: type) type {
             };
             if (opts.opacity) |op| switch (op) {
                 .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .opacity, .value = .{ .f32_val = v } }),
-                .cell => |src| try self.staged.addBinding(node_idx, .{
-                    .node_index = node_idx,
-                    .prop = .opacity,
-                    .source_node = src.node,
-                    .is_memo = src.kind == .memo,
-                }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .opacity, .value = .{ .f32_val = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{
+                        .node_index = node_idx,
+                        .prop = .opacity,
+                        .source_node = src.node,
+                        .is_memo = src.kind == .memo,
+                    });
+                },
                 .track => {},
             };
+            if (opts.translate_x) |tx| switch (tx) {
+                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .translate_x, .value = .{ .f32_val = v } }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .translate_x, .value = .{ .f32_val = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .translate_x, .source_node = src.node, .is_memo = src.kind == .memo });
+                },
+                .track => {},
+            };
+            if (opts.translate_y) |ty| switch (ty) {
+                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .translate_y, .value = .{ .f32_val = v } }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .translate_y, .value = .{ .f32_val = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .translate_y, .source_node = src.node, .is_memo = src.kind == .memo });
+                },
+                .track => {},
+            };
+            if (opts.scale) |sc| switch (sc) {
+                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .scale, .value = .{ .f32_val = v } }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .scale, .value = .{ .f32_val = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .scale, .source_node = src.node, .is_memo = src.kind == .memo });
+                },
+                .track => {},
+            };
+            if (opts.rotation) |rot| switch (rot) {
+                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .rotation, .value = .{ .f32_val = v } }),
+                .cell => |src| {
+                    try self.staged.addProp(node_idx, .{ .tag = .rotation, .value = .{ .f32_val = try src.peek(self.graph) } });
+                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .rotation, .source_node = src.node, .is_memo = src.kind == .memo });
+                },
+                .track => {},
+            };
+            if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
         }
@@ -381,16 +620,28 @@ pub fn View(comptime Action: type) type {
             node.role = if (opts.heading_level > 0) .heading else .label;
             node.heading_level = opts.heading_level;
             if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
+            if (opts.family) |fam| node.font_family_slice = try self.staged.copyString(fam);
             try self.staged.addProp(idx, .{ .tag = .text_role, .value = .{ .text_role_val = opts.role } });
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.wrap != .none) try self.staged.addProp(idx, .{ .tag = .text_wrap, .value = .{ .text_wrap_val = opts.wrap } });
+            if (opts.text_align != .left) try self.staged.addProp(idx, .{ .tag = .text_align, .value = .{ .text_align_val = opts.text_align } });
+            if (opts.max_lines) |ml| try self.staged.addProp(idx, .{ .tag = .max_lines, .value = .{ .u32_val = @intCast(ml) } });
+            if (opts.overflow != .clip) try self.staged.addProp(idx, .{ .tag = .text_overflow, .value = .{ .text_overflow_val = opts.overflow } });
+            if (opts.weight != 400) try self.staged.addProp(idx, .{ .tag = .font_weight, .value = .{ .u32_val = opts.weight } });
+            if (opts.italic) try self.staged.addProp(idx, .{ .tag = .font_italic, .value = .{ .bool_val = true } });
+            if (opts.letter_spacing != 0) try self.staged.addProp(idx, .{ .tag = .letter_spacing, .value = .{ .f32_val = opts.letter_spacing } });
+            if (opts.max_width) |mw| try self.staged.addProp(idx, .{ .tag = .max_width, .value = .{ .length = .{ .px = mw } } });
             if (opts.color) |col| switch (col) {
                 .fixed => |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } }),
-                .cell => |src| try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .foreground_color,
-                    .source_node = src.node,
-                    .is_memo = src.kind == .memo,
-                }),
+                .cell => |src| {
+                    try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = try src.peek(self.graph) } });
+                    try self.staged.addBinding(idx, .{
+                        .node_index = idx,
+                        .prop = .foreground_color,
+                        .source_node = src.node,
+                        .is_memo = src.kind == .memo,
+                    });
+                },
                 .track => {},
             };
         }
@@ -448,6 +699,7 @@ pub fn View(comptime Action: type) type {
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .button, .none);
             const copied = try self.staged.copyString(opts.label);
             const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            const is_selected = if (opts.selected_from) |ro| try ro.peek(self.graph) else opts.selected;
             var node = &self.staged.nodes.items[idx];
             node.label_slice = copied;
             node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
@@ -455,18 +707,29 @@ pub fn View(comptime Action: type) type {
             node.actionable = true;
             node.enabled = is_enabled;
             node.busy = opts.busy;
-            node.selected = opts.selected;
+            node.selected = is_selected;
             node.focusable = is_enabled;
             try self.staged.addProp(idx, .{ .tag = .button_variant, .value = .{ .variant_val = opts.variant } });
             if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
             if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.cursor) |cur| try self.staged.addProp(idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.enabled_from) |ro| {
                 try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
                 try self.staged.addBinding(idx, .{
                     .node_index = idx,
                     .prop = .enabled,
+                    .source_node = ro.node,
+                    .is_memo = ro.kind == .memo,
+                });
+            }
+            if (opts.selected_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .selected, .value = .{ .bool_val = is_selected } });
+                try self.staged.addBinding(idx, .{
+                    .node_index = idx,
+                    .prop = .selected,
                     .source_node = ro.node,
                     .is_memo = ro.kind == .memo,
                 });
@@ -489,6 +752,245 @@ pub fn View(comptime Action: type) type {
                 .track => {},
             };
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+            if (opts.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
+            if (opts.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
+            if (opts.hover_leave) |act| try self.recordAction(idx, .pointer_leave, act);
+        }
+
+        /// Interactive container card/surface supporting click, right-click, and hover actions.
+        pub fn interactive(self: *Self, key: anytype, opts: ContainerOptions, actions: InteractiveActions(Action)) !Self {
+            const child_w = try self.emitContainer(.panel, key, opts, .none);
+            const idx = child_w.parent_index;
+            var node = &self.staged.nodes.items[idx];
+            node.role = .button;
+            node.actionable = true;
+            node.enabled = actions.enabled;
+            node.selected = actions.selected;
+            node.focusable = actions.focusable and actions.enabled;
+            if (actions.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
+            if (actions.activate) |act| try self.recordAction(idx, .activate, act);
+            if (actions.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
+            if (actions.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
+            if (actions.hover_leave) |act| try self.recordAction(idx, .pointer_leave, act);
+            return child_w;
+        }
+
+        pub fn checkbox(self: *Self, key: anytype, opts: CheckboxOptions(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .checkbox, .none);
+            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            const is_checked = if (opts.checked_from) |ro| try ro.peek(self.graph) else opts.checked;
+            const copied = if (opts.label.len > 0) try self.staged.copyString(opts.label) else null;
+            var node = &self.staged.nodes.items[idx];
+            node.label_slice = copied;
+            node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
+            node.role = .checkbox;
+            node.actionable = true;
+            node.enabled = is_enabled;
+            node.checked = is_checked;
+            node.focusable = is_enabled;
+            if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.indeterminate) try self.staged.addProp(idx, .{ .tag = .indeterminate, .value = .{ .bool_val = true } });
+            if (opts.checked_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .checked, .value = .{ .bool_val = is_checked } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .checked, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.enabled_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+        }
+
+        pub fn toggleSwitch(self: *Self, key: anytype, opts: SwitchOptions(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .toggle_switch, .none);
+            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            const is_checked = if (opts.checked_from) |ro| try ro.peek(self.graph) else opts.checked;
+            const copied = if (opts.label.len > 0) try self.staged.copyString(opts.label) else null;
+            var node = &self.staged.nodes.items[idx];
+            node.label_slice = copied;
+            node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
+            node.role = .toggle_button;
+            node.actionable = true;
+            node.enabled = is_enabled;
+            node.checked = is_checked;
+            node.focusable = is_enabled;
+            if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.checked_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .checked, .value = .{ .bool_val = is_checked } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .checked, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.enabled_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+        }
+
+        pub fn radio(self: *Self, key: anytype, opts: RadioOptions(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .radio, .none);
+            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            const is_selected = if (opts.selected_from) |ro| try ro.peek(self.graph) else opts.selected;
+            const copied = if (opts.label.len > 0) try self.staged.copyString(opts.label) else null;
+            var node = &self.staged.nodes.items[idx];
+            node.label_slice = copied;
+            node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
+            node.role = .radio;
+            node.actionable = true;
+            node.enabled = is_enabled;
+            node.selected = is_selected;
+            node.checked = is_selected;
+            node.focusable = is_enabled;
+            if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.selected_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .selected, .value = .{ .bool_val = is_selected } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .selected, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.enabled_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+        }
+
+        pub fn slider(self: *Self, key: anytype, opts: SliderOptions(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .slider, .none);
+            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            const val = if (opts.value_from) |ro| try ro.peek(self.graph) else opts.value;
+            var node = &self.staged.nodes.items[idx];
+            node.role = .slider;
+            node.actionable = true;
+            node.enabled = is_enabled;
+            node.focusable = is_enabled;
+            if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
+            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
+            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            try self.staged.addProp(idx, .{ .tag = .slider_value, .value = .{ .f32_val = val } });
+            try self.staged.addProp(idx, .{ .tag = .slider_min, .value = .{ .f32_val = opts.min } });
+            try self.staged.addProp(idx, .{ .tag = .slider_max, .value = .{ .f32_val = opts.max } });
+            try self.staged.addProp(idx, .{ .tag = .slider_step, .value = .{ .f32_val = opts.step } });
+            if (opts.value_from) |ro| {
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .slider_value, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.enabled_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.change) |act| try self.recordAction(idx, .value_change, act);
+        }
+
+        pub fn progress(self: *Self, key: anytype, opts: ProgressOptions) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .progress, .none);
+            var node = &self.staged.nodes.items[idx];
+            node.role = .progressbar;
+            if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
+            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
+            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
+            if (opts.color) |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } });
+            if (opts.track_color) |tc| try self.staged.addProp(idx, .{ .tag = .track_color, .value = .{ .color = tc } });
+            switch (opts.value) {
+                .fixed => |v| try self.staged.addProp(idx, .{ .tag = .progress_value, .value = .{ .f32_val = v } }),
+                .cell => |src| {
+                    try self.staged.addProp(idx, .{ .tag = .progress_value, .value = .{ .f32_val = try src.peek(self.graph) } });
+                    try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .progress_value, .source_node = src.node, .is_memo = src.kind == .memo });
+                },
+                .track => {},
+            }
+        }
+
+        pub fn tabs(self: *Self, key: anytype, opts: ContainerOptions) !Self {
+            const child_w = try self.emitContainer(.tabs, key, opts, .none);
+            self.staged.nodes.items[child_w.parent_index].role = .tab_list;
+            return child_w;
+        }
+
+        pub fn tab(self: *Self, key: anytype, opts: TabOptions(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .tab, .none);
+            const is_selected = if (opts.selected_from) |ro| try ro.peek(self.graph) else opts.selected;
+            const copied = try self.staged.copyString(opts.label);
+            var node = &self.staged.nodes.items[idx];
+            node.label_slice = copied;
+            node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
+            node.role = .tab;
+            node.actionable = true;
+            node.enabled = opts.enabled;
+            node.selected = is_selected;
+            node.focusable = opts.enabled;
+            if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.selected_from) |ro| {
+                try self.staged.addProp(idx, .{ .tag = .selected, .value = .{ .bool_val = is_selected } });
+                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .selected, .source_node = ro.node, .is_memo = ro.kind == .memo });
+            }
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+        }
+
+        pub fn divider(self: *Self, key: anytype, opts: DividerOptions) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .divider, .none);
+            self.staged.nodes.items[idx].role = .separator;
+            try self.staged.addProp(idx, .{ .tag = .divider_axis, .value = .{ .divider_axis_val = opts.axis } });
+            const thick = @max(opts.thickness, 1.0);
+            if (opts.axis == .horizontal) {
+                try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = .fill } });
+                try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = .{ .px = thick } } });
+            } else {
+                try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = .{ .px = thick } } });
+                try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = .fill } });
+            }
+            if (opts.color) |c| try self.staged.addProp(idx, .{ .tag = .background_color, .value = .{ .color = c } });
+            if (opts.margin) |m| try self.staged.addProp(idx, .{ .tag = .margin, .value = .{ .insets = m } });
+        }
+
+        pub fn badge(self: *Self, key: anytype, text: []const u8, opts: BadgeOptions) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .badge, .none);
+            const copied = try self.staged.copyString(text);
+            var node = &self.staged.nodes.items[idx];
+            node.label_slice = copied;
+            node.accessible_name_slice = copied;
+            node.role = .badge;
+            try self.staged.addProp(idx, .{ .tag = .badge_variant, .value = .{ .badge_variant_val = opts.variant } });
+            try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = opts.font_size } });
+            if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
+        }
+
+        pub fn image(self: *Self, key: anytype, opts: ImageOptions) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .image, .none);
+            var node = &self.staged.nodes.items[idx];
+            node.role = if (opts.accessible_name != null) .image else .none;
+            if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
+            try self.staged.addProp(idx, .{ .tag = .image_id, .value = .{ .u32_val = opts.texture_id } });
+            try self.staged.addProp(idx, .{ .tag = .image_fit, .value = .{ .image_fit_val = opts.fit } });
+            try self.staged.addProp(idx, .{ .tag = .source_uv, .value = .{ .rect = opts.source_uv } });
+            try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = opts.tint } });
+            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
+            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
+            if (opts.corner_radii) |cr| try self.staged.addProp(idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
+        }
+
+        /// Container surface painted with a GPU linear, radial, or 4-corner mesh gradient
+        /// honoring native corner radii without consuming clip slots.
+        pub fn gradient(self: *Self, key: anytype, opts: GradientOptions) !Self {
+            const child_w = try self.emitContainer(.gradient, key, opts.container, .none);
+            const idx = child_w.parent_index;
+            try self.staged.addProp(idx, .{ .tag = .gradient_kind, .value = .{ .gradient_kind_val = opts.kind } });
+            try self.staged.addProp(idx, .{ .tag = .gradient_start_color, .value = .{ .color = opts.start_color } });
+            try self.staged.addProp(idx, .{ .tag = .gradient_end_color, .value = .{ .color = opts.end_color } });
+            if (opts.extra_a) |c| try self.staged.addProp(idx, .{ .tag = .gradient_extra_a, .value = .{ .color = c } });
+            if (opts.extra_b) |c| try self.staged.addProp(idx, .{ .tag = .gradient_extra_b, .value = .{ .color = c } });
+            try self.staged.addProp(idx, .{ .tag = .gradient_axis, .value = .{ .f32x4 = opts.axis } });
+            return child_w;
         }
 
         pub fn control(self: *Self, key: anytype, opts: ControlOptions(Action)) !Self {
@@ -562,7 +1064,14 @@ pub fn View(comptime Action: type) type {
         pub fn spacer(self: *Self, key: anytype, size: props_mod.Length) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .spacer, .none);
-            try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = size } });
+            switch (size) {
+                .fill, .auto => try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = 1.0 } }),
+                .px, .dp, .percent => {
+                    try self.staged.addProp(idx, .{ .tag = .flex_basis, .value = .{ .length = size } });
+                    try self.staged.addProp(idx, .{ .tag = .flex_shrink, .value = .{ .f32_val = 0.0 } });
+                    try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = size } });
+                },
+            }
         }
 
         pub fn input(self: *Self, key: anytype, placeholder: []const u8, enabled: bool) !void {
@@ -677,8 +1186,16 @@ pub fn View(comptime Action: type) type {
         }
 
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {
+            return self.scrollWith(key, opts, .vertical);
+        }
+
+        pub fn scrollWith(self: *Self, key: anytype, opts: ContainerOptions, direction: props_mod.ScrollDirection) !Self {
             const child_w = try self.emitContainer(.scroll, key, opts, .none);
-            self.staged.nodes.items[child_w.parent_index].role = .scroll_area;
+            const idx = child_w.parent_index;
+            self.staged.nodes.items[idx].role = .scroll_area;
+            if (direction != .vertical) {
+                try self.staged.addProp(idx, .{ .tag = .scroll_direction, .value = .{ .scroll_dir_val = direction } });
+            }
             return child_w;
         }
 
@@ -777,6 +1294,67 @@ pub fn View(comptime Action: type) type {
             });
         }
 
+        /// Variable-height virtualized scrollable list backed by `FenwickHeights`
+        /// (`O(log N)` prefix sums, visible-range lookup, and active-row reveal).
+        pub fn virtualListVariable(
+            self: *Self,
+            key: anytype,
+            opts: ContainerOptions,
+            row_heights: []const f32,
+            config: VirtualListConfig,
+            comptime Ctx: type,
+            ctx: *Ctx,
+            comptime build_row_fn: fn (*Ctx, *Self, usize) anyerror!void,
+        ) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .virtual_list, .none);
+            self.staged.nodes.items[idx].role = .listbox;
+            try self.applyContainerOpts(idx, opts);
+            try self.staged.addProp(idx, .{ .tag = .clip_mode, .value = .{ .clip_val = .bounds } });
+            const copied_heights = try self.staged.copyF32Slice(row_heights);
+
+            const Trampoline = struct {
+                fn call(
+                    raw_ctx: ?*anyopaque,
+                    st: *descriptor.StagedTree,
+                    g: *reactive.Graph,
+                    diag_raw: *anyopaque,
+                    parent_idx: u32,
+                    row_idx: usize,
+                    rec_ctx: ?*anyopaque,
+                    rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
+                ) anyerror!void {
+                    const typed_ctx: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
+                    var writer: Self = .{
+                        .staged = st,
+                        .graph = g,
+                        .diagnostic = typed_diag,
+                        .parent_index = parent_idx,
+                        .epoch = st.epoch,
+                        .recorder = .{ .ctx = rec_ctx, .record_fn = rec_fn },
+                    };
+                    try build_row_fn(typed_ctx, &writer, row_idx);
+                }
+            };
+            try self.staged.virtual_lists.append(self.staged.allocator, .{
+                .node_index = idx,
+                .item_count = row_heights.len,
+                .row_height = if (row_heights.len > 0) @max(row_heights[0], 1.0) else 32.0,
+                .row_heights = copied_heights,
+                .overscan = config.overscan,
+                .ctx = ctx,
+                .build_row_fn = Trampoline.call,
+                .active_key = config.active_key,
+                .active_index = config.active_index,
+                .reveal_seq = config.reveal_seq,
+                .active_item_id_source = if (config.active_item_id_from) |r| r.node else null,
+                .active_index_source = if (config.active_index_from) |r| r.node else null,
+                .reveal_seq_source = if (config.reveal_seq_from) |r| r.node else null,
+                .reveal_on_resize = config.reveal_on_resize,
+            });
+        }
+
         pub fn combobox(self: *Self, key: anytype, name: []const u8) !Self {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .combobox, .none);
@@ -803,12 +1381,28 @@ pub fn View(comptime Action: type) type {
         }
 
         pub fn canvas(self: *Self, key: anytype, accessible_name: []const u8) !void {
+            return self.canvasWith(key, .{ .accessible_name = accessible_name });
+        }
+
+        pub fn canvasWith(self: *Self, key: anytype, opts: CanvasOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .canvas, .none);
             var node = &self.staged.nodes.items[idx];
             node.role = .canvas;
-            if (accessible_name.len > 0) {
-                node.accessible_name_slice = try self.staged.copyString(accessible_name);
+            if (opts.accessible_name.len > 0) {
+                node.accessible_name_slice = try self.staged.copyString(opts.accessible_name);
+            }
+            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
+            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
+            if (opts.background) |bg| try self.staged.addProp(idx, .{ .tag = .background_color, .value = .{ .color = bg } });
+            if (opts.paint_fn) |pfn| {
+                try self.staged.canvases.append(self.staged.allocator, .{
+                    .node_index = idx,
+                    .ctx = opts.ctx,
+                    .paint_fn = pfn,
+                });
             }
         }
 
