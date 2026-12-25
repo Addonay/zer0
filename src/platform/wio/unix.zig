@@ -24,6 +24,7 @@ pub var active: enum {
 } = undefined;
 
 pub var pollfds: std.ArrayList(std.c.pollfd) = undefined;
+var wake_fds: std.ArrayList(std.c.fd_t) = undefined;
 var pipe: [2]std.c.fd_t = undefined;
 
 pub var libvulkan: DynLib = undefined;
@@ -33,6 +34,8 @@ pub fn init() !void {
 
     pollfds = .empty;
     errdefer pollfds.deinit(internal.allocator);
+    wake_fds = .empty;
+    errdefer wake_fds.deinit(internal.allocator);
 
     if (std.c.pipe(&pipe) == -1) return error.Unexpected;
     errdefer {
@@ -110,7 +113,43 @@ pub fn deinit() void {
     if (build_options.audio) audio.deinit();
     if (build_options.joystick) joystick.deinit();
     if (build_options.vulkan) libvulkan.close();
+    wake_fds.deinit(internal.allocator);
     pollfds.deinit(internal.allocator);
+}
+
+/// Register an external non-blocking file descriptor (such as a Linux `inotify`
+/// fd for HMR) so `wio.wait()` wakes immediately at 0% idle CPU when readable.
+pub fn registerWakeFd(fd: std.c.fd_t) !void {
+    for (wake_fds.items) |existing| {
+        if (existing == fd) return;
+    }
+    try pollfds.append(internal.allocator, .{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 });
+    errdefer _ = pollfds.pop();
+    try wake_fds.append(internal.allocator, fd);
+}
+
+pub fn unregisterWakeFd(fd: std.c.fd_t) void {
+    for (wake_fds.items, 0..) |existing, i| {
+        if (existing == fd) {
+            _ = wake_fds.swapRemove(i);
+            break;
+        }
+    }
+    for (pollfds.items, 0..) |pfd, i| {
+        if (pfd.fd == fd) {
+            _ = pollfds.swapRemove(i);
+            break;
+        }
+    }
+}
+
+fn anyWakeFdReady() bool {
+    for (wake_fds.items) |wfd| {
+        for (pollfds.items) |pfd| {
+            if (pfd.fd == wfd and pfd.revents != 0) return true;
+        }
+    }
+    return false;
 }
 
 pub fn run(func: fn () anyerror!bool) !void {
@@ -163,6 +202,7 @@ pub fn wait(options: wio.WaitOptions) void {
     if (timeout == -1) {
         while (internal.wait) {
             _ = std.c.poll(pollfds.items.ptr, @intCast(pollfds.items.len), timeout);
+            if (anyWakeFdReady()) internal.wait = false;
             update();
         }
     } else {
@@ -171,6 +211,7 @@ pub fn wait(options: wio.WaitOptions) void {
         const deadline = std.Io.Clock.awake.now(internal.io).toMilliseconds() + timeout;
         while (internal.wait and timeout > 0) {
             _ = std.c.poll(pollfds.items.ptr, @intCast(pollfds.items.len), timeout);
+            if (anyWakeFdReady()) internal.wait = false;
             update();
             const remaining = deadline - std.Io.Clock.awake.now(internal.io).toMilliseconds();
             timeout = std.math.lossyCast(c_int, @max(0, remaining));

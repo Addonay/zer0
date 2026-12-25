@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) !void {
     const wio_mod = try buildWioModule(b, target, optimize);
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
     const gpu_debug = b.option(bool, "gpu-debug", "GPU validation");
+    const hmr_enabled = b.option(bool, "hmr", "Enable Hot Module Reload (HMR) with sculpted error overlay for run steps (default: false)") orelse false;
     const opts = b.addOptions();
     opts.addOption(?bool, "debug", gpu_debug);
     opts.addOption(bool, "validate_non_fatal", false);
@@ -146,7 +147,8 @@ pub fn build(b: *std.Build) !void {
     b.installArtifact(counter_exe);
     const run_counter = b.addRunArtifact(counter_exe);
     run_counter.addPassthruArgs();
-    b.step("run-counter", "Run the native retained Counter example").dependOn(&run_counter.step);
+    const run_counter_step = b.step("run-counter", "Run the native retained Counter example (pass -Dhmr=true for live HMR)");
+    if (!hmr_enabled) run_counter_step.dependOn(&run_counter.step);
 
     const motion_probe_exe = b.addExecutable(.{
         .name = "zer0-motion-probe",
@@ -202,7 +204,8 @@ pub fn build(b: *std.Build) !void {
     b.installArtifact(controls_exe);
     const run_controls = b.addRunArtifact(controls_exe);
     run_controls.addPassthruArgs();
-    b.step("run-controls", "Run the native Controls & Visuals gallery example").dependOn(&run_controls.step);
+    const run_controls_step = b.step("run-controls", "Run the native Controls & Visuals gallery example (pass -Dhmr=true for live HMR)");
+    if (!hmr_enabled) run_controls_step.dependOn(&run_controls.step);
 
     const tests = b.addTest(.{
         .name = "zer0",
@@ -275,6 +278,288 @@ pub fn build(b: *std.Build) !void {
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.addPassthruArgs();
     b.step("bench", "Run retained list performance benchmark (500 and 5000 items)").dependOn(&run_bench.step);
+
+    // ---- Hot Module Reload (HMR) guest SDK, reusable dev host, live dev steps, and .so regression suite ----
+    const guest_sdk = b.addModule("zer0_guest", .{
+        .root_source_file = b.path("src/guest_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    if (hmr_enabled) {
+        // Sentinel module read by `zer0.addApp(b, zer0_dep, ...)` so downstream
+        // projects enable HMR simply via `b.dependency("zer0", .{ .hmr = true })`.
+        _ = b.addModule("zer0_hmr_enabled", .{
+            .root_source_file = b.path("src/guest_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+    }
+
+    const hmr_host_exe = b.addExecutable(.{
+        .name = "zer0-hmr-host",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hmr_host_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    b.installArtifact(hmr_host_exe);
+    check.dependOn(&hmr_host_exe.step);
+
+    const dev_counter_run = addHmrApp(b, target, optimize, guest_sdk, hmr_host_exe, check, .{
+        .name = "counter",
+        .source_file = "src/counter_main.zig",
+        .watch_path = "src/counter_main.zig",
+        .description = "Counter",
+    });
+    if (hmr_enabled) run_counter_step.dependOn(&dev_counter_run.step);
+
+    const dev_controls_run = addHmrApp(b, target, optimize, guest_sdk, hmr_host_exe, check, .{
+        .name = "controls",
+        .source_file = "examples/controls.zig",
+        .watch_path = "examples/controls.zig",
+        .description = "Controls & Visuals",
+    });
+    if (hmr_enabled) run_controls_step.dependOn(&dev_controls_run.step);
+
+    // End-to-end live dynamic `.so` HMR regression probe (`zig build test-hmr`, chained onto `test` & `check`).
+    const hmr_fix_v1 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v1", "src/hmr/fixtures/guest_v1.zig");
+    const hmr_fix_v2 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v2", "src/hmr/fixtures/guest_v2.zig");
+    const hmr_fix_v3 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v3", "src/hmr/fixtures/guest_v3_migrated.zig");
+    const hmr_fix_v4 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v4", "src/hmr/fixtures/guest_v4_failing.zig");
+    const hmr_probe_exe = b.addExecutable(.{
+        .name = "hmr-regression",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/hmr_regression.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    const run_hmr_probe = b.addRunArtifact(hmr_probe_exe);
+    run_hmr_probe.addFileArg(hmr_fix_v1.getEmittedBin());
+    run_hmr_probe.addFileArg(hmr_fix_v2.getEmittedBin());
+    run_hmr_probe.addFileArg(hmr_fix_v3.getEmittedBin());
+    run_hmr_probe.addFileArg(hmr_fix_v4.getEmittedBin());
+    const test_hmr = b.step("test-hmr", "Run end-to-end live .so Hot Module Reload regression suite");
+    test_hmr.dependOn(&run_hmr_probe.step);
+    test_all.dependOn(test_hmr);
+    check.dependOn(&hmr_probe_exe.step);
+    check.dependOn(&hmr_fix_v1.step);
+    check.dependOn(&hmr_fix_v2.step);
+    check.dependOn(&hmr_fix_v3.step);
+    check.dependOn(&hmr_fix_v4.step);
+}
+
+const HmrAppSpec = struct {
+    name: []const u8,
+    source_file: []const u8,
+    watch_path: []const u8,
+    description: []const u8,
+};
+
+fn buildHmrGuestLib(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    guest_sdk: *std.Build.Module,
+    lib_name: []const u8,
+    source_file: []const u8,
+) *std.Build.Step.Compile {
+    return b.addLibrary(.{
+        .name = lib_name,
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(source_file),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "zer0", .module = guest_sdk }},
+        }),
+    });
+}
+
+/// Options for building a `zer0` application in a downstream project with
+/// optional Hot Module Reload (`zer0.addApp`).
+pub const AppOptions = struct {
+    name: []const u8,
+    root_source_file: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize = .debug,
+    imports: []const std.Build.Module.Import = &.{},
+    /// Override HMR mode explicitly. When `null` (default), inherits `.hmr`
+    /// from `b.dependency("zer0", .{ .hmr = ... })` (which defaults to `false`).
+    hmr: ?bool = null,
+    /// Pass `-fincremental` to the background `zig build --watch` daemon in Debug mode.
+    incremental: bool = true,
+    /// Optional directory containing `.spv` shaders to hot-reload live.
+    watch_spv_dir: ?[]const u8 = null,
+    /// Optional extra arguments forwarded to the background `zig build hmr-<name>` process
+    /// (for example `&.{ "-Dhmr=true" }` if your `build.zig` toggles `.hmr` from a CLI option).
+    hmr_build_args: []const []const u8 = &.{},
+};
+
+pub const AppBuild = struct {
+    /// Standalone executable when `hmr_enabled == false`, or guest shared library
+    /// when `hmr_enabled == true`.
+    artifact: *std.Build.Step.Compile,
+    /// Ready-to-attach run step (`b.step("run", ...).dependOn(&app.run.step)`).
+    /// Runs the static binary when `hmr_enabled == false`, or launches `zer0-hmr-host`
+    /// with live `--watch -fincremental` + sculpted Error Overlay when `hmr_enabled == true`.
+    run: *std.Build.Step.Run,
+    hmr_enabled: bool,
+    install_guest: ?*std.Build.Step.InstallArtifact = null,
+};
+
+/// Build a `zer0` app in a downstream project.
+///
+/// By default (`.hmr = false`), `zig build run` builds and runs a normal standalone
+/// executable with zero HMR overhead. When you pass `.hmr = true` to
+/// `b.dependency("zer0", .{ .target = target, .optimize = optimize, .hmr = true })`
+/// (or `.hmr = true` in `options`), `zig build run` automatically runs with live
+/// Hot Module Reload, state preservation, and the sculpted Error Overlay!
+pub fn addApp(
+    b: *std.Build,
+    zer0_dep: *std.Build.Dependency,
+    options: AppOptions,
+) AppBuild {
+    const use_hmr = options.hmr orelse zer0_dep.builder.modules.contains("zer0_hmr_enabled");
+
+    if (!use_hmr) {
+        const mod = b.createModule(.{
+            .root_source_file = options.root_source_file,
+            .target = options.target,
+            .optimize = options.optimize,
+        });
+        mod.addImport("zer0", zer0_dep.module("zer0"));
+        for (options.imports) |imp| mod.addImport(imp.name, imp.module);
+
+        const exe = b.addExecutable(.{
+            .name = options.name,
+            .root_module = mod,
+        });
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        return .{
+            .artifact = exe,
+            .run = run,
+            .hmr_enabled = false,
+        };
+    }
+
+    const guest_sdk = zer0_dep.module("zer0_guest");
+    const user_mod = b.createModule(.{
+        .root_source_file = options.root_source_file,
+        .target = options.target,
+        .optimize = options.optimize,
+    });
+    user_mod.addImport("zer0", guest_sdk);
+    for (options.imports) |imp| user_mod.addImport(imp.name, imp.module);
+
+    const wf = b.addWriteFiles();
+    const entry_src = wf.add("zer0_hmr_guest_entry.zig",
+        \\const user_root = @import("user_app");
+        \\const zer0 = @import("zer0");
+        \\comptime {
+        \\    if (@hasDecl(user_root, "zer0_hmr_entry")) {
+        \\        _ = &user_root.zer0_hmr_entry;
+        \\    } else if (@hasDecl(user_root, "App")) {
+        \\        const opts: zer0.hmr.ExportOptions = if (@hasDecl(user_root, "window_options")) user_root.window_options else .{};
+        \\        zer0.hmr.exportApp(user_root.App, opts);
+        \\    } else if (@hasDecl(user_root, "main")) {
+        \\        _ = &user_root.main;
+        \\    } else {
+        \\        @compileError("zer0 HMR guest requires `pub const main = zer0.entry(MyApp, .{ ... });`, `pub const App = MyApp;`, or `zer0.hmr.exportApp(...)`.");
+        \\    }
+        \\}
+        \\
+    );
+
+    const guest_lib_name = b.fmt("{s}-hmr", .{options.name});
+    const guest_lib = b.addLibrary(.{
+        .name = guest_lib_name,
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = entry_src,
+            .target = options.target,
+            .optimize = options.optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "user_app", .module = user_mod },
+                .{ .name = "zer0", .module = guest_sdk },
+            },
+        }),
+    });
+
+    const install_guest = b.addInstallArtifact(guest_lib, .{});
+    const hot_step_name = b.fmt("hmr-{s}", .{options.name});
+    const hot_step = b.step(hot_step_name, b.fmt("Build hot-reloadable guest .so for {s}", .{options.name}));
+    hot_step.dependOn(&install_guest.step);
+
+    const hmr_host_exe = zer0_dep.artifact("zer0-hmr-host");
+    const run_dev = b.addRunArtifact(hmr_host_exe);
+    run_dev.step.dependOn(&install_guest.step);
+    run_dev.addArg("--lib");
+    run_dev.addArg(b.fmt("zig-out/lib/{s}", .{guest_lib.out_filename}));
+    run_dev.addArg("--zig");
+    run_dev.addArg(b.graph.zig_exe);
+    run_dev.addArg("--build-step");
+    run_dev.addArg(hot_step_name);
+    for (options.hmr_build_args) |ba| {
+        run_dev.addArg("--build-arg");
+        run_dev.addArg(ba);
+    }
+    if (options.watch_spv_dir) |spv_dir| {
+        run_dev.addArg("--watch-spv");
+        run_dev.addArg(spv_dir);
+    }
+    if (!options.incremental or options.optimize != .debug) {
+        run_dev.addArg("--no-incremental");
+    }
+    run_dev.addPassthruArgs();
+
+    return .{
+        .artifact = guest_lib,
+        .run = run_dev,
+        .hmr_enabled = true,
+        .install_guest = install_guest,
+    };
+}
+
+/// Register a lightweight hot-reloadable guest `.so` step (`hot-<name>`) and a
+/// single-command live dev step (`dev-<name>`) using the reusable `zer0-hmr-host`.
+fn addHmrApp(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    guest_sdk: *std.Build.Module,
+    hmr_host_exe: *std.Build.Step.Compile,
+    check: *std.Build.Step,
+    spec: HmrAppSpec,
+) *std.Build.Step.Run {
+    const guest_lib_name = b.fmt("zer0-hot-{s}", .{spec.name});
+    const guest_lib = buildHmrGuestLib(b, target, optimize, guest_sdk, guest_lib_name, spec.source_file);
+    const install_guest = b.addInstallArtifact(guest_lib, .{});
+    const hot_step_name = b.fmt("hot-{s}", .{spec.name});
+    const hot_step = b.step(hot_step_name, b.fmt("Build hot-reloadable guest .so for {s}", .{spec.description}));
+    hot_step.dependOn(&install_guest.step);
+    check.dependOn(&guest_lib.step);
+
+    const run_dev = b.addRunArtifact(hmr_host_exe);
+    run_dev.step.dependOn(&install_guest.step);
+    run_dev.addArg("--lib");
+    run_dev.addArg(b.fmt("zig-out/lib/{s}", .{guest_lib.out_filename}));
+    run_dev.addArg("--watch");
+    run_dev.addArg(spec.watch_path);
+    run_dev.addArg("--zig");
+    run_dev.addArg(b.graph.zig_exe);
+    run_dev.addArg("--build-step");
+    run_dev.addArg(hot_step_name);
+    if (optimize != .debug) run_dev.addArg("--no-incremental");
+    run_dev.addPassthruArgs();
+    b.step(b.fmt("dev-{s}", .{spec.name}), b.fmt("Run {s} with live Hot Module Reload", .{spec.description})).dependOn(&run_dev.step);
+    return run_dev;
 }
 
 /// Build the integrated windowing module directly from `src/platform/wio`

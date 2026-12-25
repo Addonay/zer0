@@ -11,8 +11,13 @@ Use Zig 0.17.1 with a Wayland or X11 session and a Vulkan 1.3 driver. The first 
 ```sh
 zig build check
 zig build test
+zig build test-hmr
 zig build test-platform
 zig build test-vulkan
+zig build dev-counter
+zig build dev-controls
+zig build run-counter -Dhmr=true
+zig build run-controls -Dhmr=true
 zig build run
 zig build run -- --smoke
 zig build run-counter
@@ -75,6 +80,52 @@ A single-file showcase in [examples/controls.zig](examples/controls.zig) exercis
 - **Layout & typography completeness:** `flex_grow`, `flex_shrink`, `flex_wrap`, `flex_basis`, `spacer`, `margin`, `align_self`, `aspect_ratio`, `min`/`max` sizing, `position = .absolute` + `inset`, `z_index`, plus parent-constrained word wrapping (`wrap = .word`), `max_lines`, `overflow = .ellipsis`, `text_align`, `weight`, `italic`, `letter_spacing`, and `font_family`.
 - **Standard controls kit & interactions:** `v.checkbox` (with tri-state `indeterminate`), `v.toggleSwitch`, `v.radio`, `v.slider` (pointer seek/drag, keyboard stepping, `onValueChange`), `v.progress` (bound to a reactive `Memo(f32)`), roving-focus `v.tabs` / `v.tab`, `v.divider`, `v.badge`, and `v.interactive` with left click, right click (`secondary_activate`), hover enter/leave, and automatic native OS cursor shape syncing (`cursor = .pointer`/`.text`/etc.).
 - **Visuals, textures, canvas & 2D/variable scrolling:** Linear/radial/mesh `v.gradient` with asymmetric `CornerRadii`, frosted glass (`backdrop_blur` + `glass_tint`), `content_blur`, `UiRuntime.createRgbaTexture` + `v.image`, retained custom vector `v.canvasWith`, horizontal/2D `v.scrollWith` (with `Shift+wheel` horizontal routing), and `v.virtualListVariable` backed by `FenwickHeights` for variable-height virtualized rows.
+
+### Hot Module Reload (HMR) & Sculpted Error Overlay
+
+In downstream projects using `zer0` as a dependency, `zig build run` builds and runs a normal static executable by default (`.hmr = false`). Pass `.hmr = true` on the `zer0` dependency to switch `zig build run` into live Hot Module Reload with automatic `Cell`/field state preservation, live SPIR-V shader reload, and the sculpted dual-ear Error Overlay:
+
+```zig
+// build.zig
+const std = @import("std");
+const zer0 = @import("zer0");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const zer0_dep = b.dependency("zer0", .{
+        .target = target,
+        .optimize = optimize,
+        .hmr = true, // false by default
+    });
+
+    const app = zer0.addApp(b, zer0_dep, .{
+        .name = "my-app",
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    b.installArtifact(app.artifact);
+    b.step("run", "Run the app").dependOn(&app.run.step);
+}
+```
+
+```zig
+// src/main.zig
+const zer0 = @import("zer0");
+
+const MyApp = struct {
+    pub const Action = enum { inc };
+    // ... init, view, onAction ...
+};
+
+pub const main = zer0.entry(MyApp, .{
+    .title = "My App",
+    .width = 800,
+    .height = 600,
+});
+```
 
 ### Software-driver checks (X11 / Xvfb)
 

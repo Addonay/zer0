@@ -143,3 +143,13 @@ pub fn main(init: std.process.Init) !void {
         .trace = trace,
     });
 }
+
+comptime {
+    if (@import("builtin").output_mode == .Lib) {
+        zer0.hmr.exportApp(CounterApp, .{
+            .title = "zer0  /  Counter (HMR)",
+            .width = 480,
+            .height = 360,
+        });
+    }
+}

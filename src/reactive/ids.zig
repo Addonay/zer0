@@ -71,24 +71,132 @@ pub fn castNodeId(comptime Handle: type, node: NodeId) Handle {
     return .{ .slot = node.slot, .generation = node.generation };
 }
 
-/// Unique runtime type descriptor for boxed dynamic values and keyed `remember`.
+/// ABI-stable 128-bit structural type fingerprint for boxed dynamic values,
+/// keyed `remember`, and cross-`.so` HMR state migration. Holds zero pointers
+/// into `.rodata` so values remain valid across `dlopen`/`dlclose`.
 pub const TypeId = struct {
-    name: []const u8,
-    marker: *const u8,
+    hash_lo: u64,
+    hash_hi: u64,
+
+    const fnv_offset_a: u64 = 0xcbf29ce484222325;
+    const fnv_prime_a: u64 = 0x100000001b3;
+    const fnv_offset_b: u64 = 0x84222325cbf29ce4;
+    const fnv_prime_b: u64 = 0x00000100000001b3;
+
+    fn mixBytes(h: *u64, prime: u64, bytes: []const u8) void {
+        for (bytes) |b| {
+            h.* ^= b;
+            h.* *%= prime;
+        }
+        h.* ^= 0xff;
+        h.* *%= prime;
+    }
+
+    fn mixInt(h: *u64, prime: u64, val: u64) void {
+        var v = val;
+        for (0..8) |_| {
+            h.* ^= (v & 0xff);
+            h.* *%= prime;
+            v >>= 8;
+        }
+    }
+
+    fn hashType(comptime T: type, lo: *u64, hi: *u64, comptime depth: u8) void {
+        @setEvalBranchQuota(50_000);
+        const info = @typeInfo(T);
+        mixInt(lo, fnv_prime_a, @as(u64, @intFromEnum(info)));
+        mixInt(hi, fnv_prime_b, @as(u64, @intFromEnum(info)) ^ 0x5a);
+        if (depth >= 8) {
+            mixBytes(lo, fnv_prime_a, @typeName(T));
+            mixBytes(hi, fnv_prime_b, @typeName(T));
+            return;
+        }
+        switch (info) {
+            .void, .bool, .null, .undefined, .noreturn, .comptime_int, .comptime_float, .type, .enum_literal => {},
+            .int => |i| {
+                mixInt(lo, fnv_prime_a, @intFromEnum(i.signedness));
+                mixInt(lo, fnv_prime_a, i.bits);
+                mixInt(hi, fnv_prime_b, (@as(u64, i.bits) << 2) | @intFromEnum(i.signedness));
+            },
+            .float => |f| {
+                mixInt(lo, fnv_prime_a, f.bits);
+                mixInt(hi, fnv_prime_b, f.bits ^ 0x33);
+            },
+            .optional => |o| hashType(o.child, lo, hi, depth + 1),
+            .array => |a| {
+                mixInt(lo, fnv_prime_a, a.len);
+                mixInt(hi, fnv_prime_b, a.len);
+                hashType(a.child, lo, hi, depth + 1);
+            },
+            .vector => |v| {
+                mixInt(lo, fnv_prime_a, v.len);
+                mixInt(hi, fnv_prime_b, v.len ^ 0x77);
+                hashType(v.child, lo, hi, depth + 1);
+            },
+            .pointer => |p| {
+                mixInt(lo, fnv_prime_a, @intFromEnum(p.size));
+                mixInt(lo, fnv_prime_a, @intFromBool(p.attrs.@"const"));
+                mixInt(hi, fnv_prime_b, (@as(u64, @intFromEnum(p.size)) << 1) | @intFromBool(p.attrs.@"const"));
+                hashType(p.child, lo, hi, depth + 1);
+            },
+            .@"struct" => |s| {
+                mixInt(lo, fnv_prime_a, @sizeOf(T));
+                mixInt(lo, fnv_prime_a, @alignOf(T));
+                mixInt(lo, fnv_prime_a, @intFromEnum(s.layout));
+                mixInt(hi, fnv_prime_b, s.field_names.len);
+                // Type name distinguishes phantom-tagged structs (e.g. CellId vs MemoId)
+                // while remaining identical across host & guest modules sharing `src/`.
+                const tn = @typeName(T);
+                mixBytes(lo, fnv_prime_a, tn);
+                mixBytes(hi, fnv_prime_b, tn);
+                inline for (s.field_names, s.field_types, s.field_attrs) |fname, F, attrs| {
+                    mixBytes(lo, fnv_prime_a, fname);
+                    mixBytes(hi, fnv_prime_b, fname);
+                    if (!attrs.@"comptime") {
+                        mixInt(lo, fnv_prime_a, @offsetOf(T, fname));
+                    }
+                    hashType(F, lo, hi, depth + 1);
+                }
+            },
+            .@"union" => |u| {
+                mixInt(lo, fnv_prime_a, @sizeOf(T));
+                mixInt(lo, fnv_prime_a, @alignOf(T));
+                mixInt(hi, fnv_prime_b, u.field_names.len);
+                if (u.tag_type) |Tag| hashType(Tag, lo, hi, depth + 1);
+                inline for (u.field_names, u.field_types) |fname, F| {
+                    mixBytes(lo, fnv_prime_a, fname);
+                    mixBytes(hi, fnv_prime_b, fname);
+                    hashType(F, lo, hi, depth + 1);
+                }
+            },
+            .@"enum" => |e| {
+                hashType(e.tag_type, lo, hi, depth + 1);
+                mixInt(lo, fnv_prime_a, e.field_names.len);
+                mixInt(hi, fnv_prime_b, e.field_names.len);
+                inline for (e.field_names, e.field_values) |fname, fval| {
+                    mixBytes(lo, fnv_prime_a, fname);
+                    mixInt(hi, fnv_prime_b, @as(u64, @truncate(@as(u128, @bitCast(@as(i128, fval))))));
+                }
+            },
+            else => {
+                const tn = @typeName(T);
+                mixBytes(lo, fnv_prime_a, tn);
+                mixBytes(hi, fnv_prime_b, tn);
+            },
+        }
+    }
 
     pub fn of(comptime T: type) TypeId {
-        const Holder = struct {
-            // Mutable static storage prevents identical-code folding across types.
-            var marker: u8 = 0;
-        };
-        return .{
-            .name = @typeName(T),
-            .marker = &Holder.marker,
+        return comptime blk: {
+            var lo: u64 = fnv_offset_a;
+            var hi: u64 = fnv_offset_b;
+            hashType(T, &lo, &hi, 0);
+            break :blk .{ .hash_lo = lo, .hash_hi = hi };
         };
     }
 
     pub fn eql(a: TypeId, b: TypeId) bool {
-        return a.marker == b.marker and std.mem.eql(u8, a.name, b.name);
+        return a.hash_lo == b.hash_lo and a.hash_hi == b.hash_hi;
     }
 };
 

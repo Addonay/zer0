@@ -46,6 +46,18 @@ pub const StructuralScheduler = struct {
         self.* = undefined;
     }
 
+    /// Dispose all build-scope bindings and clear guest callback pointers while
+    /// retaining backing storage for HMR swaps.
+    pub fn resetForHmr(self: *StructuralScheduler, graph: *reactive.Graph) void {
+        for (self.scopes.items) |*sc| {
+            graph.disposeNode(reactive.ids.toNodeId(sc.binding_id));
+            sc.reads.deinit(self.allocator);
+        }
+        self.scopes.clearRetainingCapacity();
+        self.next_scope_id = 1;
+        self.any_dirty = false;
+    }
+
     fn findScopeMut(self: *StructuralScheduler, scope_id: u64) ?*BuildScope {
         for (self.scopes.items) |*sc| {
             if (sc.id == scope_id) return sc;

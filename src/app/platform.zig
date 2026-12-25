@@ -660,6 +660,10 @@ pub fn runWindowWith(
             }
         }
 
+        if (@hasDecl(App, "onHostTick")) {
+            try runtime.app.onHostTick(runtime, &window, &ctx);
+        }
+
         const drawable = visible and logical.width > 0 and logical.height > 0 and physical.width > 0 and physical.height > 0;
         const active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame();
         if (drawable and (active or options.frame_limit != null)) {
@@ -741,10 +745,16 @@ pub fn runWindowWith(
             runtime.stats.idle_waits += 1;
         }
 
-        const wait_ns: ?u64 = if (drawable and (runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or options.frame_limit != null))
+        var wait_ns: ?u64 = if (drawable and (runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or options.frame_limit != null))
             8 * std.time.ns_per_ms
         else
             null;
+        if (@hasDecl(App, "nextHostWaitNs")) {
+            const tick_now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+            if (runtime.app.nextHostWaitNs(tick_now)) |hw| {
+                wait_ns = if (wait_ns) |cur| @min(cur, hw) else hw;
+            }
+        }
         wio.wait(.{ .timeout_ns = wait_ns });
     }
 }

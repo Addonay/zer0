@@ -146,6 +146,20 @@ pub fn cancelWait() void {
     backend.cancelWait();
 }
 
+/// Register an OS file descriptor (e.g. Linux `inotify`) so `wait()` wakes
+/// immediately without busy-polling when the fd becomes readable.
+pub fn registerWakeFd(fd: std.posix.fd_t) !void {
+    if (@hasDecl(backend, "registerWakeFd")) {
+        return backend.registerWakeFd(fd);
+    }
+}
+
+pub fn unregisterWakeFd(fd: std.posix.fd_t) void {
+    if (@hasDecl(backend, "unregisterWakeFd")) {
+        backend.unregisterWakeFd(fd);
+    }
+}
+
 pub const MessageBoxStyle = enum { info, warn, err };
 
 pub fn messageBox(style: MessageBoxStyle, title: []const u8, message: []const u8) void {

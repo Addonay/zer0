@@ -171,6 +171,29 @@ const GroupFrame = struct {
     bounds_px: ?scene.geometry.Rect = null,
 };
 
+pub const UiShaderSlot = enum(u8) {
+    solid,
+    gradient,
+    shape,
+    textured,
+    glyph,
+    blur,
+    downsample,
+    foil,
+
+    pub fn fromFilename(name: []const u8) ?UiShaderSlot {
+        if (std.mem.indexOf(u8, name, "ui_solid_frag") != null) return .solid;
+        if (std.mem.indexOf(u8, name, "ui_gradient_frag") != null) return .gradient;
+        if (std.mem.indexOf(u8, name, "ui_shape_frag") != null) return .shape;
+        if (std.mem.indexOf(u8, name, "ui_textured_frag") != null) return .textured;
+        if (std.mem.indexOf(u8, name, "ui_glyph_frag") != null) return .glyph;
+        if (std.mem.indexOf(u8, name, "ui_blur_frag") != null) return .blur;
+        if (std.mem.indexOf(u8, name, "ui_downsample_frag") != null) return .downsample;
+        if (std.mem.indexOf(u8, name, "ui_foil_frag") != null) return .foil;
+        return null;
+    }
+};
+
 pub const GpuRenderer = struct {
     custom_materials: ?CustomResolver = null,
     allocator: std.mem.Allocator,
@@ -392,6 +415,63 @@ pub const GpuRenderer = struct {
         if (self.vbuf != .invalid) self.dev.destroy(self.vbuf);
         self.cache.deinit(self.dev);
         self.* = undefined;
+    }
+
+    /// Transactionally hot-reload one UI SPIR-V shader slot without recreating
+    /// the window, swapchain, or unrelated pipelines. Caller must drain GPU
+    /// queues (`ctx.wait_idle()`) before calling on an active Vulkan swapchain.
+    pub fn reloadUiShader(
+        self: *GpuRenderer,
+        slot: UiShaderSlot,
+        vert_spv_override: ?[]align(4) const u8,
+        frag_spv: []align(4) const u8,
+    ) !void {
+        const vs = vert_spv_override orelse self.vs_ui_quad;
+        const ubos = [_]gpu.ShaderUniformBlock{
+            .{ .slot = 0, .stage = .vertex, .size = @sizeOf(abi.FrameUniforms), .bindings = .{ .spirv = 0 } },
+            .{ .slot = 1, .stage = .fragment, .size = @sizeOf(abi.ClipUniforms), .bindings = .{ .spirv = 1 } },
+        };
+        const foil_ubos = [_]gpu.ShaderUniformBlock{
+            .{ .slot = 0, .stage = .vertex, .size = @sizeOf(abi.FrameUniforms), .bindings = .{ .spirv = 0 } },
+            .{ .slot = 1, .stage = .fragment, .size = @sizeOf(abi.ClipUniforms), .bindings = .{ .spirv = 1 } },
+            .{ .slot = 2, .stage = .fragment, .size = @sizeOf(abi.FoilParams), .bindings = .{ .spirv = 2 } },
+        };
+        const grad_ubos = [_]gpu.ShaderUniformBlock{
+            ubos[0],
+            ubos[1],
+            .{ .slot = 2, .stage = .fragment, .size = @sizeOf(GradientBlock), .bindings = .{ .spirv = 2 } },
+        };
+        const blur_ubos = [_]gpu.ShaderUniformBlock{
+            ubos[0],
+            ubos[1],
+            .{ .slot = 2, .stage = .fragment, .size = @sizeOf(abi.BlurKernelUniforms), .bindings = .{ .spirv = 2 } },
+        };
+        const tex_views = [_]gpu.ShaderView{
+            .{ .slot = 0, .stage = .fragment, .kind = .{ .texture = .{ .image_type = .@"2d", .sample_type = .float } }, .bindings = .{ .spirv = 0 } },
+        };
+        const tex_smps = [_]gpu.ShaderSampler{
+            .{ .slot = 0, .stage = .fragment, .type = .filtering, .bindings = .{ .spirv = 1 } },
+        };
+        const tex_pairs = [_]gpu.TextureSamplerPair{
+            .{ .stage = .fragment, .view = 0, .sampler = 0 },
+        };
+
+        const stages: @FieldType(gpu.ShaderDesc, "stages") = .{ .render = .{
+            .vertex = .{ .code = .{ .bytecode = vs } },
+            .fragment = .{ .code = .{ .bytecode = frag_spv } },
+        } };
+
+        switch (slot) {
+            .solid => self.sh_solid = try self.cache.replaceSpirvShader(self.dev, self.sh_solid, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &ubos, .label = "zer0_ui_solid" }),
+            .gradient => self.sh_gradient = try self.cache.replaceSpirvShader(self.dev, self.sh_gradient, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &grad_ubos, .label = "zer0_gradient" }),
+            .shape => self.sh_shape = try self.cache.replaceSpirvShader(self.dev, self.sh_shape, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &ubos, .label = "zer0_ui_shape" }),
+            .textured => self.sh_textured = try self.cache.replaceSpirvShader(self.dev, self.sh_textured, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &ubos, .views = &tex_views, .samplers = &tex_smps, .texture_sampler_pairs = &tex_pairs, .label = "zer0_ui_textured" }),
+            .glyph => self.sh_glyph = try self.cache.replaceSpirvShader(self.dev, self.sh_glyph, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &ubos, .views = &tex_views, .samplers = &tex_smps, .texture_sampler_pairs = &tex_pairs, .label = "zer0_ui_glyph" }),
+            .blur => self.sh_blur = try self.cache.replaceSpirvShader(self.dev, self.sh_blur, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &blur_ubos, .views = &tex_views, .samplers = &tex_smps, .texture_sampler_pairs = &tex_pairs, .label = "zer0_ui_blur" }),
+            .downsample => self.sh_downsample = try self.cache.replaceSpirvShader(self.dev, self.sh_downsample, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &ubos, .views = &tex_views, .samplers = &tex_smps, .texture_sampler_pairs = &tex_pairs, .label = "zer0_ui_downsample" }),
+            .foil => self.sh_foil = try self.cache.replaceSpirvShader(self.dev, self.sh_foil, vs, frag_spv, .{ .stages = stages, .uniform_blocks = &foil_ubos, .label = "zer0_ui_foil" }),
+        }
+        self.stats.spirv_bytes_emitted += frag_spv.len;
     }
 
     fn releaseGroupTargets(self: *GpuRenderer) void {
@@ -1330,7 +1410,8 @@ pub const GpuRenderer = struct {
                         break :blk p;
                     };
                     const is_srgb = active_pb.target_sig.color_format == .srgb8a8 or active_pb.target_sig.color_format == .sbgr8a8;
-                    const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ if (is_srgb) 1.0 else 0.0, 0, 0, 5 }, .{ cx, cy, hw, hh });
+                    const snapped_px = scene.geometry.Rect.init(@round(world_px.origin.x), @round(world_px.origin.y), world_px.size.width, world_px.size.height);
+                    const first = try self.appendQuad(snapped_px, op.source_uv, op.color, .{ if (is_srgb) 1.0 else 0.0, 0, 0, 5 }, .{ cx, cy, hw, hh });
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },

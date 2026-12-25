@@ -211,6 +211,18 @@ pub const VirtualHost = struct {
         self.* = undefined;
     }
 
+    /// Clear virtual list callback pointers (`build_row_fn`, `ctx`) and Fenwick
+    /// height trees before unloading a guest `.so`; `ScrollController` offsets
+    /// stay preserved in the host runtime and rows re-realize cleanly on rebuild.
+    pub fn resetForHmr(self: *VirtualHost) void {
+        var fit = self.fenwicks.valueIterator();
+        while (fit.next()) |fh| fh.deinit();
+        self.fenwicks.clearRetainingCapacity();
+        self.backup_lists.clearRetainingCapacity();
+        self.row_offsets.clearRetainingCapacity();
+        self.lists.clearRetainingCapacity();
+    }
+
     pub fn pruneDeadOffsets(self: *VirtualHost, tree: *const ui.tree.MountTree) void {
         while (true) {
             var dead: ?ui.ids.MountId = null;

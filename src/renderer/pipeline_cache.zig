@@ -81,12 +81,19 @@ pub fn resolveBlend(mode: scene.color_space.BlendMode) error{UnsupportedBlendMod
     };
 }
 
+const CachedPipeline = struct {
+    shader_id: u64,
+    pipeline: gpu.Pipeline,
+};
+
 pub const PipelineCache = struct {
     allocator: std.mem.Allocator,
-    pipelines: std.AutoHashMapUnmanaged(u64, gpu.Pipeline) = .empty,
+    pipelines: std.AutoHashMapUnmanaged(u64, CachedPipeline) = .empty,
     shaders: std.ArrayList(gpu.Shader) = .empty,
     hits: u64 = 0,
     misses: u64 = 0,
+    reloads: u64 = 0,
+    evicted_pipelines: u64 = 0,
     spirv_bytes_compiled: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) PipelineCache {
@@ -95,8 +102,8 @@ pub const PipelineCache = struct {
 
     pub fn deinit(self: *PipelineCache, dev: *gpu.Device) void {
         var it = self.pipelines.valueIterator();
-        while (it.next()) |p| {
-            if (p.* != .invalid) dev.destroy(p.*);
+        while (it.next()) |entry| {
+            if (entry.pipeline != .invalid) dev.destroy(entry.pipeline);
         }
         self.pipelines.deinit(self.allocator);
         for (self.shaders.items) |s| {
@@ -104,6 +111,55 @@ pub const PipelineCache = struct {
         }
         self.shaders.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    /// Destroy and remove every cached pipeline referencing `old_shader`, then
+    /// destroy and untrack `old_shader` itself. Caller must ensure GPU idle
+    /// (`ctx.wait_idle()`) on active Vulkan swapchains before calling.
+    pub fn evictShader(self: *PipelineCache, dev: *gpu.Device, old_shader: gpu.Shader) void {
+        if (old_shader == .invalid) return;
+        const sid: u64 = @intFromEnum(old_shader);
+        while (true) {
+            var victim_key: ?u64 = null;
+            var it = self.pipelines.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.shader_id == sid) {
+                    victim_key = entry.key_ptr.*;
+                    break;
+                }
+            }
+            if (victim_key) |k| {
+                if (self.pipelines.fetchRemove(k)) |removed| {
+                    if (removed.value.pipeline != .invalid) dev.destroy(removed.value.pipeline);
+                    self.evicted_pipelines += 1;
+                }
+            } else break;
+        }
+        for (self.shaders.items, 0..) |s, i| {
+            if (s == old_shader) {
+                _ = self.shaders.swapRemove(i);
+                break;
+            }
+        }
+        dev.destroy(old_shader);
+    }
+
+    /// Transactional shader hot-reload: validates and builds the replacement
+    /// SPIR-V shader FIRST; only after creation succeeds are `old_shader` and
+    /// its dependent pipelines evicted. On validation or compile failure,
+    /// `old_shader` and all live pipelines remain completely untouched.
+    pub fn replaceSpirvShader(
+        self: *PipelineCache,
+        dev: *gpu.Device,
+        old_shader: gpu.Shader,
+        vert_spv: []align(4) const u8,
+        frag_spv: []align(4) const u8,
+        desc_override: gpu.ShaderDesc,
+    ) !gpu.Shader {
+        const next = try self.createSpirvShader(dev, vert_spv, frag_spv, desc_override);
+        self.evictShader(dev, old_shader);
+        self.reloads += 1;
+        return next;
     }
 
     /// Validate pure-Zig SPIR-V bytecode and create a tracked `gpu.Shader`.
@@ -115,6 +171,9 @@ pub const PipelineCache = struct {
         frag_spv: []align(4) const u8,
         desc_override: gpu.ShaderDesc,
     ) !gpu.Shader {
+        if (vert_spv.len < 20 or frag_spv.len < 20 or (vert_spv.len & 3) != 0 or (frag_spv.len & 3) != 0) {
+            return error.InvalidSpirv;
+        }
         _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, vert_spv));
         _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, frag_spv));
         try self.shaders.ensureUnusedCapacity(self.allocator, 1);
@@ -140,15 +199,16 @@ pub const PipelineCache = struct {
         blend_mode: scene.color_space.BlendMode,
         layout: LayoutKind,
     ) !gpu.Pipeline {
+        const sid: u64 = @intFromEnum(shader);
         const key = (PipelineKey{
-            .shader_id = @intFromEnum(shader),
+            .shader_id = sid,
             .target = target,
             .blend_mode = blend_mode,
             .layout = layout,
         }).hash();
         if (self.pipelines.get(key)) |existing| {
             self.hits += 1;
-            return existing;
+            return existing.pipeline;
         }
         const blend_cfg = try resolveBlend(blend_mode);
         try self.pipelines.ensureUnusedCapacity(self.allocator, 1);
@@ -182,7 +242,7 @@ pub const PipelineCache = struct {
         };
         const pipe = try dev.createPipeline(desc);
         errdefer dev.destroy(pipe);
-        self.pipelines.putAssumeCapacity(key, pipe);
+        self.pipelines.putAssumeCapacity(key, .{ .shader_id = sid, .pipeline = pipe });
         self.misses += 1;
         return pipe;
     }

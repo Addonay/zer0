@@ -399,7 +399,7 @@ pub const LabelCache = struct {
             .line_height = lh,
             .max_width = max_w,
             .wrap = cozmic_wrap,
-            .family = fam_override orelse default_family,
+            .family = fam_override orelse (if (role == .mono) "monospace" else default_family),
         };
     }
 

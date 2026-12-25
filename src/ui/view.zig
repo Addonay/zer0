@@ -91,6 +91,7 @@ pub const LabelOptions = struct {
     letter_spacing: f32 = 0,
     max_width: ?f32 = null,
     family: ?[]const u8 = null,
+    pointer_transparent: bool = false,
 };
 
 pub fn NumberOptions(comptime T: type) type {
@@ -248,6 +249,7 @@ pub const ImageOptions = struct {
     tint: core.color.Rgba = core.color.Rgba.white,
     source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
     accessible_name: ?[]const u8 = null,
+    pointer_transparent: bool = false,
 };
 
 pub const GradientOptions = struct {
@@ -271,6 +273,7 @@ pub const CanvasOptions = struct {
     accessible_name: []const u8 = "",
     ctx: ?*anyopaque = null,
     paint_fn: ?descriptor.CanvasPaintFn = null,
+    pointer_transparent: bool = false,
 };
 
 pub fn ControlOptions(comptime Action: type) type {
@@ -631,6 +634,7 @@ pub fn View(comptime Action: type) type {
             if (opts.italic) try self.staged.addProp(idx, .{ .tag = .font_italic, .value = .{ .bool_val = true } });
             if (opts.letter_spacing != 0) try self.staged.addProp(idx, .{ .tag = .letter_spacing, .value = .{ .f32_val = opts.letter_spacing } });
             if (opts.max_width) |mw| try self.staged.addProp(idx, .{ .tag = .max_width, .value = .{ .length = .{ .px = mw } } });
+            if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             if (opts.color) |col| switch (col) {
                 .fixed => |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } }),
                 .cell => |src| {
@@ -977,6 +981,7 @@ pub fn View(comptime Action: type) type {
             if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.corner_radii) |cr| try self.staged.addProp(idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
+            if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
         }
 
         /// Container surface painted with a GPU linear, radial, or 4-corner mesh gradient
@@ -1397,6 +1402,7 @@ pub fn View(comptime Action: type) type {
             if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.background) |bg| try self.staged.addProp(idx, .{ .tag = .background_color, .value = .{ .color = bg } });
+            if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             if (opts.paint_fn) |pfn| {
                 try self.staged.canvases.append(self.staged.allocator, .{
                     .node_index = idx,

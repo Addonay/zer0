@@ -554,3 +554,13 @@ pub fn main(init: std.process.Init) !void {
         .trace = trace,
     });
 }
+
+comptime {
+    if (@import("builtin").output_mode == .Lib) {
+        zer0.hmr.exportApp(ControlsApp, .{
+            .title = "zer0  /  Controls & Visuals (HMR)",
+            .width = 900,
+            .height = 600,
+        });
+    }
+}

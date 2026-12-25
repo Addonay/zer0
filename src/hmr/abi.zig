@@ -1,0 +1,268 @@
+//! Stable C-ABI contract and comptime layout fingerprint shared between the
+//! `zer0` HMR host executable and every dynamically loaded guest `.so`.
+//!
+//! Safety invariants:
+//! - Every exported vtable function uses `callconv(.c)` and integer `StatusCode`
+//!   returns (never returning Zig error unions across `.so` boundaries where
+//!   error integer IDs differ per compilation unit).
+//! - `abi_hash` hashes `@sizeOf` and `@offsetOf` of every boundary struct so
+//!   any host/guest compiler or struct-layout drift is rejected cleanly before
+//!   executing a single guest instruction.
+const std = @import("std");
+const reactive = @import("../reactive/root.zig");
+const ui_descriptor = @import("../ui/descriptor.zig");
+const ui_errors = @import("../ui/errors.zig");
+const ui_input = @import("../ui/input_router.zig");
+const state = @import("state.zig");
+
+pub const HmrDragEvent = extern struct {
+    phase: u8 = 0,
+    gesture_id: u64 = 0,
+    total_dx: f32 = 0,
+    total_dy: f32 = 0,
+    dx: f32 = 0,
+    dy: f32 = 0,
+};
+
+pub const HmrPenEvent = extern struct {
+    pen_id: u32 = 0,
+    tool: u8 = 1,
+    kind: u8 = 4,
+    x: f32 = 0,
+    y: f32 = 0,
+    pressure: f32 = 0,
+    tilt_x: f32 = 0,
+    tilt_y: f32 = 0,
+    rotation: f32 = 0,
+    distance: f32 = 0,
+    button: u8 = 0,
+    in_proximity: bool = false,
+    tip_down: bool = false,
+    eraser: bool = false,
+};
+
+pub const ABI_VERSION: u32 = 1;
+pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
+
+pub const StatusCode = enum(i32) {
+    ok = 0,
+    err = 1,
+};
+
+/// Value-copied opaque action stored inside `UiRuntime(HmrHostApp)` so the host
+/// stays monomorphized once while hosting arbitrary guest `App.Action` types.
+pub const OpaqueAction = struct {
+    pub const max_bytes: usize = 64;
+
+    bytes: [max_bytes]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn fromRawBytes(raw: []const u8) OpaqueAction {
+        // Host-authored `View(OpaqueAction)` controls serialize the full `OpaqueAction`
+        // value (`@sizeOf(OpaqueAction) == max_bytes + 1`), whereas guest actions are
+        // strictly `<= max_bytes` (checked at comptime in `guest.zig`).
+        if (raw.len == @sizeOf(OpaqueAction)) {
+            var exact: OpaqueAction = undefined;
+            @memcpy(std.mem.asBytes(&exact), raw);
+            return exact;
+        }
+        var out: OpaqueAction = .{};
+        const n = @min(raw.len, max_bytes);
+        if (n > 0) @memcpy(out.bytes[0..n], raw[0..n]);
+        out.len = @intCast(n);
+        return out;
+    }
+
+    pub fn slice(self: *const OpaqueAction) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub const GuestWindowHints = extern struct {
+    title_ptr: [*]const u8,
+    title_len: usize,
+    width: u16,
+    height: u16,
+    transparent: bool,
+    custom_chrome: bool,
+    escape_quits: bool,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+
+    pub fn title(self: GuestWindowHints) []const u8 {
+        return self.title_ptr[0..self.title_len];
+    }
+};
+
+pub const ActionRecordFn = *const fn (?*anyopaque, u32, ui_descriptor.HandlerEvent, []const u8) anyerror!void;
+
+pub const GuestVTable = extern struct {
+    abi_version: u32,
+    abi_hash: u64,
+    app_schema_hash: u64,
+    action_size: u32,
+    window_hints: GuestWindowHints,
+
+    create: *const fn (
+        allocator: *const std.mem.Allocator,
+        graph: *reactive.Graph,
+        out_app: *?*anyopaque,
+        err_buf: [*]u8,
+        err_cap: usize,
+        err_len: *usize,
+    ) callconv(.c) i32,
+
+    destroy: *const fn (
+        allocator: *const std.mem.Allocator,
+        app: *anyopaque,
+    ) callconv(.c) void,
+
+    capture_state: *const fn (
+        app: *const anyopaque,
+        graph: *reactive.Graph,
+        bag: *state.StateBag,
+    ) callconv(.c) i32,
+
+    restore_state: *const fn (
+        app: *anyopaque,
+        graph: *reactive.Graph,
+        bag: *const state.StateBag,
+        out_restored: *usize,
+    ) callconv(.c) i32,
+
+    view: *const fn (
+        app: *anyopaque,
+        staged: *ui_descriptor.StagedTree,
+        graph: *reactive.Graph,
+        diag: *ui_errors.Diagnostic,
+        rec_ctx: ?*anyopaque,
+        rec_fn: ?ActionRecordFn,
+        err_buf: [*]u8,
+        err_cap: usize,
+        err_len: *usize,
+    ) callconv(.c) i32,
+
+    on_action: *const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+    ) callconv(.c) i32,
+
+    on_text_change: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        text_ptr: [*]const u8,
+        text_len: usize,
+    ) callconv(.c) i32,
+
+    on_value_change: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: f32,
+    ) callconv(.c) i32,
+
+    on_drag_event: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        ev: *const HmrDragEvent,
+    ) callconv(.c) i32,
+
+    on_key_event: ?*const fn (
+        app: *anyopaque,
+        ev: *const ui_input.KeyEvent,
+        out_handled: *bool,
+    ) callconv(.c) i32,
+
+    on_aux_button: ?*const fn (
+        app: *anyopaque,
+        button: u8,
+        down: bool,
+    ) callconv(.c) i32,
+
+    on_middle_click: ?*const fn (
+        app: *anyopaque,
+        mount_slot: u32,
+        mount_gen: u32,
+    ) callconv(.c) i32,
+
+    on_system_theme_changed: ?*const fn (
+        app: *anyopaque,
+        theme: u8,
+    ) callconv(.c) i32,
+
+    on_pen_event: ?*const fn (
+        app: *anyopaque,
+        ev: *const HmrPenEvent,
+    ) callconv(.c) i32,
+
+    on_drop_event: ?*const fn (
+        app: *anyopaque,
+        kind: u8,
+        x: f32,
+        y: f32,
+        payload_ptr: [*]const u8,
+        payload_len: usize,
+    ) callconv(.c) i32,
+
+    on_touch_event: ?*const fn (
+        app: *anyopaque,
+        id: u8,
+        kind: u8,
+        x: f32,
+        y: f32,
+    ) callconv(.c) i32,
+
+    on_gesture_event: ?*const fn (
+        app: *anyopaque,
+        kind: u8,
+        value: f32,
+    ) callconv(.c) i32,
+};
+
+pub const EntryFn = *const fn () callconv(.c) *const GuestVTable;
+
+fn mix(h: *u64, v: u64) void {
+    h.* ^= v;
+    h.* *%= 0x100000001b3;
+}
+
+fn hashStructLayout(comptime T: type, h: *u64) void {
+    @setEvalBranchQuota(20_000);
+    mix(h, @sizeOf(T));
+    mix(h, @alignOf(T));
+    const info = @typeInfo(T).@"struct";
+    mix(h, info.field_names.len);
+    inline for (info.field_names, info.field_attrs) |fname, attrs| {
+        if (!attrs.@"comptime") {
+            mix(h, @offsetOf(T, fname));
+        }
+    }
+}
+
+/// Comptime ABI layout hash checked on every `dlopen` so host & guest are
+/// guaranteed to agree on every shared struct's exact size & field offsets.
+pub const abi_hash: u64 = blk: {
+    var h: u64 = 0xcbf29ce484222325;
+    mix(&h, ABI_VERSION);
+    hashStructLayout(std.mem.Allocator, &h);
+    hashStructLayout(ui_descriptor.StagedTree, &h);
+    hashStructLayout(ui_descriptor.StagedNode, &h);
+    hashStructLayout(ui_descriptor.StagedScope, &h);
+    hashStructLayout(ui_descriptor.StagedCanvas, &h);
+    hashStructLayout(ui_descriptor.StagedVirtualList, &h);
+    hashStructLayout(reactive.Graph, &h);
+    hashStructLayout(reactive.graph.NodeRecord, &h);
+    hashStructLayout(reactive.value_store.Box, &h);
+    hashStructLayout(ui_errors.Diagnostic, &h);
+    hashStructLayout(ui_input.KeyEvent, &h);
+    hashStructLayout(HmrDragEvent, &h);
+    hashStructLayout(HmrPenEvent, &h);
+    hashStructLayout(state.StateBag, &h);
+    hashStructLayout(GuestVTable, &h);
+    break :blk h;
+};

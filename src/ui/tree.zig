@@ -116,6 +116,25 @@ pub const MountTree = struct {
         self.* = undefined;
     }
 
+    /// Detach all reactive property bindings, reactive scopes, and retained
+    /// event handlers from every live mount WITHOUT removing mounts, keys, or
+    /// retained text strings (used during HMR swap before resetting `Graph`).
+    pub fn detachReactiveAndHandlers(self: *MountTree) void {
+        for (self.props_store.entries.items) |*entry| {
+            if (entry.generation != 0) {
+                for (entry.value.bindings.items) |bid| {
+                    self.graph.disposeNode(reactive.ids.toNodeId(bid));
+                }
+                entry.value.bindings.clearRetainingCapacity();
+                if (entry.value.scope_id.isValid()) {
+                    self.scopes.disposeScope(entry.value.scope_id);
+                    entry.value.scope_id = ids.ScopeId.invalid();
+                }
+            }
+        }
+        self.handlers.clearAll();
+    }
+
     fn releaseNodeProps(self: *MountTree, np: *NodeProps, pool_items: bool) void {
         if (pool_items and np.items.capacity > 0 and self.free_prop_lists.items.len < 64) {
             np.items.clearRetainingCapacity();

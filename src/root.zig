@@ -81,6 +81,60 @@ pub const spirv = struct {
 pub const gpu = @import("gpu");
 pub const renderer = @import("renderer/root.zig");
 pub const app = @import("app.zig");
+pub const hmr = @import("hmr/root.zig");
+
+/// Zero-boilerplate unified app entrypoint for both normal executables (`.hmr = false`)
+/// and live Hot Module Reload guests (`.hmr = true`).
+///
+/// Usage:
+/// ```zig
+/// pub const main = zer0.entry(MyApp, .{ .title = "My App", .width = 800, .height = 600 });
+/// ```
+pub fn entry(comptime App: type, comptime options: hmr.ExportOptions) fn (@import("std").process.Init) anyerror!void {
+    const std = @import("std");
+    const builtin = @import("builtin");
+    const Holder = struct {
+        comptime {
+            if (builtin.output_mode == .Lib) {
+                hmr.exportApp(App, options);
+            }
+        }
+        fn main(init: std.process.Init) anyerror!void {
+            if (builtin.output_mode == .Exe) {
+                var args = init.minimal.args.iterate();
+                _ = args.next();
+                var smoke = false;
+                var trace = false;
+                while (args.next()) |arg| {
+                    if (std.mem.eql(u8, arg, "--smoke")) {
+                        smoke = true;
+                    } else if (std.mem.eql(u8, arg, "--trace")) {
+                        trace = true;
+                    } else {
+                        return error.UnknownOption;
+                    }
+                }
+                try app.runWindow(App, init.gpa, init.io, .{
+                    .title = options.title,
+                    .width = options.width,
+                    .height = options.height,
+                    .transparent = options.transparent,
+                    .custom_chrome = options.custom_chrome,
+                    .escape_quits = options.escape_quits,
+                    .frame_limit = if (smoke) 3 else null,
+                    .trace = trace,
+                    .clear_color = .{
+                        .r = options.clear_r,
+                        .g = options.clear_g,
+                        .b = options.clear_b,
+                        .a = options.clear_a,
+                    },
+                });
+            }
+        }
+    };
+    return Holder.main;
+}
 pub const Point = geo.Point;
 pub const Size = geo.Size;
 pub const Rect = geo.Rect;
@@ -106,6 +160,7 @@ test {
     _ = @import("app_audit_test.zig");
     _ = @import("app_api_breadth_test.zig");
     _ = @import("platform_input_test.zig");
+    _ = @import("hmr_test.zig");
     _ = Text;
     _ = Center;
     _ = Spring;

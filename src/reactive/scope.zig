@@ -53,13 +53,7 @@ pub const ScopeTree = struct {
 
     pub fn deinit(self: *ScopeTree) void {
         // Dispose roots from the top down so cleanups run before backing arrays vanish.
-        var i: usize = 0;
-        while (i < self.scopes.items.len) : (i += 1) {
-            const rec = &self.scopes.items[i];
-            if (rec.alive and !rec.parent.isValid()) {
-                self.disposeScope(ids.ScopeId.init(@intCast(i), rec.generation));
-            }
-        }
+        self.resetForHmr();
         // Release remaining list buffers for recycled/retired records.
         for (self.scopes.items) |*rec| {
             rec.children.deinit(self.graph.allocator);
@@ -69,6 +63,18 @@ pub const ScopeTree = struct {
         }
         self.scopes.deinit(self.graph.allocator);
         self.* = undefined;
+    }
+
+    /// Dispose every live scope (running cleanups while guest code is still mapped)
+    /// while preserving backing arrays for reuse across HMR swaps.
+    pub fn resetForHmr(self: *ScopeTree) void {
+        var i: usize = 0;
+        while (i < self.scopes.items.len) : (i += 1) {
+            const rec = &self.scopes.items[i];
+            if (rec.alive and !rec.parent.isValid()) {
+                self.disposeScope(ids.ScopeId.init(@intCast(i), rec.generation));
+            }
+        }
     }
 
     pub fn resolve(self: *ScopeTree, id: ids.ScopeId) ?*ScopeRecord {
@@ -341,10 +347,12 @@ pub const Scope = struct {
         for (rec.remembered.items) |entry| {
             if (entry.key.eql(key)) {
                 if (!entry.type_id.eql(wanted)) {
+                    var have_buf: [32]u8 = undefined;
+                    const have_str = std.fmt.bufPrint(&have_buf, "type#0x{x}", .{entry.type_id.hash_lo}) catch "type";
                     self.tree.graph.diagnostic.recordTypeMismatch(
                         self.id,
-                        entry.type_id.name,
-                        wanted.name,
+                        have_str,
+                        @typeName(T),
                     );
                     return error.TypeMismatch;
                 }

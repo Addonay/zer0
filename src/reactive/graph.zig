@@ -993,6 +993,28 @@ pub const Graph = struct {
         return ran;
     }
 
+    /// Safely dispose every live node & edge in this graph while keeping its
+    /// backing allocations reusable (invoked during HMR before unloading the
+    /// previous guest `.so` so all guest destructors run while mapped).
+    pub fn resetForHmr(self: *Graph) void {
+        self.pending_effects.clearRetainingCapacity();
+        self.pending_bindings.clearRetainingCapacity();
+        self.eval_stack.clearRetainingCapacity();
+        self.eval_chain.clearRetainingCapacity();
+        self.push_stack.clearRetainingCapacity();
+        self.externals.clearRetainingCapacity();
+        for (self.nodes.items, 0..) |rec, slot| {
+            if (rec.state != .disposed) {
+                self.disposeNode(ids.NodeId.init(@intCast(slot), rec.generation));
+            }
+        }
+        self.dirty_summary = .empty;
+        self.phase = .idle;
+        self.active_scope = ids.ScopeId.invalid();
+        self.on_error = null;
+        self.on_error_ctx = null;
+    }
+
     /// Check graph-wide structural invariants (for tests and debug builds).
     pub fn verifyInvariants(self: *const Graph) void {
         self.edges.verifyInvariants();

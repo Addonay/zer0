@@ -191,6 +191,7 @@ pub fn UiRuntime(comptime App: type) type {
         last_focus_for_ime: ui.ids.MountId = ui.ids.MountId.invalid(),
         ime_state_changed: bool = false,
         ime_area_dirty: bool = false,
+        last_target_is_srgb: bool = false,
         /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
         last_rebuild_error: ?anyerror = null,
 
@@ -299,6 +300,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.last_focus_for_ime = ui.ids.MountId.invalid();
             self.ime_state_changed = false;
             self.ime_area_dirty = false;
+            self.last_target_is_srgb = false;
             self.last_rebuild_error = null;
 
             self.loadDefaultFonts();
@@ -313,6 +315,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn destroy(self: *Self) void {
+            if (@hasDecl(App, "onBeforeDestroy")) self.app.onBeforeDestroy(self);
             if (@hasDecl(App, "deinit")) self.app.deinit();
             if (self.recycle_snap) |*s| s.deinit();
             if (self.candidate_snap) |*s| s.deinit();
@@ -396,6 +399,19 @@ pub fn UiRuntime(comptime App: type) type {
             height: u32,
             pixels_rgba: []const u8,
         ) !void {
+            return self.createTextureWithFormat(id, width, height, .rgba8, pixels_rgba);
+        }
+
+        /// Upload a 4-bpp RGBA/sRGBA pixel buffer with an explicit `gpu.PixelFormat`
+        /// (e.g. `.srgb8a8` for hardware sRGB-to-linear decode on sRGB swapchains).
+        pub fn createTextureWithFormat(
+            self: *Self,
+            id: u32,
+            width: u32,
+            height: u32,
+            format: gpu.PixelFormat,
+            pixels_rgba: []const u8,
+        ) !void {
             if (width == 0 or height == 0) return error.InvalidExtent;
             const expected_len = try std.math.mul(usize, try std.math.mul(usize, width, height), 4);
             if (pixels_rgba.len < expected_len) return error.InvalidExtent;
@@ -403,7 +419,7 @@ pub fn UiRuntime(comptime App: type) type {
             const img = try self.dev.createImage(.{
                 .width = width,
                 .height = height,
-                .format = .rgba8,
+                .format = format,
                 .usage = .{ .writes = .copy },
                 .label = "zer0_user_rgba_tex",
             });
@@ -463,6 +479,26 @@ pub fn UiRuntime(comptime App: type) type {
             for (candidates) |c| {
                 if (self.text.loadFontFile(self.io, c.path, c.family, false)) |_| {
                     if (self.primary_family == null) self.primary_family = c.family;
+                    if (std.mem.eql(u8, c.family, "Noto Sans")) {
+                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-Medium.ttf", .{ .family = "Noto Sans", .weight = 500 }) catch {};
+                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-SemiBold.ttf", .{ .family = "Noto Sans", .weight = 600 }) catch {};
+                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-Bold.ttf", .{ .family = "Noto Sans", .weight = 700 }) catch {};
+                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-Italic.ttf", .{ .family = "Noto Sans", .weight = 400, .style = .italic }) catch {};
+                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-BoldItalic.ttf", .{ .family = "Noto Sans", .weight = 700, .style = .italic }) catch {};
+                    }
+                    break;
+                } else |_| {}
+            }
+            const mono_candidates = [_]struct { path: []const u8, bold_path: []const u8 }{
+                .{ .path = "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf", .bold_path = "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Bold.ttf" },
+                .{ .path = "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf", .bold_path = "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf" },
+                .{ .path = "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf", .bold_path = "" },
+            };
+            for (mono_candidates) |mc| {
+                if (self.text.loadFontFile(self.io, mc.path, "monospace", true)) |_| {
+                    if (mc.bold_path.len > 0) {
+                        _ = self.text.loadFontFileWithOptions(self.io, mc.bold_path, .{ .family = "monospace", .weight = 700, .mono = true }) catch {};
+                    }
                     break;
                 } else |_| {}
             }
@@ -476,7 +512,9 @@ pub fn UiRuntime(comptime App: type) type {
             fn record(raw: ?*anyopaque, node_index: u32, event: ui.descriptor.HandlerEvent, bytes: []const u8) anyerror!void {
                 const rc: *@This() = @ptrCast(@alignCast(raw.?));
                 var act: Action = undefined;
-                if (@sizeOf(Action) > 0) {
+                if (comptime @hasDecl(Action, "fromRawBytes")) {
+                    act = Action.fromRawBytes(bytes);
+                } else if (@sizeOf(Action) > 0) {
                     @memcpy(std.mem.asBytes(&act), bytes[0..@sizeOf(Action)]);
                 }
                 try rc.pending.put(rc.alloc, .{ .node_index = node_index, .event = event }, act);
@@ -769,6 +807,7 @@ pub fn UiRuntime(comptime App: type) type {
         ///   edges remain completely intact.
         /// - Drag cancel action is captured before swapping `actions` and fired afterward.
         pub fn rebuildAndCommit(self: *Self) !void {
+            if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
             var rctx: RecorderCtx = .{ .alloc = self.allocator };
             defer rctx.pending.deinit(self.allocator);
 
@@ -885,6 +924,35 @@ pub fn UiRuntime(comptime App: type) type {
             self.last_rebuild_error = null;
         }
 
+        /// Flush every guest-owned reactive node, scope callback, canvas paint
+        /// callback, virtual-list callback, and action payload while the old
+        /// guest `.so` is STILL mapped, while keeping `MountTree`, `ScrollController`,
+        /// `FieldRegistry`, `Focus`, `MotionEngine`, `TextEngine`, `LabelCache`,
+        /// `Themes`, and `GpuRenderer` 100% alive in the host.
+        pub fn prepareForGuestSwap(self: *Self) void {
+            self.actions.clearRetainingCapacity();
+            self.action_owner.clearRetainingCapacity();
+            self.canvases.clearRetainingCapacity();
+            self.virtual_host.resetForHmr();
+            self.host.tree.detachReactiveAndHandlers();
+            self.scheduler.resetForHmr(&self.graph);
+            self.scopes.resetForHmr();
+            self.graph.resetForHmr();
+            self.drag = .{};
+            self.active_slider = ui.ids.MountId.invalid();
+            self.external_textures = null;
+            self.renderer.custom_materials = null;
+        }
+
+        /// Re-attach root structural scope and reconcile the newly loaded guest's
+        /// `view()` against the preserved `MountTree` (preserving keyed `MountId`s,
+        /// scroll offsets, `TextField` buffers/selections, focus, and springs).
+        pub fn finishGuestSwap(self: *Self) !void {
+            _ = try self.scheduler.ensureScope(&self.graph, self.host.tree.root_id, true, null, null);
+            try self.rebuildAndCommit();
+            self.needs_paint = true;
+        }
+
         /// Prepare an infallible action-map swap for `owner` BEFORE mutating the
         /// live tree (prevents half-cleared action maps on OOM).
         fn prepareScopeActionSwap(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) !void {
@@ -978,6 +1046,9 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         fn flushDirtyScopes(self: *Self) !void {
+            if (@hasDecl(App, "consumeNeedsRebuild") and self.app.consumeNeedsRebuild()) {
+                self.needs_rebuild = true;
+            }
             if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
                 try self.rebuildAndCommit();
                 return;
@@ -1185,6 +1256,8 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn setViewport(self: *Self, size: core.geometry.Size) void {
             if (!size.eql(self.host.viewport)) {
                 self.host.setViewport(size);
+                if (@hasDecl(App, "onViewportChanged")) self.app.onViewportChanged(size);
+                if (self.hasOpenOverlay()) self.needs_rebuild = true;
                 if (self.keyboard_focus_visible and self.host.focus.current().isValid()) {
                     self.pending_reveal_focus = true;
                 }
@@ -1364,7 +1437,9 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn hasOpenOverlay(self: *const Self) bool {
-            return self.host.overlays.entries.items.len > 0;
+            if (self.host.overlays.entries.items.len > 0) return true;
+            if (@hasDecl(App, "hasOpenOverlay")) return self.app.hasOpenOverlay();
+            return false;
         }
 
         pub fn fieldTextOf(self: *const Self, key: anytype) !?[]const u8 {
@@ -2153,6 +2228,11 @@ pub fn UiRuntime(comptime App: type) type {
             viewport_h: u32,
             clear_color: scene.color_space.LinearPremul,
         ) !renderer_mod.gpu_renderer.PreparedFrame {
+            const target_is_srgb_pre = scene_prep.isSrgbFormat(target_sig.color_format);
+            if (self.last_target_is_srgb != target_is_srgb_pre) {
+                self.last_target_is_srgb = target_is_srgb_pre;
+                if (self.hasOpenOverlay()) self.needs_rebuild = true;
+            }
             try self.flushDirtyScopes();
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);

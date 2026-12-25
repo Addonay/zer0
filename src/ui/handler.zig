@@ -132,14 +132,23 @@ pub const HandlerTable = struct {
     }
 
     pub fn deinit(self: *HandlerTable) void {
+        self.clearAll();
+        self.entries.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn clearAll(self: *HandlerTable) void {
         for (self.entries.items) |*rec| {
             if (rec.alive) {
                 if (rec.destroy_sink_fn) |destroy| destroy(self.allocator, rec.sink_ctx);
                 rec.alive = false;
+                rec.generation +%= 1;
+                if (rec.generation == 0) rec.generation = 1;
             }
         }
-        self.entries.deinit(self.allocator);
-        self.* = undefined;
+        self.entries.clearRetainingCapacity();
+        self.free_head = HandlerEntry.invalid_slot;
+        self.live_count = 0;
     }
 
     /// Bind a typed value payload by copy (rejecting raw pointers automatically
