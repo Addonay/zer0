@@ -2,8 +2,8 @@
 //! swapchain and command submission. Keep every owner stable until teardown.
 const std = @import("std");
 const wio = @import("wio");
-const vk = @import("renderer/vulkan.zig");
-const gpu = @import("gpu/root.zig");
+const gpu = @import("gpu");
+const vk = gpu.vulkan;
 const z = @import("root.zig");
 
 /// Retained GPU application host. The legacy run function draws a fullscreen shader.
@@ -57,7 +57,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, options: Options, scene: an
     defer surface.deinit();
     var device = try gpu.Device.init(allocator, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
     defer device.deinit();
-    const vs align(4) = @embedFile("renderer/fullscreen.vert.spv").*;
+    const vs = z.renderer.shaders.fullscreen_vert;
 
     const shader = try device.createShader(.{
         .stages = .{ .render = .{ .vertex = .{ .code = .{ .bytecode = &vs } }, .fragment = .{ .code = .{ .bytecode = &Scene.fragment } } } },

@@ -157,10 +157,12 @@ pub const FieldRegistry = struct {
     entries: std.AutoHashMapUnmanaged(ui.ids.MountId, FieldEntry) = .empty,
     clipboard: std.ArrayList(u8) = .empty,
     preedit_buf: std.ArrayList(u8) = .empty,
-    /// Optional platform clipboard push hook (set by `runWindow`).
+    /// Optional platform clipboard push/pull hooks (set by `runWindow`).
     set_clip_ctx: ?*anyopaque = null,
     set_clip_fn: ?*const fn (?*anyopaque, []const u8) void = null,
     request_clip_fn: ?*const fn (?*anyopaque) void = null,
+    set_primary_fn: ?*const fn (?*anyopaque, []const u8) void = null,
+    request_primary_fn: ?*const fn (?*anyopaque) void = null,
 
     pub fn init(allocator: std.mem.Allocator) FieldRegistry {
         return .{ .allocator = allocator };
@@ -367,7 +369,28 @@ pub const FieldRegistry = struct {
             switch (code) {
                 .key_a => {
                     entry.field.selectAll();
+                    self.publishPrimarySelection(entry);
                     return .handled;
+                },
+                .arrow_left => {
+                    entry.field.moveWordLeft(shift);
+                    if (shift) self.publishPrimarySelection(entry);
+                    return .handled;
+                },
+                .arrow_right => {
+                    entry.field.moveWordRight(shift);
+                    if (shift) self.publishPrimarySelection(entry);
+                    return .handled;
+                },
+                .backspace => {
+                    const ok = try entry.field.deleteWordBackward();
+                    if (ok) _ = try tree.setLabel(mount, entry.field.text());
+                    return if (ok) .changed else .handled;
+                },
+                .delete => {
+                    const ok = try entry.field.deleteWordForward();
+                    if (ok) _ = try tree.setLabel(mount, entry.field.text());
+                    return if (ok) .changed else .handled;
                 },
                 .key_c => {
                     if (try entry.field.copy(self.allocator)) |copied| {
@@ -427,18 +450,22 @@ pub const FieldRegistry = struct {
             },
             .arrow_left => {
                 entry.field.moveLeft(shift);
+                if (shift) self.publishPrimarySelection(entry);
                 return .handled;
             },
             .arrow_right => {
                 entry.field.moveRight(shift);
+                if (shift) self.publishPrimarySelection(entry);
                 return .handled;
             },
             .home => {
                 entry.field.moveHome(shift);
+                if (shift) self.publishPrimarySelection(entry);
                 return .handled;
             },
             .end => {
                 entry.field.moveEnd(shift);
+                if (shift) self.publishPrimarySelection(entry);
                 return .handled;
             },
             .arrow_up => return .nav_up,
@@ -456,15 +483,51 @@ pub const FieldRegistry = struct {
         }
     }
 
+    fn publishPrimarySelection(self: *const FieldRegistry, entry: *const FieldEntry) void {
+        if (entry.field.password or !entry.field.hasSelection()) return;
+        const sel = entry.field.selectedText();
+        if (sel.len == 0) return;
+        if (self.set_primary_fn) |cb| cb(self.set_clip_ctx, sel);
+    }
+
+    pub fn requestPrimaryPaste(self: *const FieldRegistry) bool {
+        if (self.request_primary_fn) |req| {
+            req(self.set_clip_ctx);
+            return true;
+        }
+        return false;
+    }
+
     pub fn handlePointerDown(self: *FieldRegistry, tree: *ui.tree.MountTree, mount: ui.ids.MountId, local_x: f32, shift: bool) !bool {
+        return self.handlePointerDownClicks(tree, mount, local_x, shift, 1);
+    }
+
+    pub fn handlePointerDownClicks(
+        self: *FieldRegistry,
+        tree: *ui.tree.MountTree,
+        mount: ui.ids.MountId,
+        local_x: f32,
+        shift: bool,
+        clicks: u8,
+    ) !bool {
         const hn = tree.resolveConst(mount) orelse return false;
         if (!hn.isEnabled() or hn.kindId() != .input) return false;
         const entry = try self.ensureField(tree, mount);
         entry.field.cancelPreedit();
         const off = entry.byteOffsetFromLocalX(local_x);
-        entry.field.caret = off;
-        if (!shift) entry.field.anchor = off;
-        entry.selecting = true;
+        if (clicks >= 3) {
+            entry.field.selectAll();
+            entry.selecting = false;
+            self.publishPrimarySelection(entry);
+        } else if (clicks == 2) {
+            entry.field.selectWordAt(off);
+            entry.selecting = false;
+            self.publishPrimarySelection(entry);
+        } else {
+            entry.field.caret = off;
+            if (!shift) entry.field.anchor = off;
+            entry.selecting = true;
+        }
         return true;
     }
 
@@ -477,7 +540,9 @@ pub const FieldRegistry = struct {
 
     pub fn handlePointerUp(self: *FieldRegistry, mount: ui.ids.MountId) void {
         if (self.entries.getPtr(mount)) |entry| {
+            const was_selecting = entry.selecting;
             entry.selecting = false;
+            if (was_selecting) self.publishPrimarySelection(entry);
         }
     }
 

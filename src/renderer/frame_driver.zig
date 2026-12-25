@@ -7,7 +7,7 @@ const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const motion = @import("../motion/root.zig");
 const scene = @import("../scene/root.zig");
-const gpu = @import("../gpu/root.zig");
+const gpu = @import("gpu");
 const gpu_renderer = @import("gpu_renderer.zig");
 
 pub const FrameOutcome = struct {

@@ -2,6 +2,41 @@ const std = @import("std");
 const builtin = @import("builtin");
 pub const build_options = @import("build_options");
 const internal = @import("wio.internal.zig");
+pub const display = @import("display.zig");
+pub const input_state = @import("input_state.zig");
+
+pub const DisplayId = display.DisplayId;
+pub const invalid_display_id = display.invalid_display_id;
+pub const DisplayRect = display.DisplayRect;
+pub const DisplayOrientation = display.DisplayOrientation;
+pub const DisplayMode = display.DisplayMode;
+pub const DisplayHdr = display.DisplayHdr;
+pub const DisplayChangeKind = display.DisplayChangeKind;
+pub const DisplayChange = display.DisplayChange;
+pub const DisplayInfo = display.DisplayInfo;
+pub const DisplayList = display.DisplayList;
+
+pub const SystemTheme = input_state.SystemTheme;
+pub const PowerState = input_state.PowerState;
+pub const PowerInfo = input_state.PowerInfo;
+pub const TextInputPurpose = input_state.TextInputPurpose;
+pub const ScrollSource = input_state.ScrollSource;
+pub const ScrollMeta = input_state.ScrollMeta;
+pub const MousePosition = input_state.MousePosition;
+pub const MouseButtons = input_state.MouseButtons;
+pub const Modifiers = input_state.Modifiers;
+pub const KeyboardState = input_state.KeyboardState;
+pub const MultiClickTracker = input_state.MultiClickTracker;
+pub const PenId = input_state.PenId;
+pub const PenTool = input_state.PenTool;
+pub const PenEventKind = input_state.PenEventKind;
+pub const PenEvent = input_state.PenEvent;
+pub const ClipboardTarget = input_state.ClipboardTarget;
+pub const ClipboardItem = input_state.ClipboardItem;
+pub const ClipboardData = input_state.ClipboardData;
+pub const ClipboardUpdate = input_state.ClipboardUpdate;
+pub const ClipboardProvider = input_state.ClipboardProvider;
+pub const ClipboardStore = input_state.ClipboardStore;
 
 pub const Backend = enum { win32, macos, unix, wasm, haiku, android };
 
@@ -78,6 +113,7 @@ pub fn init(options: InitOptions) !void {
 /// All windows and devices must be closed before calling.
 pub fn deinit() void {
     backend.deinit();
+    internal.resetState();
 }
 
 /// Begins the main loop, which continues as long as `func` returns true.
@@ -118,6 +154,89 @@ pub fn messageBox(style: MessageBoxStyle, title: []const u8, message: []const u8
 
 pub fn openUri(uri: []const u8) void {
     backend.openUri(uri);
+}
+
+/// Enumerate currently connected displays/monitors. Primary display is placed
+/// first at index `0` when non-empty. Caller must invoke `list.deinit()`.
+pub fn getDisplays(allocator: std.mem.Allocator) !DisplayList {
+    if (@hasDecl(backend, "getDisplays")) {
+        return backend.getDisplays(allocator);
+    }
+    return DisplayList.empty(allocator);
+}
+
+/// Return the primary display ID (`0` if none are available).
+pub fn getPrimaryDisplayId() DisplayId {
+    if (@hasDecl(backend, "getPrimaryDisplayId")) {
+        return backend.getPrimaryDisplayId();
+    }
+    return invalid_display_id;
+}
+
+/// Query current OS dark/light theme preference (XDG Desktop Portal on Linux,
+/// registry on Windows, effectiveAppearance on macOS).
+pub fn getSystemTheme() SystemTheme {
+    if (@hasDecl(backend, "getSystemTheme")) {
+        return backend.getSystemTheme();
+    }
+    return .unknown;
+}
+
+/// Query current battery / AC power state.
+pub fn getPowerInfo() PowerInfo {
+    if (@hasDecl(backend, "getPowerInfo")) {
+        return backend.getPowerInfo();
+    }
+    return .{};
+}
+
+/// Return the user's ordered preferred locales (e.g. `"en_US"`, `"ja_JP"`).
+/// Free with `freeStringList(allocator, list)`.
+pub fn getPreferredLocales(allocator: std.mem.Allocator) ![][]u8 {
+    if (@hasDecl(backend, "getPreferredLocales")) {
+        return backend.getPreferredLocales(allocator);
+    }
+    return &.{};
+}
+
+pub fn freeStringList(allocator: std.mem.Allocator, list: [][]u8) void {
+    for (list) |item| allocator.free(item);
+    if (list.len > 0) allocator.free(list);
+}
+
+/// Query live pressed state of a physical key (updated from events and cleared
+/// on focus loss).
+pub fn isKeyDown(key: Key) bool {
+    return internal.keyboard_state.isDown(@intFromEnum(key));
+}
+
+pub fn getModifiers() Modifiers {
+    return internal.keyboard_state.modifiers;
+}
+
+pub fn getKeyboardState() KeyboardState {
+    return internal.keyboard_state;
+}
+
+pub fn getMouseButtons() MouseButtons {
+    return internal.mouse_buttons;
+}
+
+pub fn getMousePosition() MousePosition {
+    return internal.mouse_position;
+}
+
+pub fn getLastClickCount(button: MouseButton) u8 {
+    return internal.multi_click.lastClicks(internal.buttonIndex(button));
+}
+
+pub fn getLastScrollMeta() ScrollMeta {
+    return internal.last_scroll_meta;
+}
+
+pub fn setDoubleClickConfig(timeout_ms: u32, radius_px: f32) void {
+    internal.multi_click.double_click_time_ns = @as(i64, timeout_ms) * std.time.ns_per_ms;
+    internal.multi_click.double_click_radius = @max(0.0, radius_px);
 }
 
 pub const Size = struct {
@@ -169,6 +288,13 @@ pub const CreateWindowOptions = struct {
     /// Only functional on Windows and X11.
     parent: usize = 0,
 
+    min_size: ?Size = null,
+    max_size: ?Size = null,
+    resizable: bool = true,
+    bordered: bool = true,
+    always_on_top: bool = false,
+    opacity: f32 = 1.0,
+
     drop_callback: ?Callback(DropData) = null,
 
     gl_options: ?GlOptions = null,
@@ -196,6 +322,16 @@ pub const Window = struct {
 
     pub fn disableTextInput(self: *Window) void {
         self.backend.disableTextInput();
+    }
+
+    /// Update the active IME text input area/cursor rectangle and content
+    /// purpose (matches `SDL_SetTextInputArea`).
+    pub fn setTextInputArea(self: *Window, options: TextInputOptions) void {
+        if (@hasDecl(backendWindowType(), "setTextInputArea")) {
+            self.backend.setTextInputArea(options);
+        } else {
+            self.backend.enableTextInput(options);
+        }
     }
 
     /// When enabled, `.mouse_relative` events will be sent instead of `.mouse` and the
@@ -274,6 +410,203 @@ pub const Window = struct {
 
     pub fn getClipboardText(self: *Window, callback: Callback([]const u8)) void {
         self.backend.getClipboardText(callback);
+    }
+
+    inline fn backendWindowType() type {
+        const T = @FieldType(Window, "backend");
+        return if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
+    }
+
+    pub fn setMinSize(self: *Window, size: ?Size) void {
+        if (@hasDecl(backendWindowType(), "setMinSize")) self.backend.setMinSize(size);
+    }
+
+    pub fn setMaxSize(self: *Window, size: ?Size) void {
+        if (@hasDecl(backendWindowType(), "setMaxSize")) self.backend.setMaxSize(size);
+    }
+
+    pub fn setResizable(self: *Window, resizable: bool) void {
+        if (@hasDecl(backendWindowType(), "setResizable")) self.backend.setResizable(resizable);
+    }
+
+    pub fn setBordered(self: *Window, bordered: bool) void {
+        if (@hasDecl(backendWindowType(), "setBordered")) self.backend.setBordered(bordered);
+    }
+
+    pub fn setAlwaysOnTop(self: *Window, on_top: bool) void {
+        if (@hasDecl(backendWindowType(), "setAlwaysOnTop")) self.backend.setAlwaysOnTop(on_top);
+    }
+
+    pub fn setOpacity(self: *Window, opacity: f32) void {
+        if (@hasDecl(backendWindowType(), "setOpacity")) self.backend.setOpacity(std.math.clamp(opacity, 0.0, 1.0));
+    }
+
+    pub fn raise(self: *Window) void {
+        if (@hasDecl(backendWindowType(), "raise")) self.backend.raise();
+    }
+
+    pub fn restore(self: *Window) void {
+        if (@hasDecl(backendWindowType(), "restore")) {
+            self.backend.restore();
+        } else {
+            self.backend.setMode(.normal);
+        }
+    }
+
+    pub fn captureMouse(self: *Window, capture: bool) bool {
+        if (@hasDecl(backendWindowType(), "captureMouse")) return self.backend.captureMouse(capture);
+        return false;
+    }
+
+    pub fn warpMouse(self: *Window, pos: Position) void {
+        if (@hasDecl(backendWindowType(), "warpMouse")) self.backend.warpMouse(pos);
+    }
+
+    pub fn getPosition(self: *const Window) Position {
+        if (@hasDecl(backendWindowType(), "getPosition")) return self.backend.getPosition();
+        return .{ .x = 0, .y = 0 };
+    }
+
+    pub fn getSize(self: *const Window) Size {
+        if (@hasDecl(backendWindowType(), "getSize")) return self.backend.getSize();
+        return .{ .width = 0, .height = 0 };
+    }
+
+    pub fn getPhysicalSize(self: *const Window) Size {
+        if (@hasDecl(backendWindowType(), "getPhysicalSize")) return self.backend.getPhysicalSize();
+        return self.getSize();
+    }
+
+    pub fn getMode(self: *const Window) WindowMode {
+        if (@hasDecl(backendWindowType(), "getMode")) return self.backend.getMode();
+        return .normal;
+    }
+
+    pub fn isFocused(self: *const Window) bool {
+        if (@hasDecl(backendWindowType(), "isFocused")) return self.backend.isFocused();
+        return false;
+    }
+
+    pub fn isVisible(self: *const Window) bool {
+        if (@hasDecl(backendWindowType(), "isVisible")) return self.backend.isVisible();
+        return true;
+    }
+
+    pub fn getScale(self: *const Window) f32 {
+        if (@hasDecl(backendWindowType(), "getScale")) return self.backend.getScale();
+        return 1.0;
+    }
+
+    pub fn getDisplayId(self: *const Window) DisplayId {
+        if (@hasDecl(backendWindowType(), "getDisplayId")) return self.backend.getDisplayId();
+        return getPrimaryDisplayId();
+    }
+
+    pub fn setClipboardData(self: *Window, target: ClipboardTarget, items: []const ClipboardItem) void {
+        if (@hasDecl(backendWindowType(), "setClipboardData")) {
+            self.backend.setClipboardData(target, items);
+            return;
+        }
+        const slot = &internal.fallback_clipboard[@intFromEnum(target)];
+        _ = slot.setItems(internal.allocator, items) catch return;
+        if (target == .system) {
+            if (slot.getText()) |txt| self.backend.setClipboardText(txt);
+        }
+    }
+
+    pub fn setClipboardProvider(self: *Window, target: ClipboardTarget, mimes: []const []const u8, provider: ClipboardProvider) void {
+        if (@hasDecl(backendWindowType(), "setClipboardProvider")) {
+            self.backend.setClipboardProvider(target, mimes, provider);
+            return;
+        }
+        const slot = &internal.fallback_clipboard[@intFromEnum(target)];
+        _ = slot.setProvider(internal.allocator, mimes, provider) catch return;
+        if (target == .system) {
+            if (slot.getText()) |txt| self.backend.setClipboardText(txt);
+        }
+    }
+
+    pub fn clearClipboard(self: *Window, target: ClipboardTarget) void {
+        if (@hasDecl(backendWindowType(), "clearClipboard")) {
+            self.backend.clearClipboard(target);
+            return;
+        }
+        internal.fallback_clipboard[@intFromEnum(target)].clear(internal.allocator);
+    }
+
+    pub fn getClipboardData(self: *Window, target: ClipboardTarget, mime: []const u8, callback: Callback(ClipboardData)) void {
+        if (@hasDecl(backendWindowType(), "getClipboardData")) {
+            self.backend.getClipboardData(target, mime, callback);
+            return;
+        }
+        const slot = &internal.fallback_clipboard[@intFromEnum(target)];
+        if (slot.getData(mime)) |bytes| {
+            callback.call(.{ .target = target, .mime = mime, .bytes = bytes });
+            return;
+        }
+        if (target == .system and input_state.isTextMime(mime)) {
+            const Ctx = struct {
+                cb: Callback(ClipboardData),
+                mime: []const u8,
+                fn onText(raw: ?*anyopaque, txt: []const u8) void {
+                    const ctx: *@This() = @ptrCast(@alignCast(raw.?));
+                    ctx.cb.call(.{ .target = .system, .mime = ctx.mime, .bytes = txt });
+                }
+            };
+            var ctx: Ctx = .{ .cb = callback, .mime = mime };
+            self.backend.getClipboardText(.{ .function = Ctx.onText, .data = &ctx });
+            return;
+        }
+        callback.call(.{ .target = target, .mime = mime, .bytes = null });
+    }
+
+    pub fn getClipboardMimeTypes(self: *Window, target: ClipboardTarget, allocator: std.mem.Allocator) ![][]u8 {
+        if (@hasDecl(backendWindowType(), "getClipboardMimeTypes")) {
+            return self.backend.getClipboardMimeTypes(target, allocator);
+        }
+        return internal.fallback_clipboard[@intFromEnum(target)].copyMimeTypes(allocator);
+    }
+
+    pub fn hasClipboardData(self: *Window, target: ClipboardTarget, mime: []const u8) bool {
+        if (@hasDecl(backendWindowType(), "hasClipboardData")) {
+            return self.backend.hasClipboardData(target, mime);
+        }
+        return internal.fallback_clipboard[@intFromEnum(target)].hasMime(mime);
+    }
+
+    pub fn hasClipboardText(self: *Window) bool {
+        return self.hasClipboardData(.system, "text/plain;charset=utf-8") or
+            self.hasClipboardData(.system, "UTF8_STRING") or
+            self.hasClipboardData(.system, "text/plain");
+    }
+
+    pub fn setPrimarySelectionText(self: *Window, text: []const u8) void {
+        if (@hasDecl(backendWindowType(), "setPrimarySelectionText")) {
+            self.backend.setPrimarySelectionText(text);
+            return;
+        }
+        self.setClipboardData(.primary, &.{
+            .{ .mime = "text/plain;charset=utf-8", .bytes = text },
+            .{ .mime = "UTF8_STRING", .bytes = text },
+            .{ .mime = "text/plain", .bytes = text },
+        });
+    }
+
+    pub fn getPrimarySelectionText(self: *Window, callback: Callback([]const u8)) void {
+        if (@hasDecl(backendWindowType(), "getPrimarySelectionText")) {
+            self.backend.getPrimarySelectionText(callback);
+            return;
+        }
+        if (internal.fallback_clipboard[@intFromEnum(ClipboardTarget.primary)].getText()) |txt| {
+            callback.call(txt);
+        }
+    }
+
+    pub fn hasPrimarySelectionText(self: *Window) bool {
+        if (@hasDecl(backendWindowType(), "hasPrimarySelectionText")) {
+            return self.backend.hasPrimarySelectionText();
+        }
+        return internal.fallback_clipboard[@intFromEnum(ClipboardTarget.primary)].getText() != null;
     }
 
     pub fn createFramebuffer(self: *Window, size: Size) !Framebuffer {
@@ -672,6 +1005,8 @@ pub const Event = union(enum) {
     mouse_release: MouseButton,
     /// Relative to the top-left corner of the window.
     mouse: Position,
+    /// Sub-pixel mouse coordinates relative to the top-left corner of the window.
+    mouse_precise: MousePosition,
     /// Relative to the last mouse position.
     ///
     /// Only sent when `Window.enableRelativeMouse` has been called.
@@ -679,9 +1014,11 @@ pub const Event = union(enum) {
     mouse_leave: void,
     scroll_vertical: f32,
     scroll_horizontal: f32,
+    scroll_meta: ScrollMeta,
 
     touch: Touch,
     touch_end: TouchEnd,
+    pen: PenEvent,
 
     gesture_zoom: f32,
     /// Delta in degrees.
@@ -690,9 +1027,23 @@ pub const Event = union(enum) {
     /// Indicates that gestures since the last `.gesture_commit` should not affect the program.
     gesture_ignore: void,
 
+    /// Fired when an OS drag-and-drop operation enters the window.
+    drop_begin: void,
     /// Relative to the top-left corner of the window.
     drop_position: Position,
     drop_end: void,
+
+    /// Monitor / display hotplug and property change notifications.
+    display_added: DisplayId,
+    display_removed: DisplayId,
+    display_changed: DisplayChange,
+    window_display_changed: DisplayId,
+
+    /// Clipboard / primary selection ownership or content updated.
+    clipboard_changed: ClipboardUpdate,
+
+    /// OS dark/light theme preference changed.
+    system_theme_changed: SystemTheme,
 
     pub const Keys = struct {
         physical: Key,
@@ -720,15 +1071,15 @@ pub const WindowMode = enum {
     fullscreen,
 };
 
-pub const Modifiers = struct {
-    control: bool = false,
-    shift: bool = false,
-    alt: bool = false,
-    gui: bool = false,
-};
-
 pub const TextInputOptions = struct {
     cursor: ?Position = null,
+    /// Bounding rectangle of the active text input area (window logical coords),
+    /// matching `SDL_SetTextInputArea`.
+    area: ?Rect = null,
+    /// Horizontal caret offset inside `area` in logical pixels.
+    cursor_offset: i16 = 0,
+    purpose: TextInputPurpose = .normal,
+    multiline: bool = false,
 };
 
 pub const RelativeMouseOptions = struct {
@@ -917,4 +1268,9 @@ fn assertFeature(feature: anytype) void {
     if (!@field(build_options, @tagName(feature))) {
         @compileError("feature '" ++ @tagName(feature) ++ "' is disabled");
     }
+}
+
+test {
+    _ = display;
+    _ = input_state;
 }

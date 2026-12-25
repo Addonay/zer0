@@ -5,8 +5,9 @@
 //! on failure so no handles leak. Rejects unsupported blend modes explicitly.
 const std = @import("std");
 const utils = @import("../utils/root.zig");
-const gpu = @import("../gpu/root.zig");
-const spirv = @import("../spirv/root.zig");
+const gpu = @import("gpu");
+const shaders = @import("shaders.zig");
+const spirv = gpu.spirv;
 const scene = @import("../scene/root.zig");
 const abi = @import("abi.zig");
 
@@ -196,9 +197,9 @@ test "pipeline cache separates depth vs depthless signatures and rejects unsuppo
     var cache = PipelineCache.init(std.testing.allocator);
     defer cache.deinit(&dev);
 
-    const vs = try spirv.shaders.buildUiQuadVert(std.testing.allocator);
+    const vs = try shaders.buildUiQuadVert(std.testing.allocator);
     defer std.testing.allocator.free(vs);
-    const fs = try spirv.shaders.buildUiSolidFrag(std.testing.allocator);
+    const fs = try shaders.buildUiSolidFrag(std.testing.allocator);
     defer std.testing.allocator.free(fs);
 
     const sh = try cache.createSpirvShader(&dev, vs, fs, .{
@@ -231,9 +232,9 @@ test "pipeline cache leaks zero GPU handles under allocation failure injection" 
     var cache = PipelineCache.init(failing.allocator());
     defer cache.deinit(&dev);
 
-    const vs = try spirv.shaders.buildUiQuadVert(std.testing.allocator);
+    const vs = try shaders.buildUiQuadVert(std.testing.allocator);
     defer std.testing.allocator.free(vs);
-    const fs = try spirv.shaders.buildUiSolidFrag(std.testing.allocator);
+    const fs = try shaders.buildUiSolidFrag(std.testing.allocator);
     defer std.testing.allocator.free(fs);
 
     try std.testing.expectError(error.OutOfMemory, cache.createSpirvShader(&dev, vs, fs, .{

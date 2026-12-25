@@ -10,7 +10,8 @@ const reactive = @import("../reactive/root.zig");
 const ui = @import("../ui/root.zig");
 const motion = @import("../motion/root.zig");
 const scene = @import("../scene/root.zig");
-const gpu = @import("../gpu/root.zig");
+const gpu = @import("gpu");
+const wio = @import("wio");
 const renderer_mod = @import("../renderer/root.zig");
 const structural_mod = @import("structural.zig");
 const editing_mod = @import("editing.zig");
@@ -28,6 +29,34 @@ pub const MotionRequest = struct {
     user_key: u64 = 0,
 };
 
+pub const OsDropEvent = union(enum) {
+    begin,
+    position: core.geometry.Point,
+    file: []const u8,
+    text: []const u8,
+    end,
+};
+
+pub const TouchEventKind = enum(u8) {
+    down,
+    move,
+    up,
+    cancel,
+};
+
+pub const TouchEvent = struct {
+    id: u8,
+    kind: TouchEventKind,
+    position: core.geometry.Point,
+};
+
+pub const GestureEvent = union(enum) {
+    zoom: f32,
+    rotate: f32,
+    commit,
+    cancel,
+};
+
 pub const WindowOptions = struct {
     transparent: bool = false,
     custom_chrome: bool = false,
@@ -37,6 +66,15 @@ pub const WindowOptions = struct {
     app_id: [:0]const u8 = "zer0",
     width: u16 = 520,
     height: u16 = 400,
+    min_width: ?u16 = null,
+    min_height: ?u16 = null,
+    max_width: ?u16 = null,
+    max_height: ?u16 = null,
+    resizable: bool = true,
+    bordered: bool = true,
+    always_on_top: bool = false,
+    opacity: f32 = 1.0,
+    accept_drops: bool = true,
     frame_limit: ?usize = null,
     trace: bool = false,
     reduce_motion: bool = false,
@@ -152,6 +190,7 @@ pub fn UiRuntime(comptime App: type) type {
         displayed_frame_seq: u64 = 0,
         last_focus_for_ime: ui.ids.MountId = ui.ids.MountId.invalid(),
         ime_state_changed: bool = false,
+        ime_area_dirty: bool = false,
         /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
         last_rebuild_error: ?anyerror = null,
 
@@ -259,6 +298,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.displayed_frame_seq = 0;
             self.last_focus_for_ime = ui.ids.MountId.invalid();
             self.ime_state_changed = false;
+            self.ime_area_dirty = false;
             self.last_rebuild_error = null;
 
             self.loadDefaultFonts();
@@ -1264,6 +1304,58 @@ pub fn UiRuntime(comptime App: type) type {
             return hn.kindId() == .input and hn.isEnabled();
         }
 
+        /// Compute the live logical window-space IME caret rectangle and content
+        /// purpose for the currently focused `TextField` (SDL3 `SDL_SetTextInputArea`).
+        pub fn focusedInputImeOptions(self: *const Self) ?wio.TextInputOptions {
+            const cur = self.host.focus.current();
+            if (!cur.isValid()) return null;
+            const hn = self.host.tree.resolveConst(cur) orelse return null;
+            if (hn.kindId() != .input or !hn.isEnabled()) return null;
+
+            var origin_x: f32 = hn.rect.origin.x;
+            var origin_y: f32 = hn.rect.origin.y;
+            var width: f32 = hn.rect.size.width;
+            var height: f32 = hn.rect.size.height;
+            if (self.displayed_snap) |*snap| {
+                for (snap.layers.items) |layer| {
+                    if (layer.alive and layer.mount.eql(cur)) {
+                        var mutable_tf = snap.transforms;
+                        if (mutable_tf.ensureWorld(layer.transform_id)) |tf| {
+                            origin_x = @floatCast(tf.world.m[12]);
+                            origin_y = @floatCast(tf.world.m[13]);
+                            width = layer.width;
+                            height = layer.height;
+                        } else |_| {}
+                        break;
+                    }
+                }
+            }
+
+            var caret_off: f32 = 10.0;
+            var purpose: wio.TextInputPurpose = .normal;
+            if (self.fields.getConst(cur)) |entry| {
+                caret_off = std.math.clamp(entry.pad_x + entry.caret_x - entry.scroll_x, 0.0, @max(1.0, width));
+                if (entry.field.password) purpose = .password;
+            }
+            const ax: u16 = std.math.lossyCast(u16, @max(0.0, @round(origin_x)));
+            const ay: u16 = std.math.lossyCast(u16, @max(0.0, @round(origin_y)));
+            const aw: u16 = std.math.lossyCast(u16, @max(1.0, @round(width)));
+            const ah: u16 = std.math.lossyCast(u16, @max(1.0, @round(height)));
+            const coff: i16 = std.math.lossyCast(i16, @round(caret_off));
+            const cx: i16 = std.math.lossyCast(i16, @as(i32, ax) + @as(i32, coff));
+            const cy: i16 = std.math.lossyCast(i16, @as(i32, ay) + @as(i32, ah));
+            return .{
+                .cursor = .{ .x = cx, .y = cy },
+                .area = .{
+                    .origin = .{ .x = ax, .y = ay },
+                    .size = .{ .width = aw, .height = ah },
+                },
+                .cursor_offset = coff,
+                .purpose = purpose,
+                .multiline = false,
+            };
+        }
+
         pub fn isComposing(self: *const Self) bool {
             const cur = self.host.focus.current();
             if (!cur.isValid()) return false;
@@ -1497,6 +1589,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (!focused.isValid()) return;
             if (try self.fields.handleChar(&self.host.tree, focused, codepoint)) {
                 try self.dispatchTextChange(focused);
+                self.ime_area_dirty = true;
                 self.needs_paint = true;
             }
         }
@@ -1527,6 +1620,67 @@ pub fn UiRuntime(comptime App: type) type {
             if (!focused.isValid()) return;
             if (try self.fields.pasteText(&self.host.tree, focused, text)) {
                 try self.dispatchTextChange(focused);
+                self.ime_area_dirty = true;
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handleOsDrop(self: *Self, ev: OsDropEvent) !void {
+            if (@hasDecl(App, "onDropEvent")) {
+                try self.app.onDropEvent(ev);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+                return;
+            }
+            if (ev == .text and self.isInputFocused()) {
+                try self.handlePasteText(ev.text);
+            }
+        }
+
+        pub fn handleTouch(self: *Self, ev: TouchEvent) !void {
+            if (@hasDecl(App, "onTouchEvent")) {
+                try self.app.onTouchEvent(ev);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handlePen(self: *Self, ev: wio.PenEvent) !void {
+            if (@hasDecl(App, "onPenEvent")) {
+                try self.app.onPenEvent(ev);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handleGesture(self: *Self, ev: GestureEvent) !void {
+            if (@hasDecl(App, "onGestureEvent")) {
+                try self.app.onGestureEvent(ev);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handleSystemThemeChanged(self: *Self, theme: wio.SystemTheme) !void {
+            if (@hasDecl(App, "onSystemThemeChanged")) {
+                try self.app.onSystemThemeChanged(theme);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handleClipboardChanged(self: *Self, update: wio.ClipboardUpdate) !void {
+            if (@hasDecl(App, "onClipboardChanged")) {
+                try self.app.onClipboardChanged(update);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
+        pub fn handleDisplayEvent(self: *Self, event: wio.Event) !void {
+            if (@hasDecl(App, "onDisplayEvent")) {
+                try self.app.onDisplayEvent(event);
+                _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
         }
@@ -1579,11 +1733,20 @@ pub fn UiRuntime(comptime App: type) type {
 
             switch (ev.kind) {
                 .down => {
+                    if (out.aux_button >= ui.input_router.PointerButton.back) {
+                        if (@hasDecl(App, "onAuxButton")) {
+                            try self.app.onAuxButton(out.aux_button, true);
+                            _ = try self.graph.flushBindings();
+                            self.needs_paint = true;
+                        }
+                        return;
+                    }
                     self.active_slider = ui.ids.MountId.invalid();
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
                         if (cap_kind == .input) {
-                            _ = try self.fields.handlePointerDown(&self.host.tree, out.captured_target, out.local_point.x, false);
+                            _ = try self.fields.handlePointerDownClicks(&self.host.tree, out.captured_target, out.local_point.x, ev.shift, out.clicks);
+                            self.ime_area_dirty = true;
                             self.needs_paint = true;
                             self.drag = .{};
                         } else if (cap_kind == .slider) {
@@ -1662,9 +1825,31 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                 },
                 .up => {
+                    if (out.aux_button >= ui.input_router.PointerButton.back) {
+                        if (@hasDecl(App, "onAuxButton")) {
+                            try self.app.onAuxButton(out.aux_button, false);
+                            _ = try self.graph.flushBindings();
+                            self.needs_paint = true;
+                        }
+                        return;
+                    }
                     self.active_slider = ui.ids.MountId.invalid();
                     if (out.secondary_activated.isValid()) {
                         _ = try self.dispatchAction(out.secondary_activated, .secondary_activate);
+                        return;
+                    }
+                    if (out.middle_activated.isValid()) {
+                        if (self.host.tree.resolveConst(out.middle_activated)) |mhn| {
+                            if (mhn.kindId() == .input and mhn.isEnabled()) {
+                                _ = self.fields.requestPrimaryPaste();
+                                return;
+                            }
+                        }
+                        if (@hasDecl(App, "onMiddleClick")) {
+                            try self.app.onMiddleClick(out.middle_activated);
+                            _ = try self.graph.flushBindings();
+                            self.needs_paint = true;
+                        }
                         return;
                     }
                     if (out.captured_target.isValid()) {
@@ -1723,7 +1908,16 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
-            if (!ev.down) return;
+            if (!ev.down) {
+                if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
+                    if (try self.app.onKeyEvent(ev)) {
+                        _ = try self.graph.flushBindings();
+                        if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+                        self.needs_paint = true;
+                    }
+                }
+                return;
+            }
             if (ev.code == .escape and self.drag.mount.isValid()) {
                 try self.cancelActiveDrag();
                 return;
@@ -1745,10 +1939,12 @@ pub fn UiRuntime(comptime App: type) type {
                 switch (outcome) {
                     .changed => {
                         try self.dispatchTextChange(cur_focus);
+                        self.ime_area_dirty = true;
                         self.needs_paint = true;
                         return;
                     },
                     .handled, .consumed_ime, .clipboard_copy, .clipboard_cut, .clipboard_paste_request => {
+                        self.ime_area_dirty = true;
                         self.needs_paint = true;
                         return;
                     },

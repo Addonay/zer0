@@ -10,7 +10,7 @@ const reactive = @import("reactive/root.zig");
 const ui = @import("ui/root.zig");
 const motion = @import("motion/root.zig");
 const scene = @import("scene/root.zig");
-const gpu = @import("gpu/root.zig");
+const gpu = @import("gpu");
 const renderer_mod = @import("renderer/root.zig");
 const app_mod = @import("app.zig");
 

@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const wio = @import("wio.zig");
 const internal = @import("wio.internal.zig");
 const DynLib = @import("unix/DynLib.zig");
+const system = @import("unix/system.zig");
 pub const x11 = if (build_options.x11) @import("unix/x11.zig") else @import("null.zig");
 pub const wayland = if (build_options.wayland) @import("unix/wayland.zig") else @import("null.zig");
 const joystick = switch (builtin.os.tag) {
@@ -58,6 +59,9 @@ pub fn init() !void {
     if (build_options.audio) try audio.init();
     errdefer if (build_options.audio) audio.deinit();
 
+    system.init();
+    errdefer system.deinit();
+
     var try_x11 = true;
     var try_wayland = true;
     if (build_options.x11 and build_options.wayland) {
@@ -102,6 +106,7 @@ pub fn deinit() void {
         .x11 => x11.deinit(),
         .wayland => wayland.deinit(),
     }
+    system.deinit();
     if (build_options.audio) audio.deinit();
     if (build_options.joystick) joystick.deinit();
     if (build_options.vulkan) libvulkan.close();
@@ -118,6 +123,18 @@ pub fn update() void {
     switch (active) {
         .x11 => x11.update(),
         .wayland => wayland.update(),
+    }
+    if (system.pollSystemThemeChange()) |next_theme| {
+        switch (active) {
+            .x11 => if (build_options.x11) {
+                var it = x11.globals.windows.valueIterator();
+                while (it.next()) |win| internal.sendEvent(win.*.event_fn_data, .{ .system_theme_changed = next_theme });
+            },
+            .wayland => if (build_options.wayland) {
+                var it = wayland.globals.windows.keyIterator();
+                while (it.next()) |win| internal.sendEvent(win.*.event_fn_data, .{ .system_theme_changed = next_theme });
+            },
+        }
     }
     if (build_options.joystick) joystick.update();
     if (build_options.audio) audio.update();
@@ -218,6 +235,32 @@ pub fn openUri(uri: []const u8) void {
     _ = child.wait(internal.io) catch {};
 }
 
+pub fn getDisplays(allocator: std.mem.Allocator) !wio.DisplayList {
+    return switch (active) {
+        .x11 => x11.getDisplays(allocator),
+        .wayland => wayland.getDisplays(allocator),
+    };
+}
+
+pub fn getPrimaryDisplayId() wio.DisplayId {
+    return switch (active) {
+        .x11 => x11.getPrimaryDisplayId(),
+        .wayland => wayland.getPrimaryDisplayId(),
+    };
+}
+
+pub fn getSystemTheme() wio.SystemTheme {
+    return system.getSystemTheme();
+}
+
+pub fn getPowerInfo() wio.PowerInfo {
+    return system.getPowerInfo();
+}
+
+pub fn getPreferredLocales(allocator: std.mem.Allocator) ![][]u8 {
+    return system.getPreferredLocales(allocator);
+}
+
 pub const Window = union {
     x11: *x11.Window,
     wayland: *wayland.Window,
@@ -247,6 +290,13 @@ pub const Window = union {
         switch (active) {
             .x11 => self.x11.disableTextInput(),
             .wayland => self.wayland.disableTextInput(),
+        }
+    }
+
+    pub fn setTextInputArea(self: *Window, options: wio.TextInputOptions) void {
+        switch (active) {
+            .x11 => self.x11.setTextInputArea(options),
+            .wayland => self.wayland.setTextInputArea(options),
         }
     }
 
@@ -367,6 +417,195 @@ pub const Window = union {
             .x11 => self.x11.getClipboardText(callback),
             .wayland => self.wayland.getClipboardText(callback),
         }
+    }
+
+    pub fn setPrimarySelectionText(self: *Window, text: []const u8) void {
+        switch (active) {
+            .x11 => self.x11.setPrimarySelectionText(text),
+            .wayland => self.wayland.setPrimarySelectionText(text),
+        }
+    }
+
+    pub fn getPrimarySelectionText(self: *Window, callback: wio.Callback([]const u8)) void {
+        switch (active) {
+            .x11 => self.x11.getPrimarySelectionText(callback),
+            .wayland => self.wayland.getPrimarySelectionText(callback),
+        }
+    }
+
+    pub fn hasPrimarySelectionText(self: *Window) bool {
+        return switch (active) {
+            .x11 => self.x11.hasPrimarySelectionText(),
+            .wayland => self.wayland.hasPrimarySelectionText(),
+        };
+    }
+
+    pub fn setClipboardData(self: *Window, target: wio.ClipboardTarget, items: []const wio.ClipboardItem) void {
+        switch (active) {
+            .x11 => self.x11.setClipboardData(target, items),
+            .wayland => self.wayland.setClipboardData(target, items),
+        }
+    }
+
+    pub fn setClipboardProvider(self: *Window, target: wio.ClipboardTarget, mimes: []const []const u8, provider: wio.ClipboardProvider) void {
+        switch (active) {
+            .x11 => self.x11.setClipboardProvider(target, mimes, provider),
+            .wayland => self.wayland.setClipboardProvider(target, mimes, provider),
+        }
+    }
+
+    pub fn clearClipboard(self: *Window, target: wio.ClipboardTarget) void {
+        switch (active) {
+            .x11 => self.x11.clearClipboard(target),
+            .wayland => self.wayland.clearClipboard(target),
+        }
+    }
+
+    pub fn getClipboardData(self: *Window, target: wio.ClipboardTarget, mime: []const u8, callback: wio.Callback(wio.ClipboardData)) void {
+        switch (active) {
+            .x11 => self.x11.getClipboardData(target, mime, callback),
+            .wayland => self.wayland.getClipboardData(target, mime, callback),
+        }
+    }
+
+    pub fn getClipboardMimeTypes(self: *Window, target: wio.ClipboardTarget, allocator: std.mem.Allocator) ![][]u8 {
+        return switch (active) {
+            .x11 => self.x11.getClipboardMimeTypes(target, allocator),
+            .wayland => self.wayland.getClipboardMimeTypes(target, allocator),
+        };
+    }
+
+    pub fn hasClipboardData(self: *Window, target: wio.ClipboardTarget, mime: []const u8) bool {
+        return switch (active) {
+            .x11 => self.x11.hasClipboardData(target, mime),
+            .wayland => self.wayland.hasClipboardData(target, mime),
+        };
+    }
+
+    pub fn setMinSize(self: *Window, size: ?wio.Size) void {
+        switch (active) {
+            .x11 => self.x11.setMinSize(size),
+            .wayland => self.wayland.setMinSize(size),
+        }
+    }
+
+    pub fn setMaxSize(self: *Window, size: ?wio.Size) void {
+        switch (active) {
+            .x11 => self.x11.setMaxSize(size),
+            .wayland => self.wayland.setMaxSize(size),
+        }
+    }
+
+    pub fn setResizable(self: *Window, resizable: bool) void {
+        switch (active) {
+            .x11 => self.x11.setResizable(resizable),
+            .wayland => self.wayland.setResizable(resizable),
+        }
+    }
+
+    pub fn setBordered(self: *Window, bordered: bool) void {
+        switch (active) {
+            .x11 => self.x11.setBordered(bordered),
+            .wayland => self.wayland.setBordered(bordered),
+        }
+    }
+
+    pub fn setAlwaysOnTop(self: *Window, on_top: bool) void {
+        switch (active) {
+            .x11 => self.x11.setAlwaysOnTop(on_top),
+            .wayland => self.wayland.setAlwaysOnTop(on_top),
+        }
+    }
+
+    pub fn setOpacity(self: *Window, opacity: f32) void {
+        switch (active) {
+            .x11 => self.x11.setOpacity(opacity),
+            .wayland => self.wayland.setOpacity(opacity),
+        }
+    }
+
+    pub fn raise(self: *Window) void {
+        switch (active) {
+            .x11 => self.x11.raise(),
+            .wayland => self.wayland.raise(),
+        }
+    }
+
+    pub fn restore(self: *Window) void {
+        switch (active) {
+            .x11 => self.x11.restore(),
+            .wayland => self.wayland.restore(),
+        }
+    }
+
+    pub fn captureMouse(self: *Window, capture: bool) bool {
+        return switch (active) {
+            .x11 => self.x11.captureMouse(capture),
+            .wayland => self.wayland.captureMouse(capture),
+        };
+    }
+
+    pub fn warpMouse(self: *Window, pos: wio.Position) void {
+        switch (active) {
+            .x11 => self.x11.warpMouse(pos),
+            .wayland => self.wayland.warpMouse(pos),
+        }
+    }
+
+    pub fn getPosition(self: *const Window) wio.Position {
+        return switch (active) {
+            .x11 => self.x11.getPosition(),
+            .wayland => self.wayland.getPosition(),
+        };
+    }
+
+    pub fn getSize(self: *const Window) wio.Size {
+        return switch (active) {
+            .x11 => self.x11.getSize(),
+            .wayland => self.wayland.getSize(),
+        };
+    }
+
+    pub fn getPhysicalSize(self: *const Window) wio.Size {
+        return switch (active) {
+            .x11 => self.x11.getPhysicalSize(),
+            .wayland => self.wayland.getPhysicalSize(),
+        };
+    }
+
+    pub fn getMode(self: *const Window) wio.WindowMode {
+        return switch (active) {
+            .x11 => self.x11.getMode(),
+            .wayland => self.wayland.getMode(),
+        };
+    }
+
+    pub fn isFocused(self: *const Window) bool {
+        return switch (active) {
+            .x11 => self.x11.isFocused(),
+            .wayland => self.wayland.isFocused(),
+        };
+    }
+
+    pub fn isVisible(self: *const Window) bool {
+        return switch (active) {
+            .x11 => self.x11.isVisible(),
+            .wayland => self.wayland.isVisible(),
+        };
+    }
+
+    pub fn getScale(self: *const Window) f32 {
+        return switch (active) {
+            .x11 => self.x11.getScale(),
+            .wayland => self.wayland.getScale(),
+        };
+    }
+
+    pub fn getDisplayId(self: *const Window) wio.DisplayId {
+        return switch (active) {
+            .x11 => self.x11.getDisplayId(),
+            .wayland => self.wayland.getDisplayId(),
+        };
     }
 
     pub fn createFramebuffer(self: *Window, size: wio.Size) !Framebuffer {

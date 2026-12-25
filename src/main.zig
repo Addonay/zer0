@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// Example scene. Input is logical, shader uniforms are physical.
 const Card = struct {
-    pub const fragment align(4) = @embedFile("renderer/card.frag.spv").*;
+    pub const fragment = z.renderer.shaders.card_frag;
     pub const Uniforms = extern struct { box: [4]f32, motion: [4]f32 };
     center: z.Center,
     pointer: ?z.Point = null,

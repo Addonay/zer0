@@ -1,9 +1,9 @@
 //! Compile-time-verified `std140` uniform block ABIs and vertex/instance
-//! layouts matching `src/spirv/shaders.zig` and `spec/44-material-abi.md`.
+//! layouts matching `src/renderer/shaders.zig` and `spec/44-material-abi.md`.
 //! All structs are `extern`, 16-byte lane-aligned, free of pointers, and free
 //! of uninitialized padding bytes.
 const std = @import("std");
-const spirv = @import("../spirv/root.zig");
+const spirv = @import("gpu").spirv;
 
 /// `spec/44-material-abi.md` `demo.foil` exact 48-byte ABI.
 pub const FoilParams = extern struct {
@@ -32,7 +32,7 @@ pub const BlurUniforms = extern struct {
 };
 
 /// Separable 17-tap (9 hardware-bilinear fetches) 1D Gaussian blur kernel
-/// matching `spirv.shaders.buildUiBlurFrag` (`set=0, binding=2`, 48 B std140).
+/// matching `shaders.buildUiBlurFrag` (`set=0, binding=2`, 48 B std140).
 pub const BlurKernelUniforms = extern struct {
     /// `(dir_x, dir_y, w0, 0)` where `dir_xy` is the 1-texel UV step along the pass axis.
     dir_w0: [4]f32,
@@ -103,7 +103,7 @@ pub const ClipUniforms = extern struct {
 };
 
 /// Bounded per-vertex UI primitive record (80 bytes, top-left physical px).
-/// Locations match `spirv.shaders.buildUiQuadVert`.
+/// Locations match `shaders.buildUiQuadVert`.
 pub const UiVertex = extern struct {
     pos: [2]f32, // loc 0: top-left physical framebuffer pixels
     uv: [2]f32, // loc 1: local/atlas UV or (width/sigma, shape mode)

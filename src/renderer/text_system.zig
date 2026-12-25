@@ -3,7 +3,7 @@
 //! Rich spans are reshaped on update because attributes may change in place.
 const std = @import("std");
 const cozmic = @import("cozmic");
-const gpu = @import("../gpu/root.zig");
+const gpu = @import("gpu");
 const utils = @import("../utils/root.zig");
 const scene = @import("../scene/root.zig");
 const atlas_mod = @import("atlas.zig");

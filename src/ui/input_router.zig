@@ -19,13 +19,39 @@ pub const PointerEventKind = enum(u8) {
     wheel,
 };
 
+pub const PointerButton = struct {
+    pub const left: u8 = 0;
+    pub const right: u8 = 1;
+    pub const middle: u8 = 2;
+    pub const back: u8 = 3;
+    pub const forward: u8 = 4;
+};
+
+pub const PointerSource = enum(u8) {
+    mouse,
+    touch,
+    pen,
+};
+
 pub const PointerEvent = struct {
     kind: PointerEventKind,
     position: core.geometry.Point,
     button: u8 = 0,
+    clicks: u8 = 1,
     wheel_dx: f32 = 0,
     wheel_dy: f32 = 0,
+    scroll_inverted: bool = false,
     in_window: bool = true,
+    source: PointerSource = .mouse,
+    pointer_id: u32 = 0,
+    pressure: f32 = 0,
+    tilt_x: f32 = 0,
+    tilt_y: f32 = 0,
+    eraser: bool = false,
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    super: bool = false,
     timestamp_ns: i64 = 0,
 };
 
@@ -36,6 +62,13 @@ pub const KeyCode = enum(u8) {
     escape,
     backspace,
     delete,
+    insert,
+    print_screen,
+    pause,
+    caps_lock,
+    num_lock,
+    scroll_lock,
+    menu,
     arrow_up,
     arrow_down,
     arrow_left,
@@ -80,6 +113,22 @@ pub const KeyCode = enum(u8) {
     digit_7,
     digit_8,
     digit_9,
+    minus,
+    equals,
+    left_bracket,
+    right_bracket,
+    backslash,
+    semicolon,
+    apostrophe,
+    grave,
+    comma,
+    period,
+    slash,
+    kp_add,
+    kp_subtract,
+    kp_multiply,
+    kp_divide,
+    kp_decimal,
     f1,
     f2,
     f3,
@@ -92,15 +141,41 @@ pub const KeyCode = enum(u8) {
     f10,
     f11,
     f12,
+    f13,
+    f14,
+    f15,
+    f16,
+    f17,
+    f18,
+    f19,
+    f20,
+    f21,
+    f22,
+    f23,
+    f24,
+    left_shift,
+    right_shift,
+    left_ctrl,
+    right_ctrl,
+    left_alt,
+    right_alt,
+    left_super,
+    right_super,
 };
 
 pub const KeyEvent = struct {
     code: KeyCode,
+    physical: ?KeyCode = null,
     shift: bool = false,
     ctrl: bool = false,
     alt: bool = false,
     super: bool = false,
+    caps_lock: bool = false,
+    num_lock: bool = false,
+    alt_gr: bool = false,
+    repeat: bool = false,
     down: bool = true,
+    timestamp_ns: i64 = 0,
 };
 
 pub const KeyOutcome = struct {
@@ -129,6 +204,9 @@ pub const RouteOutcome = struct {
     press_outcome: ?press_guard.PressOutcome = null,
     activated: ids.MountId = ids.MountId.invalid(),
     secondary_activated: ids.MountId = ids.MountId.invalid(),
+    middle_activated: ids.MountId = ids.MountId.invalid(),
+    aux_button: u8 = 0,
+    clicks: u8 = 1,
     captured_target: ids.MountId = ids.MountId.invalid(),
     captured: bool = false,
 };
@@ -137,6 +215,7 @@ pub const InputRouter = struct {
     hovered: ids.MountId = ids.MountId.invalid(),
     captured: ids.MountId = ids.MountId.invalid(),
     secondary_pressed: ids.MountId = ids.MountId.invalid(),
+    middle_pressed: ids.MountId = ids.MountId.invalid(),
     press: press_guard.PressGuard = .{},
     pointer_events: u64 = 0,
     key_events: u64 = 0,
@@ -198,6 +277,9 @@ pub const InputRouter = struct {
         if (self.secondary_pressed.isValid() and !tree.isAlive(self.secondary_pressed)) {
             self.secondary_pressed = ids.MountId.invalid();
         }
+        if (self.middle_pressed.isValid() and !tree.isAlive(self.middle_pressed)) {
+            self.middle_pressed = ids.MountId.invalid();
+        }
 
         const actual_target_id = if (resolved_hit) |h| h.mount.id else ids.MountId.invalid();
         const actual_local = if (resolved_hit) |h| h.local_point else ev.position;
@@ -210,6 +292,7 @@ pub const InputRouter = struct {
         out.local_point = if (use_capture) (captured_local orelse ev.position) else actual_local;
         out.captured_target = self.captured;
         out.captured = self.captured.isValid();
+        out.clicks = if (ev.clicks == 0) 1 else ev.clicks;
 
         switch (ev.kind) {
             .move => {
@@ -232,7 +315,7 @@ pub const InputRouter = struct {
                     self.secondary_pressed = ids.MountId.invalid();
                     return out;
                 }
-                if (ev.button == 1) {
+                if (ev.button == PointerButton.right) {
                     self.secondary_pressed = ids.MountId.invalid();
                     if (actual_target_id.isValid()) {
                         if (tree.resolveConst(actual_target_id)) |hn| {
@@ -241,6 +324,22 @@ pub const InputRouter = struct {
                             }
                         }
                     }
+                    return out;
+                }
+                if (ev.button == PointerButton.middle) {
+                    self.middle_pressed = ids.MountId.invalid();
+                    if (actual_target_id.isValid()) {
+                        if (tree.resolveConst(actual_target_id)) |hn| {
+                            if (hn.isEnabled() and hn.isVisible() and !hn.isExiting()) {
+                                self.middle_pressed = actual_target_id;
+                                if (hn.isFocusable()) _ = focus.setFocus(tree, actual_target_id);
+                            }
+                        }
+                    }
+                    return out;
+                }
+                if (ev.button >= PointerButton.back) {
+                    out.aux_button = ev.button;
                     return out;
                 }
                 if (target_id.isValid()) {
@@ -268,7 +367,7 @@ pub const InputRouter = struct {
                 }
             },
             .up => {
-                if (ev.button == 1) {
+                if (ev.button == PointerButton.right) {
                     const prev_sec = self.secondary_pressed;
                     self.secondary_pressed = ids.MountId.invalid();
                     if (overlays.consumeRelease()) {
@@ -283,6 +382,27 @@ pub const InputRouter = struct {
                             }
                         }
                     }
+                    return out;
+                }
+                if (ev.button == PointerButton.middle) {
+                    const prev_mid = self.middle_pressed;
+                    self.middle_pressed = ids.MountId.invalid();
+                    if (overlays.consumeRelease()) {
+                        self.swallowed_releases += 1;
+                        out.release_swallowed = true;
+                        return out;
+                    }
+                    if (prev_mid.isValid() and prev_mid.eql(actual_target_id)) {
+                        if (tree.resolveConst(actual_target_id)) |hn| {
+                            if (hn.isEnabled() and hn.isVisible() and !hn.isExiting()) {
+                                out.middle_activated = actual_target_id;
+                            }
+                        }
+                    }
+                    return out;
+                }
+                if (ev.button >= PointerButton.back) {
+                    out.aux_button = ev.button;
                     return out;
                 }
                 const had_capture = self.captured;
@@ -315,6 +435,7 @@ pub const InputRouter = struct {
             .cancel => {
                 self.captured = ids.MountId.invalid();
                 self.secondary_pressed = ids.MountId.invalid();
+                self.middle_pressed = ids.MountId.invalid();
                 out.captured = false;
                 out.captured_target = ids.MountId.invalid();
                 self.press.cancel();
@@ -355,6 +476,7 @@ pub const InputRouter = struct {
         self.hovered = ids.MountId.invalid();
         self.captured = ids.MountId.invalid();
         self.secondary_pressed = ids.MountId.invalid();
+        self.middle_pressed = ids.MountId.invalid();
         self.press.cancel();
     }
 
@@ -362,6 +484,7 @@ pub const InputRouter = struct {
     pub fn sanitize(self: *InputRouter, tree: *const tree_mod.MountTree) void {
         if (self.hovered.isValid() and !tree.isAlive(self.hovered)) self.hovered = ids.MountId.invalid();
         if (self.secondary_pressed.isValid() and !tree.isAlive(self.secondary_pressed)) self.secondary_pressed = ids.MountId.invalid();
+        if (self.middle_pressed.isValid() and !tree.isAlive(self.middle_pressed)) self.middle_pressed = ids.MountId.invalid();
         if (self.captured.isValid() and !tree.isAlive(self.captured)) {
             self.captured = ids.MountId.invalid();
             self.press.cancel();

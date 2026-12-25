@@ -1,4 +1,5 @@
 const std = @import("std");
+const gpu_build = @import("gpu");
 
 pub fn build(b: *std.Build) !void {
     @setEvalBranchQuota(10_000);
@@ -15,16 +16,22 @@ pub fn build(b: *std.Build) !void {
     test_images.dependOn(&b.addRunArtifact(image_tests).step);
     const wio_mod = try buildWioModule(b, target, optimize);
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
+    const gpu_debug = b.option(bool, "gpu-debug", "GPU validation");
     const opts = b.addOptions();
-    opts.addOption(?bool, "debug", b.option(bool, "gpu-debug", "GPU validation"));
+    opts.addOption(?bool, "debug", gpu_debug);
     opts.addOption(bool, "validate_non_fatal", false);
     opts.addOption(bool, "bundled_fonts", !system_fonts);
+    const gpu_dep = if (gpu_debug) |gd|
+        b.dependency("gpu", .{ .target = target, .optimize = optimize, .@"gpu-debug" = gd })
+    else
+        b.dependency("gpu", .{ .target = target, .optimize = optimize });
     const lib = b.addModule("zer0", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
+            .{ .name = "gpu", .module = gpu_dep.module("gpu") },
             .{ .name = "wuffs", .module = wuffs },
             .{ .name = "wio", .module = wio_mod },
             .{ .name = "zafi", .module = b.dependency("zafi", params).module("zafi") },
@@ -32,6 +39,36 @@ pub fn build(b: *std.Build) !void {
         },
     });
     lib.addOptions("build_options", opts);
+
+    // Compile all retained UI and standalone shaders natively from Zig to SPIR-V
+    // via `gpu.addZigShaderImport` (zero GLSL, zero precompiled .spv blobs, zero
+    // runtime SPIR-V assembly).
+    const zer0_shader_specs = [_]struct { import_name: []const u8, file: []const u8, stage: []const u8 }{
+        .{ .import_name = "spv_ui_quad_vert", .file = "src/renderer/shaders/ui.zig", .stage = "ui_quad_vert" },
+        .{ .import_name = "spv_ui_solid_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_solid_frag" },
+        .{ .import_name = "spv_ui_gradient_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_gradient_frag" },
+        .{ .import_name = "spv_ui_shape_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_shape_frag" },
+        .{ .import_name = "spv_ui_textured_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_textured_frag" },
+        .{ .import_name = "spv_ui_glyph_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_glyph_frag" },
+        .{ .import_name = "spv_ui_blur_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_blur_frag" },
+        .{ .import_name = "spv_ui_downsample_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_downsample_frag" },
+        .{ .import_name = "spv_ui_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_foil_frag" },
+        .{ .import_name = "spv_fullscreen_vert", .file = "src/renderer/shaders/standalone.zig", .stage = "fullscreen_vert" },
+        .{ .import_name = "spv_card_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "card_frag" },
+        .{ .import_name = "spv_solid_color_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "solid_color_frag" },
+        .{ .import_name = "spv_rounded_rect_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "rounded_rect_frag" },
+        .{ .import_name = "spv_textured_quad_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "textured_quad_frag" },
+        .{ .import_name = "spv_blur_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "blur_frag" },
+        .{ .import_name = "spv_foil_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "foil_frag" },
+    };
+    for (zer0_shader_specs) |s| {
+        gpu_build.addZigShaderImport(b, lib, s.import_name, .{
+            .name = b.fmt("zer0-{s}", .{s.stage}),
+            .root_source_file = b.path(s.file),
+            .optimize = optimize,
+            .stage = s.stage,
+        });
+    }
     const spv_target = b.resolveTargetQuery(.{
         .cpu_arch = .spirv32,
         .os_tag = .vulkan,
@@ -174,11 +211,16 @@ pub fn build(b: *std.Build) !void {
     });
     const run_tests = b.addRunArtifact(tests);
     run_tests.addPassthruArgs();
+    const wio_tests = b.addTest(.{ .name = "wio", .root_module = wio_mod });
+    const test_wio = b.step("test-wio", "Run the standalone wio platform unit tests");
+    test_wio.dependOn(&b.addRunArtifact(wio_tests).step);
     const test_all = b.step("test", "Run library tests");
     test_all.dependOn(&run_tests.step);
     test_all.dependOn(test_images);
+    test_all.dependOn(test_wio);
     const check = b.step("check", "Check library, tests and demos");
     check.dependOn(&image_tests.step);
+    check.dependOn(&wio_tests.step);
     const chrome = b.addExecutable(.{
         .name = "zer0-chrome-probe",
         .root_module = b.createModule(.{
@@ -190,6 +232,17 @@ pub fn build(b: *std.Build) !void {
     });
     check.dependOn(&chrome.step);
     b.step("test-chrome", "Exercise a transparent native window on the active display").dependOn(&b.addRunArtifact(chrome).step);
+    const platform_probe = b.addExecutable(.{
+        .name = "zer0-platform-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/platform_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    check.dependOn(&platform_probe.step);
+    b.step("test-platform", "Probe live displays, system theme, power, locales, window controls, and read-only clipboard on the active backend").dependOn(&b.addRunArtifact(platform_probe).step);
     check.dependOn(&tests.step);
     check.dependOn(&b.addExecutable(.{ .name = "check", .root_module = exe.root_module }).step);
     check.dependOn(&b.addExecutable(.{ .name = "check-counter", .root_module = counter_exe.root_module }).step);
@@ -253,7 +306,7 @@ fn buildWioModule(
 
     const system_integration = b.systemIntegrationOption("wio", .{});
     const options = b.addOptions();
-    options.addOption(bool, "drop", false);
+    options.addOption(bool, "drop", true);
     options.addOption(bool, "framebuffer", false);
     options.addOption(bool, "opengl", false);
     options.addOption(bool, "vulkan", false);
@@ -343,8 +396,10 @@ fn buildWioModule(
                     try cimport.appendSlice(b.allocator,
                         \\#include <X11/Xlib.h>
                         \\#include <X11/Xatom.h>
+                        \\#include <X11/Xutil.h>
                         \\#include <X11/XKBlib.h>
                         \\#include <X11/extensions/Xrandr.h>
+                        \\#include <X11/extensions/Xfixes.h>
                         \\#include <X11/Xcursor/Xcursor.h>
                         \\#include <GL/glx.h>
                         \\
@@ -375,6 +430,7 @@ fn buildWioModule(
                         \\#include <fractional-scale-v1-protocol.c>
                         \\#include <text-input-unstable-v3-protocol.c>
                         \\#include <tablet-v2-protocol.c>
+                        \\#include <primary-selection-unstable-v1-protocol.c>
                         \\#include <cursor-shape-v1-protocol.c>
                         \\#include <pointer-constraints-unstable-v1-protocol.c>
                         \\#include <relative-pointer-unstable-v1-protocol.c>
@@ -384,6 +440,8 @@ fn buildWioModule(
                         \\#include <viewporter-client-protocol.h>
                         \\#include <fractional-scale-v1-client-protocol.h>
                         \\#include <text-input-unstable-v3-client-protocol.h>
+                        \\#include <tablet-v2-client-protocol.h>
+                        \\#include <primary-selection-unstable-v1-client-protocol.h>
                         \\#include <cursor-shape-v1-client-protocol.h>
                         \\#include <pointer-constraints-unstable-v1-client-protocol.h>
                         \\#include <relative-pointer-unstable-v1-client-protocol.h>
@@ -413,6 +471,7 @@ fn buildWioModule(
                     if (enable_x11) {
                         module.linkSystemLibrary("x11", .{});
                         module.linkSystemLibrary("xrandr", .{});
+                        module.linkSystemLibrary("xfixes", .{});
                         module.linkSystemLibrary("xcursor", .{});
                     }
                     if (enable_wayland) {

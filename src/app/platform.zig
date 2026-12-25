@@ -5,7 +5,7 @@ const std = @import("std");
 const wio = @import("wio");
 const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
-const gpu = @import("../gpu/root.zig");
+const gpu = @import("gpu");
 const renderer_mod = @import("../renderer/root.zig");
 const vk = renderer_mod.vulkan;
 const runtime_mod = @import("runtime.zig");
@@ -24,14 +24,21 @@ pub fn mapCursor(shape: ui.props.CursorShape) wio.Cursor {
     };
 }
 
-pub fn translateKey(key: wio.Key, mods: wio.Modifiers) ?ui.input_router.KeyEvent {
-    const code: ui.input_router.KeyCode = switch (key) {
+pub fn mapKeyCode(key: wio.Key) ?ui.input_router.KeyCode {
+    return switch (key) {
         .tab => .tab,
         .space => .space,
         .enter, .kp_enter => .enter,
         .escape => .escape,
         .backspace => .backspace,
         .delete => .delete,
+        .insert => .insert,
+        .print_screen => .print_screen,
+        .pause => .pause,
+        .caps_lock => .caps_lock,
+        .num_lock => .num_lock,
+        .scroll_lock => .scroll_lock,
+        .application => .menu,
         .up => .arrow_up,
         .down => .arrow_down,
         .left => .arrow_left,
@@ -76,6 +83,22 @@ pub fn translateKey(key: wio.Key, mods: wio.Modifiers) ?ui.input_router.KeyEvent
         .@"7", .kp_7 => .digit_7,
         .@"8", .kp_8 => .digit_8,
         .@"9", .kp_9 => .digit_9,
+        .minus => .minus,
+        .equals, .kp_equals => .equals,
+        .left_bracket => .left_bracket,
+        .right_bracket => .right_bracket,
+        .backslash, .iso_backslash => .backslash,
+        .semicolon => .semicolon,
+        .apostrophe => .apostrophe,
+        .grave => .grave,
+        .comma, .kp_comma => .comma,
+        .dot => .period,
+        .slash => .slash,
+        .kp_plus => .kp_add,
+        .kp_minus => .kp_subtract,
+        .kp_star => .kp_multiply,
+        .kp_slash => .kp_divide,
+        .kp_dot => .kp_decimal,
         .f1 => .f1,
         .f2 => .f2,
         .f3 => .f3,
@@ -88,15 +111,79 @@ pub fn translateKey(key: wio.Key, mods: wio.Modifiers) ?ui.input_router.KeyEvent
         .f10 => .f10,
         .f11 => .f11,
         .f12 => .f12,
-        else => return null,
+        .f13 => .f13,
+        .f14 => .f14,
+        .f15 => .f15,
+        .f16 => .f16,
+        .f17 => .f17,
+        .f18 => .f18,
+        .f19 => .f19,
+        .f20 => .f20,
+        .f21 => .f21,
+        .f22 => .f22,
+        .f23 => .f23,
+        .f24 => .f24,
+        .left_shift => .left_shift,
+        .right_shift => .right_shift,
+        .left_control => .left_ctrl,
+        .right_control => .right_ctrl,
+        .left_alt => .left_alt,
+        .right_alt => .right_alt,
+        .left_gui => .left_super,
+        .right_gui => .right_super,
+        else => null,
     };
+}
+
+pub fn translateKey(key: wio.Key, mods: wio.Modifiers) ?ui.input_router.KeyEvent {
+    const code = mapKeyCode(key) orelse return null;
     return .{
         .code = code,
+        .physical = code,
         .shift = mods.shift,
         .ctrl = mods.control,
         .alt = mods.alt,
         .super = mods.gui,
+        .caps_lock = mods.caps_lock,
+        .num_lock = mods.num_lock,
+        .alt_gr = mods.alt_gr,
         .down = true,
+    };
+}
+
+pub fn translateKeys(
+    keys: wio.Event.Keys,
+    mods: wio.Modifiers,
+    down: bool,
+    repeat: bool,
+    timestamp_ns: i64,
+) ?ui.input_router.KeyEvent {
+    const logical = mapKeyCode(keys.logical);
+    const physical = mapKeyCode(keys.physical);
+    const code = logical orelse physical orelse return null;
+    return .{
+        .code = code,
+        .physical = physical,
+        .shift = mods.shift,
+        .ctrl = mods.control,
+        .alt = mods.alt,
+        .super = mods.gui,
+        .caps_lock = mods.caps_lock,
+        .num_lock = mods.num_lock,
+        .alt_gr = mods.alt_gr,
+        .repeat = repeat,
+        .down = down,
+        .timestamp_ns = timestamp_ns,
+    };
+}
+
+pub fn mapMouseButton(btn: wio.MouseButton) u8 {
+    return switch (btn) {
+        .left => ui.input_router.PointerButton.left,
+        .right => ui.input_router.PointerButton.right,
+        .middle => ui.input_router.PointerButton.middle,
+        .back => ui.input_router.PointerButton.back,
+        .forward => ui.input_router.PointerButton.forward,
     };
 }
 
@@ -132,6 +219,30 @@ pub fn runWindowWith(
     var physical = logical;
     var scale_hint: f32 = 1.0;
 
+    const RuntimeT = runtime_mod.UiRuntime(App);
+    const DropBridge = struct {
+        runtime: ?*RuntimeT = null,
+
+        fn onDrop(raw: ?*anyopaque, data: wio.DropData) void {
+            const br: *@This() = @ptrCast(@alignCast(raw.?));
+            const rt = br.runtime orelse return;
+            switch (data) {
+                .file => |path| rt.handleOsDrop(.{ .file = path }) catch {},
+                .text => |txt| rt.handleOsDrop(.{ .text = txt }) catch {},
+            }
+        }
+    };
+    var drop_bridge: DropBridge = .{};
+
+    const min_size: ?wio.Size = if (options.min_width != null or options.min_height != null)
+        .{ .width = options.min_width orelse 0, .height = options.min_height orelse 0 }
+    else
+        null;
+    const max_size: ?wio.Size = if (options.max_width != null or options.max_height != null)
+        .{ .width = options.max_width orelse 0, .height = options.max_height orelse 0 }
+    else
+        null;
+
     var window = try wio.Window.create(.{
         .title = options.title,
         .transparent = options.transparent,
@@ -139,6 +250,13 @@ pub fn runWindowWith(
         .app_id = options.app_id,
         .size = logical,
         .scale = 1,
+        .min_size = min_size,
+        .max_size = max_size,
+        .resizable = options.resizable,
+        .bordered = options.bordered,
+        .always_on_top = options.always_on_top,
+        .opacity = options.opacity,
+        .drop_callback = if (options.accept_drops) .{ .function = DropBridge.onDrop, .data = &drop_bridge } else null,
         .event_fn_data = &events,
     });
     defer window.destroy();
@@ -163,7 +281,6 @@ pub fn runWindowWith(
     defer dev.deinit();
     defer ctx.wait_idle();
 
-    const RuntimeT = runtime_mod.UiRuntime(App);
     const runtime = try RuntimeT.createWith(
         allocator,
         io,
@@ -173,6 +290,8 @@ pub fn runWindowWith(
         init_ctx,
     );
     defer runtime.destroy();
+    drop_bridge.runtime = runtime;
+    defer drop_bridge.runtime = null;
     if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
 
     const ClipboardBridge = struct {
@@ -182,6 +301,11 @@ pub fn runWindowWith(
         fn setText(raw: ?*anyopaque, text: []const u8) void {
             const br: *@This() = @ptrCast(@alignCast(raw.?));
             br.window.setClipboardText(text);
+        }
+
+        fn setPrimary(raw: ?*anyopaque, text: []const u8) void {
+            const br: *@This() = @ptrCast(@alignCast(raw.?));
+            br.window.setPrimarySelectionText(text);
         }
 
         fn onPaste(raw: ?*anyopaque, text: []const u8) void {
@@ -198,12 +322,26 @@ pub fn runWindowWith(
                 .data = raw,
             });
         }
+
+        fn requestPrimaryPaste(raw: ?*anyopaque) void {
+            const br: *@This() = @ptrCast(@alignCast(raw.?));
+            if (br.runtime == null) return;
+            br.window.getPrimarySelectionText(.{
+                .function = onPaste,
+                .data = raw,
+            });
+        }
     };
     var clip_bridge: ClipboardBridge = .{ .window = &window, .runtime = runtime };
     defer clip_bridge.runtime = null;
     runtime.fields.set_clip_ctx = &clip_bridge;
     runtime.fields.set_clip_fn = ClipboardBridge.setText;
     runtime.fields.request_clip_fn = ClipboardBridge.requestPaste;
+    runtime.fields.set_primary_fn = ClipboardBridge.setPrimary;
+    runtime.fields.request_primary_fn = ClipboardBridge.requestPrimaryPaste;
+
+    // Notify initial OS system theme when App handles theme sync.
+    try runtime.handleSystemThemeChanged(wio.getSystemTheme());
 
     var ime_enabled = false;
     defer if (ime_enabled) window.disableTextInput();
@@ -216,6 +354,8 @@ pub fn runWindowWith(
     var mods: wio.Modifiers = .{};
     var pointer_pos: core.geometry.Point = core.geometry.Point.zero;
     var pointer_inside = false;
+    var active_touches: std.StaticBitSet(256) = .empty;
+    var touch_positions: [256]core.geometry.Point = @splat(core.geometry.Point.zero);
     var visible = false;
     var last_cursor: ui.props.CursorShape = .default;
     var last = std.Io.Clock.awake.now(io);
@@ -228,6 +368,7 @@ pub fn runWindowWith(
         const now = std.Io.Clock.awake.now(io);
         const dt = @as(f64, @floatFromInt(@max(0, last.durationTo(now).toNanoseconds()))) / 1e9;
         last = now;
+        const event_ts_ns: i64 = @intCast(@max(0, now.nanoseconds - start_ns));
 
         while (events.pop()) |event| {
             if (@hasDecl(App, "onNativeEvent")) try runtime.app.onNativeEvent(&window, event);
@@ -258,41 +399,194 @@ pub fn runWindowWith(
                 .mouse => |pos| {
                     pointer_inside = pos.x >= 0 and pos.y >= 0 and pos.x < logical.width and pos.y < logical.height;
                     pointer_pos = core.geometry.Point.init(@floatFromInt(pos.x), @floatFromInt(pos.y));
-                    try runtime.handlePointer(.{ .kind = .move, .position = pointer_pos, .in_window = pointer_inside });
+                    try runtime.handlePointer(.{
+                        .kind = .move,
+                        .position = pointer_pos,
+                        .in_window = pointer_inside,
+                        .shift = mods.shift,
+                        .ctrl = mods.control,
+                        .alt = mods.alt,
+                        .super = mods.gui,
+                        .timestamp_ns = event_ts_ns,
+                    });
+                },
+                .mouse_precise => |pos| {
+                    const lw: f32 = @floatFromInt(logical.width);
+                    const lh: f32 = @floatFromInt(logical.height);
+                    pointer_inside = pos.x >= 0 and pos.y >= 0 and pos.x < lw and pos.y < lh;
+                    pointer_pos = core.geometry.Point.init(pos.x, pos.y);
                 },
                 .mouse_leave => {
                     pointer_inside = false;
                     runtime.handlePointerLeave();
                 },
                 .unfocused => {
+                    mods = .{};
+                    active_touches = .empty;
                     runtime.handleWindowUnfocused();
                 },
                 .mouse_press => |btn| {
-                    if (btn == .left) {
-                        pointer_inside = true;
-                        try runtime.handlePointer(.{ .kind = .down, .position = pointer_pos, .button = 0, .in_window = true });
-                    } else if (btn == .right) {
-                        pointer_inside = true;
-                        try runtime.handlePointer(.{ .kind = .down, .position = pointer_pos, .button = 1, .in_window = true });
-                    }
+                    pointer_inside = true;
+                    const exact = wio.getMousePosition();
+                    if (exact.x != 0 or exact.y != 0) pointer_pos = core.geometry.Point.init(exact.x, exact.y);
+                    try runtime.handlePointer(.{
+                        .kind = .down,
+                        .position = pointer_pos,
+                        .button = mapMouseButton(btn),
+                        .clicks = wio.getLastClickCount(btn),
+                        .in_window = true,
+                        .shift = mods.shift,
+                        .ctrl = mods.control,
+                        .alt = mods.alt,
+                        .super = mods.gui,
+                        .timestamp_ns = event_ts_ns,
+                    });
                 },
                 .mouse_release => |btn| {
-                    if (btn == .left) {
-                        try runtime.handlePointer(.{ .kind = .up, .position = pointer_pos, .button = 0, .in_window = pointer_inside });
-                    } else if (btn == .right) {
-                        try runtime.handlePointer(.{ .kind = .up, .position = pointer_pos, .button = 1, .in_window = pointer_inside });
-                    }
+                    try runtime.handlePointer(.{
+                        .kind = .up,
+                        .position = pointer_pos,
+                        .button = mapMouseButton(btn),
+                        .clicks = wio.getLastClickCount(btn),
+                        .in_window = pointer_inside,
+                        .shift = mods.shift,
+                        .ctrl = mods.control,
+                        .alt = mods.alt,
+                        .super = mods.gui,
+                        .timestamp_ns = event_ts_ns,
+                    });
                 },
                 .scroll_vertical => |dy| {
+                    const inv = wio.getLastScrollMeta().inverted;
                     if (mods.shift) {
-                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dy });
+                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dy, .scroll_inverted = inv, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .timestamp_ns = event_ts_ns });
                     } else {
-                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dy = dy });
+                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dy = dy, .scroll_inverted = inv, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .timestamp_ns = event_ts_ns });
                     }
                 },
                 .scroll_horizontal => |dx| {
-                    try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dx });
+                    const inv = wio.getLastScrollMeta().inverted;
+                    try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dx, .scroll_inverted = inv, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .timestamp_ns = event_ts_ns });
                 },
+                .touch => |t| {
+                    const pt = core.geometry.Point.init(@floatFromInt(t.x), @floatFromInt(t.y));
+                    const is_new = !active_touches.isSet(t.id);
+                    active_touches.set(t.id);
+                    touch_positions[t.id] = pt;
+                    try runtime.handleTouch(.{
+                        .id = t.id,
+                        .kind = if (is_new) .down else .move,
+                        .position = pt,
+                    });
+                    // Primary finger synthesizes pointer interaction (SDL3 touch->mouse pattern).
+                    if (t.id == 0) {
+                        pointer_pos = pt;
+                        pointer_inside = true;
+                        try runtime.handlePointer(.{
+                            .kind = if (is_new) .down else .move,
+                            .position = pt,
+                            .button = ui.input_router.PointerButton.left,
+                            .source = .touch,
+                            .pointer_id = t.id,
+                            .in_window = true,
+                            .timestamp_ns = event_ts_ns,
+                        });
+                    }
+                },
+                .touch_end => |te| {
+                    const was_active = active_touches.isSet(te.id);
+                    active_touches.unset(te.id);
+                    const last_pt = touch_positions[te.id];
+                    try runtime.handleTouch(.{
+                        .id = te.id,
+                        .kind = if (te.ignore) .cancel else .up,
+                        .position = last_pt,
+                    });
+                    if (was_active and te.id == 0) {
+                        try runtime.handlePointer(.{
+                            .kind = if (te.ignore) .cancel else .up,
+                            .position = last_pt,
+                            .button = ui.input_router.PointerButton.left,
+                            .source = .touch,
+                            .pointer_id = te.id,
+                            .in_window = !te.ignore,
+                            .timestamp_ns = event_ts_ns,
+                        });
+                    }
+                },
+                .pen => |pen| {
+                    try runtime.handlePen(pen);
+                    const pt = core.geometry.Point.init(pen.x, pen.y);
+                    pointer_pos = pt;
+                    switch (pen.kind) {
+                        .down => try runtime.handlePointer(.{
+                            .kind = .down,
+                            .position = pt,
+                            .button = ui.input_router.PointerButton.left,
+                            .source = .pen,
+                            .pointer_id = pen.pen_id,
+                            .pressure = pen.pressure,
+                            .tilt_x = pen.tilt_x,
+                            .tilt_y = pen.tilt_y,
+                            .eraser = pen.eraser,
+                            .timestamp_ns = event_ts_ns,
+                        }),
+                        .up => try runtime.handlePointer(.{
+                            .kind = .up,
+                            .position = pt,
+                            .button = ui.input_router.PointerButton.left,
+                            .source = .pen,
+                            .pointer_id = pen.pen_id,
+                            .pressure = 0,
+                            .tilt_x = pen.tilt_x,
+                            .tilt_y = pen.tilt_y,
+                            .eraser = pen.eraser,
+                            .timestamp_ns = event_ts_ns,
+                        }),
+                        .motion => try runtime.handlePointer(.{
+                            .kind = .move,
+                            .position = pt,
+                            .source = .pen,
+                            .pointer_id = pen.pen_id,
+                            .pressure = pen.pressure,
+                            .tilt_x = pen.tilt_x,
+                            .tilt_y = pen.tilt_y,
+                            .eraser = pen.eraser,
+                            .timestamp_ns = event_ts_ns,
+                        }),
+                        .button_down, .button_up => {
+                            const mapped: u8 = switch (pen.button) {
+                                1 => ui.input_router.PointerButton.right,
+                                2 => ui.input_router.PointerButton.middle,
+                                3 => ui.input_router.PointerButton.back,
+                                else => ui.input_router.PointerButton.forward,
+                            };
+                            try runtime.handlePointer(.{
+                                .kind = if (pen.kind == .button_down) .down else .up,
+                                .position = pt,
+                                .button = mapped,
+                                .source = .pen,
+                                .pointer_id = pen.pen_id,
+                                .pressure = pen.pressure,
+                                .tilt_x = pen.tilt_x,
+                                .tilt_y = pen.tilt_y,
+                                .eraser = pen.eraser,
+                                .timestamp_ns = event_ts_ns,
+                            });
+                        },
+                        .proximity_in, .proximity_out => {},
+                    }
+                },
+                .gesture_zoom => |z| try runtime.handleGesture(.{ .zoom = z }),
+                .gesture_rotate => |r| try runtime.handleGesture(.{ .rotate = r }),
+                .gesture_commit => try runtime.handleGesture(.commit),
+                .gesture_ignore => try runtime.handleGesture(.cancel),
+                .drop_begin => try runtime.handleOsDrop(.begin),
+                .drop_position => |pos| try runtime.handleOsDrop(.{ .position = core.geometry.Point.init(@floatFromInt(pos.x), @floatFromInt(pos.y)) }),
+                .drop_end => try runtime.handleOsDrop(.end),
+                .display_added, .display_removed, .display_changed, .window_display_changed => try runtime.handleDisplayEvent(event),
+                .clipboard_changed => |upd| try runtime.handleClipboardChanged(upd),
+                .system_theme_changed => |theme| try runtime.handleSystemThemeChanged(theme),
                 .char => |cp| {
                     if (!mods.control) {
                         try runtime.handleChar(cp);
@@ -310,42 +604,46 @@ pub fn runWindowWith(
                 .key_press => |k| {
                     if (k.physical == .escape) {
                         if (runtime.drag.mount.isValid() or runtime.isComposing() or runtime.hasOpenOverlay()) {
-                            try runtime.handleKey(.{ .code = .escape, .shift = mods.shift, .ctrl = mods.control, .down = true });
+                            try runtime.handleKey(.{ .code = .escape, .physical = .escape, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .down = true, .timestamp_ns = event_ts_ns });
                             continue;
                         }
                         if (options.escape_quits) {
                             if (options.trace) printTrace(runtime);
                             return;
                         }
-                        try runtime.handleKey(.{ .code = .escape, .shift = mods.shift, .ctrl = mods.control, .down = true });
+                        try runtime.handleKey(.{ .code = .escape, .physical = .escape, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .down = true, .timestamp_ns = event_ts_ns });
                         continue;
                     }
-                    if (translateKey(k.physical, mods)) |kev| {
+                    if (translateKeys(k, mods, true, false, event_ts_ns)) |kev| {
                         try runtime.handleKey(kev);
                     }
                 },
                 .key_repeat => |k| {
-                    if (translateKey(k.physical, mods)) |kev| {
-                        if (kev.code == .backspace or kev.code == .delete or
-                            kev.code == .arrow_left or kev.code == .arrow_right or
-                            kev.code == .arrow_up or kev.code == .arrow_down or
-                            kev.code == .home or kev.code == .end or
-                            kev.code == .page_up or kev.code == .page_down)
-                        {
-                            try runtime.handleKey(kev);
-                        }
+                    if (translateKeys(k, mods, true, true, event_ts_ns)) |kev| {
+                        try runtime.handleKey(kev);
+                    }
+                },
+                .key_release => |k| {
+                    if (translateKeys(k, mods, false, false, event_ts_ns)) |kev| {
+                        try runtime.handleKey(kev);
                     }
                 },
                 else => {},
             }
 
-            if (runtime.ime_state_changed) {
+            if (runtime.ime_state_changed or (ime_enabled and runtime.ime_area_dirty)) {
                 runtime.ime_state_changed = false;
+                runtime.ime_area_dirty = false;
                 const want_ime = runtime.isInputFocused();
-                if (want_ime and !ime_enabled) {
-                    window.enableTextInput(.{ .cursor = null });
-                    ime_enabled = true;
-                } else if (!want_ime and ime_enabled) {
+                if (want_ime) {
+                    const ime_opts = runtime.focusedInputImeOptions() orelse wio.TextInputOptions{};
+                    if (!ime_enabled) {
+                        window.enableTextInput(ime_opts);
+                        ime_enabled = true;
+                    } else {
+                        window.setTextInputArea(ime_opts);
+                    }
+                } else if (ime_enabled) {
                     window.disableTextInput();
                     ime_enabled = false;
                 }

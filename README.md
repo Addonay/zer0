@@ -6,11 +6,12 @@ An experimental native Zig desktop UI library. The first runnable example, **Aft
 
 ## Try it on Linux
 
-Use Zig 0.17.1 with a Wayland or X11 session and a Vulkan 1.3 driver. The first build needs access to the pinned Zig packages. The checked-in SPIR-V means ordinary builds do not need a shader compiler.
+Use Zig 0.17.1 with a Wayland or X11 session and a Vulkan 1.3 driver. The first build needs access to the pinned Zig packages. All shaders are written in native Zig and compiled directly to SPIR-V by Zig 0.17.1 with no external shader compiler.
 
 ```sh
 zig build check
 zig build test
+zig build test-platform
 zig build test-vulkan
 zig build run
 zig build run -- --smoke
@@ -87,12 +88,7 @@ xvfb-run -a -s "-screen 0 1280x900x24" env XDG_SESSION_TYPE=x11 \
 python3 scripts/verify_counter_x11.py
 ```
 
-Note: `src/spirv/` emits pure-Zig SPIR-V 1.3 for the retained renderer; the GLSL commands below apply only to the preserved Afterglow control shader pair.
-
-```sh
-glslc src/renderer/fullscreen.vert -o src/renderer/fullscreen.vert.spv
-glslc src/renderer/card.frag -o src/renderer/card.frag.spv
-```
+Note: All shaders in `zer0` (both the retained UI renderer and the Afterglow control card) are authored in native Zig (`src/renderer/shaders/ui.zig`, `src/renderer/shaders/standalone.zig`) and compiled ahead-of-time directly to SPIR-V by Zig `0.17.1` via `gpu.addZigShaderImport` with zero GLSL and zero external shader compilers.
 
 ## Library boundary
 
@@ -107,7 +103,7 @@ The package exports the `zer0` module in [src/root.zig](src/root.zig):
   - [src/app/runtime.zig](src/app/runtime.zig): `UiRuntime(App)` (`create`/`createWith`) with pre-reserved transactional action swaps, `actions_moved` ownership disarm, `recycle_snap` exclusive double-buffer snapshot reuse, `OverlayStack` sync, `MotionEngine`, `GpuRenderer`, and strict `candidate_snap` → `displayed_snap` promotion (successful `present()` / `executePass()` fallback boundary until OS display-confirmation timing is wired).
   - [src/app/platform.zig](src/app/platform.zig): `runWindow` / `runWindowWith` hosting native Linux Wayland/X11 `wio` windows, IME text input toggling, clipboard callbacks, key repeat, and swapchain presentation.
 - **Hot-path & safety optimizations:** Fixed the `ScopeSignal` double-free in `ensureScope`, armed/disarmed `next_actions`/`next_owners` ownership in `rebuildAndCommit`, pre-reserved action swaps before `commitSubtreeInto`, added `rollbackAppended` + transactional `FenwickHeights`/canvas/virtual-list backup restoration on partial registration failure, added full `errdefer` coverage in `createWith`, preserved externally managed `.virtual_list` children across parent-scope rebuilds in `reconciler.zig`, clamped stale `scroll.offsets` in `syncVirtualLists`, added `SceneSnapshot.reset` exclusive buffer recycling, pooled `pass_builds` and `group_stack` in `GpuRenderer`, stack-buffered `TransformTree.ensureWorld`, reusable `diffSnapshotsReusable` / clean-skip `AccessibilityBridge.publishBorrowed`, O(1) `TextEngine.glyph_lookup` hash cache + `ShapedLabel.emitToSnapshotCached` glyph quad caching + 64-entry content-aware `LabelCache` LRU pool, `.scroll` offscreen leaf viewport culling, `GpuRenderer.prepareSnapshot` consecutive-op state memoization + `DrawPacket.clip_id` fast-path, `MountTree`/`Reconciler` scratch & property-list pooling, and `UiRuntime.frame_arena` zero-steady-alloc per-frame stop storage.
-- **Integrated windowing (`src/platform/wio/`):** The local Wio fork now lives directly inside [src/platform/wio](src/platform/wio) (built as the `wio` module by `build.zig` with no `vendor/` directory), preserving X11/Wayland support, borrowed native surfaces, deadline-based timed waits, and `v0.1.0` transparent/custom-chrome extensions.
+- **Integrated windowing & platform (`src/platform/wio/`, `zer0.platform`):** The local Wio fork lives directly inside [src/platform/wio](src/platform/wio) (built as the `wio` module by `build.zig`), with Wayland and X11 monitor enumeration (`wl_output` v4, XRandR + `_NET_WORKAREA`), XDG Desktop Portal theme/power/locale queries, multi-MIME clipboard + Primary Selection (`wl_data_device`, `zwp_primary_selection_v1`, X11 `INCR` + `XFixes`), 5-button mouse, multi-click, high-resolution scroll, Wayland tablet/pen (`zwp_tablet_v2`), touch, drag-and-drop, IME caret areas (`zwp_text_input_v3`, XIM), window constraints/controls, borrowed native surfaces, deadline-based timed waits, and transparent/custom-chrome extensions.
 - **Typed authoring:** [src/counter_main.zig](src/counter_main.zig), [src/motion_probe_main.zig](src/motion_probe_main.zig), [src/interact_main.zig](src/interact_main.zig), [examples/quick-open.zig](examples/quick-open.zig), and [examples/controls.zig](examples/controls.zig) consume only public `zer0.ui.View(Action)`, `zer0.reactive`, and `zer0.app.runWindow` / `runWindowWith`.
 
 ## Full-path list benchmarks (`ReleaseFast`, CPU preparation only)

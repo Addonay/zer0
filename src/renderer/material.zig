@@ -3,7 +3,7 @@
 //! through their last completion serial (`spec/16-materials.md`, `spec/44-material-abi.md`).
 const std = @import("std");
 const utils = @import("../utils/root.zig");
-const gpu = @import("../gpu/root.zig");
+const gpu = @import("gpu");
 
 pub const Domain = enum(u8) {
     local_fill,
@@ -157,10 +157,10 @@ test "material registry hashes schemas deterministically and defers retired pipe
     try std.testing.expectEqual(m.schemaHash(), m.schemaHash());
     try std.testing.expect(m.artifactKey(.full, "a") != m.artifactKey(.reduced, "a"));
 
-    const spirv = @import("../spirv/root.zig");
-    const vs = try spirv.shaders.buildFullscreenVert(std.testing.allocator);
+    const shaders = @import("shaders.zig");
+    const vs = try shaders.buildFullscreenVert(std.testing.allocator);
     defer std.testing.allocator.free(vs);
-    const fs = try spirv.shaders.buildSolidColorFrag(std.testing.allocator);
+    const fs = try shaders.buildSolidColorFrag(std.testing.allocator);
     defer std.testing.allocator.free(fs);
     const sh = try dev.createShader(.{
         .stages = .{ .render = .{

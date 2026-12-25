@@ -15,8 +15,89 @@ pub var audioDefaultInputFn: ?*const fn (?*anyopaque, wio.AudioDevice) void = un
 pub var audio_default_input_fn_data: ?*anyopaque = undefined;
 
 pub var wait = false;
+pub var keyboard_state: wio.KeyboardState = .{};
+pub var mouse_buttons: wio.MouseButtons = .{};
+pub var mouse_position: wio.MousePosition = .{};
+pub var multi_click: wio.MultiClickTracker = .{};
+pub var last_scroll_meta: wio.ScrollMeta = .{};
+pub var fallback_clipboard: [2]wio.ClipboardStore = .{ .{}, .{} };
+pub var next_display_id: wio.DisplayId = 1;
+
+pub fn allocDisplayId() wio.DisplayId {
+    const id = next_display_id;
+    next_display_id +%= 1;
+    if (next_display_id == 0) next_display_id = 1;
+    return id;
+}
+
+pub fn resetState() void {
+    keyboard_state.clear();
+    mouse_buttons = .{};
+    mouse_position = .{};
+    multi_click.reset();
+    last_scroll_meta = .{};
+    for (&fallback_clipboard) |*store| store.deinit(allocator);
+    fallback_clipboard = .{ .{}, .{} };
+    next_display_id = 1;
+}
+
+pub fn buttonIndex(btn: wio.MouseButton) u8 {
+    return switch (btn) {
+        .left => 0,
+        .right => 1,
+        .middle => 2,
+        .back => 3,
+        .forward => 4,
+    };
+}
 
 pub fn sendEvent(data: ?*anyopaque, event: wio.Event) void {
+    switch (event) {
+        .key_press => |k| keyboard_state.onKeyDown(@intFromEnum(k.physical)),
+        .key_release => |k| keyboard_state.onKeyUp(@intFromEnum(k.physical)),
+        .modifiers => |m| keyboard_state.modifiers = m,
+        .unfocused => {
+            keyboard_state.clear();
+            mouse_buttons = .{};
+            multi_click.reset();
+        },
+        .mouse => |pos| {
+            const fx: f32 = @floatFromInt(pos.x);
+            const fy: f32 = @floatFromInt(pos.y);
+            mouse_position = .{ .x = fx, .y = fy };
+            multi_click.onMotionAbs(fx, fy);
+        },
+        .mouse_precise => |pos| {
+            mouse_position = pos;
+            multi_click.onMotionAbs(pos.x, pos.y);
+        },
+        .mouse_relative => |delta| {
+            multi_click.onMotionDelta(@floatFromInt(delta.x), @floatFromInt(delta.y));
+        },
+        .mouse_press => |btn| {
+            switch (btn) {
+                .left => mouse_buttons.left = true,
+                .right => mouse_buttons.right = true,
+                .middle => mouse_buttons.middle = true,
+                .back => mouse_buttons.back = true,
+                .forward => mouse_buttons.forward = true,
+            }
+            const now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+            _ = multi_click.onButtonDown(buttonIndex(btn), now_ns);
+        },
+        .mouse_release => |btn| {
+            switch (btn) {
+                .left => mouse_buttons.left = false,
+                .right => mouse_buttons.right = false,
+                .middle => mouse_buttons.middle = false,
+                .back => mouse_buttons.back = false,
+                .forward => mouse_buttons.forward = false,
+            }
+        },
+        .scroll_meta => |meta| last_scroll_meta = meta,
+        else => {},
+    }
+
     eventFn(data, event);
 
     if (wio.event_thread) {

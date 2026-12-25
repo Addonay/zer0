@@ -1,5 +1,5 @@
-//! Pure-Zig GPU renderer connecting `src/spirv/` (built-in binary SPIR-V 1.3
-//! shaders with zero external compiler calls), `src/gpu/` (`Device`/`Pass`),
+//! Pure-Zig GPU renderer connecting `gpu.spirv` (built-in binary SPIR-V 1.3
+//! shaders with zero external compiler calls), `gpu` (`Device`/`Pass`),
 //! and `src/scene/` (`SceneSnapshot` with real `TransformTree`, `ClipTree`,
 //! nested rounded clips, and isolated offscreen opacity groups).
 //!
@@ -7,7 +7,7 @@
 //! - `local_bounds` on each `PaintOp` are logical coordinates inside its `TransformId`.
 //! - `TransformTree.ensureWorld` maps local corners to logical window coordinates.
 //! - Multiplying by `snap.scale_factor` gives top-left physical framebuffer pixels.
-//! - `spirv.shaders.buildUiQuadVert` maps top-left physical pixels to Vulkan's
+//! - `shaders.buildUiQuadVert` maps top-left physical pixels to Vulkan's
 //!   flipped-viewport NDC (`(-1, +1)` top-left, `(+1, -1)` bottom-right).
 //!
 //! Strict prepare-before-pass contract:
@@ -17,8 +17,8 @@
 //!   unsupported-op checks) runs inside `prepareSnapshot` BEFORE `beginPass`.
 //!   A failed prepare never opens, partially encodes, or commits a GPU pass.
 const std = @import("std");
-const gpu = @import("../gpu/root.zig");
-const spirv = @import("../spirv/root.zig");
+const gpu = @import("gpu");
+const shaders = @import("shaders.zig");
 const scene = @import("../scene/root.zig");
 const abi = @import("abi.zig");
 const pipeline_cache = @import("pipeline_cache.zig");
@@ -196,23 +196,23 @@ pub const GpuRenderer = struct {
     group_height: u32 = 0,
     group_format: gpu.PixelFormat = .rgba8,
 
-    // Pure-Zig SPIR-V bytecode retained for diagnostics & hot rebuild.
-    vs_ui_quad: []align(4) u8,
-    fs_ui_solid: []align(4) u8,
-    fs_ui_shape: []align(4) u8,
-    fs_ui_textured: []align(4) u8,
-    fs_ui_glyph: []align(4) u8,
-    fs_ui_foil: []align(4) u8,
+    // AOT-compiled native Zig SPIR-V bytecode (zero runtime allocations).
+    vs_ui_quad: []align(4) const u8 = &shaders.ui_quad_vert,
+    fs_ui_solid: []align(4) const u8 = &shaders.ui_solid_frag,
+    fs_ui_shape: []align(4) const u8 = &shaders.ui_shape_frag,
+    fs_ui_textured: []align(4) const u8 = &shaders.ui_textured_frag,
+    fs_ui_glyph: []align(4) const u8 = &shaders.ui_glyph_frag,
+    fs_ui_foil: []align(4) const u8 = &shaders.ui_foil_frag,
 
     // Compiled GPU shader handles.
     sh_gradient: gpu.Shader,
-    fs_gradient: []align(4) u8,
+    fs_gradient: []align(4) const u8 = &shaders.ui_gradient_frag,
     sh_solid: gpu.Shader,
     sh_shape: gpu.Shader,
     sh_blur: gpu.Shader,
-    fs_blur: []align(4) u8,
+    fs_blur: []align(4) const u8 = &shaders.ui_blur_frag,
     sh_downsample: gpu.Shader,
-    fs_downsample: []align(4) u8,
+    fs_downsample: []align(4) const u8 = &shaders.ui_downsample_frag,
     sh_textured: gpu.Shader,
     sh_glyph: gpu.Shader,
     sh_foil: gpu.Shader,
@@ -223,18 +223,15 @@ pub const GpuRenderer = struct {
 
     pub fn init(allocator: std.mem.Allocator, dev: *gpu.Device, max_vertices: usize) !GpuRenderer {
         const cap = @max(max_vertices, 6);
-        const vs_ui_quad = try spirv.shaders.buildUiQuadVert(allocator);
-        errdefer allocator.free(vs_ui_quad);
-        const fs_ui_solid = try spirv.shaders.buildUiSolidFrag(allocator);
-        errdefer allocator.free(fs_ui_solid);
-        const fs_ui_shape = try spirv.shaders.buildUiShapeFrag(allocator);
-        errdefer allocator.free(fs_ui_shape);
-        const fs_ui_textured = try spirv.shaders.buildUiSampledFrag(allocator, false);
-        errdefer allocator.free(fs_ui_textured);
-        const fs_ui_glyph = try spirv.shaders.buildUiSampledFrag(allocator, true);
-        errdefer allocator.free(fs_ui_glyph);
-        const fs_ui_foil = try spirv.shaders.buildUiFoilFrag(allocator);
-        errdefer allocator.free(fs_ui_foil);
+        const vs_ui_quad: []align(4) const u8 = &shaders.ui_quad_vert;
+        const fs_ui_solid: []align(4) const u8 = &shaders.ui_solid_frag;
+        const fs_ui_shape: []align(4) const u8 = &shaders.ui_shape_frag;
+        const fs_ui_textured: []align(4) const u8 = &shaders.ui_textured_frag;
+        const fs_ui_glyph: []align(4) const u8 = &shaders.ui_glyph_frag;
+        const fs_ui_foil: []align(4) const u8 = &shaders.ui_foil_frag;
+        const fs_gradient: []align(4) const u8 = &shaders.ui_gradient_frag;
+        const fs_blur: []align(4) const u8 = &shaders.ui_blur_frag;
+        const fs_downsample: []align(4) const u8 = &shaders.ui_downsample_frag;
 
         var cache = pipeline_cache.PipelineCache.init(allocator);
         errdefer cache.deinit(dev);
@@ -258,8 +255,6 @@ pub const GpuRenderer = struct {
             .{ .stage = .fragment, .view = 0, .sampler = 0 },
         };
 
-        const fs_gradient = try spirv.shaders.buildGradientFrag(allocator);
-        errdefer allocator.free(fs_gradient);
         const sh_gradient = try cache.createSpirvShader(dev, vs_ui_quad, fs_gradient, .{
             .stages = .{ .render = .{
                 .vertex = .{ .code = .{ .bytecode = vs_ui_quad } },
@@ -284,8 +279,6 @@ pub const GpuRenderer = struct {
             .uniform_blocks = &ubos,
             .label = "zer0_ui_shape",
         });
-        const fs_blur = try spirv.shaders.buildUiBlurFrag(allocator);
-        errdefer allocator.free(fs_blur);
         const sh_blur = try cache.createSpirvShader(dev, vs_ui_quad, fs_blur, .{
             .stages = .{ .render = .{
                 .vertex = .{ .code = .{ .bytecode = vs_ui_quad } },
@@ -297,8 +290,6 @@ pub const GpuRenderer = struct {
             .texture_sampler_pairs = &tex_pairs,
             .label = "zer0_ui_blur",
         });
-        const fs_downsample = try spirv.shaders.buildUiDownsampleFrag(allocator);
-        errdefer allocator.free(fs_downsample);
         const sh_downsample = try cache.createSpirvShader(dev, vs_ui_quad, fs_downsample, .{
             .stages = .{ .render = .{
                 .vertex = .{ .code = .{ .bytecode = vs_ui_quad } },
@@ -400,15 +391,6 @@ pub const GpuRenderer = struct {
         if (self.sampler_linear != .invalid) self.dev.destroy(self.sampler_linear);
         if (self.vbuf != .invalid) self.dev.destroy(self.vbuf);
         self.cache.deinit(self.dev);
-        self.allocator.free(self.fs_ui_foil);
-        self.allocator.free(self.fs_ui_glyph);
-        self.allocator.free(self.fs_downsample);
-        self.allocator.free(self.fs_blur);
-        self.allocator.free(self.fs_ui_textured);
-        self.allocator.free(self.fs_ui_shape);
-        self.allocator.free(self.fs_gradient);
-        self.allocator.free(self.fs_ui_solid);
-        self.allocator.free(self.vs_ui_quad);
         self.* = undefined;
     }
 

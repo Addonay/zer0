@@ -229,6 +229,98 @@ pub const TextField = struct {
         self.caret = self.buffer.items.len;
     }
 
+    /// Double-click word selection at UTF-8 byte `offset` (selects contiguous
+    /// word characters, punctuation, or whitespace run).
+    pub fn selectWordAt(self: *TextField, offset: usize) void {
+        const bytes = self.buffer.items;
+        if (bytes.len == 0) {
+            self.anchor = 0;
+            self.caret = 0;
+            return;
+        }
+        const pos = @min(offset, bytes.len);
+        const probe = if (pos < bytes.len) pos else prevGraphemeBoundary(bytes, pos);
+        const cls = byteClass(bytes[probe]);
+
+        var start = probe;
+        while (start > 0) {
+            const p = prevGraphemeBoundary(bytes, start);
+            if (byteClass(bytes[p]) != cls) break;
+            start = p;
+        }
+        var end = nextGraphemeBoundary(bytes, probe);
+        while (end < bytes.len) {
+            if (byteClass(bytes[end]) != cls) break;
+            end = nextGraphemeBoundary(bytes, end);
+        }
+        self.anchor = start;
+        self.caret = end;
+    }
+
+    pub fn moveWordLeft(self: *TextField, extend: bool) void {
+        const bytes = self.buffer.items;
+        var pos = self.caret;
+        while (pos > 0) {
+            const p = prevGraphemeBoundary(bytes, pos);
+            if (byteClass(bytes[p]) != .space) break;
+            pos = p;
+        }
+        if (pos > 0) {
+            const cls = byteClass(bytes[prevGraphemeBoundary(bytes, pos)]);
+            while (pos > 0) {
+                const p = prevGraphemeBoundary(bytes, pos);
+                if (byteClass(bytes[p]) != cls) break;
+                pos = p;
+            }
+        }
+        self.caret = pos;
+        if (!extend) self.anchor = pos;
+    }
+
+    pub fn moveWordRight(self: *TextField, extend: bool) void {
+        const bytes = self.buffer.items;
+        var pos = self.caret;
+        while (pos < bytes.len and byteClass(bytes[pos]) == .space) {
+            pos = nextGraphemeBoundary(bytes, pos);
+        }
+        if (pos < bytes.len) {
+            const cls = byteClass(bytes[pos]);
+            while (pos < bytes.len and byteClass(bytes[pos]) == cls) {
+                pos = nextGraphemeBoundary(bytes, pos);
+            }
+        }
+        self.caret = pos;
+        if (!extend) self.anchor = pos;
+    }
+
+    pub fn deleteWordBackward(self: *TextField) !bool {
+        if (self.read_only) return false;
+        if (self.hasSelection()) {
+            try self.deleteSelection();
+            return true;
+        }
+        if (self.caret == 0) return false;
+        const orig = self.caret;
+        self.moveWordLeft(true);
+        if (self.caret == orig) return false;
+        try self.deleteSelection();
+        return true;
+    }
+
+    pub fn deleteWordForward(self: *TextField) !bool {
+        if (self.read_only) return false;
+        if (self.hasSelection()) {
+            try self.deleteSelection();
+            return true;
+        }
+        if (self.caret >= self.buffer.items.len) return false;
+        const orig = self.caret;
+        self.moveWordRight(true);
+        if (self.caret == orig) return false;
+        try self.deleteSelection();
+        return true;
+    }
+
     pub fn moveLeft(self: *TextField, extend: bool) void {
         if (!extend and self.hasSelection()) {
             self.caret = self.selectionRange().start;
@@ -314,6 +406,14 @@ fn prevGraphemeBoundary(bytes: []const u8, offset: usize) usize {
 fn nextGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset >= bytes.len) return bytes.len;
     return cozmic.unicode.nextGraphemeEnd(bytes, offset);
+}
+
+const CharClass = enum { word, space, punct };
+
+fn byteClass(b: u8) CharClass {
+    if (b == ' ' or b == '\t' or b == '\n' or b == '\r') return .space;
+    if (std.ascii.isAlphanumeric(b) or b == '_' or b >= 0x80) return .word;
+    return .punct;
 }
 
 test "text field supports UTF-8 editing, IME preedit, undo/redo, selection, and masking" {

@@ -11,6 +11,7 @@ var imports: extern struct {
     wl_display_connect: *const fn (name: [*c]const u8) callconv(.c) ?*h.struct_wl_display,
     wl_display_disconnect: *const fn (display: ?*h.struct_wl_display) callconv(.c) void,
     wl_display_get_fd: *const fn (display: ?*h.struct_wl_display) callconv(.c) c_int,
+    wl_display_flush: *const fn (display: ?*h.struct_wl_display) callconv(.c) c_int,
     wl_display_roundtrip: *const fn (display: ?*h.struct_wl_display) callconv(.c) c_int,
     wl_display_dispatch: *const fn (display: ?*h.struct_wl_display) callconv(.c) c_int,
     wl_proxy_get_version: *const fn (proxy: ?*h.struct_wl_proxy) callconv(.c) u32,
@@ -26,6 +27,7 @@ var imports: extern struct {
     xkb_state_new: *const fn (keymap: ?*h.struct_xkb_keymap) callconv(.c) ?*h.struct_xkb_state,
     xkb_state_unref: *const fn (state: ?*h.struct_xkb_state) callconv(.c) void,
     xkb_state_update_mask: *const fn (state: ?*h.struct_xkb_state, depressed_mods: h.xkb_mod_mask_t, latched_mods: h.xkb_mod_mask_t, locked_mods: h.xkb_mod_mask_t, depressed_layout: h.xkb_layout_index_t, latched_layout: h.xkb_layout_index_t, locked_layout: h.xkb_layout_index_t) callconv(.c) h.enum_xkb_state_component,
+    xkb_state_mod_name_is_active: *const fn (state: ?*h.struct_xkb_state, name: [*c]const u8, type: h.enum_xkb_state_component) callconv(.c) c_int,
     xkb_state_key_get_one_sym: *const fn (state: ?*h.struct_xkb_state, key: h.xkb_keycode_t) callconv(.c) h.xkb_keysym_t,
     xkb_keysym_to_utf32: *const fn (keysym: h.xkb_keysym_t) callconv(.c) u32,
     xkb_compose_table_new_from_locale: *const fn (context: ?*h.struct_xkb_context, locale: [*c]const u8, flags: h.enum_xkb_compose_compile_flags) callconv(.c) ?*h.struct_xkb_compose_table,
@@ -43,6 +45,10 @@ var imports: extern struct {
     libdecor_frame_resize: *const fn (?*h.struct_libdecor_frame, ?*h.wl_seat, u32, c_uint) callconv(.c) void,
     libdecor_frame_move: *const fn (?*h.struct_libdecor_frame, ?*h.wl_seat, u32) callconv(.c) void,
     libdecor_frame_set_visibility: *const fn (?*h.struct_libdecor_frame, bool) callconv(.c) void,
+    libdecor_frame_set_min_content_size: *const fn (?*h.struct_libdecor_frame, c_int, c_int) callconv(.c) void,
+    libdecor_frame_set_max_content_size: *const fn (?*h.struct_libdecor_frame, c_int, c_int) callconv(.c) void,
+    libdecor_frame_set_capabilities: *const fn (?*h.struct_libdecor_frame, h.enum_libdecor_capabilities) callconv(.c) void,
+    libdecor_frame_unset_capabilities: *const fn (?*h.struct_libdecor_frame, h.enum_libdecor_capabilities) callconv(.c) void,
     libdecor_frame_map: *const fn (frame: ?*h.struct_libdecor_frame) callconv(.c) void,
     libdecor_configuration_get_window_state: *const fn (configuration: ?*h.struct_libdecor_configuration, window_state: [*c]h.enum_libdecor_window_state) callconv(.c) bool,
     libdecor_configuration_get_content_size: *const fn (configuration: ?*h.struct_libdecor_configuration, frame: ?*h.struct_libdecor_frame, width: [*c]c_int, height: [*c]c_int) callconv(.c) bool,
@@ -78,6 +84,178 @@ const c = if (build_options.system_integration) h else &imports;
 
 const egl = internal.egl(c, h);
 
+const TrackedOutput = struct {
+    id: wio.DisplayId,
+    registry_name: u32,
+    wl_output: *h.wl_output,
+    version: u32,
+    info: wio.DisplayInfo = .{},
+    modes_pending: std.ArrayList(wio.DisplayMode) = .empty,
+    raw_x: i32 = 0,
+    raw_y: i32 = 0,
+    raw_scale: i32 = 1,
+    raw_transform: i32 = 0,
+    raw_phys_w: u32 = 0,
+    raw_phys_h: u32 = 0,
+    has_name_v4: bool = false,
+    has_desc_v4: bool = false,
+    initial_done: bool = false,
+    name_buf: [128]u8 = undefined,
+    name_len: usize = 0,
+    conn_buf: [64]u8 = undefined,
+    conn_len: usize = 0,
+
+    fn destroy(self: *TrackedOutput) void {
+        self.modes_pending.deinit(internal.allocator);
+        if (self.info.name.len > 0) internal.allocator.free(self.info.name);
+        if (self.info.connector.len > 0) internal.allocator.free(self.info.connector);
+        if (self.info.modes.len > 0) internal.allocator.free(self.info.modes);
+        if (self.version >= 3) {
+            h.wl_output_release(self.wl_output);
+        } else {
+            h.wl_output_destroy(self.wl_output);
+        }
+        internal.allocator.destroy(self);
+    }
+};
+
+const OfferWrapper = struct {
+    mimes: std.ArrayList([]u8) = .empty,
+    is_self: bool = false,
+    has_uri: bool = false,
+    has_text: bool = false,
+
+    fn create() ?*OfferWrapper {
+        const w = internal.allocator.create(OfferWrapper) catch return null;
+        w.* = .{};
+        return w;
+    }
+
+    fn destroy(self: *OfferWrapper) void {
+        for (self.mimes.items) |m| internal.allocator.free(m);
+        self.mimes.deinit(internal.allocator);
+        internal.allocator.destroy(self);
+    }
+
+    fn addMime(self: *OfferWrapper, mime: []const u8) void {
+        if (std.mem.eql(u8, mime, globals.selfOriginMime())) {
+            self.is_self = true;
+            return;
+        }
+        if (std.mem.eql(u8, mime, "text/uri-list")) self.has_uri = true;
+        if (wio.input_state.isTextMime(mime)) self.has_text = true;
+        for (self.mimes.items) |existing| {
+            if (std.mem.eql(u8, existing, mime)) return;
+        }
+        const dup = internal.allocator.dupe(u8, mime) catch return;
+        self.mimes.append(internal.allocator, dup) catch internal.allocator.free(dup);
+    }
+
+    fn hasMime(self: *const OfferWrapper, mime: []const u8) bool {
+        for (self.mimes.items) |m| {
+            if (std.mem.eql(u8, m, mime)) return true;
+        }
+        return false;
+    }
+
+    fn bestTextMime(self: *const OfferWrapper) ?[]const u8 {
+        for (wio.input_state.text_mime_types) |tm| {
+            if (self.hasMime(tm)) return tm;
+        }
+        return null;
+    }
+};
+
+const PointerFrame = struct {
+    has_v120_v: bool = false,
+    has_v120_h: bool = false,
+    v120_v: i32 = 0,
+    v120_h: i32 = 0,
+    has_disc_v: bool = false,
+    has_disc_h: bool = false,
+    disc_v: i32 = 0,
+    disc_h: i32 = 0,
+    has_cont_v: bool = false,
+    has_cont_h: bool = false,
+    cont_v: f32 = 0,
+    cont_h: f32 = 0,
+    source: wio.ScrollSource = .unknown,
+    inverted: bool = false,
+    meta_dirty: bool = false,
+
+    fn reset(self: *PointerFrame) void {
+        self.has_v120_v = false;
+        self.has_v120_h = false;
+        self.v120_v = 0;
+        self.v120_h = 0;
+        self.has_disc_v = false;
+        self.has_disc_h = false;
+        self.disc_v = 0;
+        self.disc_h = 0;
+        self.has_cont_v = false;
+        self.has_cont_h = false;
+        self.cont_v = 0;
+        self.cont_h = 0;
+        self.meta_dirty = false;
+    }
+};
+
+const TrackedPenTool = struct {
+    pen_id: wio.PenId,
+    wl_tool: *h.zwp_tablet_tool_v2,
+    tool: wio.PenTool = .pen,
+    eraser: bool = false,
+    focus: ?*Window = null,
+    in_proximity: bool = false,
+    tip_down: bool = false,
+    x: f32 = 0,
+    y: f32 = 0,
+    pressure: f32 = 0,
+    tilt_x: f32 = 0,
+    tilt_y: f32 = 0,
+    distance: f32 = 0,
+    rotation: f32 = 0,
+    slider: f32 = 0,
+    held_buttons: u8 = 0,
+    // Atomic frame pending fields (SDL3 `tablet_tool_handle_frame` pattern).
+    pending_prox_in: bool = false,
+    pending_prox_out: bool = false,
+    pending_down: bool = false,
+    pending_up: bool = false,
+    pending_motion: bool = false,
+    pending_btn_count: u8 = 0,
+    pending_btns: [8]struct { btn: u8, down: bool } = undefined,
+
+    fn makeEvent(self: *const TrackedPenTool, kind: wio.PenEventKind, button: u8) wio.PenEvent {
+        return .{
+            .pen_id = self.pen_id,
+            .tool = self.tool,
+            .kind = kind,
+            .x = self.x,
+            .y = self.y,
+            .pressure = self.pressure,
+            .tilt_x = self.tilt_x,
+            .tilt_y = self.tilt_y,
+            .distance = self.distance,
+            .rotation = self.rotation,
+            .slider = self.slider,
+            .eraser = self.eraser,
+            .in_proximity = self.in_proximity,
+            .tip_down = self.tip_down,
+            .button = button,
+        };
+    }
+
+    fn clearPending(self: *TrackedPenTool) void {
+        self.pending_prox_in = false;
+        self.pending_prox_out = false;
+        self.pending_down = false;
+        self.pending_up = false;
+        self.pending_motion = false;
+        self.pending_btn_count = 0;
+    }
+};
+
 pub var globals: struct {
     libwayland_client: DynLib = undefined,
     libxkbcommon: DynLib = undefined,
@@ -88,8 +266,10 @@ pub var globals: struct {
     display: *h.wl_display = undefined,
     registry: *h.wl_registry = undefined,
     compositor: ?*h.wl_compositor = null,
+    compositor_version: u32 = 0,
     shm: ?*h.wl_shm = null,
     seat: ?*h.wl_seat = null,
+    seat_version: u32 = 0,
     keyboard: ?*h.wl_keyboard = null,
     pointer: ?*h.wl_pointer = null,
     touch: ?*h.wl_touch = null,
@@ -101,6 +281,9 @@ pub var globals: struct {
     relative_pointer_manager: ?*h.zwp_relative_pointer_manager_v1 = null,
     pointer_gestures: ?*h.zwp_pointer_gestures_v1 = null,
     data_device_manager: ?*h.wl_data_device_manager = null,
+    data_device_manager_version: u32 = 0,
+    primary_selection_manager: ?*h.zwp_primary_selection_device_manager_v1 = null,
+    tablet_manager: ?*h.zwp_tablet_manager_v2 = null,
     activation: ?*h.xdg_activation_v1 = null,
 
     text_input: ?*h.zwp_text_input_v3 = null,
@@ -109,7 +292,15 @@ pub var globals: struct {
     gesture_pinch: ?*h.zwp_pointer_gesture_pinch_v1 = null,
     data_device: ?*h.wl_data_device = null,
     data_offer: ?*h.wl_data_offer = null,
+    data_offer_wrapper: ?*OfferWrapper = null,
     data_source: ?*h.wl_data_source = null,
+    primary_device: ?*h.zwp_primary_selection_device_v1 = null,
+    primary_offer: ?*h.zwp_primary_selection_offer_v1 = null,
+    primary_offer_wrapper: ?*OfferWrapper = null,
+    primary_source: ?*h.zwp_primary_selection_source_v1 = null,
+    tablet_seat: ?*h.zwp_tablet_seat_v2 = null,
+    pen_tools: std.ArrayList(*TrackedPenTool) = .empty,
+    next_pen_id: wio.PenId = 1,
 
     xkb: *h.xkb_context = undefined,
     keymap: ?*h.xkb_keymap = null,
@@ -119,11 +310,14 @@ pub var globals: struct {
 
     libdecor_context: *h.libdecor = undefined,
 
+    outputs: std.ArrayList(*TrackedOutput) = .empty,
     windows: std.AutoHashMapUnmanaged(*Window, void) = .empty,
     keyboard_focus: ?*Window = null,
     pointer_focus: ?*Window = null,
     gesture_focus: ?*Window = null,
     modifiers: wio.Modifiers = .{},
+    lr_mods: wio.Modifiers = .{},
+    pointer_frame: PointerFrame = .{},
     last_serial: u32 = 0,
     pointer_enter_serial: u32 = 0,
     repeat_period: i32 = 0,
@@ -136,18 +330,26 @@ pub var globals: struct {
     commit_string: std.ArrayList(u8) = .empty,
     touch_ids: std.StaticBitSet(256) = .empty,
     touch_info: std.AutoHashMapUnmanaged(i32, struct { public_id: u8, window: *Window }) = .empty,
-    clipboard_text: []const u8 = "",
+    clipboard: [2]wio.ClipboardStore = .{ .{}, .{} },
+    pending_clipboard_bind: bool = false,
+    pending_primary_bind: bool = false,
+    self_origin_buf: [64]u8 = undefined,
+    self_origin_len: usize = 0,
+    initialized: bool = false,
 
     drop: if (build_options.drop) struct {
-        pending_drag_has_uri: bool = false,
-        pending_drag_has_text: bool = false,
         drag_offer: ?*h.wl_data_offer = null,
+        drag_wrapper: ?*OfferWrapper = null,
         drag_has_uri: bool = false,
         drag_has_text: bool = false,
         drag_serial: u32 = 0,
         drag_window: ?*Window = null,
         drag_dropped: bool = false,
     } else struct {} = .{},
+
+    fn selfOriginMime(self: *const @This()) []const u8 {
+        return self.self_origin_buf[0..self.self_origin_len];
+    }
 } = .{};
 
 const exports = if (!build_options.system_integration) struct {
@@ -199,9 +401,13 @@ pub fn init() !bool {
     defer c.xkb_compose_table_unref(compose_table);
     if (compose_table) |_| globals.compose_state = c.xkb_compose_state_new(compose_table, h.XKB_COMPOSE_STATE_NO_FLAGS);
 
+    const origin = std.fmt.bufPrint(&globals.self_origin_buf, "application/x-zer0-source-id-{d}", .{std.c.getpid()}) catch "application/x-zer0-source-id";
+    globals.self_origin_len = origin.len;
+
     globals.registry = h.wl_display_get_registry(globals.display) orelse return error.Unexpected;
     errdefer destroyProxies();
     _ = h.wl_registry_add_listener(globals.registry, &registry_listener, null);
+    // Roundtrip 1: receive all globals (compositor, seat, outputs, managers).
     _ = c.wl_display_roundtrip(globals.display);
     if (globals.compositor == null) return error.Unexpected;
 
@@ -222,7 +428,27 @@ pub fn init() !bool {
                 _ = h.wl_data_device_add_listener(globals.data_device, &data_device_listener, null);
             }
         }
+
+        if (globals.primary_selection_manager) |psm| {
+            globals.primary_device = h.zwp_primary_selection_device_manager_v1_get_device(psm, globals.seat);
+            if (globals.primary_device) |pd| {
+                _ = h.zwp_primary_selection_device_v1_add_listener(pd, &primary_device_listener, null);
+            }
+        }
+
+        if (globals.tablet_manager) |tm| {
+            globals.tablet_seat = h.zwp_tablet_manager_v2_get_tablet_seat(tm, globals.seat);
+            if (globals.tablet_seat) |ts| {
+                _ = h.zwp_tablet_seat_v2_add_listener(ts, &tablet_seat_listener, null);
+            }
+        }
     }
+
+    // Roundtrip 2 (SDL3 pattern): drain wl_output geometry/mode/name/done,
+    // seat capabilities, and initial clipboard/primary offers before returning!
+    _ = c.wl_display_roundtrip(globals.display);
+    updatePrimaryOutput();
+    globals.initialized = true;
 
     if (build_options.opengl) {
         try egl.init(globals.display);
@@ -238,7 +464,19 @@ pub fn deinit() void {
         globals.libwayland_egl.close();
     }
 
-    internal.allocator.free(globals.clipboard_text);
+    for (&globals.clipboard) |*store| store.deinit(internal.allocator);
+    if (globals.data_offer_wrapper) |w| w.destroy();
+    if (globals.primary_offer_wrapper) |w| w.destroy();
+    if (build_options.drop) {
+        if (globals.drop.drag_wrapper) |w| w.destroy();
+    }
+    for (globals.pen_tools.items) |pt| {
+        h.zwp_tablet_tool_v2_destroy(pt.wl_tool);
+        internal.allocator.destroy(pt);
+    }
+    globals.pen_tools.deinit(internal.allocator);
+    for (globals.outputs.items) |out| out.destroy();
+    globals.outputs.deinit(internal.allocator);
     globals.touch_info.deinit(internal.allocator);
     globals.commit_string.deinit(internal.allocator);
     globals.preedit_string.deinit(internal.allocator);
@@ -262,6 +500,12 @@ pub fn deinit() void {
 
 fn destroyProxies() void {
     if (build_options.framebuffer) if (globals.shm) |_| h.wl_shm_destroy(globals.shm);
+    if (globals.tablet_seat) |ts| h.zwp_tablet_seat_v2_destroy(ts);
+    if (globals.tablet_manager) |tm| h.zwp_tablet_manager_v2_destroy(tm);
+    if (globals.primary_source) |ps| h.zwp_primary_selection_source_v1_destroy(ps);
+    if (globals.primary_offer) |po| h.zwp_primary_selection_offer_v1_destroy(po);
+    if (globals.primary_device) |pd| h.zwp_primary_selection_device_v1_destroy(pd);
+    if (globals.primary_selection_manager) |psm| h.zwp_primary_selection_device_manager_v1_destroy(psm);
     if (globals.data_source) |_| h.wl_data_source_destroy(globals.data_source);
     if (globals.data_offer) |_| h.wl_data_offer_destroy(globals.data_offer);
     if (globals.data_device) |_| h.wl_data_device_destroy(globals.data_device);
@@ -285,6 +529,202 @@ fn destroyProxies() void {
     h.wl_registry_destroy(globals.registry);
 }
 
+fn broadcastEvent(event: wio.Event) void {
+    var iter = globals.windows.keyIterator();
+    while (iter.next()) |win| {
+        internal.sendEvent(win.*.event_fn_data, event);
+    }
+}
+
+fn setInputSerial(serial: u32) void {
+    globals.last_serial = serial;
+    if (globals.pending_clipboard_bind) {
+        globals.pending_clipboard_bind = false;
+        bindClipboardSource(.system);
+    }
+    if (globals.pending_primary_bind) {
+        globals.pending_primary_bind = false;
+        bindClipboardSource(.primary);
+    }
+}
+
+pub fn getDisplays(allocator: std.mem.Allocator) !wio.DisplayList {
+    var ready_count: usize = 0;
+    for (globals.outputs.items) |out| {
+        if (out.initial_done) ready_count += 1;
+    }
+    if (ready_count == 0) return wio.DisplayList.empty(allocator);
+    var infos = try allocator.alloc(wio.DisplayInfo, ready_count);
+    defer allocator.free(infos);
+    var idx: usize = 0;
+    for (globals.outputs.items) |out| {
+        if (out.initial_done) {
+            infos[idx] = out.info;
+            idx += 1;
+        }
+    }
+    return wio.display.cloneDisplayList(allocator, infos);
+}
+
+pub fn getPrimaryDisplayId() wio.DisplayId {
+    for (globals.outputs.items) |out| {
+        if (out.initial_done and out.info.is_primary) return out.id;
+    }
+    for (globals.outputs.items) |out| {
+        if (out.initial_done) return out.id;
+    }
+    return wio.invalid_display_id;
+}
+
+fn updatePrimaryOutput() void {
+    var best: ?*TrackedOutput = null;
+    for (globals.outputs.items) |out| {
+        out.info.is_primary = false;
+        if (!out.initial_done) continue;
+        if (best == null) {
+            best = out;
+            continue;
+        }
+        const b = best.?;
+        // SDL3 Wayland primary selection heuristic:
+        // (0,0) origin first -> landscape > portrait -> larger native area -> higher refresh -> lower scale.
+        const a_origin = (out.info.bounds.x == 0 and out.info.bounds.y == 0);
+        const b_origin = (b.info.bounds.x == 0 and b.info.bounds.y == 0);
+        if (a_origin != b_origin) {
+            if (a_origin) best = out;
+            continue;
+        }
+        const a_land = out.info.bounds.width >= out.info.bounds.height;
+        const b_land = b.info.bounds.width >= b.info.bounds.height;
+        if (a_land != b_land) {
+            if (a_land) best = out;
+            continue;
+        }
+        const a_area: u64 = @as(u64, out.info.current_mode.width) * out.info.current_mode.height;
+        const b_area: u64 = @as(u64, b.info.current_mode.width) * b.info.current_mode.height;
+        if (a_area != b_area) {
+            if (a_area > b_area) best = out;
+            continue;
+        }
+        if (out.info.current_mode.refresh_rate_mhz > b.info.current_mode.refresh_rate_mhz + 4000) {
+            best = out;
+        }
+    }
+    if (best) |b| b.info.is_primary = true;
+}
+
+/// Non-blocking poll-bounded pipe reader (prevents deadlocks on wedged clipboard peers).
+fn readPipeBounded(fd: std.c.fd_t, timeout_ms: c_int, out: *std.ArrayList(u8)) bool {
+    _ = std.c.fcntl(fd, std.c.F.SETFL, @as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+    var buf: [4096]u8 = undefined;
+    const deadline_ms = std.Io.Clock.awake.now(internal.io).toMilliseconds() + timeout_ms;
+    while (true) {
+        const now_ms = std.Io.Clock.awake.now(internal.io).toMilliseconds();
+        const rem = deadline_ms - now_ms;
+        if (rem <= 0) return out.items.len > 0;
+        const pr = std.c.poll(&pfd, 1, std.math.lossyCast(c_int, rem));
+        if (pr <= 0) return out.items.len > 0;
+        while (true) {
+            const n = std.c.read(fd, &buf, buf.len);
+            if (n > 0) {
+                out.appendSlice(internal.allocator, buf[0..@intCast(n)]) catch return false;
+            } else if (n == 0) {
+                return true;
+            } else {
+                const err = std.c.errno(n);
+                if (err == .AGAIN) break;
+                if (err == .INTR) continue;
+                return false;
+            }
+        }
+    }
+}
+
+/// Non-blocking poll-bounded pipe writer (avoids blocking event loop or crashing on dead peer).
+fn writePipeSafe(fd: std.c.fd_t, bytes: []const u8) void {
+    defer _ = std.c.close(fd);
+    if (bytes.len == 0) return;
+    _ = std.c.fcntl(fd, std.c.F.SETFL, @as(u32, @bitCast(std.c.O{ .NONBLOCK = true })));
+    var offset: usize = 0;
+    const deadline_ms = std.Io.Clock.awake.now(internal.io).toMilliseconds() + 500;
+    while (offset < bytes.len) {
+        var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+        const rem = deadline_ms - std.Io.Clock.awake.now(internal.io).toMilliseconds();
+        if (rem <= 0) break;
+        const pr = std.c.poll(&pfd, 1, std.math.lossyCast(c_int, rem));
+        if (pr <= 0 or (pfd[0].revents & (std.c.POLL.ERR | std.c.POLL.HUP | std.c.POLL.NVAL)) != 0) break;
+        const chunk = @min(bytes.len - offset, 4096);
+        const n = std.c.write(fd, bytes[offset..].ptr, chunk);
+        if (n > 0) {
+            offset += @intCast(n);
+        } else {
+            const err = std.c.errno(n);
+            if (err == .AGAIN or err == .INTR) continue;
+            break;
+        }
+    }
+}
+
+fn bindClipboardSource(target: wio.ClipboardTarget) void {
+    const store = &globals.clipboard[@intFromEnum(target)];
+    if (!store.owned) return;
+
+    if (globals.last_serial == 0) {
+        if (target == .system) globals.pending_clipboard_bind = true else globals.pending_primary_bind = true;
+        return;
+    }
+
+    switch (target) {
+        .system => {
+            const ddm = globals.data_device_manager orelse return;
+            const dd = globals.data_device orelse return;
+            const new_src = h.wl_data_device_manager_create_data_source(ddm) orelse return;
+            _ = h.wl_data_source_add_listener(new_src, &data_source_listener, @ptrFromInt(store.sequence));
+            // Offer synthetic self-origin MIME (SDL3 pattern) so self-selection echo is detected.
+            const self_z = internal.allocator.dupeSentinel(u8, globals.selfOriginMime(), 0) catch null;
+            if (self_z) |sz| {
+                defer internal.allocator.free(sz);
+                h.wl_data_source_offer(new_src, sz.ptr);
+            }
+            const n = store.mimeCount();
+            for (0..n) |i| {
+                const mz = internal.allocator.dupeSentinel(u8, store.mimeAt(i), 0) catch continue;
+                defer internal.allocator.free(mz);
+                h.wl_data_source_offer(new_src, mz.ptr);
+            }
+            // Atomic handoff: set new source BEFORE destroying previous source!
+            const old = globals.data_source;
+            globals.data_source = new_src;
+            h.wl_data_device_set_selection(dd, new_src, globals.last_serial);
+            if (old) |o| h.wl_data_source_destroy(o);
+            _ = c.wl_display_flush(globals.display);
+        },
+        .primary => {
+            const psm = globals.primary_selection_manager orelse return;
+            const pd = globals.primary_device orelse return;
+            const new_src = h.zwp_primary_selection_device_manager_v1_create_source(psm) orelse return;
+            _ = h.zwp_primary_selection_source_v1_add_listener(new_src, &primary_source_listener, @ptrFromInt(store.sequence));
+            const self_z = internal.allocator.dupeSentinel(u8, globals.selfOriginMime(), 0) catch null;
+            if (self_z) |sz| {
+                defer internal.allocator.free(sz);
+                h.zwp_primary_selection_source_v1_offer(new_src, sz.ptr);
+            }
+            const n = store.mimeCount();
+            for (0..n) |i| {
+                const mz = internal.allocator.dupeSentinel(u8, store.mimeAt(i), 0) catch continue;
+                defer internal.allocator.free(mz);
+                h.zwp_primary_selection_source_v1_offer(new_src, mz.ptr);
+            }
+            const old = globals.primary_source;
+            globals.primary_source = new_src;
+            h.zwp_primary_selection_device_v1_set_selection(pd, new_src, globals.last_serial);
+            if (old) |o| h.zwp_primary_selection_source_v1_destroy(o);
+            _ = c.wl_display_flush(globals.display);
+        },
+    }
+}
+
 pub fn update() void {
     _ = c.wl_display_roundtrip(globals.display);
 
@@ -301,6 +741,8 @@ pub fn update() void {
 
 pub const Window = struct {
     mapped: bool = true,
+    focused: bool = false,
+    mode: wio.WindowMode = .normal,
     event_fn_data: ?*anyopaque,
     surface: *h.wl_surface,
     frame: *h.libdecor_frame,
@@ -312,7 +754,15 @@ pub const Window = struct {
     frame_callback: ?*h.wl_callback = null,
     draw_available_events: bool = false,
     size: wio.Size,
+    physical_size: wio.Size = .{ .width = 0, .height = 0 },
+    min_size: ?wio.Size = null,
+    max_size: ?wio.Size = null,
+    resizable: bool = true,
+    bordered: bool = true,
     scale: f32 = 1,
+    preferred_buffer_scale: f32 = 1,
+    outputs: std.ArrayList(wio.DisplayId) = .empty,
+    display_id: wio.DisplayId = wio.invalid_display_id,
     cursor: u32 = h.WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
     relative_mouse: ?wio.RelativeMouseOptions = null,
     drop: if (build_options.drop) struct {
@@ -339,8 +789,16 @@ pub const Window = struct {
             .surface = surface,
             .frame = frame,
             .size = options.size,
+            .physical_size = options.size,
+            .min_size = options.min_size,
+            .max_size = options.max_size,
+            .resizable = options.resizable,
+            .bordered = options.bordered and !options.custom_chrome,
+            .display_id = getPrimaryDisplayId(),
             .drop = if (build_options.drop) .{ .callback = options.drop_callback } else .{},
         };
+
+        _ = h.wl_surface_add_listener(surface, &surface_listener, self);
 
         if (globals.viewporter) |_| {
             self.viewport = h.wp_viewporter_get_viewport(globals.viewporter, surface);
@@ -361,7 +819,8 @@ pub const Window = struct {
         if (self.fractional_scale == null) internal.sendEvent(self.event_fn_data, .{ .scale = 1 });
 
         h.wl_surface_commit(surface);
-        if (options.custom_chrome) c.libdecor_frame_set_visibility(frame, false);
+        if (!self.bordered) c.libdecor_frame_set_visibility(frame, false);
+        self.applyMinMaxConstraints();
         c.libdecor_frame_map(frame);
         while (!self.configured) {
             if (c.wl_display_dispatch(globals.display) == -1) return error.Unexpected;
@@ -395,7 +854,11 @@ pub const Window = struct {
             globals.keyboard_focus = null;
             globals.repeat_key = 0;
         }
+        for (globals.pen_tools.items) |pt| {
+            if (pt.focus == self) pt.focus = null;
+        }
         _ = globals.windows.remove(self);
+        self.outputs.deinit(internal.allocator);
 
         while (true) {
             var iter = globals.touch_info.iterator();
@@ -426,18 +889,29 @@ pub const Window = struct {
     pub fn enableTextInput(self: *Window, options: wio.TextInputOptions) void {
         self.text_options = options;
         if (globals.keyboard_focus == self) {
-            if (globals.text_input) |_| {
-                h.zwp_text_input_v3_enable(globals.text_input);
-                if (options.cursor) |cursor| {
-                    h.zwp_text_input_v3_set_cursor_rectangle(globals.text_input, cursor.x, cursor.y, 0, 0);
-                }
-                h.zwp_text_input_v3_commit(globals.text_input);
+            if (globals.text_input) |ti| {
+                h.zwp_text_input_v3_enable(ti);
+                applyTextInputOptions(ti, options);
+                h.zwp_text_input_v3_commit(ti);
+            }
+        }
+    }
+
+    pub fn setTextInputArea(self: *Window, options: wio.TextInputOptions) void {
+        const was_enabled = self.text_options != null;
+        self.text_options = options;
+        if (globals.keyboard_focus == self) {
+            if (globals.text_input) |ti| {
+                if (!was_enabled) h.zwp_text_input_v3_enable(ti);
+                applyTextInputOptions(ti, options);
+                h.zwp_text_input_v3_commit(ti);
             }
         }
     }
 
     pub fn disableTextInput(self: *Window) void {
         self.text_options = null;
+        if (globals.compose_state) |cs| c.xkb_compose_state_reset(cs);
         if (globals.keyboard_focus == self) {
             if (globals.text_input) |_| {
                 h.zwp_text_input_v3_disable(globals.text_input);
@@ -574,42 +1048,303 @@ pub const Window = struct {
         h.xdg_activation_token_v1_commit(token);
     }
 
-    pub fn setClipboardText(_: *Window, text: []const u8) void {
-        if (globals.data_device_manager == null or globals.data_device == null) return;
-
-        internal.allocator.free(globals.clipboard_text);
-        globals.clipboard_text = internal.allocator.dupe(u8, text) catch "";
-
-        if (globals.data_source) |_| h.wl_data_source_destroy(globals.data_source);
-        globals.data_source = h.wl_data_device_manager_create_data_source(globals.data_device_manager);
-        _ = h.wl_data_source_add_listener(globals.data_source, &data_source_listener, null);
-        h.wl_data_source_offer(globals.data_source, "text/plain;charset=utf-8");
-        h.wl_data_device_set_selection(globals.data_device, globals.data_source, globals.last_serial);
-    }
-
-    pub fn getClipboardText(_: *Window, callback: wio.Callback([]const u8)) void {
-        if (globals.data_offer == null) return;
-        var pipe: [2]i32 = undefined;
-        if (std.c.pipe(&pipe) == -1) return;
-        defer _ = std.c.close(pipe[0]);
-        h.wl_data_offer_receive(globals.data_offer, "text/plain;charset=utf-8", pipe[1]);
-        _ = c.wl_display_roundtrip(globals.display);
-        _ = std.c.close(pipe[1]);
-
-        var buffer: [1024]u8 = undefined;
-        var text: std.ArrayList(u8) = .empty;
-        defer text.deinit(internal.allocator);
-        while (true) {
-            const count = std.c.read(pipe[0], &buffer, buffer.len);
-            if (std.c.errno(count) != .SUCCESS) {
-                return;
-            } else if (count == 0) {
-                callback.function(callback.data, text.items);
-                break;
-            } else {
-                text.appendSlice(internal.allocator, buffer[0..@intCast(count)]) catch return;
+    pub fn raise(self: *Window) void {
+        if (globals.activation == null) return;
+        const token = h.xdg_activation_v1_get_activation_token(globals.activation);
+        if (globals.seat) |seat| {
+            if (globals.last_serial != 0) {
+                h.xdg_activation_token_v1_set_serial(token, globals.last_serial, seat);
             }
         }
+        _ = h.xdg_activation_token_v1_add_listener(token, &activation_token_listener, self.surface);
+        h.xdg_activation_token_v1_commit(token);
+    }
+
+    pub fn restore(self: *Window) void {
+        if (!self.mapped) self.setVisible(true);
+        self.setMode(.normal);
+    }
+
+    fn applyMinMaxConstraints(self: *Window) void {
+        // SDL3 Wayland rule: clear min/max when maximized or fullscreen so WM controls stay valid.
+        if (self.mode == .maximized or self.mode == .fullscreen) {
+            c.libdecor_frame_set_min_content_size(self.frame, 0, 0);
+            c.libdecor_frame_set_max_content_size(self.frame, 0, 0);
+            return;
+        }
+        if (!self.resizable) {
+            c.libdecor_frame_unset_capabilities(self.frame, h.LIBDECOR_ACTION_RESIZE);
+            c.libdecor_frame_set_min_content_size(self.frame, self.size.width, self.size.height);
+            c.libdecor_frame_set_max_content_size(self.frame, self.size.width, self.size.height);
+        } else {
+            c.libdecor_frame_set_capabilities(self.frame, h.LIBDECOR_ACTION_RESIZE);
+            const mn = self.min_size orelse wio.Size{ .width = 0, .height = 0 };
+            const mx = self.max_size orelse wio.Size{ .width = 0, .height = 0 };
+            c.libdecor_frame_set_min_content_size(self.frame, mn.width, mn.height);
+            c.libdecor_frame_set_max_content_size(self.frame, mx.width, mx.height);
+        }
+    }
+
+    pub fn setMinSize(self: *Window, size: ?wio.Size) void {
+        self.min_size = size;
+        self.applyMinMaxConstraints();
+    }
+
+    pub fn setMaxSize(self: *Window, size: ?wio.Size) void {
+        self.max_size = size;
+        self.applyMinMaxConstraints();
+    }
+
+    pub fn setResizable(self: *Window, resizable: bool) void {
+        self.resizable = resizable;
+        self.applyMinMaxConstraints();
+    }
+
+    pub fn setBordered(self: *Window, bordered: bool) void {
+        self.bordered = bordered;
+        c.libdecor_frame_set_visibility(self.frame, bordered);
+    }
+
+    pub fn setAlwaysOnTop(_: *Window, _: bool) void {}
+    pub fn setOpacity(_: *Window, _: f32) void {}
+
+    pub fn captureMouse(_: *Window, _: bool) bool {
+        // Wayland provides implicit pointer grabs during button holds.
+        return false;
+    }
+
+    pub fn warpMouse(self: *Window, pos: wio.Position) void {
+        // SDL3 Wayland fallback: oneshot locked pointer cursor position hint.
+        if (globals.pointer_constraints == null or globals.pointer == null) return;
+        if (self.locked_pointer != null) {
+            h.zwp_locked_pointer_v1_set_cursor_position_hint(
+                self.locked_pointer,
+                @as(h.wl_fixed_t, pos.x) << 8,
+                @as(h.wl_fixed_t, pos.y) << 8,
+            );
+            h.wl_surface_commit(self.surface);
+            return;
+        }
+        const temp_lock = h.zwp_pointer_constraints_v1_lock_pointer(
+            globals.pointer_constraints,
+            self.surface,
+            globals.pointer,
+            null,
+            h.ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_ONESHOT,
+        ) orelse return;
+        h.zwp_locked_pointer_v1_set_cursor_position_hint(
+            temp_lock,
+            @as(h.wl_fixed_t, pos.x) << 8,
+            @as(h.wl_fixed_t, pos.y) << 8,
+        );
+        h.wl_surface_commit(self.surface);
+        h.zwp_locked_pointer_v1_destroy(temp_lock);
+        _ = c.wl_display_flush(globals.display);
+    }
+
+    pub fn getPosition(_: *const Window) wio.Position {
+        return .{ .x = 0, .y = 0 };
+    }
+
+    pub fn getSize(self: *const Window) wio.Size {
+        return self.size;
+    }
+
+    pub fn getPhysicalSize(self: *const Window) wio.Size {
+        return self.physical_size;
+    }
+
+    pub fn getMode(self: *const Window) wio.WindowMode {
+        return self.mode;
+    }
+
+    pub fn isFocused(self: *const Window) bool {
+        return self.focused;
+    }
+
+    pub fn isVisible(self: *const Window) bool {
+        return self.mapped;
+    }
+
+    pub fn getScale(self: *const Window) f32 {
+        return self.scale;
+    }
+
+    pub fn getDisplayId(self: *const Window) wio.DisplayId {
+        return self.display_id;
+    }
+
+    pub fn setClipboardText(self: *Window, text: []const u8) void {
+        self.setClipboardData(.system, &.{
+            .{ .mime = "text/plain;charset=utf-8", .bytes = text },
+            .{ .mime = "UTF8_STRING", .bytes = text },
+            .{ .mime = "text/plain", .bytes = text },
+        });
+    }
+
+    pub fn getClipboardText(self: *Window, callback: wio.Callback([]const u8)) void {
+        self.readTextSelection(.system, callback);
+    }
+
+    pub fn setPrimarySelectionText(self: *Window, text: []const u8) void {
+        self.setClipboardData(.primary, &.{
+            .{ .mime = "text/plain;charset=utf-8", .bytes = text },
+            .{ .mime = "UTF8_STRING", .bytes = text },
+            .{ .mime = "text/plain", .bytes = text },
+        });
+    }
+
+    pub fn getPrimarySelectionText(self: *Window, callback: wio.Callback([]const u8)) void {
+        self.readTextSelection(.primary, callback);
+    }
+
+    pub fn hasPrimarySelectionText(self: *Window) bool {
+        for (wio.input_state.text_mime_types) |tm| {
+            if (self.hasClipboardData(.primary, tm)) return true;
+        }
+        return false;
+    }
+
+    pub fn setClipboardData(_: *Window, target: wio.ClipboardTarget, items: []const wio.ClipboardItem) void {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        _ = store.setItems(internal.allocator, items) catch return;
+        bindClipboardSource(target);
+        broadcastEvent(.{ .clipboard_changed = .{ .target = target, .owner = true } });
+    }
+
+    pub fn setClipboardProvider(_: *Window, target: wio.ClipboardTarget, mimes: []const []const u8, provider: wio.ClipboardProvider) void {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        _ = store.setProvider(internal.allocator, mimes, provider) catch return;
+        bindClipboardSource(target);
+        broadcastEvent(.{ .clipboard_changed = .{ .target = target, .owner = true } });
+    }
+
+    pub fn clearClipboard(_: *Window, target: wio.ClipboardTarget) void {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        store.clear(internal.allocator);
+        switch (target) {
+            .system => {
+                if (globals.data_device) |dd| {
+                    if (globals.last_serial != 0) h.wl_data_device_set_selection(dd, null, globals.last_serial);
+                }
+                if (globals.data_source) |src| {
+                    h.wl_data_source_destroy(src);
+                    globals.data_source = null;
+                }
+            },
+            .primary => {
+                if (globals.primary_device) |pd| {
+                    if (globals.last_serial != 0) h.zwp_primary_selection_device_v1_set_selection(pd, null, globals.last_serial);
+                }
+                if (globals.primary_source) |src| {
+                    h.zwp_primary_selection_source_v1_destroy(src);
+                    globals.primary_source = null;
+                }
+            },
+        }
+        _ = c.wl_display_flush(globals.display);
+    }
+
+    pub fn getClipboardData(_: *Window, target: wio.ClipboardTarget, mime: []const u8, callback: wio.Callback(wio.ClipboardData)) void {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        if (store.owned) {
+            callback.call(.{ .target = target, .mime = mime, .bytes = store.getData(mime) });
+            return;
+        }
+        const mime_z = internal.allocator.dupeSentinel(u8, mime, 0) catch {
+            callback.call(.{ .target = target, .mime = mime, .bytes = null });
+            return;
+        };
+        defer internal.allocator.free(mime_z);
+
+        var pipe: [2]i32 = undefined;
+        if (std.c.pipe(&pipe) == -1) {
+            callback.call(.{ .target = target, .mime = mime, .bytes = null });
+            return;
+        }
+        defer _ = std.c.close(pipe[0]);
+
+        switch (target) {
+            .system => {
+                const offer = globals.data_offer orelse {
+                    _ = std.c.close(pipe[1]);
+                    callback.call(.{ .target = target, .mime = mime, .bytes = null });
+                    return;
+                };
+                h.wl_data_offer_receive(offer, mime_z.ptr, pipe[1]);
+            },
+            .primary => {
+                const offer = globals.primary_offer orelse {
+                    _ = std.c.close(pipe[1]);
+                    callback.call(.{ .target = target, .mime = mime, .bytes = null });
+                    return;
+                };
+                h.zwp_primary_selection_offer_v1_receive(offer, mime_z.ptr, pipe[1]);
+            },
+        }
+        _ = c.wl_display_flush(globals.display);
+        _ = std.c.close(pipe[1]);
+
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(internal.allocator);
+        if (readPipeBounded(pipe[0], 5000, &data)) {
+            callback.call(.{ .target = target, .mime = mime, .bytes = data.items });
+        } else {
+            callback.call(.{ .target = target, .mime = mime, .bytes = null });
+        }
+    }
+
+    fn readTextSelection(self: *Window, target: wio.ClipboardTarget, callback: wio.Callback([]const u8)) void {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        if (store.owned) {
+            if (store.getText()) |txt| callback.call(txt);
+            return;
+        }
+        const wrapper = switch (target) {
+            .system => globals.data_offer_wrapper,
+            .primary => globals.primary_offer_wrapper,
+        };
+        const chosen_mime = if (wrapper) |w| w.bestTextMime() orelse "text/plain;charset=utf-8" else "text/plain;charset=utf-8";
+        const Ctx = struct {
+            cb: wio.Callback([]const u8),
+            fn onData(raw: ?*anyopaque, d: wio.ClipboardData) void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw.?));
+                if (d.bytes) |b| ctx.cb.call(b);
+            }
+        };
+        var ctx: Ctx = .{ .cb = callback };
+        self.getClipboardData(target, chosen_mime, .{ .function = Ctx.onData, .data = &ctx });
+    }
+
+    pub fn getClipboardMimeTypes(_: *Window, target: wio.ClipboardTarget, allocator: std.mem.Allocator) ![][]u8 {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        if (store.owned) return store.copyMimeTypes(allocator);
+        const wrapper = switch (target) {
+            .system => globals.data_offer_wrapper,
+            .primary => globals.primary_offer_wrapper,
+        } orelse return &.{};
+        if (wrapper.mimes.items.len == 0) return &.{};
+        const out = try allocator.alloc([]u8, wrapper.mimes.items.len);
+        var built: usize = 0;
+        errdefer {
+            for (out[0..built]) |s| allocator.free(s);
+            allocator.free(out);
+        }
+        for (wrapper.mimes.items) |m| {
+            out[built] = try allocator.dupe(u8, m);
+            built += 1;
+        }
+        return out;
+    }
+
+    pub fn hasClipboardData(_: *Window, target: wio.ClipboardTarget, mime: []const u8) bool {
+        const store = &globals.clipboard[@intFromEnum(target)];
+        if (store.owned) return store.hasMime(mime);
+        const wrapper = switch (target) {
+            .system => globals.data_offer_wrapper,
+            .primary => globals.primary_offer_wrapper,
+        } orelse return false;
+        return wrapper.hasMime(mime);
     }
 
     pub fn createFramebuffer(_: *Window, size: wio.Size) !Framebuffer {
@@ -728,7 +1463,9 @@ pub const Window = struct {
     }
 
     fn resize(self: *Window, size: wio.Size, configuration: ?*h.libdecor_configuration) void {
+        self.size = size;
         const framebuffer = size.multiply(self.scale);
+        self.physical_size = framebuffer;
 
         if (self.viewport) |_| {
             h.wp_viewport_set_destination(self.viewport, size.width, size.height);
@@ -862,6 +1599,244 @@ fn frameCallback(data: ?*anyopaque, callback: ?*h.wl_callback, _: u32) callconv(
     internal.sendEvent(self.event_fn_data, .draw);
 }
 
+const surface_listener: h.wl_surface_listener = .{
+    .enter = surfaceEnter,
+    .leave = surfaceLeave,
+    .preferred_buffer_scale = surfacePreferredBufferScale,
+    .preferred_buffer_transform = surfacePreferredBufferTransform,
+};
+
+fn findOutputByWl(wl_output: ?*h.wl_output) ?*TrackedOutput {
+    const target = wl_output orelse return null;
+    for (globals.outputs.items) |out| {
+        if (out.wl_output == target) return out;
+    }
+    return null;
+}
+
+fn updateWindowOutputState(self: *Window) void {
+    const next_id: wio.DisplayId = if (self.outputs.items.len > 0)
+        self.outputs.items[self.outputs.items.len - 1]
+    else
+        getPrimaryDisplayId();
+    if (next_id != wio.invalid_display_id and next_id != self.display_id) {
+        self.display_id = next_id;
+        internal.sendEvent(self.event_fn_data, .{ .window_display_changed = next_id });
+    }
+    // Fallback scale when wp_fractional_scale_v1 is absent.
+    if (self.fractional_scale == null) {
+        var max_scale: f32 = self.preferred_buffer_scale;
+        for (self.outputs.items) |oid| {
+            for (globals.outputs.items) |out| {
+                if (out.id == oid and out.info.content_scale > max_scale) {
+                    max_scale = out.info.content_scale;
+                }
+            }
+        }
+        if (max_scale > 0 and @abs(max_scale - self.scale) > 0.001) {
+            self.scale = max_scale;
+            internal.sendEvent(self.event_fn_data, .{ .scale = self.scale });
+        }
+    }
+}
+
+fn surfaceEnter(data: ?*anyopaque, _: ?*h.wl_surface, output: ?*h.wl_output) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data orelse return));
+    const tracked = findOutputByWl(output) orelse return;
+    for (self.outputs.items) |oid| {
+        if (oid == tracked.id) return;
+    }
+    self.outputs.append(internal.allocator, tracked.id) catch return;
+    updateWindowOutputState(self);
+}
+
+fn surfaceLeave(data: ?*anyopaque, _: ?*h.wl_surface, output: ?*h.wl_output) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data orelse return));
+    const tracked = findOutputByWl(output) orelse return;
+    for (self.outputs.items, 0..) |oid, i| {
+        if (oid == tracked.id) {
+            _ = self.outputs.orderedRemove(i);
+            break;
+        }
+    }
+    updateWindowOutputState(self);
+}
+
+fn surfacePreferredBufferScale(data: ?*anyopaque, _: ?*h.wl_surface, factor: i32) callconv(.c) void {
+    const self: *Window = @ptrCast(@alignCast(data orelse return));
+    if (factor > 0) {
+        self.preferred_buffer_scale = @floatFromInt(factor);
+        updateWindowOutputState(self);
+    }
+}
+
+fn surfacePreferredBufferTransform(_: ?*anyopaque, _: ?*h.wl_surface, _: u32) callconv(.c) void {}
+
+const output_listener: h.wl_output_listener = .{
+    .geometry = outputGeometry,
+    .mode = outputMode,
+    .done = outputDone,
+    .scale = outputScale,
+    .name = outputName,
+    .description = outputDescription,
+};
+
+fn outputGeometry(
+    data: ?*anyopaque,
+    _: ?*h.wl_output,
+    x: i32,
+    y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    _: i32,
+    make_ptr: [*c]const u8,
+    model_ptr: [*c]const u8,
+    transform: i32,
+) callconv(.c) void {
+    const out: *TrackedOutput = @ptrCast(@alignCast(data orelse return));
+    out.raw_x = x;
+    out.raw_y = y;
+    out.raw_phys_w = @intCast(@max(0, phys_w));
+    out.raw_phys_h = @intCast(@max(0, phys_h));
+    out.raw_transform = transform;
+    if (!out.has_desc_v4) {
+        const make = if (make_ptr != null) std.mem.sliceTo(make_ptr, 0) else "";
+        const model = if (model_ptr != null) std.mem.sliceTo(model_ptr, 0) else "";
+        const formatted = if (model.len > 0)
+            model
+        else if (make.len > 0)
+            make
+        else
+            "Wayland Display";
+        const n = @min(formatted.len, out.name_buf.len);
+        @memcpy(out.name_buf[0..n], formatted[0..n]);
+        out.name_len = n;
+    }
+}
+
+fn outputMode(
+    data: ?*anyopaque,
+    _: ?*h.wl_output,
+    flags: u32,
+    width: i32,
+    height: i32,
+    refresh_mhz: i32,
+) callconv(.c) void {
+    const out: *TrackedOutput = @ptrCast(@alignCast(data orelse return));
+    if (width <= 0 or height <= 0) return;
+    const mhz: u32 = if (refresh_mhz > 0) @intCast(refresh_mhz) else 60_000;
+    const mode: wio.DisplayMode = .{
+        .width = @intCast(width),
+        .height = @intCast(height),
+        .pixel_density = @floatFromInt(@max(1, out.raw_scale)),
+        .refresh_rate_mhz = mhz,
+        .refresh_num = mhz,
+        .refresh_den = 1000,
+    };
+    out.modes_pending.append(internal.allocator, mode) catch {};
+    if ((flags & h.WL_OUTPUT_MODE_CURRENT) != 0) {
+        out.info.current_mode = mode;
+        out.info.desktop_mode = mode;
+    }
+}
+
+fn outputScale(data: ?*anyopaque, _: ?*h.wl_output, factor: i32) callconv(.c) void {
+    const out: *TrackedOutput = @ptrCast(@alignCast(data orelse return));
+    if (factor > 0) out.raw_scale = factor;
+}
+
+fn outputName(data: ?*anyopaque, _: ?*h.wl_output, name_ptr: [*c]const u8) callconv(.c) void {
+    const out: *TrackedOutput = @ptrCast(@alignCast(data orelse return));
+    if (name_ptr == null) return;
+    const s = std.mem.sliceTo(name_ptr, 0);
+    const n = @min(s.len, out.conn_buf.len);
+    @memcpy(out.conn_buf[0..n], s[0..n]);
+    out.conn_len = n;
+    out.has_name_v4 = true;
+}
+
+fn outputDescription(data: ?*anyopaque, _: ?*h.wl_output, desc_ptr: [*c]const u8) callconv(.c) void {
+    const out: *TrackedOutput = @ptrCast(@alignCast(data orelse return));
+    if (desc_ptr == null) return;
+    const s = std.mem.sliceTo(desc_ptr, 0);
+    if (s.len == 0) return;
+    const n = @min(s.len, out.name_buf.len);
+    @memcpy(out.name_buf[0..n], s[0..n]);
+    out.name_len = n;
+    out.has_desc_v4 = true;
+}
+
+fn outputDone(data: ?*anyopaque, _: ?*h.wl_output) callconv(.c) void {
+    const out: *TrackedOutput = @ptrCast(@alignCast(data orelse return));
+    const was_done = out.initial_done;
+    const prev_bounds = out.info.bounds;
+    const prev_mode = out.info.current_mode;
+    const prev_scale = out.info.content_scale;
+    const prev_orient = out.info.orientation;
+
+    const scale_f: f32 = @floatFromInt(@max(1, out.raw_scale));
+    const rotated_90 = (out.raw_transform & 1) != 0;
+    const cur_w = if (rotated_90) out.info.current_mode.height else out.info.current_mode.width;
+    const cur_h = if (rotated_90) out.info.current_mode.width else out.info.current_mode.height;
+    const logical_w: u32 = if (out.raw_scale > 1) (cur_w + @as(u32, @intCast(out.raw_scale)) - 1) / @as(u32, @intCast(out.raw_scale)) else cur_w;
+    const logical_h: u32 = if (out.raw_scale > 1) (cur_h + @as(u32, @intCast(out.raw_scale)) - 1) / @as(u32, @intCast(out.raw_scale)) else cur_h;
+
+    const bounds: wio.DisplayRect = .{
+        .x = out.raw_x,
+        .y = out.raw_y,
+        .width = logical_w,
+        .height = logical_h,
+    };
+
+    const nat_w = if (out.raw_phys_w > 0) out.raw_phys_w else out.info.current_mode.width;
+    const nat_h = if (out.raw_phys_h > 0) out.raw_phys_h else out.info.current_mode.height;
+    const natural_landscape = nat_w >= nat_h;
+
+    // Update name/connector/modes owned buffers.
+    if (out.info.name.len > 0) internal.allocator.free(out.info.name);
+    if (out.info.connector.len > 0) internal.allocator.free(out.info.connector);
+    if (out.info.modes.len > 0) internal.allocator.free(out.info.modes);
+
+    for (out.modes_pending.items) |*m| m.pixel_density = scale_f;
+    const dedup_len = wio.display.sortAndDedupModes(out.modes_pending.items);
+    const owned_modes = if (dedup_len > 0)
+        internal.allocator.dupe(wio.DisplayMode, out.modes_pending.items[0..dedup_len]) catch &.{}
+    else
+        &.{};
+    out.modes_pending.clearRetainingCapacity();
+
+    const name_src = if (out.name_len > 0) out.name_buf[0..out.name_len] else "Wayland Display";
+    const conn_src = if (out.conn_len > 0) out.conn_buf[0..out.conn_len] else "";
+
+    out.info.id = out.id;
+    out.info.name = internal.allocator.dupe(u8, name_src) catch "";
+    out.info.connector = if (conn_src.len > 0) internal.allocator.dupe(u8, conn_src) catch "" else "";
+    out.info.bounds = bounds;
+    out.info.usable_bounds = bounds;
+    out.info.physical_width_mm = out.raw_phys_w;
+    out.info.physical_height_mm = out.raw_phys_h;
+    out.info.content_scale = scale_f;
+    out.info.natural_orientation = if (natural_landscape) .landscape else .portrait;
+    out.info.orientation = wio.display.orientationFromWaylandTransform(natural_landscape, out.raw_transform);
+    out.info.current_mode.pixel_density = scale_f;
+    out.info.desktop_mode.pixel_density = scale_f;
+    out.info.modes = owned_modes;
+    out.initial_done = true;
+
+    updatePrimaryOutput();
+
+    if (globals.initialized) {
+        if (!was_done) {
+            broadcastEvent(.{ .display_added = out.id });
+        } else {
+            if (!prev_bounds.eql(out.info.bounds)) broadcastEvent(.{ .display_changed = .{ .id = out.id, .kind = .bounds } });
+            if (!prev_mode.eql(out.info.current_mode)) broadcastEvent(.{ .display_changed = .{ .id = out.id, .kind = .mode } });
+            if (@abs(prev_scale - out.info.content_scale) > 0.001) broadcastEvent(.{ .display_changed = .{ .id = out.id, .kind = .scale } });
+            if (prev_orient != out.info.orientation) broadcastEvent(.{ .display_changed = .{ .id = out.id, .kind = .orientation } });
+        }
+    }
+}
+
 const registry_listener: h.wl_registry_listener = .{
     .global = registryGlobal,
     .global_remove = registryGlobalRemove,
@@ -870,12 +1845,32 @@ const registry_listener: h.wl_registry_listener = .{
 fn registryGlobal(_: ?*anyopaque, registry: ?*h.wl_registry, name: u32, interface_ptr: [*c]const u8, version: u32) callconv(.c) void {
     const interface = std.mem.sliceTo(interface_ptr, 0);
     if (std.mem.eql(u8, interface, "wl_compositor")) {
-        globals.compositor = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_compositor_interface, @min(version, 4)));
+        globals.compositor_version = @min(version, 6);
+        globals.compositor = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_compositor_interface, globals.compositor_version));
     } else if (build_options.framebuffer and std.mem.eql(u8, interface, "wl_shm")) {
         globals.shm = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_shm_interface, @min(version, 1)));
     } else if (std.mem.eql(u8, interface, "wl_seat")) {
-        globals.seat = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_seat_interface, @min(version, 4)));
+        globals.seat_version = @min(version, 9);
+        globals.seat = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_seat_interface, globals.seat_version));
         _ = h.wl_seat_add_listener(globals.seat, &seat_listener, null);
+    } else if (std.mem.eql(u8, interface, "wl_output")) {
+        const ver = @min(version, 4);
+        const wl_out: *h.wl_output = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_output_interface, ver) orelse return);
+        const tracked = internal.allocator.create(TrackedOutput) catch {
+            h.wl_output_destroy(wl_out);
+            return;
+        };
+        tracked.* = .{
+            .id = internal.allocDisplayId(),
+            .registry_name = name,
+            .wl_output = wl_out,
+            .version = ver,
+        };
+        globals.outputs.append(internal.allocator, tracked) catch {
+            tracked.destroy();
+            return;
+        };
+        _ = h.wl_output_add_listener(wl_out, &output_listener, tracked);
     } else if (std.mem.eql(u8, interface, "wp_viewporter")) {
         globals.viewporter = @ptrCast(h.wl_registry_bind(registry, name, &h.wp_viewporter_interface, @min(version, 1)));
     } else if (std.mem.eql(u8, interface, "wp_fractional_scale_manager_v1")) {
@@ -891,13 +1886,41 @@ fn registryGlobal(_: ?*anyopaque, registry: ?*h.wl_registry, name: u32, interfac
     } else if (std.mem.eql(u8, interface, "zwp_pointer_gestures_v1")) {
         globals.pointer_gestures = @ptrCast(h.wl_registry_bind(registry, name, &h.zwp_pointer_gestures_v1_interface, @min(version, 3)));
     } else if (std.mem.eql(u8, interface, "wl_data_device_manager")) {
-        globals.data_device_manager = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_data_device_manager_interface, @min(version, 1)));
+        globals.data_device_manager_version = @min(version, 3);
+        globals.data_device_manager = @ptrCast(h.wl_registry_bind(registry, name, &h.wl_data_device_manager_interface, globals.data_device_manager_version));
+    } else if (std.mem.eql(u8, interface, "zwp_primary_selection_device_manager_v1")) {
+        globals.primary_selection_manager = @ptrCast(h.wl_registry_bind(registry, name, &h.zwp_primary_selection_device_manager_v1_interface, @min(version, 1)));
+    } else if (std.mem.eql(u8, interface, "zwp_tablet_manager_v2")) {
+        globals.tablet_manager = @ptrCast(h.wl_registry_bind(registry, name, &h.zwp_tablet_manager_v2_interface, @min(version, 1)));
     } else if (std.mem.eql(u8, interface, "xdg_activation_v1")) {
         globals.activation = @ptrCast(h.wl_registry_bind(registry, name, &h.xdg_activation_v1_interface, @min(version, 1)));
     }
 }
 
-fn registryGlobalRemove(_: ?*anyopaque, _: ?*h.wl_registry, _: u32) callconv(.c) void {}
+fn registryGlobalRemove(_: ?*anyopaque, _: ?*h.wl_registry, name: u32) callconv(.c) void {
+    for (globals.outputs.items, 0..) |out, i| {
+        if (out.registry_name == name) {
+            const removed_id = out.id;
+            // Remove output from all open windows first (SDL3 pattern: wl_surface.leave is not guaranteed).
+            var witer = globals.windows.keyIterator();
+            while (witer.next()) |win| {
+                const w = win.*;
+                for (w.outputs.items, 0..) |oid, oi| {
+                    if (oid == removed_id) {
+                        _ = w.outputs.orderedRemove(oi);
+                        updateWindowOutputState(w);
+                        break;
+                    }
+                }
+            }
+            _ = globals.outputs.orderedRemove(i);
+            out.destroy();
+            updatePrimaryOutput();
+            if (globals.initialized) broadcastEvent(.{ .display_removed = removed_id });
+            return;
+        }
+    }
+}
 
 const seat_listener: h.wl_seat_listener = .{
     .capabilities = seatCapabilities,
@@ -982,16 +2005,36 @@ fn keyboardKeymap(_: ?*anyopaque, _: ?*h.wl_keyboard, _: h.wl_keyboard_keymap_fo
     globals.xkb_state = c.xkb_state_new(globals.keymap);
 }
 
+fn updateWaylandLrMod(key: wio.Key, down: bool) void {
+    switch (key) {
+        .left_control => globals.lr_mods.left_control = down,
+        .right_control => globals.lr_mods.right_control = down,
+        .left_shift => globals.lr_mods.left_shift = down,
+        .right_shift => globals.lr_mods.right_shift = down,
+        .left_alt => globals.lr_mods.left_alt = down,
+        .right_alt => globals.lr_mods.right_alt = down,
+        .left_gui => globals.lr_mods.left_gui = down,
+        .right_gui => globals.lr_mods.right_gui = down,
+        else => {},
+    }
+}
+
 fn keyboardEnter(_: ?*anyopaque, _: ?*h.wl_keyboard, _: u32, surface: ?*h.wl_surface, _: ?*h.wl_array) callconv(.c) void {
     globals.keyboard_focus = getWindow(surface);
-    if (globals.keyboard_focus) |window| internal.sendEvent(window.event_fn_data, .focused);
+    if (globals.keyboard_focus) |window| {
+        window.focused = true;
+        internal.sendEvent(window.event_fn_data, .focused);
+    }
 }
 
 fn keyboardLeave(_: ?*anyopaque, _: ?*h.wl_keyboard, _: u32, surface: ?*h.wl_surface) callconv(.c) void {
     if (globals.keyboard_focus) |window| {
         if (window.surface == surface) {
+            window.focused = false;
             globals.keyboard_focus = null;
             globals.repeat_key = 0;
+            globals.lr_mods = .{};
+            globals.modifiers = .{};
             internal.sendEvent(window.event_fn_data, .unfocused);
             internal.sendEvent(window.event_fn_data, .{ .modifiers = .{} });
         }
@@ -1000,9 +2043,10 @@ fn keyboardLeave(_: ?*anyopaque, _: ?*h.wl_keyboard, _: u32, surface: ?*h.wl_sur
 }
 
 fn keyboardKey(_: ?*anyopaque, _: ?*h.wl_keyboard, serial: u32, _: u32, key: u32, state: h.wl_keyboard_key_state) callconv(.c) void {
-    globals.last_serial = serial;
+    setInputSerial(serial);
     if (globals.keyboard_focus) |window| {
         if (state == h.WL_KEYBOARD_KEY_STATE_PRESSED) {
+            if (convertKey(key)) |physical| updateWaylandLrMod(physical, true);
             window.pushKeyEvent(key, .key_press);
             if (globals.repeat_period > 0) {
                 globals.repeat_key = key;
@@ -1010,6 +2054,7 @@ fn keyboardKey(_: ?*anyopaque, _: ?*h.wl_keyboard, serial: u32, _: u32, key: u32
             }
         } else {
             if (convertKey(key)) |physical| {
+                updateWaylandLrMod(physical, false);
                 const logical = convertSym(c.xkb_state_key_get_one_sym(globals.xkb_empty_state, key + 8)) orelse physical;
                 internal.sendEvent(window.event_fn_data, .{ .key_release = .{ .physical = physical, .logical = logical } });
             }
@@ -1020,25 +2065,57 @@ fn keyboardKey(_: ?*anyopaque, _: ?*h.wl_keyboard, serial: u32, _: u32, key: u32
     }
 }
 
-fn keyboardModifiers(_: ?*anyopaque, _: ?*h.wl_keyboard, _: u32, mods_depressed: u32, mods_latched: u32, mods_locked: u32, _: u32) callconv(.c) void {
+fn keyboardModifiers(_: ?*anyopaque, _: ?*h.wl_keyboard, _: u32, mods_depressed: u32, mods_latched: u32, mods_locked: u32, group: u32) callconv(.c) void {
+    _ = c.xkb_state_update_mask(globals.xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
     if (globals.keyboard_focus) |window| {
         const mods = mods_depressed | mods_latched | mods_locked;
-        globals.modifiers = .{
-            .control = (mods & (1 << 2) != 0),
-            .shift = (mods & (1 << 0) != 0),
-            .alt = (mods & (1 << 3) != 0),
-            .gui = (mods & (1 << 6) != 0),
-        };
+        var next = globals.lr_mods;
+        if (globals.xkb_state != null) {
+            const eff = h.XKB_STATE_MODS_EFFECTIVE;
+            next.control = c.xkb_state_mod_name_is_active(globals.xkb_state, "Control", eff) > 0;
+            next.shift = c.xkb_state_mod_name_is_active(globals.xkb_state, "Shift", eff) > 0;
+            next.alt = c.xkb_state_mod_name_is_active(globals.xkb_state, "Mod1", eff) > 0;
+            next.gui = c.xkb_state_mod_name_is_active(globals.xkb_state, "Mod4", eff) > 0;
+            next.caps_lock = c.xkb_state_mod_name_is_active(globals.xkb_state, "Lock", eff) > 0;
+            next.num_lock = c.xkb_state_mod_name_is_active(globals.xkb_state, "Mod2", eff) > 0;
+            next.alt_gr = c.xkb_state_mod_name_is_active(globals.xkb_state, "Mod5", eff) > 0;
+        } else {
+            next.control = (mods & (1 << 2) != 0);
+            next.shift = (mods & (1 << 0) != 0);
+            next.alt = (mods & (1 << 3) != 0);
+            next.gui = (mods & (1 << 6) != 0);
+            next.caps_lock = (mods_locked & (1 << 1) != 0);
+            next.num_lock = (mods_locked & (1 << 4) != 0);
+            next.alt_gr = (mods & (1 << 7) != 0);
+        }
+        if (!next.control) {
+            next.left_control = false;
+            next.right_control = false;
+        }
+        if (!next.shift) {
+            next.left_shift = false;
+            next.right_shift = false;
+        }
+        if (!next.alt) {
+            next.left_alt = false;
+            next.right_alt = false;
+        }
+        if (!next.gui) {
+            next.left_gui = false;
+            next.right_gui = false;
+        }
+        globals.modifiers = next;
         internal.sendEvent(window.event_fn_data, .{ .modifiers = globals.modifiers });
     }
-
-    _ = c.xkb_state_update_mask(globals.xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, 0);
 }
 
 fn keyboardRepeatInfo(_: ?*anyopaque, _: ?*h.wl_keyboard, rate: i32, delay: i32) callconv(.c) void {
     if (rate > 0) {
         globals.repeat_period = @divTrunc(1000, rate);
         globals.repeat_delay = delay;
+    } else {
+        globals.repeat_period = 0;
+        globals.repeat_key = 0;
     }
 }
 
@@ -1048,13 +2125,27 @@ const pointer_listener: h.wl_pointer_listener = .{
     .motion = pointerMotion,
     .button = pointerButton,
     .axis = pointerAxis,
+    .frame = pointerFrame,
+    .axis_source = pointerAxisSource,
+    .axis_stop = pointerAxisStop,
+    .axis_discrete = pointerAxisDiscrete,
+    .axis_value120 = pointerAxisValue120,
+    .axis_relative_direction = pointerAxisRelativeDirection,
 };
 
-fn pointerEnter(_: ?*anyopaque, _: ?*h.wl_pointer, serial: u32, surface: ?*h.wl_surface, _: h.wl_fixed_t, _: h.wl_fixed_t) callconv(.c) void {
+fn pointerEnter(_: ?*anyopaque, _: ?*h.wl_pointer, serial: u32, surface: ?*h.wl_surface, surface_x: h.wl_fixed_t, surface_y: h.wl_fixed_t) callconv(.c) void {
     globals.pointer_enter_serial = serial;
     globals.pointer_focus = getWindow(surface);
     if (globals.pointer_focus) |window| {
         window.applyCursor();
+        const fx = fixedToFloat(surface_x);
+        const fy = fixedToFloat(surface_y);
+        if (std.math.cast(i16, surface_x >> 8)) |ix| {
+            if (std.math.cast(i16, surface_y >> 8)) |iy| {
+                internal.sendEvent(window.event_fn_data, .{ .mouse = .{ .x = ix, .y = iy } });
+            }
+        }
+        internal.sendEvent(window.event_fn_data, .{ .mouse_precise = .{ .x = fx, .y = fy } });
     }
 }
 
@@ -1063,21 +2154,24 @@ fn pointerLeave(_: ?*anyopaque, _: ?*h.wl_pointer, _: u32, _: ?*h.wl_surface) ca
         internal.sendEvent(window.event_fn_data, .mouse_leave);
     }
     globals.pointer_focus = null;
+    globals.pointer_frame.reset();
 }
 
 fn pointerMotion(_: ?*anyopaque, _: ?*h.wl_pointer, _: u32, surface_x: h.wl_fixed_t, surface_y: h.wl_fixed_t) callconv(.c) void {
     if (globals.pointer_focus) |window| {
-        internal.sendEvent(window.event_fn_data, .{
-            .mouse = .{
-                .x = std.math.cast(i16, surface_x >> 8) orelse return,
-                .y = std.math.cast(i16, surface_y >> 8) orelse return,
-            },
-        });
+        const fx = fixedToFloat(surface_x);
+        const fy = fixedToFloat(surface_y);
+        if (std.math.cast(i16, surface_x >> 8)) |ix| {
+            if (std.math.cast(i16, surface_y >> 8)) |iy| {
+                internal.sendEvent(window.event_fn_data, .{ .mouse = .{ .x = ix, .y = iy } });
+            }
+        }
+        internal.sendEvent(window.event_fn_data, .{ .mouse_precise = .{ .x = fx, .y = fy } });
     }
 }
 
 fn pointerButton(_: ?*anyopaque, _: ?*h.wl_pointer, serial: u32, _: u32, button: u32, state: h.wl_pointer_button_state) callconv(.c) void {
-    globals.last_serial = serial;
+    setInputSerial(serial);
     if (globals.pointer_focus) |window| {
         const wio_button: wio.MouseButton = switch (button) {
             0x110 => .left,
@@ -1094,11 +2188,320 @@ fn pointerButton(_: ?*anyopaque, _: ?*h.wl_pointer, serial: u32, _: u32, button:
 fn pointerAxis(_: ?*anyopaque, _: ?*h.wl_pointer, _: u32, axis: h.wl_pointer_axis, value: h.wl_fixed_t) callconv(.c) void {
     if (globals.pointer_focus) |window| {
         const float = fixedToFloat(value);
+        if (globals.seat_version < 5) {
+            // Pre-v5 seats have no wl_pointer.frame; emit directly scaled by SDL3 unit (10.0).
+            const scaled = float / 10.0;
+            switch (axis) {
+                h.WL_POINTER_AXIS_VERTICAL_SCROLL => internal.sendEvent(window.event_fn_data, .{ .scroll_vertical = scaled }),
+                h.WL_POINTER_AXIS_HORIZONTAL_SCROLL => internal.sendEvent(window.event_fn_data, .{ .scroll_horizontal = scaled }),
+                else => {},
+            }
+            return;
+        }
         switch (axis) {
-            h.WL_POINTER_AXIS_VERTICAL_SCROLL => internal.sendEvent(window.event_fn_data, .{ .scroll_vertical = float }),
-            h.WL_POINTER_AXIS_HORIZONTAL_SCROLL => internal.sendEvent(window.event_fn_data, .{ .scroll_horizontal = float }),
+            h.WL_POINTER_AXIS_VERTICAL_SCROLL => {
+                globals.pointer_frame.cont_v += float / 10.0;
+                globals.pointer_frame.has_cont_v = true;
+            },
+            h.WL_POINTER_AXIS_HORIZONTAL_SCROLL => {
+                globals.pointer_frame.cont_h += float / 10.0;
+                globals.pointer_frame.has_cont_h = true;
+            },
             else => {},
         }
+    }
+}
+
+fn pointerAxisSource(_: ?*anyopaque, _: ?*h.wl_pointer, axis_source: u32) callconv(.c) void {
+    const src: wio.ScrollSource = switch (axis_source) {
+        h.WL_POINTER_AXIS_SOURCE_WHEEL => .wheel,
+        h.WL_POINTER_AXIS_SOURCE_FINGER => .finger,
+        h.WL_POINTER_AXIS_SOURCE_CONTINUOUS => .continuous,
+        h.WL_POINTER_AXIS_SOURCE_WHEEL_TILT => .wheel_tilt,
+        else => .unknown,
+    };
+    if (globals.pointer_frame.source != src) {
+        globals.pointer_frame.source = src;
+        globals.pointer_frame.meta_dirty = true;
+    }
+}
+
+fn pointerAxisStop(_: ?*anyopaque, _: ?*h.wl_pointer, _: u32, _: u32) callconv(.c) void {}
+
+fn pointerAxisDiscrete(_: ?*anyopaque, _: ?*h.wl_pointer, axis: u32, discrete: i32) callconv(.c) void {
+    switch (axis) {
+        h.WL_POINTER_AXIS_VERTICAL_SCROLL => {
+            globals.pointer_frame.disc_v += discrete;
+            globals.pointer_frame.has_disc_v = true;
+        },
+        h.WL_POINTER_AXIS_HORIZONTAL_SCROLL => {
+            globals.pointer_frame.disc_h += discrete;
+            globals.pointer_frame.has_disc_h = true;
+        },
+        else => {},
+    }
+}
+
+fn pointerAxisValue120(_: ?*anyopaque, _: ?*h.wl_pointer, axis: u32, value120: i32) callconv(.c) void {
+    switch (axis) {
+        h.WL_POINTER_AXIS_VERTICAL_SCROLL => {
+            globals.pointer_frame.v120_v += value120;
+            globals.pointer_frame.has_v120_v = true;
+        },
+        h.WL_POINTER_AXIS_HORIZONTAL_SCROLL => {
+            globals.pointer_frame.v120_h += value120;
+            globals.pointer_frame.has_v120_h = true;
+        },
+        else => {},
+    }
+}
+
+fn pointerAxisRelativeDirection(_: ?*anyopaque, _: ?*h.wl_pointer, _: u32, direction: u32) callconv(.c) void {
+    const inv = (direction == h.WL_POINTER_AXIS_RELATIVE_DIRECTION_INVERTED);
+    if (globals.pointer_frame.inverted != inv) {
+        globals.pointer_frame.inverted = inv;
+        globals.pointer_frame.meta_dirty = true;
+    }
+}
+
+fn pointerFrame(_: ?*anyopaque, _: ?*h.wl_pointer) callconv(.c) void {
+    defer globals.pointer_frame.reset();
+    const window = globals.pointer_focus orelse return;
+    const pf = &globals.pointer_frame;
+
+    if (pf.meta_dirty) {
+        internal.sendEvent(window.event_fn_data, .{ .scroll_meta = .{
+            .inverted = pf.inverted,
+            .source = pf.source,
+        } });
+    }
+
+    // SDL3 wheel priority: axis_value120 / 120 > axis_discrete > continuous / 10.
+    const dy: f32 = if (pf.has_v120_v)
+        @as(f32, @floatFromInt(pf.v120_v)) / 120.0
+    else if (pf.has_disc_v)
+        @floatFromInt(pf.disc_v)
+    else if (pf.has_cont_v)
+        pf.cont_v
+    else
+        0;
+
+    const dx: f32 = if (pf.has_v120_h)
+        @as(f32, @floatFromInt(pf.v120_h)) / 120.0
+    else if (pf.has_disc_h)
+        @floatFromInt(pf.disc_h)
+    else if (pf.has_cont_h)
+        pf.cont_h
+    else
+        0;
+
+    if (dy != 0) internal.sendEvent(window.event_fn_data, .{ .scroll_vertical = dy });
+    if (dx != 0) internal.sendEvent(window.event_fn_data, .{ .scroll_horizontal = dx });
+}
+
+const tablet_seat_listener: h.zwp_tablet_seat_v2_listener = .{
+    .tablet_added = tabletSeatTabletAdded,
+    .tool_added = tabletSeatToolAdded,
+    .pad_added = tabletSeatPadAdded,
+};
+
+fn tabletSeatTabletAdded(_: ?*anyopaque, _: ?*h.zwp_tablet_seat_v2, _: ?*h.zwp_tablet_v2) callconv(.c) void {}
+fn tabletSeatPadAdded(_: ?*anyopaque, _: ?*h.zwp_tablet_seat_v2, _: ?*h.zwp_tablet_pad_v2) callconv(.c) void {}
+
+fn tabletSeatToolAdded(_: ?*anyopaque, _: ?*h.zwp_tablet_seat_v2, wl_tool: ?*h.zwp_tablet_tool_v2) callconv(.c) void {
+    const tool_ptr = wl_tool orelse return;
+    const pen = internal.allocator.create(TrackedPenTool) catch return;
+    const id = globals.next_pen_id;
+    globals.next_pen_id +%= 1;
+    if (globals.next_pen_id == 0) globals.next_pen_id = 1;
+    pen.* = .{ .pen_id = id, .wl_tool = tool_ptr };
+    globals.pen_tools.append(internal.allocator, pen) catch {
+        internal.allocator.destroy(pen);
+        return;
+    };
+    _ = h.zwp_tablet_tool_v2_add_listener(tool_ptr, &tablet_tool_listener, pen);
+}
+
+const tablet_tool_listener: h.zwp_tablet_tool_v2_listener = .{
+    .type = tabletToolType,
+    .hardware_serial = tabletToolHardwareSerial,
+    .hardware_id_wacom = tabletToolHardwareIdWacom,
+    .capability = tabletToolCapability,
+    .done = tabletToolDone,
+    .removed = tabletToolRemoved,
+    .proximity_in = tabletToolProximityIn,
+    .proximity_out = tabletToolProximityOut,
+    .down = tabletToolDown,
+    .up = tabletToolUp,
+    .motion = tabletToolMotion,
+    .pressure = tabletToolPressure,
+    .distance = tabletToolDistance,
+    .tilt = tabletToolTilt,
+    .rotation = tabletToolRotation,
+    .slider = tabletToolSlider,
+    .wheel = tabletToolWheel,
+    .button = tabletToolButton,
+    .frame = tabletToolFrame,
+};
+
+fn tabletToolType(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, tool_type: u32) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.tool = switch (tool_type) {
+        h.ZWP_TABLET_TOOL_V2_TYPE_PEN => .pen,
+        h.ZWP_TABLET_TOOL_V2_TYPE_ERASER => .eraser,
+        h.ZWP_TABLET_TOOL_V2_TYPE_BRUSH => .brush,
+        h.ZWP_TABLET_TOOL_V2_TYPE_PENCIL => .pencil,
+        h.ZWP_TABLET_TOOL_V2_TYPE_AIRBRUSH => .airbrush,
+        else => .unknown,
+    };
+    pen.eraser = (pen.tool == .eraser);
+}
+
+fn tabletToolHardwareSerial(_: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, _: u32, _: u32) callconv(.c) void {}
+fn tabletToolHardwareIdWacom(_: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, _: u32, _: u32) callconv(.c) void {}
+fn tabletToolCapability(_: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, _: u32) callconv(.c) void {}
+fn tabletToolDone(_: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2) callconv(.c) void {}
+
+fn tabletToolRemoved(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    for (globals.pen_tools.items, 0..) |it, i| {
+        if (it == pen) {
+            _ = globals.pen_tools.orderedRemove(i);
+            break;
+        }
+    }
+    h.zwp_tablet_tool_v2_destroy(pen.wl_tool);
+    internal.allocator.destroy(pen);
+}
+
+fn tabletToolProximityIn(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, serial: u32, _: ?*h.zwp_tablet_v2, surface: ?*h.wl_surface) callconv(.c) void {
+    setInputSerial(serial);
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.focus = getWindow(surface);
+    pen.pending_prox_in = true;
+}
+
+fn tabletToolProximityOut(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.pending_prox_out = true;
+}
+
+fn tabletToolDown(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, serial: u32) callconv(.c) void {
+    setInputSerial(serial);
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.pending_down = true;
+}
+
+fn tabletToolUp(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.pending_up = true;
+}
+
+fn tabletToolMotion(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, x: h.wl_fixed_t, y: h.wl_fixed_t) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.x = fixedToFloat(x);
+    pen.y = fixedToFloat(y);
+    pen.pending_motion = true;
+}
+
+fn tabletToolPressure(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, pressure: u32) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.pressure = @as(f32, @floatFromInt(pressure)) / 65535.0;
+    if (pressure > 0) pen.distance = 0;
+    pen.pending_motion = true;
+}
+
+fn tabletToolDistance(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, distance: u32) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.distance = @as(f32, @floatFromInt(distance)) / 65535.0;
+    if (distance > 0) pen.pressure = 0;
+    pen.pending_motion = true;
+}
+
+fn tabletToolTilt(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, tilt_x: h.wl_fixed_t, tilt_y: h.wl_fixed_t) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.tilt_x = std.math.clamp(fixedToFloat(tilt_x), -90.0, 90.0);
+    pen.tilt_y = std.math.clamp(fixedToFloat(tilt_y), -90.0, 90.0);
+    pen.pending_motion = true;
+}
+
+fn tabletToolRotation(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, degrees: h.wl_fixed_t) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    var rot = fixedToFloat(degrees);
+    if (rot >= 180.0) rot -= 360.0;
+    pen.rotation = rot;
+    pen.pending_motion = true;
+}
+
+fn tabletToolSlider(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, position: i32) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    pen.slider = std.math.clamp((@as(f32, @floatFromInt(position)) + 65535.0) / 131070.0, 0.0, 1.0);
+    pen.pending_motion = true;
+}
+
+fn tabletToolWheel(_: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, _: h.wl_fixed_t, _: i32) callconv(.c) void {}
+
+fn tabletToolButton(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, serial: u32, button: u32, state: u32) callconv(.c) void {
+    setInputSerial(serial);
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    // Linux BTN_STYLUS = 0x14b, BTN_STYLUS2 = 0x14c, BTN_STYLUS3 = 0x149.
+    const idx: u8 = switch (button) {
+        0x14b => 1,
+        0x14c => 2,
+        0x149 => 3,
+        else => return,
+    };
+    if (pen.pending_btn_count < pen.pending_btns.len) {
+        pen.pending_btns[pen.pending_btn_count] = .{ .btn = idx, .down = (state == h.ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED) };
+        pen.pending_btn_count += 1;
+    }
+}
+
+fn tabletToolFrame(data: ?*anyopaque, _: ?*h.zwp_tablet_tool_v2, _: u32) callconv(.c) void {
+    const pen: *TrackedPenTool = @ptrCast(@alignCast(data orelse return));
+    defer pen.clearPending();
+    const window = pen.focus orelse return;
+
+    if (pen.pending_prox_in) {
+        pen.in_proximity = true;
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.proximity_in, 0) });
+    }
+    // SDL3 stroke invariant: emit motion BEFORE down so strokes never connect across lifts!
+    if (pen.pending_motion and pen.pending_down) {
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.motion, 0) });
+        pen.pending_motion = false;
+    }
+    if (pen.pending_down) {
+        pen.tip_down = true;
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.down, 0) });
+    }
+    for (pen.pending_btns[0..pen.pending_btn_count]) |b| {
+        const bit: u8 = @as(u8, 1) << @intCast(b.btn - 1);
+        if (b.down) pen.held_buttons |= bit else pen.held_buttons &= ~bit;
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(if (b.down) .button_down else .button_up, b.btn) });
+    }
+    if (pen.pending_up) {
+        pen.tip_down = false;
+        pen.pressure = 0;
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.up, 0) });
+    }
+    if (pen.pending_motion) {
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.motion, 0) });
+    }
+    if (pen.pending_prox_out) {
+        // SDL3 invariant: release any still-held barrel buttons before proximity_out.
+        var b: u8 = 1;
+        while (b <= 5) : (b += 1) {
+            const bit: u8 = @as(u8, 1) << @intCast(b - 1);
+            if ((pen.held_buttons & bit) != 0) {
+                pen.held_buttons &= ~bit;
+                internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.button_up, b) });
+            }
+        }
+        pen.tip_down = false;
+        pen.in_proximity = false;
+        internal.sendEvent(window.event_fn_data, .{ .pen = pen.makeEvent(.proximity_out, 0) });
+        pen.focus = null;
     }
 }
 
@@ -1169,7 +2572,7 @@ const touch_listener: h.wl_touch_listener = .{
 };
 
 fn touchDown(_: ?*anyopaque, _: ?*h.wl_touch, serial: u32, _: u32, surface: ?*h.wl_surface, id: i32, x: h.wl_fixed_t, y: h.wl_fixed_t) callconv(.c) void {
-    globals.last_serial = serial;
+    setInputSerial(serial);
     if (getWindow(surface)) |window| {
         var iter = globals.touch_ids.iterator(.{ .kind = .unset });
         const public_id: u8 = @intCast(iter.next() orelse return);
@@ -1186,7 +2589,7 @@ fn touchDown(_: ?*anyopaque, _: ?*h.wl_touch, serial: u32, _: u32, surface: ?*h.
 }
 
 fn touchUp(_: ?*anyopaque, _: ?*h.wl_touch, serial: u32, _: u32, id: i32) callconv(.c) void {
-    globals.last_serial = serial;
+    setInputSerial(serial);
     if (globals.touch_info.get(id)) |info| {
         internal.sendEvent(info.window.event_fn_data, .{ .touch_end = .{ .id = info.public_id, .ignore = false } });
         globals.touch_ids.unset(info.public_id);
@@ -1236,13 +2639,35 @@ const text_input_listener: h.zwp_text_input_v3_listener = .{
     .done = textInputDone,
 };
 
+fn applyTextInputOptions(text_input: ?*h.zwp_text_input_v3, options: wio.TextInputOptions) void {
+    var hint: u32 = h.ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE;
+    if (options.multiline) hint |= h.ZWP_TEXT_INPUT_V3_CONTENT_HINT_MULTILINE;
+    if (options.purpose == .password) hint |= h.ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | h.ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA;
+    const purpose: u32 = switch (options.purpose) {
+        .normal, .search => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL,
+        .password => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD,
+        .email => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_EMAIL,
+        .number => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NUMBER,
+        .url => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_URL,
+        .phone => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PHONE,
+        .terminal => h.ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_TERMINAL,
+    };
+    h.zwp_text_input_v3_set_content_type(text_input, hint, purpose);
+
+    if (options.area) |area| {
+        const cx: i32 = @as(i32, area.origin.x) + @as(i32, options.cursor_offset);
+        const clamped_x = std.math.clamp(cx, @as(i32, area.origin.x), @as(i32, area.origin.x) + @as(i32, area.size.width));
+        h.zwp_text_input_v3_set_cursor_rectangle(text_input, clamped_x, area.origin.y, 1, @max(@as(i32, 1), @as(i32, area.size.height)));
+    } else if (options.cursor) |cursor| {
+        h.zwp_text_input_v3_set_cursor_rectangle(text_input, cursor.x, cursor.y, 1, 1);
+    }
+}
+
 fn textInputEnter(_: ?*anyopaque, text_input: ?*h.zwp_text_input_v3, surface: ?*h.wl_surface) callconv(.c) void {
     if (getWindow(surface)) |window| {
         if (window.text_options) |options| {
             h.zwp_text_input_v3_enable(text_input);
-            if (options.cursor) |cursor| {
-                h.zwp_text_input_v3_set_cursor_rectangle(text_input, cursor.x, cursor.y, 0, 0);
-            }
+            applyTextInputOptions(text_input, options);
             h.zwp_text_input_v3_commit(text_input);
         }
     }
@@ -1327,29 +2752,60 @@ const data_device_listener: h.wl_data_device_listener = .{
 };
 
 fn dataDeviceDataOffer(_: ?*anyopaque, _: ?*h.wl_data_device, offer: ?*h.wl_data_offer) callconv(.c) void {
-    if (build_options.drop) {
-        globals.drop.pending_drag_has_uri = false;
-        globals.drop.pending_drag_has_text = false;
-        if (offer) |_| _ = h.wl_data_offer_add_listener(offer, &data_offer_listener, null);
-    }
+    const o = offer orelse return;
+    const wrapper = OfferWrapper.create();
+    _ = h.wl_data_offer_add_listener(o, &data_offer_listener, wrapper);
 }
 
-fn dataDeviceEnter(_: ?*anyopaque, _: ?*h.wl_data_device, serial: u32, surface: ?*h.wl_surface, _: h.wl_fixed_t, _: h.wl_fixed_t, offer: ?*h.wl_data_offer) callconv(.c) void {
+fn dataDeviceEnter(_: ?*anyopaque, _: ?*h.wl_data_device, serial: u32, surface: ?*h.wl_surface, x: h.wl_fixed_t, y: h.wl_fixed_t, offer: ?*h.wl_data_offer) callconv(.c) void {
     if (build_options.drop) {
+        setInputSerial(serial);
+        if (globals.drop.drag_wrapper) |old_w| {
+            old_w.destroy();
+            globals.drop.drag_wrapper = null;
+        }
         globals.drop.drag_serial = serial;
         globals.drop.drag_window = getWindow(surface);
         globals.drop.drag_offer = offer;
-        globals.drop.drag_has_uri = globals.drop.pending_drag_has_uri;
-        globals.drop.drag_has_text = globals.drop.pending_drag_has_text and !globals.drop.pending_drag_has_uri;
+        const wrapper: ?*OfferWrapper = if (offer) |o| @ptrCast(@alignCast(h.wl_data_offer_get_user_data(o))) else null;
+        globals.drop.drag_wrapper = wrapper;
+        globals.drop.drag_has_uri = if (wrapper) |w| w.has_uri else false;
+        globals.drop.drag_has_text = if (wrapper) |w| (w.has_text and !w.has_uri) else false;
         globals.drop.drag_dropped = false;
 
         if (offer) |o| {
             if (globals.drop.drag_has_uri) {
                 h.wl_data_offer_accept(o, serial, "text/uri-list");
+                if (globals.data_device_manager_version >= 3) {
+                    h.wl_data_offer_set_actions(o, h.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, h.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+                }
             } else if (globals.drop.drag_has_text) {
-                h.wl_data_offer_accept(o, serial, "text/plain;charset=utf-8");
+                const tm = if (wrapper) |w| w.bestTextMime() orelse "text/plain;charset=utf-8" else "text/plain;charset=utf-8";
+                const tm_z = internal.allocator.dupeSentinel(u8, tm, 0) catch null;
+                if (tm_z) |z| {
+                    defer internal.allocator.free(z);
+                    h.wl_data_offer_accept(o, serial, z.ptr);
+                } else {
+                    h.wl_data_offer_accept(o, serial, "text/plain;charset=utf-8");
+                }
+                if (globals.data_device_manager_version >= 3) {
+                    h.wl_data_offer_set_actions(o, h.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY, h.WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+                }
             } else {
                 h.wl_data_offer_accept(o, serial, null);
+                if (globals.data_device_manager_version >= 3) {
+                    h.wl_data_offer_set_actions(o, h.WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE, h.WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE);
+                }
+            }
+        }
+        if (globals.drop.drag_window) |window| {
+            if (globals.drop.drag_has_uri or globals.drop.drag_has_text) {
+                internal.sendEvent(window.event_fn_data, .drop_begin);
+                if (std.math.cast(i16, x >> 8)) |ix| {
+                    if (std.math.cast(i16, y >> 8)) |iy| {
+                        internal.sendEvent(window.event_fn_data, .{ .drop_position = .{ .x = ix, .y = iy } });
+                    }
+                }
             }
         }
     }
@@ -1363,6 +2819,10 @@ fn dataDeviceLeave(_: ?*anyopaque, _: ?*h.wl_data_device) callconv(.c) void {
         if (globals.drop.drag_offer) |o| {
             h.wl_data_offer_destroy(o);
             globals.drop.drag_offer = null;
+        }
+        if (globals.drop.drag_wrapper) |w| {
+            w.destroy();
+            globals.drop.drag_wrapper = null;
         }
         globals.drop.drag_window = null;
     }
@@ -1387,7 +2847,14 @@ fn dataDeviceDrop(_: ?*anyopaque, _: ?*h.wl_data_device) callconv(.c) void {
         const offer = globals.drop.drag_offer orelse return;
         if (!globals.drop.drag_has_uri and !globals.drop.drag_has_text) return;
 
-        const mime = if (globals.drop.drag_has_uri) "text/uri-list" else "text/plain;charset=utf-8";
+        const mime = if (globals.drop.drag_has_uri)
+            "text/uri-list"
+        else if (globals.drop.drag_wrapper) |w|
+            w.bestTextMime() orelse "text/plain;charset=utf-8"
+        else
+            "text/plain;charset=utf-8";
+        const mime_z = internal.allocator.dupeSentinel(u8, mime, 0) catch return;
+        defer internal.allocator.free(mime_z);
 
         var pipe: [2]i32 = undefined;
         if (std.c.pipe(&pipe) == -1) {
@@ -1396,22 +2863,18 @@ fn dataDeviceDrop(_: ?*anyopaque, _: ?*h.wl_data_device) callconv(.c) void {
             return;
         }
         defer _ = std.c.close(pipe[0]);
-        h.wl_data_offer_receive(offer, mime, pipe[1]);
-        globals.drop.drag_dropped = true; // set before roundtrip so dataDeviceLeave doesn't double-emit
-        _ = c.wl_display_roundtrip(globals.display);
+        h.wl_data_offer_receive(offer, mime_z.ptr, pipe[1]);
+        globals.drop.drag_dropped = true;
+        _ = c.wl_display_flush(globals.display);
         _ = std.c.close(pipe[1]);
 
-        var buf: [4096]u8 = undefined;
-        var total: usize = 0;
-        while (total < buf.len) {
-            const n = std.c.read(pipe[0], buf[total..].ptr, buf.len - total);
-            if (std.c.errno(n) != .SUCCESS or n == 0) break;
-            total += @intCast(n);
-        }
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(internal.allocator);
+        _ = readPipeBounded(pipe[0], 2000, &payload);
 
         if (window.drop.callback) |callback| {
             if (globals.drop.drag_has_uri) {
-                var iter = std.mem.splitAny(u8, buf[0..total], "\r\n");
+                var iter = std.mem.splitAny(u8, payload.items, "\r\n");
                 while (iter.next()) |line| {
                     if (line.len == 0 or line[0] == '#') continue;
                     const prefix = "file://";
@@ -1419,16 +2882,36 @@ fn dataDeviceDrop(_: ?*anyopaque, _: ?*h.wl_data_device) callconv(.c) void {
                     callback.call(.{ .file = std.Uri.percentDecodeInPlace(@constCast(line[prefix.len..])) });
                 }
             } else {
-                callback.call(.{ .text = buf[0..total] });
+                callback.call(.{ .text = payload.items });
             }
+        }
+        if (globals.data_device_manager_version >= 3) {
+            h.wl_data_offer_finish(offer);
         }
         internal.sendEvent(window.event_fn_data, .drop_end);
     }
 }
 
 fn dataDeviceSelection(_: ?*anyopaque, _: ?*h.wl_data_device, offer: ?*h.wl_data_offer) callconv(.c) void {
-    if (globals.data_offer) |_| h.wl_data_offer_destroy(globals.data_offer);
+    const wrapper: ?*OfferWrapper = if (offer) |o| @ptrCast(@alignCast(h.wl_data_offer_get_user_data(o))) else null;
+    // SDL3 self-offer suppression: ignore echoed self-offers so we don't clobber our own source!
+    if (wrapper) |w| {
+        if (w.is_self) {
+            if (offer) |o| h.wl_data_offer_destroy(o);
+            w.destroy();
+            return;
+        }
+    }
+    if (globals.data_offer) |old| h.wl_data_offer_destroy(old);
+    if (globals.data_offer_wrapper) |old_w| old_w.destroy();
     globals.data_offer = offer;
+    globals.data_offer_wrapper = wrapper;
+    if (offer != null) {
+        globals.clipboard[@intFromEnum(wio.ClipboardTarget.system)].clear(internal.allocator);
+        if (globals.initialized) {
+            broadcastEvent(.{ .clipboard_changed = .{ .target = .system, .owner = false } });
+        }
+    }
 }
 
 const data_offer_listener: h.wl_data_offer_listener = .{
@@ -1437,13 +2920,10 @@ const data_offer_listener: h.wl_data_offer_listener = .{
     .action = dataOfferAction,
 };
 
-fn dataOfferMime(_: ?*anyopaque, _: ?*h.wl_data_offer, mime: [*c]const u8) callconv(.c) void {
-    const s = std.mem.sliceTo(mime, 0);
-    if (std.mem.eql(u8, s, "text/uri-list")) {
-        globals.drop.pending_drag_has_uri = true;
-    } else if (std.mem.eql(u8, s, "text/plain;charset=utf-8")) {
-        globals.drop.pending_drag_has_text = true;
-    }
+fn dataOfferMime(data: ?*anyopaque, _: ?*h.wl_data_offer, mime: [*c]const u8) callconv(.c) void {
+    const wrapper: *OfferWrapper = @ptrCast(@alignCast(data orelse return));
+    if (mime == null) return;
+    wrapper.addMime(std.mem.sliceTo(mime, 0));
 }
 
 fn dataOfferAction(_: ?*anyopaque, _: ?*h.wl_data_offer, _: u32) callconv(.c) void {}
@@ -1457,12 +2937,92 @@ const data_source_listener: h.wl_data_source_listener = .{
 
 fn dataSourceTarget(_: ?*anyopaque, _: ?*h.wl_data_source, _: [*c]const u8) callconv(.c) void {}
 
-fn dataSourceSend(_: ?*anyopaque, _: ?*h.wl_data_source, _: [*c]const u8, fd: i32) callconv(.c) void {
-    defer _ = std.c.close(fd);
-    _ = std.c.write(fd, globals.clipboard_text.ptr, globals.clipboard_text.len);
+fn dataSourceSend(_: ?*anyopaque, _: ?*h.wl_data_source, mime_ptr: [*c]const u8, fd: i32) callconv(.c) void {
+    const mime = if (mime_ptr != null) std.mem.sliceTo(mime_ptr, 0) else "";
+    if (std.mem.eql(u8, mime, globals.selfOriginMime())) {
+        writePipeSafe(fd, globals.selfOriginMime());
+        return;
+    }
+    const store = &globals.clipboard[@intFromEnum(wio.ClipboardTarget.system)];
+    const bytes = store.getData(mime) orelse &.{};
+    writePipeSafe(fd, bytes);
 }
 
-fn dataSourceCancelled(_: ?*anyopaque, _: ?*h.wl_data_source) callconv(.c) void {}
+fn dataSourceCancelled(data: ?*anyopaque, src: ?*h.wl_data_source) callconv(.c) void {
+    const seq: u64 = @intFromPtr(data);
+    _ = globals.clipboard[@intFromEnum(wio.ClipboardTarget.system)].cancelIfSequence(internal.allocator, seq);
+    if (globals.data_source == src) {
+        if (src) |s| h.wl_data_source_destroy(s);
+        globals.data_source = null;
+    }
+}
+
+const primary_device_listener: h.zwp_primary_selection_device_v1_listener = .{
+    .data_offer = primaryDeviceDataOffer,
+    .selection = primaryDeviceSelection,
+};
+
+fn primaryDeviceDataOffer(_: ?*anyopaque, _: ?*h.zwp_primary_selection_device_v1, offer: ?*h.zwp_primary_selection_offer_v1) callconv(.c) void {
+    const o = offer orelse return;
+    const wrapper = OfferWrapper.create();
+    _ = h.zwp_primary_selection_offer_v1_add_listener(o, &primary_offer_listener, wrapper);
+}
+
+fn primaryDeviceSelection(_: ?*anyopaque, _: ?*h.zwp_primary_selection_device_v1, offer: ?*h.zwp_primary_selection_offer_v1) callconv(.c) void {
+    const wrapper: ?*OfferWrapper = if (offer) |o| @ptrCast(@alignCast(h.zwp_primary_selection_offer_v1_get_user_data(o))) else null;
+    if (wrapper) |w| {
+        if (w.is_self) {
+            if (offer) |o| h.zwp_primary_selection_offer_v1_destroy(o);
+            w.destroy();
+            return;
+        }
+    }
+    if (globals.primary_offer) |old| h.zwp_primary_selection_offer_v1_destroy(old);
+    if (globals.primary_offer_wrapper) |old_w| old_w.destroy();
+    globals.primary_offer = offer;
+    globals.primary_offer_wrapper = wrapper;
+    if (offer != null) {
+        globals.clipboard[@intFromEnum(wio.ClipboardTarget.primary)].clear(internal.allocator);
+        if (globals.initialized) {
+            broadcastEvent(.{ .clipboard_changed = .{ .target = .primary, .owner = false } });
+        }
+    }
+}
+
+const primary_offer_listener: h.zwp_primary_selection_offer_v1_listener = .{
+    .offer = primaryOfferMime,
+};
+
+fn primaryOfferMime(data: ?*anyopaque, _: ?*h.zwp_primary_selection_offer_v1, mime: [*c]const u8) callconv(.c) void {
+    const wrapper: *OfferWrapper = @ptrCast(@alignCast(data orelse return));
+    if (mime == null) return;
+    wrapper.addMime(std.mem.sliceTo(mime, 0));
+}
+
+const primary_source_listener: h.zwp_primary_selection_source_v1_listener = .{
+    .send = primarySourceSend,
+    .cancelled = primarySourceCancelled,
+};
+
+fn primarySourceSend(_: ?*anyopaque, _: ?*h.zwp_primary_selection_source_v1, mime_ptr: [*c]const u8, fd: i32) callconv(.c) void {
+    const mime = if (mime_ptr != null) std.mem.sliceTo(mime_ptr, 0) else "";
+    if (std.mem.eql(u8, mime, globals.selfOriginMime())) {
+        writePipeSafe(fd, globals.selfOriginMime());
+        return;
+    }
+    const store = &globals.clipboard[@intFromEnum(wio.ClipboardTarget.primary)];
+    const bytes = store.getData(mime) orelse &.{};
+    writePipeSafe(fd, bytes);
+}
+
+fn primarySourceCancelled(data: ?*anyopaque, src: ?*h.zwp_primary_selection_source_v1) callconv(.c) void {
+    const seq: u64 = @intFromPtr(data);
+    _ = globals.clipboard[@intFromEnum(wio.ClipboardTarget.primary)].cancelIfSequence(internal.allocator, seq);
+    if (globals.primary_source == src) {
+        if (src) |s| h.zwp_primary_selection_source_v1_destroy(s);
+        globals.primary_source = null;
+    }
+}
 
 const activation_token_listener: h.xdg_activation_token_v1_listener = .{
     .done = activationTokenDone,
@@ -1499,6 +3059,9 @@ fn frameConfigure(frame: ?*h.libdecor_frame, configuration: ?*h.libdecor_configu
         if (window_state & h.LIBDECOR_WINDOW_STATE_MAXIMIZED != 0) mode = .maximized;
         if (window_state & h.LIBDECOR_WINDOW_STATE_FULLSCREEN != 0) mode = .fullscreen;
     }
+    const mode_changed = (self.mode != mode);
+    self.mode = mode;
+    if (mode_changed) self.applyMinMaxConstraints();
     internal.sendEvent(self.event_fn_data, .{ .mode = mode });
 
     var width: c_int = undefined;
@@ -1572,6 +3135,25 @@ fn convertSym(sym: h.xkb_keysym_t) ?wio.Key {
         h.XKB_KEY_Alt_L => .left_alt,
         h.XKB_KEY_Alt_R => .right_alt,
         h.XKB_KEY_Super_L => .left_gui,
+        h.XKB_KEY_Super_R => .right_gui,
+        h.XKB_KEY_Num_Lock => .num_lock,
+        h.XKB_KEY_Menu => .application,
+        h.XKB_KEY_KP_Enter => .kp_enter,
+        h.XKB_KEY_KP_Add => .kp_plus,
+        h.XKB_KEY_KP_Subtract => .kp_minus,
+        h.XKB_KEY_KP_Multiply => .kp_star,
+        h.XKB_KEY_KP_Divide => .kp_slash,
+        h.XKB_KEY_KP_Decimal => .kp_dot,
+        h.XKB_KEY_KP_0 => .kp_0,
+        h.XKB_KEY_KP_1 => .kp_1,
+        h.XKB_KEY_KP_2 => .kp_2,
+        h.XKB_KEY_KP_3 => .kp_3,
+        h.XKB_KEY_KP_4 => .kp_4,
+        h.XKB_KEY_KP_5 => .kp_5,
+        h.XKB_KEY_KP_6 => .kp_6,
+        h.XKB_KEY_KP_7 => .kp_7,
+        h.XKB_KEY_KP_8 => .kp_8,
+        h.XKB_KEY_KP_9 => .kp_9,
         h.XKB_KEY_space => .space,
         h.XKB_KEY_apostrophe => .apostrophe,
         h.XKB_KEY_comma => .comma,

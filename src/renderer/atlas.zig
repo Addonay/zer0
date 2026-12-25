@@ -2,7 +2,7 @@
 //! sprites with 1px gutter bleed guards, dirty upload tracking, generation-
 //! checked handles, and full reset/eviction under pressure.
 const std = @import("std");
-const gpu = @import("../gpu/root.zig");
+const gpu = @import("gpu");
 
 pub const AtlasHandle = packed struct(u64) {
     slot: u32,
