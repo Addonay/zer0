@@ -5,11 +5,11 @@ const zer0 = @import("zer0");
 const FailingGuestApp = struct {
     pub const Action = enum { noop };
 
-    pub fn init(_: *zer0.reactive.Graph) !FailingGuestApp {
+    pub fn init(_: *zer0.Graph) !FailingGuestApp {
         return .{};
     }
 
-    pub fn view(_: *FailingGuestApp, _: *zer0.ui.View(Action)) !void {
+    pub fn view(_: *FailingGuestApp, _: *zer0.View(Action)) !void {
         return error.SimulatedGuestViewFailure;
     }
 

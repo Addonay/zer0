@@ -8,7 +8,6 @@ pub const pipeline_cache = @import("pipeline_cache.zig");
 pub const gpu_renderer = @import("gpu_renderer.zig");
 pub const text_system = @import("text_system.zig");
 pub const frame_driver = @import("frame_driver.zig");
-pub const vulkan = @import("gpu").vulkan;
 
 pub const FoilParams = abi.FoilParams;
 pub const UniformRing = uniform_ring.UniformRing;

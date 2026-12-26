@@ -3,7 +3,6 @@
 //! emission, editable `TextField` rendering, 2D scrollbars, virtualized list row
 //! positioning, and frontmost unclipped portal pass for `UiRuntime`.
 const std = @import("std");
-const cozmic = @import("cozmic");
 const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const scene = @import("../scene/root.zig");
@@ -108,9 +107,20 @@ pub const ThemePalette = struct {
     scrollbar_track: LinearPremul = Palette.scrollbar_track,
     scrollbar_thumb: LinearPremul = Palette.scrollbar_thumb,
     default_radius: f32 = 8.0,
+    theme: ?*const ui.style_tokens.Theme = null,
 
     pub fn dark() ThemePalette {
         return .{};
+    }
+
+    /// A colour property: literal, or a token of the theme in effect. A token
+    /// the theme does not define paints transparent.
+    fn color(self: *const ThemePalette, value: ui.props.PropValue) LinearPremul {
+        return switch (value) {
+            .color => |c| rgbaToLin(c),
+            .token => |id| rgbaToLin((self.theme orelse return LinearPremul.transparent).getColor(id) orelse return LinearPremul.transparent),
+            else => LinearPremul.transparent,
+        };
     }
 
     fn rgbaToLin(c: core.color.Rgba) LinearPremul {
@@ -120,6 +130,7 @@ pub const ThemePalette = struct {
     pub fn fromTheme(theme: *const ui.style_tokens.Theme) ThemePalette {
         const bt = ui.style_tokens.builtin_tokens;
         var p = ThemePalette.dark();
+        p.theme = theme;
         if (theme.getColor(bt.background)) |c| p.background = rgbaToLin(c);
         if (theme.getColor(bt.surface)) |c| p.surface = rgbaToLin(c);
         if (theme.getColor(bt.surface_raised)) |c| p.surface_raised = rgbaToLin(c);
@@ -293,9 +304,12 @@ pub const LabelCache = struct {
         const np = tree.getPropsConst(mount) orelse return null;
         if (hn.kindId() == .number) {
             for (np.items.items) |prop| {
-                if (prop.tag == .number_value and prop.value == .int_val) {
-                    return std.fmt.bufPrint(buf, "{d}", .{prop.value.int_val}) catch null;
-                }
+                if (prop.tag != .number_value) continue;
+                return switch (prop.value) {
+                    .int_val => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch null,
+                    .f32_val => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch null,
+                    else => null,
+                };
             }
             return "0";
         }
@@ -375,13 +389,13 @@ pub const LabelCache = struct {
             max_w = hn.rect.size.width;
         }
 
-        const cozmic_align: ?cozmic.Align = if (max_w != null) switch (text_align) {
+        const alignment: ?renderer_mod.text_system.Align = if (max_w != null) switch (text_align) {
             .left => null,
             .center => .center,
             .right => .right,
         } else null;
 
-        const cozmic_wrap: cozmic.Wrap = switch (wrap_mode) {
+        const wrap: renderer_mod.text_system.Wrap = switch (wrap_mode) {
             .none => .none,
             .word => .word,
             .glyph => .glyph,
@@ -389,7 +403,7 @@ pub const LabelCache = struct {
 
         return .{
             .text = txt,
-            .alignment = cozmic_align,
+            .alignment = alignment,
             .max_lines = max_lines,
             .overflow = overflow,
             .weight = weight,
@@ -398,7 +412,7 @@ pub const LabelCache = struct {
             .font_size = fs,
             .line_height = lh,
             .max_width = max_w,
-            .wrap = cozmic_wrap,
+            .wrap = wrap,
             .family = fam_override orelse (if (role == .mono) "monospace" else default_family),
         };
     }
@@ -577,7 +591,7 @@ pub fn emitTree(
     parent_e: scene.ids.EffectId,
     in_portal_pass: bool,
 ) !void {
-    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, ThemePalette.dark());
+    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, if (ec.themes.get(ui.style_tokens.default_theme)) |t| .{ .theme = t } else ThemePalette.dark());
 }
 
 fn emitTreeWithTheme(
@@ -657,23 +671,13 @@ fn emitTreeWithTheme(
     if (ec.tree.getPropsConst(mount)) |np| {
         for (np.items.items) |prop| {
             switch (prop.tag) {
-                .background_color => {
-                    const c = prop.value.color;
-                    bg_col = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
+                .background_color => bg_col = palette.color(prop.value),
                 .foreground_color => {
-                    const c = prop.value.color;
-                    fg_col = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
+                    fg_col = palette.color(prop.value);
                     has_explicit_fg = true;
                 },
-                .border_color => {
-                    const c = prop.value.color;
-                    border_col = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
-                .track_color => {
-                    const c = prop.value.color;
-                    track_col_override = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
+                .border_color => border_col = palette.color(prop.value),
+                .track_color => track_col_override = palette.color(prop.value),
                 .border_width => border_w = prop.value.f32_val,
                 .corner_radius => radius = prop.value.f32_val,
                 .corner_radii => {
@@ -689,10 +693,7 @@ fn emitTreeWithTheme(
                 .clip_radius => clip_radius = prop.value.f32_val,
                 .shadow_radius => shadow_sigma = prop.value.f32_val,
                 .backdrop_blur => backdrop_blur = prop.value.f32_val,
-                .glass_tint => {
-                    const c = prop.value.color;
-                    glass_tint = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
+                .glass_tint => glass_tint = palette.color(prop.value),
                 .content_blur => content_blur = prop.value.f32_val,
                 .button_variant => variant = prop.value.variant_val,
                 .badge_variant => badge_variant = prop.value.badge_variant_val,
@@ -700,22 +701,10 @@ fn emitTreeWithTheme(
                 .image_id => image_id = prop.value.u32_val,
                 .source_uv => source_uv = prop.value.rect,
                 .gradient_kind => grad_kind = prop.value.gradient_kind_val,
-                .gradient_start_color => {
-                    const c = prop.value.color;
-                    grad_start = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
-                .gradient_end_color => {
-                    const c = prop.value.color;
-                    grad_end = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
-                .gradient_extra_a => {
-                    const c = prop.value.color;
-                    grad_extra_a = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
-                .gradient_extra_b => {
-                    const c = prop.value.color;
-                    grad_extra_b = LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
-                },
+                .gradient_start_color => grad_start = palette.color(prop.value),
+                .gradient_end_color => grad_end = palette.color(prop.value),
+                .gradient_extra_a => grad_extra_a = palette.color(prop.value),
+                .gradient_extra_b => grad_extra_b = palette.color(prop.value),
                 .gradient_axis => grad_axis = prop.value.f32x4,
                 .slider_value => slider_val = prop.value.f32_val,
                 .slider_min => slider_min = prop.value.f32_val,
@@ -1459,4 +1448,26 @@ fn emitTreeWithTheme(
             .mount = mount,
         });
     }
+}
+
+test "theme colours follow the theme in effect, including custom tokens" {
+    const Rgba = core.color.Rgba;
+    var themes = ui.style_tokens.ThemeRegistry.init(std.testing.allocator);
+    defer themes.deinit();
+    const dark = try themes.publishDark();
+    const light = try themes.publishLight();
+    const brand: ui.ids.StyleTokenId = 200;
+    const custom = try themes.publish(light, &.{.{ .id = brand, .value = .{ .color = Rgba.fromHex(0xff00aaff) } }});
+    try std.testing.expect(dark.eql(ui.style_tokens.default_theme));
+
+    const surface: ui.props.PropValue = .{ .token = @backingInt(ui.ThemeColor.surface) };
+    for ([_]ui.ids.ThemeId{ dark, light, custom }) |id| {
+        const theme = themes.get(id).?;
+        const palette = ThemePalette.fromTheme(theme);
+        const expected = theme.getColor(ui.style_tokens.builtin_tokens.surface).?;
+        try std.testing.expectEqual(LinearPremul.fromSrgb(expected.r, expected.g, expected.b, expected.a), palette.color(surface));
+    }
+    const pink = LinearPremul.fromSrgb(1.0, 0.0, @as(f32, 0xaa) / 255.0, 1.0);
+    try std.testing.expectEqual(pink, ThemePalette.fromTheme(themes.get(custom).?).color(.{ .token = brand }));
+    try std.testing.expectEqual(LinearPremul.transparent, ThemePalette.fromTheme(themes.get(light).?).color(.{ .token = brand }));
 }

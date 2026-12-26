@@ -62,21 +62,21 @@ test "UiRuntime reactive controls, semantic values, and failed rebuild rollback 
                 try card.label(.dup, "B", .{});
                 return;
             }
-            try card.number(i64, .value, .{ .cell = self.count });
+            try card.number(.value, self.count, .{});
             var row = try card.row(.controls, .{ .gap = 8 });
             try row.button(.dec_btn, .{ .label = "-", .width = .{ .px = 60 }, .height = .{ .px = 40 }, .activate = .dec });
             try row.button(.inc_btn, .{ .label = "+", .width = .{ .px = 60 }, .height = .{ .px = 40 }, .activate = .inc });
-            try row.button(.reset_btn, .{ .label = "Reset", .enabled_from = self.can_reset.readOnly(), .width = .{ .px = 80 }, .height = .{ .px = 40 }, .activate = .reset });
+            try row.button(.reset_btn, .{ .label = "Reset", .enabled = .bind(self.can_reset), .width = .{ .px = 80 }, .height = .{ .px = 40 }, .activate = .reset });
         }
 
         pub fn onAction(self: *@This(), action: Action) !void {
-            const cur = try self.count.peek(self.graph);
+            const cur = try self.count.get();
             const next: i64 = switch (action) {
                 .inc => cur + 1,
                 .dec => cur - 1,
                 .reset => 0,
             };
-            _ = try reactive.batch.setAndFlush(self.graph, self.count, next);
+            try self.count.set(next);
         }
     };
 

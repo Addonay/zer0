@@ -957,7 +957,7 @@ fn emitIcon(
         .width = .{ .px = size },
         .height = .{ .px = size },
         .fit = .contain,
-        .tint = tint,
+        .tint = .val(tint),
         .pointer_transparent = true,
     });
 }
@@ -1079,7 +1079,7 @@ pub fn emitOverlay(
                 .cursor = if (can_prev) .pointer else .default,
             }, .{
                 .accessible_name = "Previous error",
-                .enabled = can_prev,
+                .enabled = .val(can_prev),
                 .activate = makeAction(.prev_error),
             });
             try emitIcon(&prev_btn, .hmr_prev_ic, .chevron_left, 14, if (can_prev) pal.icon_color else pal.icon_disabled, state.icons_ready);
@@ -1102,7 +1102,7 @@ pub fn emitOverlay(
                 .cursor = if (can_next) .pointer else .default,
             }, .{
                 .accessible_name = "Next error",
-                .enabled = can_next,
+                .enabled = .val(can_next),
                 .activate = makeAction(.next_error),
             });
             try emitIcon(&next_btn, .hmr_next_ic, .chevron_right, 14, if (can_next) pal.icon_color else pal.icon_disabled, state.icons_ready);
@@ -1144,7 +1144,7 @@ pub fn emitOverlay(
                 .background = .{ .fixed = pal.green_dot },
                 .pointer_transparent = true,
             });
-            try ver_pill.label(.hmr_ver_txt, "zer0 0.5.0", .{
+            try ver_pill.label(.hmr_ver_txt, "zer0 0.6.0", .{
                 .font_size = 12,
                 .weight = 500,
                 .color = .{ .fixed = pal.text_secondary },
@@ -1314,7 +1314,7 @@ pub fn emitOverlay(
                 try emitIcon(&open_btn, .hmr_open_ic, .external_link, 14, pal.text_secondary, state.icons_ready);
             }
 
-            try code_card.divider(.hmr_code_div, .{ .thickness = 1, .color = pal.card_border });
+            try code_card.divider(.hmr_code_div, .{ .thickness = 1, .color = .val(pal.card_border) });
 
             // Code body with highlighted errored row + flush crimson bar + column-exact caret
             var pre = try code_card.column(.hmr_code_pre, .{
@@ -1499,7 +1499,7 @@ pub fn emitOverlay(
                     .cursor = if (note.file.len > 0) .pointer else .default,
                 }, .{
                     .accessible_name = note.title,
-                    .enabled = note.file.len > 0,
+                    .enabled = .val(note.file.len > 0),
                     .activate = makeNoteAction(@intCast(@min(ni, std.math.maxInt(u16)))),
                 });
                 var nf_top = try nf.row(6000 + ni, .{
@@ -1544,7 +1544,7 @@ pub fn emitOverlay(
             .background = .{ .fixed = pal.footer_bg },
             .corner_radii = .{ .tl = 0, .tr = 0, .br = 10.5, .bl = 10.5 },
         });
-        try footer_wrap.divider(.hmr_footer_div, .{ .thickness = 1, .color = pal.footer_border });
+        try footer_wrap.divider(.hmr_footer_div, .{ .thickness = 1, .color = .val(pal.footer_border) });
         var footer = try footer_wrap.row(.hmr_footer_row, .{
             .width = .fill,
             .padding = .{ .top = 10, .bottom = 10, .left = 20, .right = 20 },

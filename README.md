@@ -68,7 +68,7 @@ A single-file example in [examples/quick-open.zig](examples/quick-open.zig) auth
 - **Application-owned lifecycle:** Initialized via `zer0.app.runWindowWith` (`initWith` / `deinit`) with heap-owned dynamic UTF-8 query and opened-path buffers (no fixed-byte truncation).
 - **Live structural `v.read(...)` reactivity:** Header title/match count updates automatically when `match_count` changes (zero manual `needs_rebuild`), with `v.peek` untracked, lazy memo equal-value suppression, transaction coalescing, dynamic branch read-set replacement, deterministic `FailingAllocator` rollback safety, and observer disposal on unmount.
 - **Scoped rebuilds (`v.scope`):** `results_scope` and `detail_scope` subscribe independently so typing, selecting, or reordering never rebuilds unrelated siblings or disrupts the focused editor.
-- **Virtualized list (`v.virtualListItemsWithOptions` + `src/app/virtual_host.zig`):** Realizes only visible + overscan rows via `fixedVisibleRange` (`17` live mounts at both 500 and 5,000 items), preserving overlapping row mounts across parent-scope rebuilds. Supports narrow reactive `active_item_id_from`, `active_index_from`, and `reveal_seq_from` bindings so selection movement flips `HotNode.flag_selected` directly (zero `results_scope` rebuild, zero unchanged-row reshape) and reveals unrealized targets inside the constrained padded viewport.
+- **Virtualized list (`v.virtualList` + `src/app/virtual_host.zig`):** Realizes only visible + overscan rows via `fixedVisibleRange` (`17` live mounts at both 500 and 5,000 items), preserving overlapping row mounts across parent-scope rebuilds. Binding `active_item`, `active_index` and `reveal_seq` with `.bind(cell)` means selection movement flips `HotNode.flag_selected` directly (zero `results_scope` rebuild, zero unchanged-row reshape) and reveals unrealized targets inside the constrained padded viewport.
 - **Explicit scroll/reveal policy:** Ordinary wheel scrolling never snaps back to the active item; keyboard navigation (`Up`/`Down`), filtering, insert/delete/reorder, window resize, and `Enter` reveal the active row so visible selected row, detail pane, and opened key always agree.
 - **Retained editable `TextField` (`v.textField`):** Preserves `v.input` while adding UTF-8 `.char` input, grapheme-safe deletion/navigation, `Space` as text (never button activation while focused), `Home`/`End`, `Shift` selection, shaped pointer hit-to-caret and drag selection, clipboard hooks (`Ctrl+C/X/V`), undo/redo (`Ctrl+Z/Shift+Z/Y`), horizontal caret reveal, IME preedit isolation (`.preview_reset`, `.preview_char`, `.preview_cursor` with `Enter`/`Escape` composition guards), and live semantic `value_text`.
 - **Foreground portal overlay (`v.portalOverlay`):** Launched from inside a clipped `.scroll` strip (`Commands...`), emitted in a frontmost unclipped root pass with dark scrim, `Escape` dismissal without quitting, outside-click release consumption, focus restoration, and duplicate local keys (`.title`, `.action_btn`) scoped to parent/feature (`UiRuntime.resolveMountByPath`; `resolveMountByKey` rejects ambiguity with `error.AmbiguousKey`).
@@ -76,10 +76,10 @@ A single-file example in [examples/quick-open.zig](examples/quick-open.zig) auth
 ### Controls & Visuals (`zig build run-controls`)
 
 A single-file showcase in [examples/controls.zig](examples/controls.zig) exercising the expanded retained `zer0.ui.View(Action)` API surface:
-- **Theme cascade & presets (`v.theme`, `zer0.app.dark_theme` / `light_theme`, `UiRuntime.publishTheme`):** Live dark/light switching via toggle or `Ctrl+T` global shortcut (`onKeyEvent`).
+- **Theme cascade & presets (`v.theme`, `.theme(.surface)` colours, `zer0.dark_theme` / `zer0.light_theme`, `UiRuntime.publishTheme`):** Live dark/light switching via toggle or `Ctrl+T` global shortcut (`onKeyEvent`).
 - **Layout & typography completeness:** `flex_grow`, `flex_shrink`, `flex_wrap`, `flex_basis`, `spacer`, `margin`, `align_self`, `aspect_ratio`, `min`/`max` sizing, `position = .absolute` + `inset`, `z_index`, plus parent-constrained word wrapping (`wrap = .word`), `max_lines`, `overflow = .ellipsis`, `text_align`, `weight`, `italic`, `letter_spacing`, and `font_family`.
-- **Standard controls kit & interactions:** `v.checkbox` (with tri-state `indeterminate`), `v.toggleSwitch`, `v.radio`, `v.slider` (pointer seek/drag, keyboard stepping, `onValueChange`), `v.progress` (bound to a reactive `Memo(f32)`), roving-focus `v.tabs` / `v.tab`, `v.divider`, `v.badge`, and `v.interactive` with left click, right click (`secondary_activate`), hover enter/leave, and automatic native OS cursor shape syncing (`cursor = .pointer`/`.text`/etc.).
-- **Visuals, textures, canvas & 2D/variable scrolling:** Linear/radial/mesh `v.gradient` with asymmetric `CornerRadii`, frosted glass (`backdrop_blur` + `glass_tint`), `content_blur`, `UiRuntime.createRgbaTexture` + `v.image`, retained custom vector `v.canvasWith`, horizontal/2D `v.scrollWith` (with `Shift+wheel` horizontal routing), and `v.virtualListVariable` backed by `FenwickHeights` for variable-height virtualized rows.
+- **Standard controls kit & interactions:** `v.checkbox` (with tri-state `indeterminate`), `v.toggleSwitch`, `v.radio`, `v.slider` (pointer seek/drag, keyboard stepping, value delivered in the action), `v.progress` (bound to a reactive `Memo(f32)`), roving-focus `v.tabs` / `v.tab`, `v.divider`, `v.badge`, and `v.interactive` with left click, right click (`secondary_activate`), hover enter/leave, and automatic native OS cursor shape syncing (`cursor = .pointer`/`.text`/etc.).
+- **Visuals, textures, canvas & 2D/variable scrolling:** Linear/radial/mesh `v.gradient` with asymmetric `CornerRadii`, frosted glass (`backdrop_blur` + `glass_tint`), `content_blur`, `UiRuntime.createRgbaTexture` + `v.image`, retained custom vector `v.canvasWith`, horizontal/2D `v.scrollWith` (with `Shift+wheel` horizontal routing), and `v.virtualList` with `.rows = .{ .heights = … }` backed by `FenwickHeights` for variable-height virtualized rows.
 
 ### Hot Module Reload (HMR) & Sculpted Error Overlay
 
@@ -141,10 +141,57 @@ python3 scripts/verify_counter_x11.py
 
 Note: All shaders in `zer0` (both the retained UI renderer and the Afterglow control card) are authored in native Zig (`src/renderer/shaders/ui.zig`, `src/renderer/shaders/standalone.zig`) and compiled ahead-of-time directly to SPIR-V by Zig `0.17.1` via `gpu.addZigShaderImport` with zero GLSL and zero external shader compilers.
 
+## Writing an app
+
+```zig
+const zer0 = @import("zer0");
+
+const Mixer = struct {
+    pub const Action = union(enum) { mute, volume: f32, name: []const u8 };
+
+    muted: zer0.Cell(bool),
+    volume: zer0.Cell(f32),
+
+    pub fn init(graph: *zer0.Graph) !Mixer {
+        return .{
+            .muted = try zer0.Cell(bool).create(graph, false),
+            .volume = try zer0.Cell(f32).create(graph, 40),
+        };
+    }
+
+    pub fn view(self: *Mixer, v: *zer0.View(Action)) !void {
+        var root = try v.column(.root, .{ .gap = 8, .padding = .all(16), .background = .theme(.surface) });
+        try root.number(.level, self.volume, .{ .color = .theme(.muted) });
+        try root.slider(.volume, .{ .value = .bind(self.volume), .max = 100, .step = 1, .change = .to(.volume) });
+        try root.toggleSwitch(.mute, .{ .label = "Mute", .checked = .bind(self.muted), .activate = .mute });
+        try root.textField(.name, .{ .placeholder = "Track name", .change = .to(.name) });
+    }
+
+    pub fn onAction(self: *Mixer, action: Action) !void {
+        switch (action) {
+            .mute => try self.muted.set(!try self.muted.get()),
+            .volume => |value| try self.volume.set(value),
+            .name => |text| _ = text, // Borrowed: copy it to keep it.
+        }
+    }
+};
+
+pub const main = zer0.entry(Mixer, .{ .title = "Mixer" });
+```
+
+- **State:** `cell.get()` and `cell.set(value)`. To change several cells as one update, use `zer0.Tx.begin(graph)`, `tx.set(cell, value)` and `tx.apply()`.
+- **Properties:** `.val(x)` is fixed and `.bind(cell_or_memo)` follows its source without rebuilding the view. Colours also take `.theme(.surface)`. `v.read(cell)` rebuilds the enclosing view or scope instead, for when the structure itself changes.
+- **Values from controls:** `.change = .to(.volume)` puts the new value in the action. A variant with the wrong payload type is a compile error.
+- **Layout:** every control accepts `width`, `height`, `min_width`, `max_width`, `margin`, `align_self` and `flex_grow`.
+- **Splitting up a view:** `v.scope(key, opts, ctx, build)` rebuilds on its own, and `v.child(key, ChildAction, wrap)` embeds a component with its own action type.
+
 ## Library boundary
 
-The package exports the `zer0` module in [src/root.zig](src/root.zig):
-- **Afterglow control:** [src/main.zig](src/main.zig) and [src/desktop.zig](src/desktop.zig) (`runSurface`) remain untouched as the original procedural fullscreen Vulkan example.
+The package exports one module, `zer0`, from [src/root.zig](src/root.zig). Its text, layout, image, GPU and windowing dependencies are implementation details and are not re-exported. An app that wants [cozmic](https://github.com/Addonay/cozmic) or another of them directly adds it to its own `build.zig.zon`. `gpu` is also published as a separate module of this package for custom render passes.
+
+Modules in `src/experimental/` are compiled and tested here but not exported, because nothing in the runtime uses them yet.
+
+- **Afterglow control:** [examples/afterglow.zig](examples/afterglow.zig) and [src/surface/surface.zig](src/surface/surface.zig) (`zer0.surface.run`) are the original procedural fullscreen Vulkan example.
 - **Authoritative retained runtime:** [src/app.zig](src/app.zig) is a thin public re-export facade over modular subsystems in `src/app/`:
   - [src/app/structural.zig](src/app/structural.zig): `StructuralScheduler` linking `StagedTree.reads` and `v.scope` boundaries into `reactive.Graph` (with explicit `ScopeSignal` ownership transfer and `rollbackAppended`).
   - [src/app/virtual_host.zig](src/app/virtual_host.zig): `VirtualHost` owning virtual range realization, constrained pre-layout viewport/padding calculation, reveal by stable key/index, and narrow `flag_selected` updates.
@@ -155,11 +202,11 @@ The package exports the `zer0` module in [src/root.zig](src/root.zig):
   - [src/app/platform.zig](src/app/platform.zig): `runWindow` / `runWindowWith` hosting native Linux Wayland/X11 `wio` windows, IME text input toggling, clipboard callbacks, key repeat, and swapchain presentation.
 - **Hot-path & safety optimizations:** Fixed the `ScopeSignal` double-free in `ensureScope`, armed/disarmed `next_actions`/`next_owners` ownership in `rebuildAndCommit`, pre-reserved action swaps before `commitSubtreeInto`, added `rollbackAppended` + transactional `FenwickHeights`/canvas/virtual-list backup restoration on partial registration failure, added full `errdefer` coverage in `createWith`, preserved externally managed `.virtual_list` children across parent-scope rebuilds in `reconciler.zig`, clamped stale `scroll.offsets` in `syncVirtualLists`, added `SceneSnapshot.reset` exclusive buffer recycling, pooled `pass_builds` and `group_stack` in `GpuRenderer`, stack-buffered `TransformTree.ensureWorld`, reusable `diffSnapshotsReusable` / clean-skip `AccessibilityBridge.publishBorrowed`, O(1) `TextEngine.glyph_lookup` hash cache + `ShapedLabel.emitToSnapshotCached` glyph quad caching + 64-entry content-aware `LabelCache` LRU pool, `.scroll` offscreen leaf viewport culling, `GpuRenderer.prepareSnapshot` consecutive-op state memoization + `DrawPacket.clip_id` fast-path, `MountTree`/`Reconciler` scratch & property-list pooling, and `UiRuntime.frame_arena` zero-steady-alloc per-frame stop storage.
 - **Integrated windowing & platform (`src/platform/wio/`, `zer0.platform`):** The local Wio fork lives directly inside [src/platform/wio](src/platform/wio) (built as the `wio` module by `build.zig`), with Wayland and X11 monitor enumeration (`wl_output` v4, XRandR + `_NET_WORKAREA`), XDG Desktop Portal theme/power/locale queries, multi-MIME clipboard + Primary Selection (`wl_data_device`, `zwp_primary_selection_v1`, X11 `INCR` + `XFixes`), 5-button mouse, multi-click, high-resolution scroll, Wayland tablet/pen (`zwp_tablet_v2`), touch, drag-and-drop, IME caret areas (`zwp_text_input_v3`, XIM), window constraints/controls, borrowed native surfaces, deadline-based timed waits, and transparent/custom-chrome extensions.
-- **Typed authoring:** [src/counter_main.zig](src/counter_main.zig), [src/motion_probe_main.zig](src/motion_probe_main.zig), [src/interact_main.zig](src/interact_main.zig), [examples/quick-open.zig](examples/quick-open.zig), and [examples/controls.zig](examples/controls.zig) consume only public `zer0.ui.View(Action)`, `zer0.reactive`, and `zer0.app.runWindow` / `runWindowWith`.
+- **Typed authoring:** [examples/counter.zig](examples/counter.zig), [src/probes/motion.zig](src/probes/motion.zig), [examples/interact.zig](examples/interact.zig), [examples/quick-open.zig](examples/quick-open.zig), and [examples/controls.zig](examples/controls.zig) consume only public `zer0.ui.View(Action)`, `zer0.reactive`, and `zer0.app.runWindow` / `runWindowWith`.
 
 ## Full-path list benchmarks (`ReleaseFast`, CPU preparation only)
 
-Measured with `zig build bench -Doptimize=ReleaseFast` ([src/probes/list_perf_bench.zig](src/probes/list_perf_bench.zig)) on the dummy GPU backend with a counting backing allocator (`zer0.utils.metrics.Counting`) after a 4-frame warmup (CPU preparation timing only, not GPU latency). Both modes start with default buffer capacity and grow as needed.
+Measured with `zig build bench -Doptimize=ReleaseFast` ([src/probes/list_perf_bench.zig](src/probes/list_perf_bench.zig)) on the dummy GPU backend with a counting backing allocator (`zer0.metrics.Counting`) after a 4-frame warmup (CPU preparation timing only, not GPU latency). Both modes start with default buffer capacity and grow as needed.
 
 | Workload | Items | Metric | Baseline (`.scroll`) | Virtual (`VirtualHost` + `v.scope`) |
 | --- | ---: | --- | ---: | ---: |
@@ -183,7 +230,7 @@ Measured with `zig build bench -Doptimize=ReleaseFast` ([src/probes/list_perf_be
 
 ## Drawing and native windows
 
-Use `zer0.desktop.runWindow` or `runWindowWith` for a retained app. The host uses wio, Vulkan, GpuRenderer and TextEngine. An optional `pub fn onNativeEvent(self: *App, window: *zer0.wio.Window, event: zer0.wio.Event) !void` receives each event before built-in handling. Linux windows expose `startMove()`, `startResize(.bottom_right)` and `setVisible(bool)`. Request `.custom_chrome = true` for client decorations. For transparency set `.transparent = true` and use a transparent clear color. X11 requires a 32-bit TrueColor visual and a compositor for visible transparency. Pause presentation while hidden on Wayland.
+Use `zer0.run` or `zer0.runWith` for a retained app. The host uses wio, Vulkan, GpuRenderer and TextEngine. An optional `pub fn onNativeEvent(self: *App, window: *zer0.platform.Window, event: zer0.platform.Event) !void` receives each event before built-in handling. Linux windows expose `startMove()`, `startResize(.bottom_right)` and `setVisible(bool)`. Request `.custom_chrome = true` for client decorations. For transparency set `.transparent = true` and use a transparent clear color. X11 requires a 32-bit TrueColor visual and a compositor for visible transparency. Pause presentation while hidden on Wayland.
 
 Swapchains default to sRGB attachments for linear premultiplied paint colors. Initialization fails with `NoUsableSurfaceFormat` if the requested format is unavailable. The fullscreen shader host and examples with pre-encoded colors explicitly select `.linear_blending = false` for UNORM attachments.
 
@@ -200,13 +247,13 @@ Swapchains default to sRGB attachments for linear premultiplied paint colors. In
 
 `TextEngine.loadFontMemory(bytes, .{ .family = "Inter", .weight = 600 })` accepts embedded fonts. Use `loadFontFileWithOptions` for the same options on disk. The native host discovers fallback fonts unless `.system_fallback = false`. Custom hosts can call `loadSystemFonts(io)`. Linux defaults to system libraries. Build with `-Dsystem-libs=false` for bundled HarfBuzz and COLRv1 emoji support.
 
-`ShapedLabel.update` accepts `alignment`, `max_lines`, `overflow = .ellipsis`, `letter_spacing`, weight, style and `zer0.cozmic.Buffer.RichSpan` values. Span text must concatenate to the label text. Use `TextEngine.resolver()` for all atlas pages. Pages remain allocated until engine teardown to preserve snapshot UVs. Only dirty rows are uploaded.
+`ShapedLabel.update` accepts `alignment`, `max_lines`, `overflow = .ellipsis`, `letter_spacing`, weight, style and `RichSpan` values (`zer0.renderer.text_system.RichSpan`). Span text must concatenate to the label text. Use `TextEngine.resolver()` for all atlas pages. Pages remain allocated until engine teardown to preserve snapshot UVs. Only dirty rows are uploaded.
 
 ## Status and verified boundaries
 
 Tested on Linux only: Wayland with `AMD Radeon Graphics (RADV RENOIR)` and X11/Xvfb with Mesa `llvmpipe`.
 
-- **Unit & synthetic runtime suite (`zig build test`, Debug and `ReleaseSafe`, 404 tests):** Includes [src/app_api_breadth_test.zig](src/app_api_breadth_test.zig) (layout props, spacer, absolute insets, `aspect_ratio`, wrapped typography, standard controls kit, right-click/hover/global shortcuts/cursor, dark/light theme cascade, multi-gradient stop safety, glass/`content_blur`/`z_index`, RGBA textures, custom canvas, 2D scroll, `FenwickHeights` variable-height virtual lists, and `FailingAllocator` OOM rollback), [src/app_audit_test.zig](src/app_audit_test.zig) (`ScopeSignal` double-free regression + node/edge baseline recovery, deterministic `FailingAllocator` sweeps across `createWith`, dynamic branch rebuilds, handler replacement, and virtual range transitions, virtual reveal/manual-scroll/filter/reorder/empty/recovery/stale-press tests, dual independent runtimes, and 360-byte multibyte UTF-8 query agreement), and [src/app_structural_test.zig](src/app_structural_test.zig) (`v.read`, lazy memo suppression, `v.peek`, batch coalescing, branch read-set switch, `v.scope` isolation & unmount observer disposal, `TextField` + synthetic IME + shaped hit-to-caret/drag select + reveal + `v.input`, portal overlay + `Escape`/outside-click + scoped duplicate keys).
+- **Unit & synthetic runtime suite (`zig build test`, Debug and `ReleaseSafe`, 407 tests):** Includes [src/tests/api_breadth.zig](src/tests/api_breadth.zig) (layout props, spacer, absolute insets, `aspect_ratio`, wrapped typography, standard controls kit, right-click/hover/global shortcuts/cursor, dark/light theme cascade, multi-gradient stop safety, glass/`content_blur`/`z_index`, RGBA textures, custom canvas, 2D scroll, `FenwickHeights` variable-height virtual lists, and `FailingAllocator` OOM rollback), [src/tests/audit.zig](src/tests/audit.zig) (`ScopeSignal` double-free regression + node/edge baseline recovery, deterministic `FailingAllocator` sweeps across `createWith`, dynamic branch rebuilds, handler replacement, and virtual range transitions, virtual reveal/manual-scroll/filter/reorder/empty/recovery/stale-press tests, dual independent runtimes, and 360-byte multibyte UTF-8 query agreement), and [src/tests/structural.zig](src/tests/structural.zig) (`v.read`, lazy memo suppression, `v.peek`, batch coalescing, branch read-set switch, `v.scope` isolation & unmount observer disposal, `TextField` + synthetic IME + shaped hit-to-caret/drag select + reveal + `v.input`, portal overlay + `Escape`/outside-click + scoped duplicate keys).
 - **Native interactive windows (`zer0`, `zer0-counter`, `zer0-motion-probe`, `zer0-interact`, `zer0-quick-open`, `zer0-controls`):** Smoke-tested on Wayland/RADV (`--smoke --trace`). Externally driven on X11/Xvfb/`llvmpipe` via `xdotool` + ImageMagick `import`:
   - `python3 scripts/verify_quick_open_x11.py`: drives 5,000 items checking actual selected-row highlight pixels across init (`widget_0` at top), `Tab` + `Down`×20 + `Return` (`widget_20` revealed & highlighted at bottom, detail & `Last opened` updated, zero `results_scope`/root rebuild), `Up`×20 back to top, deep wheel scroll away without snap-back, narrowing filter to `module_1/widget_1` (`widget_10` revealed & highlighted at top), empty state & recovery, Command Palette `Reverse Result Order` preserving highlighted selection, `Escape` dismissal, outside-click release consumption over `Delete`, `780×520→860×580` resize, and idle quiescence.
   - `python3 scripts/verify_counter_x11.py`: disabled Reset noop, `0→1→2`, `Space`/`Enter` (`2→4`), drag-out cancel, `Shift+Tab`+`Space` (`4→3`), `9→10` glyph width reflow, `480x360→640x460` centered resize, reactively enabled Reset back to exact `0` pixels, and idle quiescence (`frames` flat over `0.8s`).

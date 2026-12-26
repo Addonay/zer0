@@ -1,8 +1,9 @@
 //! A small monospaced scratchpad. Byte positions stay on grapheme boundaries.
 const std = @import("std");
 const z = @import("zer0");
+const gpu = @import("gpu");
 const wio = @import("wio");
-const vk = z.renderer.vulkan;
+const vk = gpu.vulkan;
 const scene = z.scene;
 const Snapshot = scene.snapshot.SceneSnapshot;
 const Color = scene.color_space.LinearPremul;
@@ -61,13 +62,13 @@ const Editor = struct {
     }
 
     fn column(self: *Editor) usize {
-        return (z.Text.init(self.field.text()[self.start(self.row())..self.field.caret]) catch unreachable).count();
+        return (z.ui.Text.init(self.field.text()[self.start(self.row())..self.field.caret]) catch unreachable).count();
     }
 
     fn at(self: *Editor, n: usize, col: usize) usize {
         const pos = self.start(n);
         const limit = self.end(pos);
-        const line = z.Text.init(self.field.text()[pos..limit]) catch unreachable;
+        const line = z.ui.Text.init(self.field.text()[pos..limit]) catch unreachable;
         return pos + line.byteAtColumn(col);
     }
 
@@ -204,7 +205,7 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     defer if (bytes) |b| init.gpa.free(b);
-    _ = try z.Text.init(bytes orelse sample);
+    _ = try z.ui.Text.init(bytes orelse sample);
     try editor.field.setText(bytes orelse sample);
     editor.owns_file = bytes != null;
     if (editor.owns_file) editor.saved = editor.field.revision;
@@ -346,7 +347,7 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
     defer ctx.deinit();
     var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{ .linear_blending = false });
     defer surface.deinit();
-    var dev = try z.gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
+    var dev = try gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
     defer dev.deinit();
     var renderer = try z.renderer.GpuRenderer.init(a, &dev, 65536);
     defer renderer.deinit();

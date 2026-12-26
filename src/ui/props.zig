@@ -359,6 +359,18 @@ pub const PropValue = union(enum) {
     }
 };
 
+/// Value types `View.number` can bind live.
+pub const number_types = [_]type{ i64, u64, i32, u32, i16, u16, i8, u8, isize, usize, f32, f64 };
+
+/// Encode a number as a property value. Integers outside `i64` saturate.
+pub fn numberValue(comptime T: type, value: T) PropValue {
+    return switch (@typeInfo(T)) {
+        .int => .{ .int_val = std.math.lossyCast(i64, value) },
+        .float => .{ .f32_val = @floatCast(value) },
+        else => @compileError("number expects an integer or float, found " ++ @typeName(T)),
+    };
+}
+
 pub const PropEntry = struct {
     tag: PropTag,
     value: PropValue,

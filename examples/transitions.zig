@@ -107,7 +107,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--smoke")) smoke = true else return error.UnknownOption;
     }
     var demo = Morph{};
-    try z.runSurface(init.gpa, init.io, .{
+    try z.surface.run(init.gpa, init.io, .{
         .title = "zer0  /  Solstice to Nocturne",
         .frame_limit = if (smoke) 3 else null,
     }, &demo);
@@ -126,11 +126,11 @@ const Morph = struct {
 
     viewport: z.Rect = .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 1, .height = 1 } },
     pointer: ?z.Point = null,
-    progress: z.Spring = .{},
-    hover: z.Spring = .{},
-    press: z.Spring = .{},
-    px: z.Spring = .{},
-    py: z.Spring = .{},
+    progress: z.surface.Spring = .{},
+    hover: z.surface.Spring = .{},
+    press: z.surface.Spring = .{},
+    px: z.surface.Spring = .{},
+    py: z.surface.Spring = .{},
 
     fn panel(self: *const Morph) z.Rect {
         const w = @max(1, self.viewport.size.width);
@@ -165,7 +165,7 @@ const Morph = struct {
         }
     }
 
-    pub fn event(self: *Morph, input: z.SurfaceEvent) !void {
+    pub fn event(self: *Morph, input: z.surface.Event) !void {
         switch (input) {
             .resize => |size| {
                 self.viewport = z.Rect.fromSize(size);

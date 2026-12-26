@@ -137,7 +137,14 @@ pub const TypeId = struct {
                 mixInt(lo, fnv_prime_a, @intFromEnum(p.size));
                 mixInt(lo, fnv_prime_a, @intFromBool(p.attrs.@"const"));
                 mixInt(hi, fnv_prime_b, (@as(u64, @intFromEnum(p.size)) << 1) | @intFromBool(p.attrs.@"const"));
-                hashType(p.child, lo, hi, depth + 1);
+                if (p.size == .one) {
+                    // A reference, not part of the value's own layout. Following it
+                    // would fingerprint everything reachable, e.g. a Cell's Graph.
+                    mixBytes(lo, fnv_prime_a, @typeName(p.child));
+                    mixBytes(hi, fnv_prime_b, @typeName(p.child));
+                } else {
+                    hashType(p.child, lo, hi, depth + 1);
+                }
             },
             .@"struct" => |s| {
                 mixInt(lo, fnv_prime_a, @sizeOf(T));

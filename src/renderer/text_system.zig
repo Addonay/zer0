@@ -4,6 +4,7 @@
 const std = @import("std");
 const cozmic = @import("cozmic");
 const gpu = @import("gpu");
+const core = @import("../core/root.zig");
 const utils = @import("../utils/root.zig");
 const scene = @import("../scene/root.zig");
 const atlas_mod = @import("atlas.zig");
@@ -158,8 +159,8 @@ pub const TextEngine = struct {
 
     pub const FontLoadOptions = struct {
         family: []const u8,
-        weight: cozmic.font_system.Weight = cozmic.font_system.WEIGHT_NORMAL,
-        style: cozmic.font_system.Style = .normal,
+        weight: u16 = 400,
+        style: FontStyle = .normal,
         mono: bool = false,
     };
 
@@ -181,7 +182,7 @@ pub const TextEngine = struct {
             opts.family,
             opts.weight,
             .normal,
-            opts.style,
+            sameTag(cozmic.font_system.Style, opts.style),
             opts.mono,
         );
         try self.fsys.addFontData(id, bytes, 0, opts.style != .normal, null);
@@ -305,22 +306,54 @@ pub const TextEngine = struct {
 };
 
 pub const Overflow = enum { clip, ellipsis };
-pub const RichSpan = cozmic.Buffer.RichSpan;
+pub const FontStyle = enum { normal, italic, oblique };
+pub const Align = enum { left, right, center, justified, end };
+pub const Wrap = enum { none, glyph, word, word_or_glyph };
+
+/// A run of text whose unset fields inherit from the label's `LabelConfig`.
+pub const RichSpan = struct {
+    text: []const u8,
+    color: ?core.color.Rgba = null,
+    weight: ?u16 = null,
+    style: ?FontStyle = null,
+    family: ?[]const u8 = null,
+    letter_spacing: ?f32 = null,
+};
+
+/// Convert between zer0 and cozmic enums that share tag names.
+fn sameTag(comptime To: type, from: anytype) To {
+    return switch (from) {
+        inline else => |tag| @field(To, @tagName(tag)),
+    };
+}
+
+fn spanAttrs(allocator: std.mem.Allocator, cfg: LabelConfig, span: RichSpan) cozmic.Attrs {
+    var attrs = cozmic.Attrs.init(allocator);
+    attrs.weight = .{ .value = span.weight orelse cfg.weight };
+    attrs.style = sameTag(cozmic.attrs.Style, span.style orelse cfg.style);
+    _ = attrs.with_letter_spacing(span.letter_spacing orelse cfg.letter_spacing);
+    if (span.family orelse cfg.family) |f| attrs.family = .{ .name = f };
+    if (span.color) |c| {
+        const rgba = c.toBytes();
+        _ = attrs.with_color(cozmic.Color.rgba(rgba[0], rgba[1], rgba[2], rgba[3]));
+    }
+    return attrs;
+}
 
 pub const LabelConfig = struct {
-    /// When set, spans must concatenate to text. Attributes are copied by Cozmic.
+    /// When set, spans must concatenate to text. They are copied during `update`.
     spans: []const RichSpan = &.{},
     text: []const u8,
-    alignment: ?cozmic.Align = null,
+    alignment: ?Align = null,
     max_lines: ?usize = null,
     overflow: Overflow = .clip,
     weight: u16 = 400,
-    style: cozmic.attrs.Style = .normal,
+    style: FontStyle = .normal,
     letter_spacing: f32 = 0,
     font_size: f32 = 16.0,
     line_height: f32 = 22.0,
     max_width: ?f32 = null,
-    wrap: cozmic.Wrap = .word,
+    wrap: Wrap = .word,
     family: ?[]const u8 = null,
 };
 
@@ -343,16 +376,16 @@ pub const ShapedLabel = struct {
     cached_quads_scale: f32 = 0,
     cached_quads_ox: f32 = 0,
     cached_quads_oy: f32 = 0,
-    alignment: ?cozmic.Align = null,
+    alignment: ?Align = null,
     max_lines: ?usize = null,
     overflow: Overflow = .clip,
     weight: u16 = 400,
-    style: cozmic.attrs.Style = .normal,
+    style: FontStyle = .normal,
     letter_spacing: f32 = 0,
     font_size: f32 = 0,
     line_height: f32 = 0,
     max_width: ?f32 = null,
-    wrap: cozmic.Wrap = .none,
+    wrap: Wrap = .none,
     rich: bool = false,
     shape_count: u64 = 0,
     measured_width: f32 = 0,
@@ -408,24 +441,25 @@ pub const ShapedLabel = struct {
             try self.family_buf.ensureTotalCapacity(self.allocator, f.len);
         }
 
-        var attrs = cozmic.Attrs.init(self.allocator);
+        var attrs = spanAttrs(self.allocator, cfg, .{ .text = cfg.text });
         defer attrs.deinit();
-        attrs.weight = .{ .value = cfg.weight };
-        attrs.style = cfg.style;
-        _ = attrs.with_letter_spacing(cfg.letter_spacing);
-        if (cfg.family) |f| attrs.family = .{ .name = f };
+        const alignment: ?cozmic.Align = if (cfg.alignment) |a| sameTag(cozmic.Align, a) else null;
 
         try self.buffer.setMetrics(cozmic.Metrics.new(cfg.font_size, cfg.line_height));
-        self.buffer.setWrap(cfg.wrap);
+        self.buffer.setWrap(sameTag(cozmic.Wrap, cfg.wrap));
         self.buffer.setSize(cfg.max_width orelse 10_000.0, 10_000.0);
         self.buffer.setEllipsize(if (cfg.overflow == .ellipsis)
             .{ .end = .{ .lines = cfg.max_lines orelse 1 } }
         else
             .{ .none = {} });
         if (cfg.spans.len == 0) {
-            try self.buffer.setText(cfg.text, &attrs, .advanced, cfg.alignment);
+            try self.buffer.setText(cfg.text, &attrs, .advanced, alignment);
         } else {
-            try self.buffer.setRichText(cfg.spans, &attrs, .advanced, cfg.alignment);
+            const spans = try self.allocator.alloc(cozmic.Buffer.RichSpan, cfg.spans.len);
+            defer self.allocator.free(spans);
+            for (spans, cfg.spans) |*out, span| out.* = .{ .text = span.text, .attrs = spanAttrs(self.allocator, cfg, span) };
+            defer for (spans) |*span| span.attrs.deinit();
+            try self.buffer.setRichText(spans, &attrs, .advanced, alignment);
         }
         try self.buffer.shapeUntilScroll(&engine.fsys, false);
 

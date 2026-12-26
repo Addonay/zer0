@@ -16,9 +16,9 @@ const tx_mod = @import("tx.zig");
 const batch = @import("batch.zig");
 const scope_mod = @import("scope.zig");
 const binding = @import("binding.zig");
-const window_view = @import("window_view.zig");
+const window_view = @import("../experimental/reactive/window_view.zig");
 const resource = @import("resource.zig");
-const delivery = @import("delivery.zig");
+const delivery = @import("../experimental/reactive/delivery.zig");
 const snapshot = @import("snapshot.zig");
 
 test "dirty does not mean changed: free-shipping badge skips update" {
@@ -110,24 +110,24 @@ test "dynamic dependencies unsubscribe on equal-output branch flip" {
         .evals = &evals,
     }, TitleCtx.visibleTitle);
 
-    try std.testing.expectEqualStrings("Hidden", try title.get(&g));
+    try std.testing.expectEqualStrings("Hidden", try title.peek(&g));
     try std.testing.expectEqual(@as(usize, 1), evals);
     try std.testing.expectEqual(@as(usize, 2), g.edges.depsOf(title.nodeId().slot).len);
 
     // Flip privacy ON: memo still returns "Hidden", MUST drop doc_title edge!
     _ = try batch.setAndFlush(&g, private_mode, true);
-    try std.testing.expectEqualStrings("Hidden", try title.get(&g));
+    try std.testing.expectEqualStrings("Hidden", try title.peek(&g));
     try std.testing.expectEqual(@as(usize, 2), evals);
     try std.testing.expectEqual(@as(usize, 1), g.edges.depsOf(title.nodeId().slot).len);
 
     // Mutate document title while hidden: memo must NOT recompute.
     _ = try batch.setAndFlush(&g, doc_title, "Secret Plan");
-    try std.testing.expectEqualStrings("Hidden", try title.get(&g));
+    try std.testing.expectEqualStrings("Hidden", try title.peek(&g));
     try std.testing.expectEqual(@as(usize, 2), evals);
 
     // Reveal: re-subscribes to document title and sees latest value.
     _ = try batch.setAndFlush(&g, private_mode, false);
-    try std.testing.expectEqualStrings("Secret Plan", try title.get(&g));
+    try std.testing.expectEqualStrings("Secret Plan", try title.peek(&g));
     try std.testing.expectEqual(@as(usize, 3), evals);
     try std.testing.expectEqual(@as(usize, 2), g.edges.depsOf(title.nodeId().slot).len);
     g.verifyInvariants();
@@ -227,7 +227,7 @@ test "cycle detection reports path and restores clean graph state" {
     h_a.peer = m_b;
     h_b.peer = m_a;
 
-    try std.testing.expectError(error.CycleDetected, m_a.get(&g));
+    try std.testing.expectError(error.CycleDetected, m_a.peek(&g));
     try std.testing.expectEqual(errors.DiagnosticKind.cycle_detected, g.diagnostic.kind);
     try std.testing.expect(g.diagnostic.cyclePath().len >= 3);
     try std.testing.expectEqual(@as(u64, 1), g.stats.cycles_detected);
@@ -254,9 +254,9 @@ test "iterative push-and-check handles 10000-deep memo chain without stack overf
         prev = last_memo.readOnly();
     }
 
-    try std.testing.expectEqual(@as(i64, 1 + depth), try last_memo.get(&g));
+    try std.testing.expectEqual(@as(i64, 1 + depth), try last_memo.peek(&g));
     _ = try batch.setAndFlush(&g, root_cell, 10);
-    try std.testing.expectEqual(@as(i64, 10 + depth), try last_memo.get(&g));
+    try std.testing.expectEqual(@as(i64, 10 + depth), try last_memo.peek(&g));
     g.verifyInvariants();
 }
 
@@ -278,12 +278,12 @@ test "5000 conditional flips leak zero edges" {
         }
     };
     const m = try memo_mod.Memo(i64).create(&g, Ctx{ .flag = flag, .left = left, .right = right }, Ctx.pick);
-    try std.testing.expectEqual(@as(i64, 1), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 1), try m.peek(&g));
 
     for (0..5000) |i| {
         _ = try batch.setAndFlush(&g, flag, (i & 1) == 0);
         const expected: i64 = if ((i & 1) == 0) 1 else 2;
-        try std.testing.expectEqual(expected, try m.get(&g));
+        try std.testing.expectEqual(expected, try m.peek(&g));
     }
     try std.testing.expectEqual(@as(usize, 2), g.edges.live_count);
     g.verifyInvariants();
@@ -335,19 +335,19 @@ test "failed memo evaluation preserves cached value and live subscriptions" {
         }
     };
     const m = try memo_mod.Memo(i64).create(&g, Ctx{ .sig = sig, .fail = &should_fail }, Ctx.calc);
-    try std.testing.expectEqual(@as(i64, 50), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 50), try m.peek(&g));
     const rev_before = m.revision(&g).?;
 
     should_fail = true;
     _ = try batch.setAndFlush(&g, sig, 6);
-    try std.testing.expectError(error.SimulatedFailure, m.get(&g));
+    try std.testing.expectError(error.SimulatedFailure, m.peek(&g));
     // Old edge and cached value revision stay intact!
     try std.testing.expectEqual(@as(usize, 1), g.edges.depsOf(m.nodeId().slot).len);
     try std.testing.expectEqual(rev_before, m.revision(&g).?);
 
     // Recover on next read.
     should_fail = false;
-    try std.testing.expectEqual(@as(i64, 60), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 60), try m.peek(&g));
     g.verifyInvariants();
 }
 
@@ -535,7 +535,7 @@ test "one theme source fans out to 2000 subscribers and disposes cleanly" {
     var last: memo_mod.Memo(u32) = undefined;
     for (0..2000) |i| {
         last = try panel.memo(u32, Derived{ .theme = theme, .offset = @intCast(i) }, Derived.calc);
-        _ = try last.get(&g);
+        _ = try last.peek(&g);
     }
     const report_before = snapshot.inspect(&g);
     try std.testing.expectEqual(@as(usize, 2000), report_before.live_edges);

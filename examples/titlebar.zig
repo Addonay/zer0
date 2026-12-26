@@ -1,8 +1,9 @@
 //! A client-decorated window whose titlebar doubles as the palette switcher.
 const std = @import("std");
 const z = @import("zer0");
-const wio = z.wio;
-const vk = z.renderer.vulkan;
+const gpu = @import("gpu");
+const wio = @import("wio");
+const vk = gpu.vulkan;
 const scene = z.scene;
 const Snapshot = scene.snapshot.SceneSnapshot;
 const Color = scene.color_space.LinearPremul;
@@ -234,7 +235,7 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
     defer ctx.deinit();
     var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{ .linear_blending = false });
     defer surface.deinit();
-    var dev = try z.gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
+    var dev = try gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
     defer dev.deinit();
     var renderer = try z.renderer.GpuRenderer.init(a, &dev, 65536);
     defer renderer.deinit();

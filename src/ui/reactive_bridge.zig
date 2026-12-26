@@ -33,10 +33,12 @@ pub fn attachPropBinding(
             const mask = s.prop.dirtyMask();
             invalidation.markDirty(s.tree, s.mount, mask);
             if (s.prop == .number_value) {
-                if (rec.value.asConstPtr(i64)) |val_ptr| {
-                    try upsertMountProp(s.tree, s.mount, .{ .tag = .number_value, .value = .{ .int_val = val_ptr.* } });
+                inline for (props_mod.number_types) |N| {
+                    if (rec.value.asConstPtr(N)) |val_ptr| {
+                        try upsertMountProp(s.tree, s.mount, .{ .tag = .number_value, .value = props_mod.numberValue(N, val_ptr.*) });
+                    }
                 }
-            } else if (s.prop == .foreground_color or s.prop == .background_color or s.prop == .border_color) {
+            } else if (rec.value.asConstPtr(core.color.Rgba) != null) {
                 if (rec.value.asConstPtr(core.color.Rgba)) |col_ptr| {
                     try upsertMountProp(s.tree, s.mount, .{ .tag = s.prop, .value = .{ .color = col_ptr.* } });
                 }
@@ -75,7 +77,7 @@ pub fn attachPropBinding(
                         if (b_ptr.*) {
                             hn.flags |= hot_mod.HotNode.flag_enabled;
                             switch (hn.kindId()) {
-                                .button, .control, .input, .checkbox, .toggle_switch, .radio, .slider, .tab, .option_row => {
+                                .button, .control, .panel, .input, .checkbox, .toggle_switch, .radio, .slider, .tab, .option_row => {
                                     hn.flags |= hot_mod.HotNode.flag_focusable;
                                 },
                                 else => {},

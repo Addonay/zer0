@@ -14,6 +14,7 @@
 //!   `snaps_reused`, `layouts`, `shapes`, `allocs`, `bytes`, `live`, `peak`)
 const std = @import("std");
 const zer0 = @import("zer0");
+const gpu = @import("gpu");
 
 const FixtureRow = struct {
     id: u64,
@@ -63,12 +64,12 @@ const BaselineApp = struct {
     ctx: *BenchContext,
     selected: i64 = 0,
 
-    pub fn initWith(_: std.mem.Allocator, _: *zer0.reactive.Graph, ctx: *BenchContext) !@This() {
+    pub fn initWith(_: std.mem.Allocator, _: *zer0.Graph, ctx: *BenchContext) !@This() {
         return .{ .ctx = ctx };
     }
 
-    pub fn view(self: *@This(), v: *zer0.ui.View(Action)) !void {
-        var root = try v.column(.root_col, .{ .width = .fill, .height = .fill, .gap = 8, .padding = zer0.core.geometry.Insets.all(12) });
+    pub fn view(self: *@This(), v: *zer0.View(Action)) !void {
+        var root = try v.column(.root_col, .{ .width = .fill, .height = .fill, .gap = 8, .padding = zer0.Insets.all(12) });
         try root.label(.header, "Quick Open Bench (Baseline)", .{ .role = .heading2, .font_size = 18 });
         var list = try root.scroll(.list_scroll, .{
             .width = .{ .px = 420 },
@@ -78,7 +79,7 @@ const BaselineApp = struct {
         });
         for (self.ctx.filtered.items) |row_idx| {
             const r = self.ctx.rows[row_idx];
-            try list.button(zer0.ui.ids.Key.item(r.id), .{
+            try list.button(zer0.Key.item(r.id), .{
                 .label = r.label,
                 .width = .{ .px = 400 },
                 .height = .{ .px = 32 },
@@ -96,32 +97,32 @@ const BaselineApp = struct {
 const VirtualApp = struct {
     pub const Action = union(enum) { pick: i64 };
     ctx: *BenchContext,
-    graph: *zer0.reactive.Graph,
-    list_rev: zer0.reactive.Cell(i64),
-    active_item_id: zer0.reactive.Cell(u64),
-    active_index: zer0.reactive.Cell(u64),
-    reveal_seq: zer0.reactive.Cell(u64),
+    graph: *zer0.Graph,
+    list_rev: zer0.Cell(i64),
+    active_item_id: zer0.Cell(u64),
+    active_index: zer0.Cell(u64),
+    reveal_seq: zer0.Cell(u64),
     selected: i64 = 1,
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.reactive.Graph, ctx: *BenchContext) !@This() {
+    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, ctx: *BenchContext) !@This() {
         return .{
             .ctx = ctx,
             .graph = graph,
-            .list_rev = try zer0.reactive.Cell(i64).create(graph, 0),
-            .active_item_id = try zer0.reactive.Cell(u64).create(graph, 1),
-            .active_index = try zer0.reactive.Cell(u64).create(graph, 0),
-            .reveal_seq = try zer0.reactive.Cell(u64).create(graph, 1),
+            .list_rev = try zer0.Cell(i64).create(graph, 0),
+            .active_item_id = try zer0.Cell(u64).create(graph, 1),
+            .active_index = try zer0.Cell(u64).create(graph, 0),
+            .reveal_seq = try zer0.Cell(u64).create(graph, 1),
         };
     }
 
-    fn buildHeader(_: *@This(), v: *zer0.ui.View(Action)) !void {
+    fn buildHeader(_: *@This(), v: *zer0.View(Action)) !void {
         try v.label(.header, "Quick Open Bench (Virtual)", .{ .role = .heading2, .font_size = 18 });
     }
 
-    fn buildRow(self: *@This(), v: *zer0.ui.View(Action), row_idx: usize) !void {
+    fn buildRow(self: *@This(), v: *zer0.View(Action), row_idx: usize) !void {
         if (row_idx >= self.ctx.filtered.items.len) return;
         const r = self.ctx.rows[self.ctx.filtered.items[row_idx]];
-        try v.button(zer0.ui.ids.Key.item(r.id), .{
+        try v.button(zer0.Key.item(r.id), .{
             .label = r.label,
             .width = .{ .px = 400 },
             .height = .{ .px = 32 },
@@ -130,33 +131,26 @@ const VirtualApp = struct {
         });
     }
 
-    fn buildResults(self: *@This(), v: *zer0.ui.View(Action)) !void {
+    fn buildResults(self: *@This(), v: *zer0.View(Action)) !void {
         _ = try v.read(self.list_rev);
-        try v.virtualListItemsWithOptions(
-            .list_scroll,
-            .{
+        try v.virtualList(.list_scroll, .{
+            .container = .{
                 .width = .{ .px = 420 },
                 .height = .{ .px = 320 },
                 .clip = .bounds,
             },
-            self.ctx.filtered.items.len,
-            36.0,
-            .{
-                .overscan = 2,
-                .active_item_id_from = self.active_item_id.readOnly(),
-                .active_index_from = self.active_index.readOnly(),
-                .reveal_seq_from = self.reveal_seq.readOnly(),
-            },
-            @This(),
-            self,
-            buildRow,
-        );
+            .rows = .{ .uniform = .{ .count = self.ctx.filtered.items.len, .height = 36.0 } },
+            .overscan = 2,
+            .active_item = .bind(self.active_item_id),
+            .active_index = .bind(self.active_index),
+            .reveal_seq = .bind(self.reveal_seq),
+        }, self, buildRow);
     }
 
-    pub fn view(self: *@This(), v: *zer0.ui.View(Action)) !void {
-        var root = try v.column(.root_col, .{ .width = .fill, .height = .fill, .gap = 8, .padding = zer0.core.geometry.Insets.all(12) });
-        try root.scope(.header_scope, .{}, @This(), self, buildHeader);
-        try root.scope(.results_scope, .{}, @This(), self, buildResults);
+    pub fn view(self: *@This(), v: *zer0.View(Action)) !void {
+        var root = try v.column(.root_col, .{ .width = .fill, .height = .fill, .gap = 8, .padding = zer0.Insets.all(12) });
+        try root.scope(.header_scope, .{}, self, buildHeader);
+        try root.scope(.results_scope, .{}, self, buildResults);
     }
 
     pub fn onAction(self: *@This(), a: Action) !void {
@@ -192,18 +186,18 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     var ctx = try BenchContext.init(base_alloc, item_count);
     defer ctx.deinit();
 
-    var astats: zer0.utils.metrics.AllocatorStats = .{};
-    var counting: zer0.utils.metrics.Counting = .{ .child = base_alloc, .stats = &astats };
+    var astats: zer0.metrics.AllocatorStats = .{};
+    var counting: zer0.metrics.Counting = .{ .child = base_alloc, .stats = &astats };
     const alloc = counting.allocator();
 
-    var dev = try zer0.gpu.Device.init(alloc, .{
+    var dev = try gpu.Device.init(alloc, .{
         .backend = .dummy,
         .defaults = .{ .color_format = .rgba8, .depth_format = .depth },
     });
     defer dev.deinit();
 
     const t0 = std.Io.Clock.awake.now(io);
-    const rt = try zer0.app.UiRuntime(App).createWith(alloc, io, &dev, 1, zer0.core.geometry.Size.init(640, 480), &ctx);
+    const rt = try zer0.app.UiRuntime(App).createWith(alloc, io, &dev, 1, zer0.Size.init(640, 480), &ctx);
     defer rt.destroy();
     const p0 = try rt.prepareFrame(zer0.core.time.Instant.fromNs(0), 0, 1.0, dummy_sig, 640, 480, zer0.scene.color_space.LinearPremul.black_opaque);
     rt.promoteCandidate();
@@ -220,7 +214,7 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     // Warmup (4 frames) so double-buffered `recycle_snap` and `GpuRenderer` scratch
     // pools reach steady state, positioned at 12px inside row 0 for pure same-range scroll.
     var seq_t: i64 = 16_000_000;
-    try rt.handlePointer(.{ .kind = .wheel, .position = zer0.core.geometry.Point.init(180, 180), .wheel_dy = 0.3 });
+    try rt.handlePointer(.{ .kind = .wheel, .position = zer0.Point.init(180, 180), .wheel_dy = 0.3 });
     for (0..4) |_| {
         _ = try rt.prepareFrame(zer0.core.time.Instant.fromNs(seq_t), 0, 1.0, dummy_sig, 640, 480, zer0.scene.color_space.LinearPremul.black_opaque);
         rt.promoteCandidate();
@@ -237,7 +231,7 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     const ss_sr0 = rt.stats.snaps_reused;
     for (0..same_us.len) |i| {
         const ts = std.Io.Clock.awake.now(io);
-        try rt.handlePointer(.{ .kind = .wheel, .position = zer0.core.geometry.Point.init(180, 180), .wheel_dy = if (i % 2 == 0) 0.25 else -0.25 });
+        try rt.handlePointer(.{ .kind = .wheel, .position = zer0.Point.init(180, 180), .wheel_dy = if (i % 2 == 0) 0.25 else -0.25 });
         _ = try rt.prepareFrame(zer0.core.time.Instant.fromNs(seq_t), 0, 1.0, dummy_sig, 640, 480, zer0.scene.color_space.LinearPremul.black_opaque);
         rt.promoteCandidate();
         seq_t += 16_000_000;
@@ -260,7 +254,7 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     const sc_sr0 = rt.stats.snaps_reused;
     for (0..cross_us.len) |i| {
         const ts = std.Io.Clock.awake.now(io);
-        try rt.handlePointer(.{ .kind = .wheel, .position = zer0.core.geometry.Point.init(180, 180), .wheel_dy = if (i < 20) 2.0 else -2.0 });
+        try rt.handlePointer(.{ .kind = .wheel, .position = zer0.Point.init(180, 180), .wheel_dy = if (i < 20) 2.0 else -2.0 });
         _ = try rt.prepareFrame(zer0.core.time.Instant.fromNs(seq_t), 0, 1.0, dummy_sig, 640, 480, zer0.scene.color_space.LinearPremul.black_opaque);
         rt.promoteCandidate();
         seq_t += 16_000_000;
@@ -283,7 +277,7 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     for (0..hover_us.len) |i| {
         const th = std.Io.Clock.awake.now(io);
         const y: f32 = 80.0 + @as(f32, @floatFromInt((i % 8) * 36));
-        try rt.handlePointer(.{ .kind = .move, .position = zer0.core.geometry.Point.init(180, y) });
+        try rt.handlePointer(.{ .kind = .move, .position = zer0.Point.init(180, y) });
         _ = try rt.prepareFrame(zer0.core.time.Instant.fromNs(seq_t), 0, 1.0, dummy_sig, 640, 480, zer0.scene.color_space.LinearPremul.black_opaque);
         rt.promoteCandidate();
         seq_t += 16_000_000;
@@ -315,9 +309,9 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
         for (0..sel_us.len) |i| {
             const tn = std.Io.Clock.awake.now(io);
             const idx: u64 = @intCast(i + 1);
-            _ = try zer0.reactive.batch.setAndFlush(&rt.graph, rt.app.active_item_id, idx + 1);
-            _ = try zer0.reactive.batch.setAndFlush(&rt.graph, rt.app.active_index, idx);
-            _ = try zer0.reactive.batch.setAndFlush(&rt.graph, rt.app.reveal_seq, idx + 2);
+            try rt.app.active_item_id.set(idx + 1);
+            try rt.app.active_index.set(idx);
+            try rt.app.reveal_seq.set(idx + 2);
             _ = try rt.prepareFrame(zer0.core.time.Instant.fromNs(seq_t), 0, 1.0, dummy_sig, 640, 480, zer0.scene.color_space.LinearPremul.black_opaque);
             rt.promoteCandidate();
             seq_t += 16_000_000;
@@ -342,7 +336,7 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     const tf = std.Io.Clock.awake.now(io);
     try ctx.applyFilter("module_1/widget_1");
     if (is_virtual) {
-        _ = try zer0.reactive.batch.setAndFlush(&rt.graph, rt.app.list_rev, 1);
+        try rt.app.list_rev.set(1);
     } else {
         rt.needs_rebuild = true;
     }
@@ -352,7 +346,7 @@ fn runCase(comptime is_virtual: bool, base_alloc: std.mem.Allocator, io: std.Io,
     const matched = ctx.filtered.items.len;
     try ctx.applyFilter("");
     if (is_virtual) {
-        _ = try zer0.reactive.batch.setAndFlush(&rt.graph, rt.app.list_rev, 2);
+        try rt.app.list_rev.set(2);
     } else {
         rt.needs_rebuild = true;
     }

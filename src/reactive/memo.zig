@@ -13,6 +13,7 @@ pub fn Memo(comptime T: type) type {
         pub const ValueType = T;
 
         id: ids.MemoId,
+        graph: *graph_mod.Graph,
 
         const Self = @This();
 
@@ -93,7 +94,7 @@ pub fn Memo(comptime T: type) type {
                 }.compute,
                 policy,
             );
-            return .{ .id = id };
+            return .{ .id = id, .graph = graph };
         }
 
         pub fn nodeId(self: Self) ids.NodeId {
@@ -110,7 +111,12 @@ pub fn Memo(comptime T: type) type {
         }
 
         /// Evaluate if stale and return the coherent value without subscribing.
-        pub fn get(self: Self, graph: *graph_mod.Graph) anyerror!T {
+        pub fn get(self: Self) anyerror!T {
+            return self.peek(self.graph);
+        }
+
+        /// `get` against an explicit graph.
+        pub fn peek(self: Self, graph: *graph_mod.Graph) anyerror!T {
             try graph.ensureCurrent(self.nodeId());
             const rec = graph.resolveNodeConst(self.nodeId()) orelse return error.StaleHandle;
             if (rec.kind != .memo or !rec.has_value) return error.StaleHandle;
@@ -141,8 +147,8 @@ test "memo computes lazily and caches across repeated reads" {
     const m = try Memo(i64).create(&g, State{ .a = a, .calls = &calls }, State.double);
     // Lazy: not evaluated until first read.
     try std.testing.expectEqual(@as(usize, 0), calls);
-    try std.testing.expectEqual(@as(i64, 14), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 14), try m.get());
     try std.testing.expectEqual(@as(usize, 1), calls);
-    try std.testing.expectEqual(@as(i64, 14), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 14), try m.get());
     try std.testing.expectEqual(@as(usize, 1), calls);
 }

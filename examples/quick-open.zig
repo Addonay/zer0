@@ -1,7 +1,7 @@
 //! Single-file Quick Open example (`zig build run-quick-open`).
 //!
 //! Uses strictly the public typed `zer0` authoring API with zero process globals:
-//! - Application-owned model initialized via `zer0.app.runWindowWith` (`initWith`/`deinit`).
+//! - Application-owned model initialized via `zer0.runWith` (`initWith`/`deinit`).
 //! - Owned dynamic UTF-8 query & opened-path buffers (no fixed-byte truncation).
 //! - Live structural `v.read(...)` status title updates without manual `needs_rebuild`.
 //! - Scoped `v.scope(...)` panes so typing, selecting, or reordering never rebuilds
@@ -227,7 +227,7 @@ const FixtureStore = struct {
 
 const QuickOpenApp = struct {
     pub const Action = union(enum) {
-        query_changed,
+        query_changed: []const u8,
         submit_selected,
         cancel_search,
         nav_up,
@@ -243,37 +243,37 @@ const QuickOpenApp = struct {
     };
 
     store: FixtureStore,
-    graph: *zer0.reactive.Graph,
-    match_count: zer0.reactive.Cell(i64),
-    list_rev: zer0.reactive.Cell(i64),
-    detail_rev: zer0.reactive.Cell(i64),
-    popup_open: zer0.reactive.Cell(bool),
-    active_item_id: zer0.reactive.Cell(u64),
-    active_index: zer0.reactive.Cell(u64),
-    reveal_seq: zer0.reactive.Cell(u64),
+    graph: *zer0.Graph,
+    match_count: zer0.Cell(i64),
+    list_rev: zer0.Cell(i64),
+    detail_rev: zer0.Cell(i64),
+    popup_open: zer0.Cell(bool),
+    active_item_id: zer0.Cell(u64),
+    active_index: zer0.Cell(u64),
+    reveal_seq: zer0.Cell(u64),
 
-    const bg_panel = zer0.core.color.Rgba.fromBytes(0x11, 0x18, 0x27, 0xff);
-    const bg_popup = zer0.core.color.Rgba.fromBytes(0x17, 0x20, 0x33, 0xff);
-    const bg_empty = zer0.core.color.Rgba.fromBytes(0x0f, 0x17, 0x2a, 0xff);
-    const border_subtle = zer0.core.color.Rgba.fromBytes(0x28, 0x35, 0x4b, 0xff);
-    const border_popup = zer0.core.color.Rgba.fromBytes(0x38, 0xbd, 0xf8, 0xff);
-    const text_primary = zer0.core.color.Rgba.fromBytes(0xf1, 0xf5, 0xf9, 0xff);
-    const text_muted = zer0.core.color.Rgba.fromBytes(0x94, 0xa3, 0xb8, 0xff);
-    const text_accent = zer0.core.color.Rgba.fromBytes(0x38, 0xbd, 0xf8, 0xff);
+    const bg_panel = zer0.Color.fromBytes(0x11, 0x18, 0x27, 0xff);
+    const bg_popup = zer0.Color.fromBytes(0x17, 0x20, 0x33, 0xff);
+    const bg_empty = zer0.Color.fromBytes(0x0f, 0x17, 0x2a, 0xff);
+    const border_subtle = zer0.Color.fromBytes(0x28, 0x35, 0x4b, 0xff);
+    const border_popup = zer0.Color.fromBytes(0x38, 0xbd, 0xf8, 0xff);
+    const text_primary = zer0.Color.fromBytes(0xf1, 0xf5, 0xf9, 0xff);
+    const text_muted = zer0.Color.fromBytes(0x94, 0xa3, 0xb8, 0xff);
+    const text_accent = zer0.Color.fromBytes(0x38, 0xbd, 0xf8, 0xff);
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.reactive.Graph, config: QuickOpenConfig) !QuickOpenApp {
+    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, config: QuickOpenConfig) !QuickOpenApp {
         var store = try FixtureStore.init(allocator, config.item_count);
         errdefer store.deinit();
         return .{
             .store = store,
             .graph = graph,
-            .match_count = try zer0.reactive.Cell(i64).create(graph, @intCast(store.filtered.items.len)),
-            .list_rev = try zer0.reactive.Cell(i64).create(graph, 0),
-            .detail_rev = try zer0.reactive.Cell(i64).create(graph, 0),
-            .popup_open = try zer0.reactive.Cell(bool).create(graph, false),
-            .active_item_id = try zer0.reactive.Cell(u64).create(graph, store.selected_id),
-            .active_index = try zer0.reactive.Cell(u64).create(graph, store.selectedFilteredIndex()),
-            .reveal_seq = try zer0.reactive.Cell(u64).create(graph, 1),
+            .match_count = try zer0.Cell(i64).create(graph, @intCast(store.filtered.items.len)),
+            .list_rev = try zer0.Cell(i64).create(graph, 0),
+            .detail_rev = try zer0.Cell(i64).create(graph, 0),
+            .popup_open = try zer0.Cell(bool).create(graph, false),
+            .active_item_id = try zer0.Cell(u64).create(graph, store.selected_id),
+            .active_index = try zer0.Cell(u64).create(graph, store.selectedFilteredIndex()),
+            .reveal_seq = try zer0.Cell(u64).create(graph, 1),
         };
     }
 
@@ -287,57 +287,24 @@ const QuickOpenApp = struct {
         update_detail: bool,
         do_reveal: bool,
     ) !void {
-        const Ctx = struct {
-            mc: zer0.reactive.Cell(i64),
-            lr: zer0.reactive.Cell(i64),
-            dr: zer0.reactive.Cell(i64),
-            aid: zer0.reactive.Cell(u64),
-            aidx: zer0.reactive.Cell(u64),
-            rseq: zer0.reactive.Cell(u64),
-            next_mc: i64,
-            next_lr: i64,
-            next_dr: i64,
-            next_aid: u64,
-            next_aidx: u64,
-            next_rseq: u64,
-            do_list: bool,
-            do_detail: bool,
-            do_rev: bool,
-            fn apply(tx: *zer0.reactive.tx.Tx, c: @This()) anyerror!void {
-                try tx.set(c.mc, c.next_mc);
-                try tx.set(c.aid, c.next_aid);
-                try tx.set(c.aidx, c.next_aidx);
-                if (c.do_list) try tx.set(c.lr, c.next_lr);
-                if (c.do_detail) try tx.set(c.dr, c.next_dr);
-                if (c.do_rev) try tx.set(c.rseq, c.next_rseq);
-            }
-        };
-        _ = try zer0.reactive.batch.runBatch(self.graph, Ctx{
-            .mc = self.match_count,
-            .lr = self.list_rev,
-            .dr = self.detail_rev,
-            .aid = self.active_item_id,
-            .aidx = self.active_index,
-            .rseq = self.reveal_seq,
-            .next_mc = @intCast(self.store.filtered.items.len),
-            .next_lr = (try self.list_rev.peek(self.graph)) + 1,
-            .next_dr = (try self.detail_rev.peek(self.graph)) + 1,
-            .next_aid = self.store.selected_id,
-            .next_aidx = self.store.selectedFilteredIndex(),
-            .next_rseq = (try self.reveal_seq.peek(self.graph)) + 1,
-            .do_list = rebuild_list,
-            .do_detail = update_detail,
-            .do_rev = do_reveal,
-        }, Ctx.apply);
+        var tx = try zer0.Tx.begin(self.graph);
+        defer tx.deinit();
+        try tx.set(self.match_count, @intCast(self.store.filtered.items.len));
+        try tx.set(self.active_item_id, self.store.selected_id);
+        try tx.set(self.active_index, self.store.selectedFilteredIndex());
+        if (rebuild_list) try tx.set(self.list_rev, try tx.get(self.list_rev) + 1);
+        if (update_detail) try tx.set(self.detail_rev, try tx.get(self.detail_rev) + 1);
+        if (do_reveal) try tx.set(self.reveal_seq, try tx.get(self.reveal_seq) + 1);
+        try tx.apply();
     }
 
-    fn buildRow(self: *QuickOpenApp, v: *zer0.ui.View(Action), row_idx: usize) !void {
+    fn buildRow(self: *QuickOpenApp, v: *zer0.View(Action), row_idx: usize) !void {
         if (row_idx >= self.store.filtered.items.len) return;
         const item = self.store.items.items[self.store.filtered.items[row_idx]];
         // Pure row construction: `VirtualHost` updates `flag_selected` narrowly
         // from `active_item_id_from` without rebuilding `results_scope` or
         // reshaping unchanged row labels!
-        try v.button(zer0.ui.ids.Key.item(item.id), .{
+        try v.button(zer0.Key.item(item.id), .{
             .label = item.path,
             .accessible_name = item.path,
             .variant = .quiet,
@@ -349,7 +316,7 @@ const QuickOpenApp = struct {
         });
     }
 
-    fn buildResultsScope(self: *QuickOpenApp, v: *zer0.ui.View(Action)) !void {
+    fn buildResultsScope(self: *QuickOpenApp, v: *zer0.View(Action)) !void {
         _ = try v.read(self.list_rev);
         const is_open = try v.read(self.popup_open);
         const count = self.store.filtered.items.len;
@@ -358,49 +325,42 @@ const QuickOpenApp = struct {
         var res_header = try v.row(.results_header, .{ .gap = 8, .align_items = .center });
         var hdr_buf: [64]u8 = undefined;
         const hdr_txt = try std.fmt.bufPrint(&hdr_buf, "Results ({d}){s}", .{ count, if (self.store.reversed) " · Reversed" else "" });
-        try res_header.label(.title, hdr_txt, .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 12 });
+        try res_header.label(.title, hdr_txt, .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
 
         if (count == 0) {
             var empty = try v.panel(.empty_state, .{
                 .width = .{ .px = 428 },
                 .height = .{ .px = 296 },
-                .background = .{ .fixed = bg_empty },
+                .background = .val(bg_empty),
                 .border_width = 1,
-                .border_color = .{ .fixed = border_subtle },
+                .border_color = .val(border_subtle),
                 .corner_radius = 10,
-                .padding = zer0.core.geometry.Insets.all(24),
+                .padding = zer0.Insets.all(24),
                 .gap = 8,
                 .align_items = .center,
                 .justify_content = .center,
             });
-            try empty.label(.empty_title, "No matching files", .{ .role = .heading3, .color = .{ .fixed = text_primary }, .font_size = 18 });
-            try empty.label(.empty_hint, "Edit query or press Backspace to recover", .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 13 });
+            try empty.label(.empty_title, "No matching files", .{ .role = .heading3, .color = .val(text_primary), .font_size = 18 });
+            try empty.label(.empty_hint, "Edit query or press Backspace to recover", .{ .role = .caption, .color = .val(text_muted), .font_size = 13 });
         } else {
-            try v.virtualListItemsWithOptions(
-                .results_list,
-                .{
+            try v.virtualList(.results_list, .{
+                .container = .{
                     .width = .{ .px = 428 },
                     .height = .{ .px = 296 },
-                    .background = .{ .fixed = bg_empty },
+                    .background = .val(bg_empty),
                     .border_width = 1,
-                    .border_color = .{ .fixed = border_subtle },
+                    .border_color = .val(border_subtle),
                     .corner_radius = 10,
-                    .padding = zer0.core.geometry.Insets.all(6),
+                    .padding = zer0.Insets.all(6),
                     .clip = .bounds,
                 },
-                count,
-                34.0,
-                .{
-                    .overscan = 3,
-                    .active_item_id_from = self.active_item_id.readOnly(),
-                    .active_index_from = self.active_index.readOnly(),
-                    .reveal_seq_from = self.reveal_seq.readOnly(),
-                    .reveal_on_resize = true,
-                },
-                QuickOpenApp,
-                self,
-                buildRow,
-            );
+                .rows = .{ .uniform = .{ .count = count, .height = 34.0 } },
+                .overscan = 3,
+                .active_item = .bind(self.active_item_id),
+                .active_index = .bind(self.active_index),
+                .reveal_seq = .bind(self.reveal_seq),
+                .reveal_on_resize = true,
+            }, self, buildRow);
         }
 
         // Clipped scroll strip demonstrating a portal popup launched from inside a clip.
@@ -408,7 +368,7 @@ const QuickOpenApp = struct {
             .width = .{ .px = 428 },
             .height = .{ .px = 48 },
             .clip = .bounds,
-            .padding = zer0.core.geometry.Insets.all(4),
+            .padding = zer0.Insets.all(4),
             .gap = 8,
         });
         try strip.button(.open_cmd_btn, .{
@@ -424,16 +384,16 @@ const QuickOpenApp = struct {
             var pop = try strip.portalOverlay(.cmd_popup, .{
                 .width = .{ .px = 320 },
                 .height = .{ .px = 248 },
-                .background = .{ .fixed = bg_popup },
+                .background = .val(bg_popup),
                 .border_width = 1.5,
-                .border_color = .{ .fixed = border_popup },
+                .border_color = .val(border_popup),
                 .corner_radius = 12,
-                .padding = zer0.core.geometry.Insets.all(18),
+                .padding = zer0.Insets.all(18),
                 .gap = 10,
                 .shadow_radius = 12,
             }, .close_commands);
-            try pop.label(.title, "Command Palette", .{ .role = .heading3, .color = .{ .fixed = text_primary }, .font_size = 18 });
-            try pop.label(.subtitle, "Escape or click outside to dismiss", .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 12 });
+            try pop.label(.title, "Command Palette", .{ .role = .heading3, .color = .val(text_primary), .font_size = 18 });
+            try pop.label(.subtitle, "Escape or click outside to dismiss", .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
             try pop.button(.action_btn, .{
                 .label = "Jump to First Match",
                 .variant = .primary,
@@ -461,40 +421,40 @@ const QuickOpenApp = struct {
         }
     }
 
-    fn buildDetail(self: *QuickOpenApp, v: *zer0.ui.View(Action)) !void {
+    fn buildDetail(self: *QuickOpenApp, v: *zer0.View(Action)) !void {
         _ = try v.read(self.detail_rev);
         var card = try v.panel(.detail_card, .{
             .width = .{ .px = 290 },
             .height = .{ .px = 368 },
-            .background = .{ .fixed = bg_panel },
+            .background = .val(bg_panel),
             .border_width = 1,
-            .border_color = .{ .fixed = border_subtle },
+            .border_color = .val(border_subtle),
             .corner_radius = 12,
-            .padding = zer0.core.geometry.Insets.all(18),
+            .padding = zer0.Insets.all(18),
             .gap = 10,
         });
-        try card.label(.title, "Selection Detail", .{ .role = .heading3, .color = .{ .fixed = text_primary }, .font_size = 17 });
+        try card.label(.title, "Selection Detail", .{ .role = .heading3, .color = .val(text_primary), .font_size = 17 });
         if (self.store.findSelected()) |it| {
-            try card.label(.path_lbl, it.path, .{ .role = .body, .color = .{ .fixed = text_accent }, .font_size = 14 });
+            try card.label(.path_lbl, it.path, .{ .role = .body, .color = .val(text_accent), .font_size = 14 });
             var buf: [64]u8 = undefined;
-            try card.label(.key_lbl, try std.fmt.bufPrint(&buf, "Key ID: item({d})", .{it.id}), .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 13 });
-            try card.label(.cat_lbl, try std.fmt.bufPrint(&buf, "Subsystem: {s}", .{it.category}), .{ .role = .caption, .color = .{ .fixed = text_primary }, .font_size = 13 });
-            try card.label(.meta_lbl, try std.fmt.bufPrint(&buf, "{d} lines · {d} bytes", .{ it.lines, it.bytes }), .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 13 });
+            try card.label(.key_lbl, try std.fmt.bufPrint(&buf, "Key ID: item({d})", .{it.id}), .{ .role = .caption, .color = .val(text_muted), .font_size = 13 });
+            try card.label(.cat_lbl, try std.fmt.bufPrint(&buf, "Subsystem: {s}", .{it.category}), .{ .role = .caption, .color = .val(text_primary), .font_size = 13 });
+            try card.label(.meta_lbl, try std.fmt.bufPrint(&buf, "{d} lines · {d} bytes", .{ it.lines, it.bytes }), .{ .role = .caption, .color = .val(text_muted), .font_size = 13 });
         } else {
-            try card.label(.no_sel, "No file selected", .{ .role = .body, .color = .{ .fixed = text_muted }, .font_size = 14 });
+            try card.label(.no_sel, "No file selected", .{ .role = .body, .color = .val(text_muted), .font_size = 14 });
         }
         try card.spacer(.detail_gap, .{ .px = 8 });
-        try card.label(.opened_hdr, "Last opened (Enter):", .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 12 });
-        try card.label(.opened_val, self.store.lastOpened(), .{ .role = .caption, .color = .{ .fixed = text_primary }, .font_size = 12 });
+        try card.label(.opened_hdr, "Last opened (Enter):", .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
+        try card.label(.opened_val, self.store.lastOpened(), .{ .role = .caption, .color = .val(text_primary), .font_size = 12 });
         var cbuf: [48]u8 = undefined;
-        try card.label(.cmd_count, try std.fmt.bufPrint(&cbuf, "Commands run: {d}", .{self.store.commands_run}), .{ .role = .caption, .color = .{ .fixed = text_muted }, .font_size = 12 });
+        try card.label(.cmd_count, try std.fmt.bufPrint(&cbuf, "Commands run: {d}", .{self.store.commands_run}), .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
     }
 
-    pub fn view(self: *QuickOpenApp, v: *zer0.ui.View(Action)) !void {
+    pub fn view(self: *QuickOpenApp, v: *zer0.View(Action)) !void {
         var root = try v.column(.app_root, .{
             .width = .fill,
             .height = .fill,
-            .padding = zer0.core.geometry.Insets.all(20),
+            .padding = zer0.Insets.all(20),
             .gap = 12,
         });
 
@@ -508,14 +468,13 @@ const QuickOpenApp = struct {
         try header.label(.header_title, title_txt, .{
             .role = .heading2,
             .heading_level = 1,
-            .color = .{ .fixed = text_primary },
+            .color = .val(text_primary),
             .font_size = 20,
         });
-        try header.number(i64, .match_badge, .{
-            .cell = self.match_count,
+        try header.number(.match_badge, self.match_count, .{
             .role = .caption,
             .font_size = 14,
-            .color = .{ .fixed = text_accent },
+            .color = .val(text_accent),
         });
 
         var toolbar = try root.row(.toolbar, .{ .gap = 10, .align_items = .center });
@@ -524,7 +483,7 @@ const QuickOpenApp = struct {
             .width = .{ .px = 340 },
             .height = .{ .px = 38 },
             .font_size = 14,
-            .change = .query_changed,
+            .change = .to(.query_changed),
             .submit = .submit_selected,
             .cancel = .cancel_search,
             .arrow_up = .nav_up,
@@ -564,21 +523,17 @@ const QuickOpenApp = struct {
         });
 
         var main_split = try root.row(.main_split, .{ .gap = 16 });
-        try main_split.scope(.results_scope, .{ .gap = 8 }, QuickOpenApp, self, buildResultsScope);
-        try main_split.scope(.detail_scope, .{}, QuickOpenApp, self, buildDetail);
-    }
-
-    pub fn onTextChange(self: *QuickOpenApp, action: Action, text: []const u8) !void {
-        if (action == .query_changed) {
-            const prev_sel = self.store.selected_id;
-            try self.store.setQuery(text);
-            try self.syncState(true, self.store.selected_id != prev_sel, true);
-        }
+        try main_split.scope(.results_scope, .{ .gap = 8 }, self, buildResultsScope);
+        try main_split.scope(.detail_scope, .{}, self, buildDetail);
     }
 
     pub fn onAction(self: *QuickOpenApp, action: Action) !void {
         switch (action) {
-            .query_changed => {},
+            .query_changed => |text| {
+                const prev_sel = self.store.selected_id;
+                try self.store.setQuery(text);
+                try self.syncState(true, self.store.selected_id != prev_sel, true);
+            },
             .select => |id| {
                 const changed = self.store.selected_id != id;
                 self.store.selected_id = id;
@@ -617,23 +572,23 @@ const QuickOpenApp = struct {
                 try self.syncState(true, false, true);
             },
             .open_commands => {
-                _ = try zer0.reactive.batch.setAndFlush(self.graph, self.popup_open, true);
+                try self.popup_open.set(true);
             },
             .close_commands => {
-                _ = try zer0.reactive.batch.setAndFlush(self.graph, self.popup_open, false);
+                try self.popup_open.set(false);
             },
             .cmd_select_first => {
                 self.store.commands_run += 1;
                 if (self.store.filtered.items.len > 0) {
                     self.store.selected_id = self.store.items.items[self.store.filtered.items[0]].id;
                 }
-                _ = try zer0.reactive.batch.setAndFlush(self.graph, self.popup_open, false);
+                try self.popup_open.set(false);
                 try self.syncState(false, true, true);
             },
             .cmd_reverse_list => {
                 self.store.commands_run += 1;
                 try self.store.reorderReverse();
-                _ = try zer0.reactive.batch.setAndFlush(self.graph, self.popup_open, false);
+                try self.popup_open.set(false);
                 try self.syncState(true, true, true);
             },
         }
@@ -659,7 +614,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    try zer0.app.runWindowWith(QuickOpenApp, init.gpa, init.io, QuickOpenConfig{ .item_count = item_count }, .{
+    try zer0.runWith(QuickOpenApp, init.gpa, init.io, QuickOpenConfig{ .item_count = item_count }, .{
         .title = "zer0  /  Quick Open",
         .app_id = "zer0-quick-open",
         .width = 780,

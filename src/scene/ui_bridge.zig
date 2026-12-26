@@ -89,11 +89,11 @@ pub fn buildFromMountTree(
                 if (tree.getPropsConst(fr.mount)) |np| {
                     for (np.items.items) |prop| {
                         switch (prop.tag) {
-                            .background_color => {
+                            .background_color => if (prop.value == .color) {
                                 const c = prop.value.color;
                                 bg_col = color_space.LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
                             },
-                            .border_color => {
+                            .border_color => if (prop.value == .color) {
                                 const c = prop.value.color;
                                 border_col = color_space.LinearPremul.fromSrgb(c.r, c.g, c.b, c.a);
                             },

@@ -1,8 +1,9 @@
 //! Smoke test for the downstream window API. Run on a private Xvfb display.
 const std = @import("std");
 const z = @import("zer0");
-const wio = z.wio;
-const vk = z.renderer.vulkan;
+const gpu = @import("gpu");
+const wio = @import("wio");
+const vk = gpu.vulkan;
 
 pub fn main(init: std.process.Init) !void {
     try wio.init(.{ .allocator = init.gpa, .io = init.io, .eventFn = wio.EventQueue.eventFn });

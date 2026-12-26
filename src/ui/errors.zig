@@ -23,7 +23,6 @@ pub const Error = error{
     /// Style token reference could not be resolved.
     UnknownToken,
     /// Track bound to a layout-affecting property without explicit opt-in.
-    LayoutTrackDisallowed,
     /// Nonpositive row height or invalid virtual collection bounds.
     InvalidRange,
     /// Reorder/move index out of range.
@@ -136,13 +135,6 @@ pub const Diagnostic = struct {
         self.kind = .token_cycle;
         self.property = token;
         self.setMessage("style token cycle detected involving token #{d}", .{token});
-    }
-
-    pub fn recordLayoutTrack(self: *Diagnostic, prop: ids.PropId) void {
-        self.clear();
-        self.kind = .layout_track_disallowed;
-        self.property = prop;
-        self.setMessage("animation track bound to layout property #{d} without live-layout opt-in", .{prop});
     }
 };
 

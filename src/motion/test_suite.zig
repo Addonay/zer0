@@ -12,11 +12,11 @@ const spring_presets = @import("spring_presets.zig");
 const inertia = @import("inertia.zig");
 const rubberband = @import("rubberband.zig");
 const snap = @import("snap.zig");
-const gesture_spring = @import("gesture_spring.zig");
+const gesture_spring = @import("../experimental/motion/gesture_spring.zig");
 const simulation = @import("simulation.zig");
 const timeline_mod = @import("timeline.zig");
 const engine_mod = @import("engine.zig");
-const quality_review = @import("quality_review.zig");
+const quality_review = @import("../experimental/motion/quality_review.zig");
 
 test "60/120/144/240Hz sample-rate invariance for analytic springs" {
     const rates = [_]f64{ 60.0, 120.0, 144.0, 240.0 };

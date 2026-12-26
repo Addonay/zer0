@@ -78,7 +78,7 @@ pub const detent: spring_params.SpringParams = .{
     .damping = 38.0,
 };
 
-/// Matches legacy `src/motion.zig` critically damped `frequency = 15.0`.
+/// Matches legacy `src/surface/spring.zig` critically damped `frequency = 15.0`.
 pub const critical_default: spring_params.SpringParams = .{
     .mass = 1.0,
     .stiffness = 225.0,

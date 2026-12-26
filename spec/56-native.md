@@ -10,7 +10,7 @@ Rendering uses a single window thread. A zero-time Vulkan acquisition returns no
 
 ## Actual boundaries
 
-- The scene in src/main.zig supplies the program, handles pointer and keyboard events, and owns its spring state. Its procedural mountains have separate depth coefficients. The single fragment pass is an early visual test, not the layered texture and filter graph from chapter 45.
+- The scene in examples/afterglow.zig supplies the program, handles pointer and keyboard events, and owns its spring state. Its procedural mountains have separate depth coefficients. The single fragment pass is an early visual test, not the layered texture and filter graph from chapter 45.
 - The library's Center retains a two-node Zafi tree. Extend this into a keyed layout adapter before introducing a separate layout algorithm. Cozmic currently supplies segmentation. The next text slice should measure a shaped label through Zafi and compare its baseline with rendered glyphs.
 - One critically damped analytic channel is implemented. The broader response, damping, timeline and shared-transition APIs in the design guide remain proposals.
 - A pointer update or key action wakes animation. Elapsed time advances the previous destination before new inputs are applied. The final settled sample is still drawn. Real display-linked scheduling and observed presentation times remain outstanding.

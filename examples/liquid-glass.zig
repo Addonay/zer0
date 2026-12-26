@@ -8,12 +8,12 @@ const builtin = @import("builtin");
 const is_shader = builtin.target.cpu.arch == .spirv32;
 const std = @import("std");
 const z = if (is_shader) struct {} else @import("zer0");
+const gpu = if (is_shader) struct {} else @import("gpu");
 const wio = if (is_shader) struct {} else @import("wio");
 /// 0 = host, 1 = glass fragment stage, 2 = backdrop fragment stage.
 const shader_stage: u8 = if (is_shader) @import("shader_stage").stage else 0;
 
-const vk = z.renderer.vulkan;
-const gpu = z.gpu;
+const vk = gpu.vulkan;
 const scene = z.scene;
 const Snapshot = scene.snapshot.SceneSnapshot;
 const Color = scene.color_space.LinearPremul;
@@ -139,15 +139,15 @@ const State = struct {
     close: bool = false,
 
     // Smooth springs for optical feel & interactive animations.
-    px: z.Spring = .{},
-    py: z.Spring = .{},
-    frost: z.Spring = .{ .value = 0.22, .target = 0.22 },
-    pulse: z.Spring = .{},
-    slide: z.Spring = .{},
-    chart_month_s: z.Spring = .{ .value = 3.0, .target = 3.0 },
-    chart_pts: [6]z.Spring = initSprings(chart_curves[1]),
-    bar_inc: [6]z.Spring = initSprings(stat_income_sets[1]),
-    bar_sp: [6]z.Spring = initSprings(stat_spend_sets[1]),
+    px: z.surface.Spring = .{},
+    py: z.surface.Spring = .{},
+    frost: z.surface.Spring = .{ .value = 0.22, .target = 0.22 },
+    pulse: z.surface.Spring = .{},
+    slide: z.surface.Spring = .{},
+    chart_month_s: z.surface.Spring = .{ .value = 3.0, .target = 3.0 },
+    chart_pts: [6]z.surface.Spring = initSprings(chart_curves[1]),
+    bar_inc: [6]z.surface.Spring = initSprings(stat_income_sets[1]),
+    bar_sp: [6]z.surface.Spring = initSprings(stat_spend_sets[1]),
 
     // Calculator state
     amount: u64 = 56_000,
@@ -157,7 +157,7 @@ const State = struct {
     press_key: i32 = -1,
     hover_preset: i32 = -1,
     usd_hover: bool = false,
-    confirmed_flash: z.Spring = .{},
+    confirmed_flash: z.surface.Spring = .{},
 
     // Chart state
     chart_range: usize = 1, // 1W
@@ -182,8 +182,8 @@ const State = struct {
     knob_hover: bool = false,
     slider_done: bool = false,
 
-    fn initSprings(vals: [6]f32) [6]z.Spring {
-        var out: [6]z.Spring = undefined;
+    fn initSprings(vals: [6]f32) [6]z.surface.Spring {
+        var out: [6]z.surface.Spring = undefined;
         for (vals, 0..) |v, i| out[i] = .{ .value = v, .target = v };
         return out;
     }
@@ -878,7 +878,7 @@ pub fn main(init: std.process.Init) !void {
 
     // Pure-Zig SPIR-V fullscreen vertex + two-pass Liquid Glass pipelines
     // (Pass 1A: studio folded-ribbon backdrop -> Pass 1B: texture-refracted Liquid Glass).
-    const vs_spv = try z.spirv.shaders.buildFullscreenVert(a);
+    const vs_spv = try z.renderer.shaders.buildFullscreenVert(a);
     defer a.free(vs_spv);
 
     const backdrop_shader_mod = try dev.createShader(.{

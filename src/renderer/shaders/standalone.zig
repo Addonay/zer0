@@ -3,7 +3,7 @@
 //!
 //! Stages:
 //! - `fullscreen_vert`: 3-vertex fullscreen triangle (`std.spirv.vertex_index`)
-//! - `card_frag`: Afterglow sunset/mountain/foil procedural card (`src/main.zig`)
+//! - `card_frag`: Afterglow sunset/mountain/foil procedural card (`examples/afterglow.zig`)
 //! - `solid_color_frag`: uniform-driven solid fill (`set=0, b0`)
 //! - `rounded_rect_frag`: analytic SDF rounded-rectangle (`set=0, b0`)
 //! - `textured_quad_frag`: combined sampled image (`set=1, b0`) * tint (`set=0, b0`)

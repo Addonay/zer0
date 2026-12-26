@@ -18,70 +18,15 @@ const editing_mod = @import("editing.zig");
 const input_mod = @import("input.zig");
 const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
+const default_fonts = @import("default_fonts.zig");
 
-pub const MotionRequest = struct {
-    key: ui.ids.Key,
-    channel: motion.ids.ChannelId,
-    initial: f64,
-    target: f64,
-    params: motion.spring_params.SpringParams = motion.spring_presets.sheet,
-    priority: motion.ids.SourcePriority = .transition,
-    user_key: u64 = 0,
-};
-
-pub const OsDropEvent = union(enum) {
-    begin,
-    position: core.geometry.Point,
-    file: []const u8,
-    text: []const u8,
-    end,
-};
-
-pub const TouchEventKind = enum(u8) {
-    down,
-    move,
-    up,
-    cancel,
-};
-
-pub const TouchEvent = struct {
-    id: u8,
-    kind: TouchEventKind,
-    position: core.geometry.Point,
-};
-
-pub const GestureEvent = union(enum) {
-    zoom: f32,
-    rotate: f32,
-    commit,
-    cancel,
-};
-
-pub const WindowOptions = struct {
-    transparent: bool = false,
-    custom_chrome: bool = false,
-    linear_blending: bool = true,
-    system_fallback: bool = true,
-    title: []const u8,
-    app_id: [:0]const u8 = "zer0",
-    width: u16 = 520,
-    height: u16 = 400,
-    min_width: ?u16 = null,
-    min_height: ?u16 = null,
-    max_width: ?u16 = null,
-    max_height: ?u16 = null,
-    resizable: bool = true,
-    bordered: bool = true,
-    always_on_top: bool = false,
-    opacity: f32 = 1.0,
-    accept_drops: bool = true,
-    frame_limit: ?usize = null,
-    trace: bool = false,
-    reduce_motion: bool = false,
-    escape_quits: bool = true,
-    initial_motions: []const MotionRequest = &.{},
-    clear_color: scene.color_space.LinearPremul = .{ .r = 0.014, .g = 0.017, .b = 0.026, .a = 1.0 },
-};
+const types = @import("types.zig");
+pub const MotionRequest = types.MotionRequest;
+pub const OsDropEvent = types.OsDropEvent;
+pub const TouchEventKind = types.TouchEventKind;
+pub const TouchEvent = types.TouchEvent;
+pub const GestureEvent = types.GestureEvent;
+pub const WindowOptions = types.WindowOptions;
 
 pub const RuntimeStats = struct {
     builder_runs: u64 = 0,
@@ -120,8 +65,8 @@ const ActionKey = struct {
     event: ui.descriptor.HandlerEvent,
 };
 
-pub const dark_theme = ui.ids.ThemeId.init(0, 1);
-pub const light_theme = ui.ids.ThemeId.init(1, 1);
+pub const dark_theme = types.dark_theme;
+pub const light_theme = types.light_theme;
 
 const OwnedTexture = struct {
     image: gpu.Image,
@@ -139,6 +84,12 @@ pub fn UiRuntime(comptime App: type) type {
     return struct {
         const Self = @This();
         pub const Action = App.Action;
+
+        comptime {
+            for ([_][]const u8{ "onTextChange", "onValueChange" }) |name| {
+                if (@hasDecl(App, name)) @compileError(@typeName(App) ++ "." ++ name ++ " is never called. Give the action a payload and handle it in onAction: `.change = .to(.my_action)`.");
+            }
+        }
 
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -470,39 +421,34 @@ pub fn UiRuntime(comptime App: type) type {
             return .{ .ctx = self, .resolve_fn = Fn.resolve };
         }
 
+        /// Pick the first UI and monospace family installed under a known
+        /// distribution path. `loadSystemFonts` covers everything else.
         fn loadDefaultFonts(self: *Self) void {
-            const candidates = [_]struct { path: []const u8, family: []const u8 }{
-                .{ .path = "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", .family = "Noto Sans" },
-                .{ .path = "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf", .family = "Liberation Sans" },
-                .{ .path = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf", .family = "Adwaita Sans" },
-            };
-            for (candidates) |c| {
-                if (self.text.loadFontFile(self.io, c.path, c.family, false)) |_| {
-                    if (self.primary_family == null) self.primary_family = c.family;
-                    if (std.mem.eql(u8, c.family, "Noto Sans")) {
-                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-Medium.ttf", .{ .family = "Noto Sans", .weight = 500 }) catch {};
-                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-SemiBold.ttf", .{ .family = "Noto Sans", .weight = 600 }) catch {};
-                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-Bold.ttf", .{ .family = "Noto Sans", .weight = 700 }) catch {};
-                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-Italic.ttf", .{ .family = "Noto Sans", .weight = 400, .style = .italic }) catch {};
-                        _ = self.text.loadFontFileWithOptions(self.io, "/usr/share/fonts/google-noto/NotoSans-BoldItalic.ttf", .{ .family = "Noto Sans", .weight = 700, .style = .italic }) catch {};
-                    }
-                    break;
-                } else |_| {}
+            for (default_fonts.sans) |face| {
+                if (!self.loadDefaultFace(face, face.family, false)) continue;
+                self.primary_family = face.family;
+                break;
             }
-            const mono_candidates = [_]struct { path: []const u8, bold_path: []const u8 }{
-                .{ .path = "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Regular.ttf", .bold_path = "/usr/share/fonts/adwaita-mono-fonts/AdwaitaMono-Bold.ttf" },
-                .{ .path = "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf", .bold_path = "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Bold.ttf" },
-                .{ .path = "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf", .bold_path = "" },
-            };
-            for (mono_candidates) |mc| {
-                if (self.text.loadFontFile(self.io, mc.path, "monospace", true)) |_| {
-                    if (mc.bold_path.len > 0) {
-                        _ = self.text.loadFontFileWithOptions(self.io, mc.bold_path, .{ .family = "monospace", .weight = 700, .mono = true }) catch {};
-                    }
-                    break;
-                } else |_| {}
+            for (default_fonts.mono) |face| {
+                if (self.loadDefaultFace(face, "monospace", true)) break;
             }
-            _ = self.text.loadFontFile(self.io, "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf", "Noto Sans Arabic", false) catch {};
+            for (default_fonts.arabic) |path| {
+                if (self.text.loadFontFile(self.io, path, "Noto Sans Arabic", false)) |_| break else |_| {}
+            }
+        }
+
+        /// Load a family's regular face, then whichever variants exist beside it.
+        fn loadDefaultFace(self: *Self, face: default_fonts.Face, family: []const u8, mono: bool) bool {
+            var buf: [256]u8 = undefined;
+            for (default_fonts.variants, 0..) |v, i| {
+                // Monospace gets regular and bold only: each face costs over a megabyte.
+                if (mono and i > 0 and (v.weight != 700 or v.style != .normal)) continue;
+                const path = std.fmt.bufPrint(&buf, "{s}{s}.ttf", .{ face.prefix, if (i == 0) face.regular else v.suffix }) catch return false;
+                _ = self.text.loadFontFileWithOptions(self.io, path, .{ .family = family, .weight = v.weight, .style = v.style, .mono = mono }) catch {
+                    if (i == 0) return false;
+                };
+            }
+            return true;
         }
 
         const RecorderCtx = struct {
@@ -1470,11 +1416,17 @@ pub fn UiRuntime(comptime App: type) type {
             return true;
         }
 
+        /// Deliver a control's new value inside its action. The HMR host only
+        /// holds opaque guest actions, so it forwards the value to the guest.
+        fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
+            if (comptime @hasDecl(App, "forwardPayload")) return self.app.forwardPayload(act, value);
+            try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
+        }
+
         fn dispatchTextChange(self: *Self, mount: ui.ids.MountId) !void {
-            if (!@hasDecl(App, "onTextChange")) return;
             const act = self.actions.get(.{ .mount = mount, .event = .text_change }) orelse return;
             const entry = self.fields.getConst(mount) orelse return;
-            try self.app.onTextChange(act, entry.field.text());
+            try self.dispatchPayload(act, @as([]const u8, entry.field.text()));
             _ = try self.graph.flushBindings();
             if (self.scheduler.hasDirty()) self.needs_rebuild = false;
             self.needs_paint = true;
@@ -1530,13 +1482,11 @@ pub fn UiRuntime(comptime App: type) type {
                 ui.invalidation.markDirty(&self.host.tree, mount, ui.props.PropTag.slider_value.dirtyMask());
             }
             self.needs_paint = true;
-            if (@hasDecl(App, "onValueChange")) {
-                if (self.actions.get(.{ .mount = mount, .event = .value_change })) |act| {
-                    self.stats.actions_dispatched += 1;
-                    try self.app.onValueChange(act, next);
-                    _ = try self.graph.flushBindings();
-                    if (self.scheduler.hasDirty()) self.needs_rebuild = false;
-                }
+            if (self.actions.get(.{ .mount = mount, .event = .value_change })) |act| {
+                self.stats.actions_dispatched += 1;
+                try self.dispatchPayload(act, next);
+                _ = try self.graph.flushBindings();
+                if (self.scheduler.hasDirty()) self.needs_rebuild = false;
             }
         }
 

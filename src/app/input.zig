@@ -4,21 +4,8 @@ const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const motion = @import("../motion/root.zig");
 
-pub const DragPhase = enum(u8) {
-    begin,
-    update,
-    commit,
-    cancel,
-};
-
-pub const DragEvent = struct {
-    phase: DragPhase,
-    gesture_id: u64,
-    total_dx: f32,
-    total_dy: f32,
-    dx: f32,
-    dy: f32,
-};
+pub const DragPhase = @import("types.zig").DragPhase;
+pub const DragEvent = @import("types.zig").DragEvent;
 
 pub const DragState = struct {
     mount: ui.ids.MountId = ui.ids.MountId.invalid(),

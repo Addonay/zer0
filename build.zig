@@ -41,6 +41,15 @@ pub fn build(b: *std.Build) !void {
     });
     lib.addOptions("build_options", opts);
 
+    // zer0 does not re-export its dependencies. Custom hosts import these two
+    // modules from the package (`zer0_dep.module("gpu")`, `zer0_dep.module("wio")`).
+    try b.modules.put(b.graph.arena, "gpu", gpu_dep.module("gpu"));
+    const host_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "zer0", .module = lib },
+        .{ .name = "gpu", .module = gpu_dep.module("gpu") },
+        .{ .name = "wio", .module = wio_mod },
+    };
+
     // Compile all retained UI and standalone shaders natively from Zig to SPIR-V
     // via `gpu.addZigShaderImport` (zero GLSL, zero precompiled .spv blobs, zero
     // runtime SPIR-V assembly).
@@ -95,7 +104,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path(source),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "zer0", .module = lib }, .{ .name = "wio", .module = wio_mod } },
+            .imports = host_imports,
         });
         if (spec.shader) {
             const stages: u8 = if (is_lg) 2 else 1;
@@ -129,7 +138,7 @@ pub fn build(b: *std.Build) !void {
         b.step(b.fmt("run-{s}", .{spec.name}), b.fmt("Run {s}", .{spec.name})).dependOn(&launch.step);
         examples.dependOn(&b.addInstallArtifact(example, .{}).step);
     }
-    const exe = b.addExecutable(.{ .name = "zer0", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zer0", .module = lib }} }) });
+    const exe = b.addExecutable(.{ .name = "zer0", .root_module = b.createModule(.{ .root_source_file = b.path("examples/afterglow.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zer0", .module = lib }} }) });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
@@ -138,7 +147,7 @@ pub fn build(b: *std.Build) !void {
     const counter_exe = b.addExecutable(.{
         .name = "zer0-counter",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/counter_main.zig"),
+            .root_source_file = b.path("examples/counter.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zer0", .module = lib }},
@@ -153,7 +162,7 @@ pub fn build(b: *std.Build) !void {
     const motion_probe_exe = b.addExecutable(.{
         .name = "zer0-motion-probe",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/motion_probe_main.zig"),
+            .root_source_file = b.path("src/probes/motion.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zer0", .module = lib }},
@@ -167,7 +176,7 @@ pub fn build(b: *std.Build) !void {
     const interact_exe = b.addExecutable(.{
         .name = "zer0-interact",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/interact_main.zig"),
+            .root_source_file = b.path("examples/interact.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zer0", .module = lib }},
@@ -210,7 +219,7 @@ pub fn build(b: *std.Build) !void {
     const tests = b.addTest(.{
         .name = "zer0",
         .root_module = lib,
-        .test_runner = .{ .path = b.path("src/test_runner.zig"), .mode = .simple },
+        .test_runner = .{ .path = b.path("src/tests/runner.zig"), .mode = .simple },
     });
     const run_tests = b.addRunArtifact(tests);
     run_tests.addPassthruArgs();
@@ -218,7 +227,9 @@ pub fn build(b: *std.Build) !void {
     const test_wio = b.step("test-wio", "Run the standalone wio platform unit tests");
     test_wio.dependOn(&b.addRunArtifact(wio_tests).step);
     const test_all = b.step("test", "Run library tests");
-    test_all.dependOn(&run_tests.step);
+    const test_lib = b.step("test-lib", "Run only the zer0 library tests");
+    test_lib.dependOn(&run_tests.step);
+    test_all.dependOn(test_lib);
     test_all.dependOn(test_images);
     test_all.dependOn(test_wio);
     const check = b.step("check", "Check library, tests and demos");
@@ -230,7 +241,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/chrome.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zer0", .module = lib }},
+            .imports = host_imports,
         }),
     });
     check.dependOn(&chrome.step);
@@ -241,7 +252,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/platform_probe.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zer0", .module = lib }},
+            .imports = host_imports,
         }),
     });
     check.dependOn(&platform_probe.step);
@@ -260,7 +271,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/vulkan_regression.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zer0", .module = lib }},
+            .imports = host_imports,
         }),
     });
     const run_probe = b.addRunArtifact(probe_exe);
@@ -272,7 +283,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/list_perf_bench.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zer0", .module = lib }},
+            .imports = host_imports,
         }),
     });
     const run_bench = b.addRunArtifact(bench_exe);
@@ -298,7 +309,7 @@ pub fn build(b: *std.Build) !void {
     const hmr_host_exe = b.addExecutable(.{
         .name = "zer0-hmr-host",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/hmr_host_main.zig"),
+            .root_source_file = b.path("src/hmr/host_main.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "zer0", .module = lib }},
@@ -309,8 +320,8 @@ pub fn build(b: *std.Build) !void {
 
     const dev_counter_run = addHmrApp(b, target, optimize, guest_sdk, hmr_host_exe, check, .{
         .name = "counter",
-        .source_file = "src/counter_main.zig",
-        .watch_path = "src/counter_main.zig",
+        .source_file = "examples/counter.zig",
+        .watch_path = "examples/counter.zig",
         .description = "Counter",
     });
     if (hmr_enabled) run_counter_step.dependOn(&dev_counter_run.step);
@@ -334,7 +345,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/hmr_regression.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zer0", .module = lib }},
+            .imports = host_imports,
         }),
     });
     const run_hmr_probe = b.addRunArtifact(hmr_probe_exe);
@@ -465,7 +476,7 @@ pub fn addApp(
         \\    if (@hasDecl(user_root, "zer0_hmr_entry")) {
         \\        _ = &user_root.zer0_hmr_entry;
         \\    } else if (@hasDecl(user_root, "App")) {
-        \\        const opts: zer0.hmr.ExportOptions = if (@hasDecl(user_root, "window_options")) user_root.window_options else .{};
+        \\        const opts: zer0.WindowOptions = if (@hasDecl(user_root, "window_options")) user_root.window_options else .{};
         \\        zer0.hmr.exportApp(user_root.App, opts);
         \\    } else if (@hasDecl(user_root, "main")) {
         \\        _ = &user_root.main;

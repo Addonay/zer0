@@ -5,6 +5,7 @@ const ids = @import("ids.zig");
 const equality = @import("equality.zig");
 const graph_mod = @import("graph.zig");
 const reads_mod = @import("reads.zig");
+const batch = @import("batch.zig");
 
 /// Read-only view handle that can reference either a `Cell(T)` or a `Memo(T)`.
 pub fn Read(comptime T: type) type {
@@ -63,12 +64,14 @@ pub fn Read(comptime T: type) type {
     };
 }
 
-/// Mutable model source cell. Direct writes occur only through a `Tx`.
+/// Mutable model source cell: `get` and `set` for one value, `Tx` to change
+/// several cells as one update. The graph must outlive the cell.
 pub fn Cell(comptime T: type) type {
     return struct {
         pub const ValueType = T;
 
         id: ids.CellId,
+        graph: *graph_mod.Graph,
 
         const Self = @This();
 
@@ -85,7 +88,7 @@ pub fn Cell(comptime T: type) type {
             initial: T,
             policy: equality.ErasedPolicy,
         ) !Self {
-            return .{ .id = try graph.createCell(T, initial, policy) };
+            return .{ .id = try graph.createCell(T, initial, policy), .graph = graph };
         }
 
         pub fn readOnly(self: Self) Read(T) {
@@ -100,7 +103,18 @@ pub fn Cell(comptime T: type) type {
             return r.getCell(T, self.id);
         }
 
-        /// Untracked snapshot read.
+        /// Current value, without subscribing. Inside `view` use `v.read`, and
+        /// inside a memo use `Reads.get`, or changes will not be noticed.
+        pub fn get(self: Self) anyerror!T {
+            return self.peek(self.graph);
+        }
+
+        /// Write a value and update everything bound to it. Equal values are ignored.
+        pub fn set(self: Self, value: T) !void {
+            _ = try batch.setAndFlush(self.graph, self, value);
+        }
+
+        /// Untracked read against an explicit graph.
         pub fn peek(self: Self, graph: *graph_mod.Graph) anyerror!T {
             try graph.ensureCanRead();
             const rec = graph.resolveNodeConst(self.nodeId()) orelse return error.StaleHandle;

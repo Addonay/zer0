@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--smoke")) smoke = true else return error.UnknownOption;
     }
     var demo = Choreo{};
-    try z.runSurface(init.gpa, init.io, .{
+    try z.surface.run(init.gpa, init.io, .{
         .title = "zer0  /  Spring Choreography",
         .frame_limit = if (smoke) 3 else null,
     }, &demo);
@@ -105,12 +105,12 @@ const Choreo = struct {
     };
 
     const Shape = struct {
-        x: z.Spring = .{},
-        y: z.Spring = .{},
-        scale: z.Spring = .{ .value = 1, .target = 1 },
-        tx: z.Spring = .{},
-        ty: z.Spring = .{},
-        burst: z.Spring = .{},
+        x: z.surface.Spring = .{},
+        y: z.surface.Spring = .{},
+        scale: z.surface.Spring = .{ .value = 1, .target = 1 },
+        tx: z.surface.Spring = .{},
+        ty: z.surface.Spring = .{},
+        burst: z.surface.Spring = .{},
         delay: f64 = 0,
         burst_delay: f64 = 0,
         base_x: f64 = 0,
@@ -124,7 +124,7 @@ const Choreo = struct {
     shapes: [N]Shape = @splat(.{}),
     ring: bool = false,
     seeded: bool = false,
-    hue: z.Spring = .{},
+    hue: z.surface.Spring = .{},
 
     fn layoutAt(self: *const Choreo, i: usize) z.Point {
         const w = @max(1, self.viewport.size.width);
@@ -171,7 +171,7 @@ const Choreo = struct {
         self.seeded = true;
     }
 
-    pub fn event(self: *Choreo, input: z.SurfaceEvent) !void {
+    pub fn event(self: *Choreo, input: z.surface.Event) !void {
         switch (input) {
             .resize => |size| {
                 self.viewport = z.Rect.fromSize(size);

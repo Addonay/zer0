@@ -236,6 +236,25 @@ pub const Tx = struct {
         });
     }
 
+    /// Commit, then update bindings and effects. Ends the transaction, so
+    /// nothing else may be staged; `deinit` is still required.
+    ///
+    /// ```zig
+    /// var tx = try zer0.Tx.begin(self.graph);
+    /// defer tx.deinit();
+    /// try tx.set(self.first, a);
+    /// if (changed) try tx.set(self.second, b);
+    /// try tx.apply();
+    /// ```
+    pub fn apply(self: *Tx) !void {
+        const result = try self.commit();
+        self.graph.phase = self.prev_phase;
+        self.owns_phase = false;
+        if (result.changed_cells == 0) return;
+        _ = try self.graph.flushBindings();
+        _ = try self.graph.flushEffects();
+    }
+
     /// Commit result summarizing how many cells actually changed.
     pub const CommitResult = struct {
         revision: u64,

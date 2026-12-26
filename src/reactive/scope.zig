@@ -356,7 +356,7 @@ pub const Scope = struct {
                     );
                     return error.TypeMismatch;
                 }
-                return .{ .id = entry.cell_id };
+                return .{ .id = entry.cell_id, .graph = self.tree.graph };
             }
         }
 
@@ -570,7 +570,7 @@ pub const Scope = struct {
                 }
             }.make,
         );
-        return .{ .id = try CellHandle.peek(self.tree.graph) };
+        return .{ .id = try CellHandle.peek(self.tree.graph), .graph = self.tree.graph };
     }
 };
 

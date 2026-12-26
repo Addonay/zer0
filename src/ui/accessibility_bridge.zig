@@ -137,8 +137,10 @@ pub const AccessibilityBridge = struct {
             if (np) |p| {
                 for (p.items.items) |prop| {
                     switch (prop.tag) {
-                        .number_value => if (prop.value == .int_val) {
-                            num_val = prop.value.int_val;
+                        .number_value => switch (prop.value) {
+                            .int_val => |v| num_val = v,
+                            .f32_val => |v| num_f32 = v,
+                            else => {},
                         },
                         .slider_value, .progress_value => if (prop.value == .f32_val) {
                             num_f32 = prop.value.f32_val;

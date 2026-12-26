@@ -11,27 +11,50 @@ const source_loc = @import("source_loc.zig");
 const props_mod = @import("props.zig");
 const semantics_mod = @import("semantics.zig");
 const descriptor = @import("descriptor.zig");
+const payload = @import("payload.zig");
+const style_tokens = @import("style_tokens.zig");
 
-/// Explicit tagged input value for UI properties (spec/39-authoring.md).
+/// A property value: fixed, or bound to a cell or memo so that a change
+/// updates just this property without rebuilding the view.
+///
+/// ```zig
+/// .enabled = .val(false),
+/// .enabled = .bind(self.can_reset),
+/// .background = .theme(.surface),
+/// ```
 pub fn Input(comptime T: type) type {
     return union(enum) {
         fixed: T,
         cell: reactive.Read(T),
-        track: reactive.binding.TrackId,
+        themed: if (T == core.color.Rgba) ThemeColor else noreturn,
+
+        /// A colour from the nearest enclosing `View.theme`, resolved when painting.
+        pub fn theme(color: ThemeColor) @This() {
+            if (T != core.color.Rgba) @compileError("only colours come from the theme");
+            return .{ .themed = color };
+        }
 
         pub fn val(v: T) @This() {
             return .{ .fixed = v };
         }
 
-        pub fn fromCell(c: reactive.Cell(T)) @This() {
-            return .{ .cell = c.readOnly() };
+        /// Accepts a `Cell(T)`, `Memo(T)` or `Read(T)`.
+        pub fn bind(source: anytype) @This() {
+            return .{ .cell = if (@TypeOf(source) == reactive.Read(T)) source else source.readOnly() };
         }
 
-        pub fn fromMemo(m: anytype) @This() {
-            return .{ .cell = m.readOnly() };
+        fn current(self: @This(), graph: *reactive.Graph) !T {
+            return switch (self) {
+                .fixed => |v| v,
+                .cell => |src| src.peek(graph),
+                .themed => error.ThemeColorNeedsPaint,
+            };
         }
     };
 }
+
+pub const Handler = payload.Handler;
+pub const ThemeColor = style_tokens.ThemeColor;
 
 pub const ContainerOptions = struct {
     gap: f32 = 0,
@@ -60,7 +83,7 @@ pub const ContainerOptions = struct {
     border_color: ?Input(core.color.Rgba) = null,
     shadow_radius: f32 = 0,
     backdrop_blur: f32 = 0,
-    glass_tint: ?core.color.Rgba = null,
+    glass_tint: ?Input(core.color.Rgba) = null,
     content_blur: f32 = 0,
     background: ?Input(core.color.Rgba) = null,
     opacity: ?Input(f32) = null,
@@ -73,7 +96,6 @@ pub const ContainerOptions = struct {
     visible: bool = true,
     pointer_transparent: bool = false,
     cursor: ?props_mod.CursorShape = null,
-    allow_layout_track: bool = false,
 };
 
 pub const LabelOptions = struct {
@@ -89,37 +111,44 @@ pub const LabelOptions = struct {
     weight: u16 = 400,
     italic: bool = false,
     letter_spacing: f32 = 0,
-    max_width: ?f32 = null,
+    /// Also the width that wrapped text breaks at.
+    max_width: ?props_mod.Length = null,
     family: ?[]const u8 = null,
     pointer_transparent: bool = false,
+    width: ?props_mod.Length = null,
+    height: ?props_mod.Length = null,
+    min_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
+    flex_grow: f32 = 0,
 };
 
-pub fn NumberOptions(comptime T: type) type {
-    return struct {
-        cell: ?reactive.Cell(T) = null,
-        read: ?reactive.Read(T) = null,
-        fixed: ?T = null,
-        role: props_mod.TextRole = .number,
-        font_size: ?f32 = null,
-        color: ?Input(core.color.Rgba) = null,
-    };
-}
+pub const NumberOptions = struct {
+    role: props_mod.TextRole = .number,
+    font_size: ?f32 = null,
+    color: ?Input(core.color.Rgba) = null,
+    width: ?props_mod.Length = null,
+    height: ?props_mod.Length = null,
+    min_width: ?props_mod.Length = null,
+    max_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
+    flex_grow: f32 = 0,
+};
 
 pub fn ButtonOptions(comptime Action: type) type {
     return struct {
         label: []const u8,
         accessible_name: ?[]const u8 = null,
         variant: props_mod.ButtonVariant = .primary,
-        enabled: bool = true,
-        enabled_from: ?reactive.Read(bool) = null,
+        enabled: Input(bool) = .val(true),
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
         flex_grow: f32 = 0,
         corner_radius: f32 = 8,
         font_size: ?f32 = null,
         busy: bool = false,
-        selected: bool = false,
-        selected_from: ?reactive.Read(bool) = null,
+        selected: Input(bool) = .val(false),
         draggable: bool = false,
         cursor: ?props_mod.CursorShape = null,
         offset_x: ?Input(f32) = null,
@@ -128,15 +157,19 @@ pub fn ButtonOptions(comptime Action: type) type {
         secondary_activate: ?Action = null,
         hover_enter: ?Action = null,
         hover_leave: ?Action = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
     };
 }
 
 pub fn InteractiveActions(comptime Action: type) type {
     return struct {
         accessible_name: ?[]const u8 = null,
-        enabled: bool = true,
+        enabled: Input(bool) = .val(true),
         focusable: bool = true,
-        selected: bool = false,
+        selected: Input(bool) = .val(false),
         activate: ?Action = null,
         secondary_activate: ?Action = null,
         hover_enter: ?Action = null,
@@ -148,13 +181,18 @@ pub fn CheckboxOptions(comptime Action: type) type {
     return struct {
         label: []const u8 = "",
         accessible_name: ?[]const u8 = null,
-        checked: bool = false,
-        checked_from: ?reactive.Read(bool) = null,
+        checked: Input(bool) = .val(false),
         indeterminate: bool = false,
-        enabled: bool = true,
-        enabled_from: ?reactive.Read(bool) = null,
+        enabled: Input(bool) = .val(true),
         font_size: ?f32 = null,
         activate: ?Action = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
     };
 }
 
@@ -162,12 +200,17 @@ pub fn SwitchOptions(comptime Action: type) type {
     return struct {
         label: []const u8 = "",
         accessible_name: ?[]const u8 = null,
-        checked: bool = false,
-        checked_from: ?reactive.Read(bool) = null,
-        enabled: bool = true,
-        enabled_from: ?reactive.Read(bool) = null,
+        checked: Input(bool) = .val(false),
+        enabled: Input(bool) = .val(true),
         font_size: ?f32 = null,
         activate: ?Action = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
     };
 }
 
@@ -175,30 +218,37 @@ pub fn RadioOptions(comptime Action: type) type {
     return struct {
         label: []const u8 = "",
         accessible_name: ?[]const u8 = null,
-        selected: bool = false,
-        selected_from: ?reactive.Read(bool) = null,
-        enabled: bool = true,
-        enabled_from: ?reactive.Read(bool) = null,
+        selected: Input(bool) = .val(false),
+        enabled: Input(bool) = .val(true),
         font_size: ?f32 = null,
         activate: ?Action = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
     };
 }
 
 pub fn SliderOptions(comptime Action: type) type {
     return struct {
         accessible_name: ?[]const u8 = null,
-        value: f32 = 0.0,
-        value_from: ?reactive.Read(f32) = null,
+        value: Input(f32) = .val(0.0),
         min: f32 = 0.0,
         max: f32 = 1.0,
         step: f32 = 0.05,
         width: ?props_mod.Length = .{ .px = 180 },
         height: ?props_mod.Length = .{ .px = 28 },
         flex_grow: f32 = 0,
-        enabled: bool = true,
-        enabled_from: ?reactive.Read(bool) = null,
-        /// Typed action fired via `App.onValueChange(action, new_value)`.
-        change: ?Action = null,
+        enabled: Input(bool) = .val(true),
+        /// `.change = .to(.volume_changed)` sends `.{ .volume_changed = value }`.
+        change: ?Handler(Action, f32) = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
     };
 }
 
@@ -209,26 +259,36 @@ pub const ProgressOptions = struct {
     height: ?props_mod.Length = .{ .px = 8 },
     flex_grow: f32 = 0,
     corner_radius: f32 = 4,
-    color: ?core.color.Rgba = null,
-    track_color: ?core.color.Rgba = null,
+    color: ?Input(core.color.Rgba) = null,
+    track_color: ?Input(core.color.Rgba) = null,
+    min_width: ?props_mod.Length = null,
+    max_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
 };
 
 pub fn TabOptions(comptime Action: type) type {
     return struct {
         label: []const u8,
         accessible_name: ?[]const u8 = null,
-        selected: bool = false,
-        selected_from: ?reactive.Read(bool) = null,
-        enabled: bool = true,
+        selected: Input(bool) = .val(false),
+        enabled: Input(bool) = .val(true),
         font_size: ?f32 = null,
         activate: ?Action = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
     };
 }
 
 pub const DividerOptions = struct {
     axis: props_mod.DividerAxis = .horizontal,
     thickness: f32 = 1.0,
-    color: ?core.color.Rgba = null,
+    color: ?Input(core.color.Rgba) = null,
     margin: ?core.geometry.Insets = null,
 };
 
@@ -236,6 +296,13 @@ pub const BadgeOptions = struct {
     variant: props_mod.BadgeVariant = .neutral,
     font_size: f32 = 12.0,
     corner_radius: f32 = 10.0,
+    width: ?props_mod.Length = null,
+    height: ?props_mod.Length = null,
+    min_width: ?props_mod.Length = null,
+    max_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
+    flex_grow: f32 = 0,
 };
 
 pub const ImageOptions = struct {
@@ -246,19 +313,23 @@ pub const ImageOptions = struct {
     corner_radius: f32 = 0,
     corner_radii: ?core.geometry.CornerRadii = null,
     fit: props_mod.ImageFit = .fill,
-    tint: core.color.Rgba = core.color.Rgba.white,
+    tint: Input(core.color.Rgba) = .val(core.color.Rgba.white),
     source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
     accessible_name: ?[]const u8 = null,
     pointer_transparent: bool = false,
+    min_width: ?props_mod.Length = null,
+    max_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
 };
 
 pub const GradientOptions = struct {
     kind: props_mod.GradientKind = .linear,
-    start_color: core.color.Rgba,
-    end_color: core.color.Rgba,
+    start_color: Input(core.color.Rgba),
+    end_color: Input(core.color.Rgba),
     /// Optional 3rd & 4th corner colors when `kind == .mesh` (clockwise: start=TL, end=TR, extra_a=BR, extra_b=BL).
-    extra_a: ?core.color.Rgba = null,
-    extra_b: ?core.color.Rgba = null,
+    extra_a: ?Input(core.color.Rgba) = null,
+    extra_b: ?Input(core.color.Rgba) = null,
     /// Normalized gradient geometry: linear `(x0, y0, x1, y1)`, radial `(cx, cy, radius, 0)`.
     axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 },
     container: ContainerOptions = .{},
@@ -269,57 +340,78 @@ pub const CanvasOptions = struct {
     height: ?props_mod.Length = null,
     flex_grow: f32 = 0,
     corner_radius: f32 = 0,
-    background: ?core.color.Rgba = null,
+    background: ?Input(core.color.Rgba) = null,
     accessible_name: []const u8 = "",
     ctx: ?*anyopaque = null,
     paint_fn: ?descriptor.CanvasPaintFn = null,
     pointer_transparent: bool = false,
+    min_width: ?props_mod.Length = null,
+    max_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
 };
 
 pub fn ControlOptions(comptime Action: type) type {
     return struct {
         behavior: props_mod.ControlBehavior = .button,
         name: ?[]const u8 = null,
-        enabled: bool = true,
+        enabled: Input(bool) = .val(true),
         busy: bool = false,
-        checked: ?Input(bool) = null,
-        selected: bool = false,
+        checked: Input(bool) = .val(false),
+        selected: Input(bool) = .val(false),
         focusable: bool = true,
         activate: ?Action = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
     };
 }
 
-pub const TextFieldOptions = struct {
-    pub fn Type(comptime Action: type) type {
-        return struct {
-            placeholder: []const u8 = "",
-            accessible_name: ?[]const u8 = null,
-            enabled: bool = true,
-            enabled_from: ?reactive.Read(bool) = null,
-            read_only: bool = false,
-            password: bool = false,
-            max_bytes: ?usize = null,
-            width: ?props_mod.Length = null,
-            height: ?props_mod.Length = null,
-            font_size: ?f32 = null,
-            initial_text: []const u8 = "",
-            /// Optional typed action fired synchronously on text change (`onTextChange(action, text)`).
-            change: ?Action = null,
-            /// Optional typed action fired on `Enter` when IME is NOT composing.
-            submit: ?Action = null,
-            /// Optional typed action fired on `Escape` when IME is NOT composing.
-            cancel: ?Action = null,
-            /// Optional typed actions for `Up`/`Down` list navigation while editing.
-            arrow_up: ?Action = null,
-            arrow_down: ?Action = null,
-        };
-    }
-};
+pub fn TextFieldOptions(comptime Action: type) type {
+    return struct {
+        placeholder: []const u8 = "",
+        accessible_name: ?[]const u8 = null,
+        enabled: Input(bool) = .val(true),
+        read_only: bool = false,
+        password: bool = false,
+        max_bytes: ?usize = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        font_size: ?f32 = null,
+        initial_text: []const u8 = "",
+        /// `.change = .to(.query_changed)` sends `.{ .query_changed = text }`.
+        /// The text is borrowed: copy it if it must outlive `onAction`.
+        change: ?Handler(Action, []const u8) = null,
+        /// Optional typed action fired on `Enter` when IME is NOT composing.
+        submit: ?Action = null,
+        /// Optional typed action fired on `Escape` when IME is NOT composing.
+        cancel: ?Action = null,
+        /// Optional typed actions for `Up`/`Down` list navigation while editing.
+        arrow_up: ?Action = null,
+        arrow_down: ?Action = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
+    };
+}
 
 pub const IconOptions = struct {
     name: ?[]const u8 = null,
     tint: ?Input(core.color.Rgba) = null,
     decorative: bool = true,
+    width: ?props_mod.Length = null,
+    height: ?props_mod.Length = null,
+    min_width: ?props_mod.Length = null,
+    max_width: ?props_mod.Length = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
+    flex_grow: f32 = 0,
 };
 
 pub fn DialogOptions(comptime Action: type) type {
@@ -427,6 +519,44 @@ pub fn View(comptime Action: type) type {
             return source.peek(self.graph);
         }
 
+        fn bindInput(self: *Self, idx: u32, tag: props_mod.PropTag, value: anytype) !void {
+            switch (value) {
+                .fixed, .themed => {},
+                .cell => |src| try self.staged.addBinding(idx, .{
+                    .node_index = idx,
+                    .prop = tag,
+                    .source_node = src.node,
+                    .is_memo = src.kind == .memo,
+                }),
+            }
+        }
+
+        /// Stage the current value of an `Input` and, if it is bound, its binding.
+        fn setProp(self: *Self, idx: u32, tag: props_mod.PropTag, value: anytype) !void {
+            if (value == .themed) return self.staged.addProp(idx, .{ .tag = tag, .value = .{ .token = @backingInt(value.themed) } });
+            const now = try value.current(self.graph);
+            const T = @TypeOf(now);
+            try self.staged.addProp(idx, .{ .tag = tag, .value = if (T == core.color.Rgba) .{ .color = now } else props_mod.numberValue(T, now) });
+            try self.bindInput(idx, tag, value);
+        }
+
+        /// Sizing and placement shared by every control, under the same names.
+        fn applyLayout(self: *Self, idx: u32, opts: anytype) !void {
+            inline for (.{ "width", "height", "min_width", "max_width" }) |name| {
+                if (@field(opts, name)) |v| try self.staged.addProp(idx, .{ .tag = @field(props_mod.PropTag, name), .value = .{ .length = v } });
+            }
+            if (opts.margin) |v| try self.staged.addProp(idx, .{ .tag = .margin, .value = .{ .insets = v } });
+            if (opts.align_self) |v| try self.staged.addProp(idx, .{ .tag = .align_self, .value = .{ .align_val = v } });
+            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+        }
+
+        /// Fixed flags live on the staged node; only bound ones need a property.
+        fn bindFlag(self: *Self, idx: u32, tag: props_mod.PropTag, value: Input(bool)) !void {
+            if (value == .fixed) return;
+            try self.staged.addProp(idx, .{ .tag = tag, .value = .{ .bool_val = try value.current(self.graph) } });
+            try self.bindInput(idx, tag, value);
+        }
+
         fn applyContainerOpts(self: *Self, node_idx: u32, opts: ContainerOptions) !void {
             if (opts.gap != 0) try self.staged.addProp(node_idx, .{ .tag = .gap, .value = .{ .f32_val = opts.gap } });
             if (opts.padding) |p| try self.staged.addProp(node_idx, .{ .tag = .padding, .value = .{ .insets = p } });
@@ -451,88 +581,19 @@ pub fn View(comptime Action: type) type {
             if (opts.corner_radius > 0) try self.staged.addProp(node_idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.corner_radii) |cr| try self.staged.addProp(node_idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
             if (opts.border_width > 0) try self.staged.addProp(node_idx, .{ .tag = .border_width, .value = .{ .f32_val = opts.border_width } });
-            if (opts.border_color) |bc| switch (bc) {
-                .fixed => |c| try self.staged.addProp(node_idx, .{ .tag = .border_color, .value = .{ .color = c } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .border_color, .value = .{ .color = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{
-                        .node_index = node_idx,
-                        .prop = .border_color,
-                        .source_node = src.node,
-                        .is_memo = src.kind == .memo,
-                    });
-                },
-                .track => {},
-            };
+            if (opts.border_color) |value| try self.setProp(node_idx, .border_color, value);
             if (opts.shadow_radius > 0) try self.staged.addProp(node_idx, .{ .tag = .shadow_radius, .value = .{ .f32_val = opts.shadow_radius } });
             if (opts.backdrop_blur > 0) try self.staged.addProp(node_idx, .{ .tag = .backdrop_blur, .value = .{ .f32_val = opts.backdrop_blur } });
-            if (opts.glass_tint) |gt| try self.staged.addProp(node_idx, .{ .tag = .glass_tint, .value = .{ .color = gt } });
+            if (opts.glass_tint) |gt| try self.setProp(node_idx, .glass_tint, gt);
             if (opts.content_blur > 0) try self.staged.addProp(node_idx, .{ .tag = .content_blur, .value = .{ .f32_val = opts.content_blur } });
             if (opts.clip != .none) try self.staged.addProp(node_idx, .{ .tag = .clip_mode, .value = .{ .clip_val = opts.clip } });
             if (opts.clip_radius != 0) try self.staged.addProp(node_idx, .{ .tag = .clip_radius, .value = .{ .f32_val = opts.clip_radius } });
-            if (opts.background) |bg| switch (bg) {
-                .fixed => |c| try self.staged.addProp(node_idx, .{ .tag = .background_color, .value = .{ .color = c } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .background_color, .value = .{ .color = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{
-                        .node_index = node_idx,
-                        .prop = .background_color,
-                        .source_node = src.node,
-                        .is_memo = src.kind == .memo,
-                    });
-                },
-                .track => {
-                    if (!opts.allow_layout_track and props_mod.PropTag.background_color.affectsLayout()) {
-                        self.diagnostic.recordLayoutTrack(@intFromEnum(props_mod.PropTag.background_color));
-                        return error.LayoutTrackDisallowed;
-                    }
-                },
-            };
-            if (opts.opacity) |op| switch (op) {
-                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .opacity, .value = .{ .f32_val = v } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .opacity, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{
-                        .node_index = node_idx,
-                        .prop = .opacity,
-                        .source_node = src.node,
-                        .is_memo = src.kind == .memo,
-                    });
-                },
-                .track => {},
-            };
-            if (opts.translate_x) |tx| switch (tx) {
-                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .translate_x, .value = .{ .f32_val = v } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .translate_x, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .translate_x, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            };
-            if (opts.translate_y) |ty| switch (ty) {
-                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .translate_y, .value = .{ .f32_val = v } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .translate_y, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .translate_y, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            };
-            if (opts.scale) |sc| switch (sc) {
-                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .scale, .value = .{ .f32_val = v } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .scale, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .scale, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            };
-            if (opts.rotation) |rot| switch (rot) {
-                .fixed => |v| try self.staged.addProp(node_idx, .{ .tag = .rotation, .value = .{ .f32_val = v } }),
-                .cell => |src| {
-                    try self.staged.addProp(node_idx, .{ .tag = .rotation, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(node_idx, .{ .node_index = node_idx, .prop = .rotation, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            };
+            if (opts.background) |value| try self.setProp(node_idx, .background_color, value);
+            if (opts.opacity) |value| try self.setProp(node_idx, .opacity, value);
+            if (opts.translate_x) |value| try self.setProp(node_idx, .translate_x, value);
+            if (opts.translate_y) |value| try self.setProp(node_idx, .translate_y, value);
+            if (opts.scale) |value| try self.setProp(node_idx, .scale, value);
+            if (opts.rotation) |value| try self.setProp(node_idx, .rotation, value);
             if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
@@ -633,21 +694,9 @@ pub fn View(comptime Action: type) type {
             if (opts.weight != 400) try self.staged.addProp(idx, .{ .tag = .font_weight, .value = .{ .u32_val = opts.weight } });
             if (opts.italic) try self.staged.addProp(idx, .{ .tag = .font_italic, .value = .{ .bool_val = true } });
             if (opts.letter_spacing != 0) try self.staged.addProp(idx, .{ .tag = .letter_spacing, .value = .{ .f32_val = opts.letter_spacing } });
-            if (opts.max_width) |mw| try self.staged.addProp(idx, .{ .tag = .max_width, .value = .{ .length = .{ .px = mw } } });
+            try self.applyLayout(idx, opts);
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
-            if (opts.color) |col| switch (col) {
-                .fixed => |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } }),
-                .cell => |src| {
-                    try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = try src.peek(self.graph) } });
-                    try self.staged.addBinding(idx, .{
-                        .node_index = idx,
-                        .prop = .foreground_color,
-                        .source_node = src.node,
-                        .is_memo = src.kind == .memo,
-                    });
-                },
-                .track => {},
-            };
+            if (opts.color) |value| try self.setProp(idx, .foreground_color, value);
         }
 
         pub fn heading(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {
@@ -657,44 +706,27 @@ pub fn View(comptime Action: type) type {
             self.staged.nodes.items[self.staged.nodes.items.len - 1].kind = .heading;
         }
 
-        /// Reactive numeric binding: updates only the text/number record without
-        /// reconstructing sibling buttons (spec/39-authoring.md).
-        pub fn number(self: *Self, comptime T: type, key: anytype, opts: NumberOptions(T)) !void {
+        /// A number. Pass a cell, memo or `Read` to keep it live without
+        /// rebuilding its siblings, or a plain integer or float.
+        pub fn number(self: *Self, key: anytype, value: anytype, opts: NumberOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .number, .none);
             self.staged.nodes.items[idx].role = .label;
             try self.staged.addProp(idx, .{ .tag = .text_role, .value = .{ .text_role_val = opts.role } });
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
-            if (opts.color) |col| switch (col) {
-                .fixed => |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } }),
-                .cell => |src| try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .foreground_color,
-                    .source_node = src.node,
-                    .is_memo = src.kind == .memo,
-                }),
-                .track => {},
-            };
-            if (opts.cell) |c| {
-                const v = try c.peek(self.graph);
-                try self.staged.addProp(idx, .{ .tag = .number_value, .value = .{ .int_val = @intCast(v) } });
-                try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .number_value,
-                    .source_node = c.nodeId(),
-                    .is_memo = false,
-                });
-            } else if (opts.read) |r| {
-                const v = try r.peek(self.graph);
-                try self.staged.addProp(idx, .{ .tag = .number_value, .value = .{ .int_val = @intCast(v) } });
-                try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .number_value,
-                    .source_node = r.node,
-                    .is_memo = r.kind == .memo,
-                });
-            } else if (opts.fixed) |v| {
-                try self.staged.addProp(idx, .{ .tag = .number_value, .value = .{ .int_val = @intCast(v) } });
+            if (opts.color) |color| try self.setProp(idx, .foreground_color, color);
+            try self.applyLayout(idx, opts);
+            const V = @TypeOf(value);
+            switch (@typeInfo(V)) {
+                .comptime_int => try self.setProp(idx, .number_value, Input(i64).val(value)),
+                .comptime_float => try self.setProp(idx, .number_value, Input(f64).val(value)),
+                .int, .float => try self.setProp(idx, .number_value, Input(V).val(value)),
+                else => {
+                    comptime if (std.mem.findScalar(type, &props_mod.number_types, V.ValueType) == null) {
+                        @compileError("number cannot bind " ++ @typeName(V.ValueType) ++ "; use a standard integer or float width");
+                    };
+                    try self.setProp(idx, .number_value, Input(V.ValueType).bind(value));
+                },
             }
         }
 
@@ -702,8 +734,8 @@ pub fn View(comptime Action: type) type {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .button, .none);
             const copied = try self.staged.copyString(opts.label);
-            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
-            const is_selected = if (opts.selected_from) |ro| try ro.peek(self.graph) else opts.selected;
+            const is_enabled = try opts.enabled.current(self.graph);
+            const is_selected = try opts.selected.current(self.graph);
             var node = &self.staged.nodes.items[idx];
             node.label_slice = copied;
             node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
@@ -714,47 +746,15 @@ pub fn View(comptime Action: type) type {
             node.selected = is_selected;
             node.focusable = is_enabled;
             try self.staged.addProp(idx, .{ .tag = .button_variant, .value = .{ .variant_val = opts.variant } });
-            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
-            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
-            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
             if (opts.cursor) |cur| try self.staged.addProp(idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
-            if (opts.enabled_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
-                try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .enabled,
-                    .source_node = ro.node,
-                    .is_memo = ro.kind == .memo,
-                });
-            }
-            if (opts.selected_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .selected, .value = .{ .bool_val = is_selected } });
-                try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .selected,
-                    .source_node = ro.node,
-                    .is_memo = ro.kind == .memo,
-                });
-            }
+            try self.bindFlag(idx, .enabled, opts.enabled);
+            try self.bindFlag(idx, .selected, opts.selected);
             if (opts.draggable) try self.staged.addProp(idx, .{ .tag = .draggable, .value = .{ .bool_val = true } });
-            if (opts.offset_x) |ox| switch (ox) {
-                .fixed => |val| try self.staged.addProp(idx, .{ .tag = .translate_x, .value = .{ .f32_val = val } }),
-                .cell => |src| {
-                    try self.staged.addProp(idx, .{ .tag = .translate_x, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .translate_x, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            };
-            if (opts.offset_y) |oy| switch (oy) {
-                .fixed => |val| try self.staged.addProp(idx, .{ .tag = .translate_y, .value = .{ .f32_val = val } }),
-                .cell => |src| {
-                    try self.staged.addProp(idx, .{ .tag = .translate_y, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .translate_y, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            };
+            if (opts.offset_x) |value| try self.setProp(idx, .translate_x, value);
+            if (opts.offset_y) |value| try self.setProp(idx, .translate_y, value);
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
             if (opts.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
             if (opts.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
@@ -768,9 +768,11 @@ pub fn View(comptime Action: type) type {
             var node = &self.staged.nodes.items[idx];
             node.role = .button;
             node.actionable = true;
-            node.enabled = actions.enabled;
-            node.selected = actions.selected;
-            node.focusable = actions.focusable and actions.enabled;
+            node.enabled = try actions.enabled.current(self.graph);
+            node.selected = try actions.selected.current(self.graph);
+            node.focusable = actions.focusable and node.enabled;
+            try self.bindFlag(idx, .enabled, actions.enabled);
+            try self.bindFlag(idx, .selected, actions.selected);
             if (actions.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
             if (actions.activate) |act| try self.recordAction(idx, .activate, act);
             if (actions.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
@@ -782,8 +784,8 @@ pub fn View(comptime Action: type) type {
         pub fn checkbox(self: *Self, key: anytype, opts: CheckboxOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .checkbox, .none);
-            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
-            const is_checked = if (opts.checked_from) |ro| try ro.peek(self.graph) else opts.checked;
+            const is_enabled = try opts.enabled.current(self.graph);
+            const is_checked = try opts.checked.current(self.graph);
             const copied = if (opts.label.len > 0) try self.staged.copyString(opts.label) else null;
             var node = &self.staged.nodes.items[idx];
             node.label_slice = copied;
@@ -793,24 +795,19 @@ pub fn View(comptime Action: type) type {
             node.enabled = is_enabled;
             node.checked = is_checked;
             node.focusable = is_enabled;
+            try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
             if (opts.indeterminate) try self.staged.addProp(idx, .{ .tag = .indeterminate, .value = .{ .bool_val = true } });
-            if (opts.checked_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .checked, .value = .{ .bool_val = is_checked } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .checked, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
-            if (opts.enabled_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
+            try self.bindFlag(idx, .checked, opts.checked);
+            try self.bindFlag(idx, .enabled, opts.enabled);
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
         pub fn toggleSwitch(self: *Self, key: anytype, opts: SwitchOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .toggle_switch, .none);
-            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
-            const is_checked = if (opts.checked_from) |ro| try ro.peek(self.graph) else opts.checked;
+            const is_enabled = try opts.enabled.current(self.graph);
+            const is_checked = try opts.checked.current(self.graph);
             const copied = if (opts.label.len > 0) try self.staged.copyString(opts.label) else null;
             var node = &self.staged.nodes.items[idx];
             node.label_slice = copied;
@@ -820,23 +817,18 @@ pub fn View(comptime Action: type) type {
             node.enabled = is_enabled;
             node.checked = is_checked;
             node.focusable = is_enabled;
+            try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
-            if (opts.checked_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .checked, .value = .{ .bool_val = is_checked } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .checked, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
-            if (opts.enabled_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
+            try self.bindFlag(idx, .checked, opts.checked);
+            try self.bindFlag(idx, .enabled, opts.enabled);
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
         pub fn radio(self: *Self, key: anytype, opts: RadioOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .radio, .none);
-            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
-            const is_selected = if (opts.selected_from) |ro| try ro.peek(self.graph) else opts.selected;
+            const is_enabled = try opts.enabled.current(self.graph);
+            const is_selected = try opts.selected.current(self.graph);
             const copied = if (opts.label.len > 0) try self.staged.copyString(opts.label) else null;
             var node = &self.staged.nodes.items[idx];
             node.label_slice = copied;
@@ -847,44 +839,30 @@ pub fn View(comptime Action: type) type {
             node.selected = is_selected;
             node.checked = is_selected;
             node.focusable = is_enabled;
+            try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
-            if (opts.selected_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .selected, .value = .{ .bool_val = is_selected } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .selected, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
-            if (opts.enabled_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
+            try self.bindFlag(idx, .selected, opts.selected);
+            try self.bindFlag(idx, .enabled, opts.enabled);
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
         pub fn slider(self: *Self, key: anytype, opts: SliderOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .slider, .none);
-            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
-            const val = if (opts.value_from) |ro| try ro.peek(self.graph) else opts.value;
+            const is_enabled = try opts.enabled.current(self.graph);
             var node = &self.staged.nodes.items[idx];
             node.role = .slider;
             node.actionable = true;
             node.enabled = is_enabled;
             node.focusable = is_enabled;
             if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
-            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
-            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
-            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
-            try self.staged.addProp(idx, .{ .tag = .slider_value, .value = .{ .f32_val = val } });
+            try self.applyLayout(idx, opts);
+            try self.setProp(idx, .slider_value, opts.value);
             try self.staged.addProp(idx, .{ .tag = .slider_min, .value = .{ .f32_val = opts.min } });
             try self.staged.addProp(idx, .{ .tag = .slider_max, .value = .{ .f32_val = opts.max } });
             try self.staged.addProp(idx, .{ .tag = .slider_step, .value = .{ .f32_val = opts.step } });
-            if (opts.value_from) |ro| {
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .slider_value, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
-            if (opts.enabled_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .enabled, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
-            if (opts.change) |act| try self.recordAction(idx, .value_change, act);
+            try self.bindFlag(idx, .enabled, opts.enabled);
+            if (opts.change) |h| try self.recordAction(idx, .value_change, h.action);
         }
 
         pub fn progress(self: *Self, key: anytype, opts: ProgressOptions) !void {
@@ -893,20 +871,11 @@ pub fn View(comptime Action: type) type {
             var node = &self.staged.nodes.items[idx];
             node.role = .progressbar;
             if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
-            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
-            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
-            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
-            if (opts.color) |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } });
-            if (opts.track_color) |tc| try self.staged.addProp(idx, .{ .tag = .track_color, .value = .{ .color = tc } });
-            switch (opts.value) {
-                .fixed => |v| try self.staged.addProp(idx, .{ .tag = .progress_value, .value = .{ .f32_val = v } }),
-                .cell => |src| {
-                    try self.staged.addProp(idx, .{ .tag = .progress_value, .value = .{ .f32_val = try src.peek(self.graph) } });
-                    try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .progress_value, .source_node = src.node, .is_memo = src.kind == .memo });
-                },
-                .track => {},
-            }
+            if (opts.color) |c| try self.setProp(idx, .foreground_color, c);
+            if (opts.track_color) |tc| try self.setProp(idx, .track_color, tc);
+            try self.setProp(idx, .progress_value, opts.value);
         }
 
         pub fn tabs(self: *Self, key: anytype, opts: ContainerOptions) !Self {
@@ -918,21 +887,21 @@ pub fn View(comptime Action: type) type {
         pub fn tab(self: *Self, key: anytype, opts: TabOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .tab, .none);
-            const is_selected = if (opts.selected_from) |ro| try ro.peek(self.graph) else opts.selected;
+            const is_selected = try opts.selected.current(self.graph);
+            const is_enabled = try opts.enabled.current(self.graph);
             const copied = try self.staged.copyString(opts.label);
             var node = &self.staged.nodes.items[idx];
             node.label_slice = copied;
             node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else copied;
             node.role = .tab;
             node.actionable = true;
-            node.enabled = opts.enabled;
+            node.enabled = is_enabled;
             node.selected = is_selected;
-            node.focusable = opts.enabled;
+            node.focusable = is_enabled;
+            try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
-            if (opts.selected_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .selected, .value = .{ .bool_val = is_selected } });
-                try self.staged.addBinding(idx, .{ .node_index = idx, .prop = .selected, .source_node = ro.node, .is_memo = ro.kind == .memo });
-            }
+            try self.bindFlag(idx, .enabled, opts.enabled);
+            try self.bindFlag(idx, .selected, opts.selected);
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
@@ -949,7 +918,7 @@ pub fn View(comptime Action: type) type {
                 try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = .{ .px = thick } } });
                 try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = .fill } });
             }
-            if (opts.color) |c| try self.staged.addProp(idx, .{ .tag = .background_color, .value = .{ .color = c } });
+            if (opts.color) |c| try self.setProp(idx, .background_color, c);
             if (opts.margin) |m| try self.staged.addProp(idx, .{ .tag = .margin, .value = .{ .insets = m } });
         }
 
@@ -963,6 +932,7 @@ pub fn View(comptime Action: type) type {
             node.role = .badge;
             try self.staged.addProp(idx, .{ .tag = .badge_variant, .value = .{ .badge_variant_val = opts.variant } });
             try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = opts.font_size } });
+            try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
         }
 
@@ -975,10 +945,8 @@ pub fn View(comptime Action: type) type {
             try self.staged.addProp(idx, .{ .tag = .image_id, .value = .{ .u32_val = opts.texture_id } });
             try self.staged.addProp(idx, .{ .tag = .image_fit, .value = .{ .image_fit_val = opts.fit } });
             try self.staged.addProp(idx, .{ .tag = .source_uv, .value = .{ .rect = opts.source_uv } });
-            try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = opts.tint } });
-            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
-            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
-            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            try self.setProp(idx, .foreground_color, opts.tint);
+            try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.corner_radii) |cr| try self.staged.addProp(idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
@@ -990,10 +958,10 @@ pub fn View(comptime Action: type) type {
             const child_w = try self.emitContainer(.gradient, key, opts.container, .none);
             const idx = child_w.parent_index;
             try self.staged.addProp(idx, .{ .tag = .gradient_kind, .value = .{ .gradient_kind_val = opts.kind } });
-            try self.staged.addProp(idx, .{ .tag = .gradient_start_color, .value = .{ .color = opts.start_color } });
-            try self.staged.addProp(idx, .{ .tag = .gradient_end_color, .value = .{ .color = opts.end_color } });
-            if (opts.extra_a) |c| try self.staged.addProp(idx, .{ .tag = .gradient_extra_a, .value = .{ .color = c } });
-            if (opts.extra_b) |c| try self.staged.addProp(idx, .{ .tag = .gradient_extra_b, .value = .{ .color = c } });
+            try self.setProp(idx, .gradient_start_color, opts.start_color);
+            try self.setProp(idx, .gradient_end_color, opts.end_color);
+            if (opts.extra_a) |c| try self.setProp(idx, .gradient_extra_a, c);
+            if (opts.extra_b) |c| try self.setProp(idx, .gradient_extra_b, c);
             try self.staged.addProp(idx, .{ .tag = .gradient_axis, .value = .{ .f32x4 = opts.axis } });
             return child_w;
         }
@@ -1014,27 +982,16 @@ pub fn View(comptime Action: type) type {
                 else => .button,
             };
             node.actionable = true;
-            node.enabled = opts.enabled;
+            node.enabled = try opts.enabled.current(self.graph);
             node.busy = opts.busy;
-            node.selected = opts.selected;
-            node.focusable = opts.focusable and opts.enabled;
+            node.selected = try opts.selected.current(self.graph);
+            node.checked = try opts.checked.current(self.graph);
+            node.focusable = opts.focusable and node.enabled;
             if (opts.name) |n| node.accessible_name_slice = try self.staged.copyString(n);
-            if (opts.checked) |chk| switch (chk) {
-                .fixed => |v| {
-                    node.checked = v;
-                    try self.staged.addProp(idx, .{ .tag = .checked, .value = .{ .bool_val = v } });
-                },
-                .cell => |src| {
-                    node.checked = try src.peek(self.graph);
-                    try self.staged.addBinding(idx, .{
-                        .node_index = idx,
-                        .prop = .checked,
-                        .source_node = src.node,
-                        .is_memo = src.kind == .memo,
-                    });
-                },
-                .track => {},
-            };
+            try self.applyLayout(idx, opts);
+            try self.bindFlag(idx, .enabled, opts.enabled);
+            try self.bindFlag(idx, .selected, opts.selected);
+            try self.bindFlag(idx, .checked, opts.checked);
             try self.staged.addProp(idx, .{ .tag = .control_behavior, .value = .{ .behavior_val = opts.behavior } });
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
             return self.childWriter(idx);
@@ -1047,16 +1004,8 @@ pub fn View(comptime Action: type) type {
             node.role = if (opts.decorative) .none else .image;
             if (opts.name) |n| node.accessible_name_slice = try self.staged.copyString(n);
             try self.staged.addProp(idx, .{ .tag = .image_id, .value = .{ .u32_val = icon_id } });
-            if (opts.tint) |t| switch (t) {
-                .fixed => |c| try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = c } }),
-                .cell => |src| try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .foreground_color,
-                    .source_node = src.node,
-                    .is_memo = src.kind == .memo,
-                }),
-                .track => {},
-            };
+            try self.applyLayout(idx, opts);
+            if (opts.tint) |value| try self.setProp(idx, .foreground_color, value);
         }
 
         pub fn focusRing(self: *Self, key: anytype, offset: f32) !void {
@@ -1092,10 +1041,10 @@ pub fn View(comptime Action: type) type {
             }
         }
 
-        pub fn textField(self: *Self, key: anytype, opts: TextFieldOptions.Type(Action)) !void {
+        pub fn textField(self: *Self, key: anytype, opts: TextFieldOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .input, .none);
-            const is_enabled = if (opts.enabled_from) |ro| try ro.peek(self.graph) else opts.enabled;
+            const is_enabled = try opts.enabled.current(self.graph);
             var node = &self.staged.nodes.items[idx];
             node.role = .text_input;
             node.actionable = true;
@@ -1114,28 +1063,22 @@ pub fn View(comptime Action: type) type {
                 if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
                 if (opts.initial_text.len > 0) node.label_slice = try self.staged.copyString(opts.initial_text);
             }
-            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
-            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
+            try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
             if (opts.read_only) try self.staged.addProp(idx, .{ .tag = .read_only, .value = .{ .bool_val = true } });
             if (opts.password) try self.staged.addProp(idx, .{ .tag = .password, .value = .{ .bool_val = true } });
             if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
-            if (opts.enabled_from) |ro| {
-                try self.staged.addProp(idx, .{ .tag = .enabled, .value = .{ .bool_val = is_enabled } });
-                try self.staged.addBinding(idx, .{
-                    .node_index = idx,
-                    .prop = .enabled,
-                    .source_node = ro.node,
-                    .is_memo = ro.kind == .memo,
-                });
-            }
-            if (opts.change) |act| try self.recordAction(idx, .text_change, act);
+            try self.bindFlag(idx, .enabled, opts.enabled);
+            if (opts.change) |h| try self.recordAction(idx, .text_change, h.action);
             if (opts.submit) |act| try self.recordAction(idx, .submit, act);
             if (opts.cancel) |act| try self.recordAction(idx, .dismiss, act);
             if (opts.arrow_up) |act| try self.recordAction(idx, .nav_up, act);
             if (opts.arrow_down) |act| try self.recordAction(idx, .nav_down, act);
         }
 
+        /// `ctx` is kept and passed back on every rebuild, so it must be a pointer
+        /// that outlives the view (normally the app itself), never a stack value.
+        ///
         /// Scoped reactive subtree boundary: reads performed inside `build_fn`
         /// subscribe ONLY this container mount so mutating a source read here
         /// rebuilds only this subtree without rerunning sibling scopes or root.
@@ -1143,9 +1086,8 @@ pub fn View(comptime Action: type) type {
             self: *Self,
             key: anytype,
             opts: ContainerOptions,
-            comptime Ctx: type,
-            ctx: *Ctx,
-            comptime build_fn: fn (*Ctx, *Self) anyerror!void,
+            ctx: anytype,
+            comptime build_fn: fn (@TypeOf(ctx), *Self) anyerror!void,
         ) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .column, .none);
@@ -1162,7 +1104,7 @@ pub fn View(comptime Action: type) type {
                     rec_ctx: ?*anyopaque,
                     rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
                 ) anyerror!void {
-                    const typed_ctx: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx.?));
                     const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
                     var writer: Self = .{
                         .staged = st,
@@ -1204,58 +1146,40 @@ pub fn View(comptime Action: type) type {
             return child_w;
         }
 
-        pub fn virtualList(self: *Self, key: anytype, opts: ContainerOptions) !Self {
-            const child_w = try self.emitContainer(.virtual_list, key, opts, .none);
-            self.staged.nodes.items[child_w.parent_index].role = .listbox;
-            return child_w;
-        }
-
-        /// Options for `virtualListItemsWithOptions`: supports stable active-item
-        /// identity and index reveal driven by narrow reactive cells so moving
-        /// selection or revealing an unrealized row does NOT rebuild the parent scope.
-        pub const VirtualListConfig = struct {
+        pub const VirtualListOptions = struct {
+            container: ContainerOptions = .{},
+            rows: union(enum) {
+                /// `count` rows of equal height.
+                uniform: struct { count: usize, height: f32 },
+                /// One height per row, copied during the call.
+                heights: []const f32,
+            },
+            /// Extra rows built beyond each edge of the viewport.
             overscan: usize = 2,
-            active_key: ?ids.Key = null,
-            active_index: ?usize = null,
-            reveal_seq: u64 = 0,
-            active_item_id_from: ?reactive.Read(u64) = null,
-            active_index_from: ?reactive.Read(u64) = null,
-            reveal_seq_from: ?reactive.Read(u64) = null,
+            /// Id passed to `Key.item` for the selected row. Bind it so that moving
+            /// the selection does not rebuild the list. 0 means no selection.
+            active_item: ?Input(u64) = null,
+            /// Position of the selected row, used to scroll it into view.
+            /// `maxInt(u64)` means none.
+            active_index: ?Input(u64) = null,
+            /// Changing this value reveals the active row.
+            reveal_seq: Input(u64) = .val(0),
             reveal_on_resize: bool = true,
         };
 
-        /// Virtualized scrollable list backed by `fixedVisibleRange` + bounded slot
-        /// realization in `VirtualHost`: `build_row_fn` is called ONLY for visible
-        /// plus overscan rows, never for offscreen items.
-        pub fn virtualListItems(
+        /// A scrolling list that builds only the rows near the viewport.
+        /// `ctx` must outlive the view, as for `scope`.
+        pub fn virtualList(
             self: *Self,
             key: anytype,
-            opts: ContainerOptions,
-            item_count: usize,
-            row_height: f32,
-            overscan: usize,
-            comptime Ctx: type,
-            ctx: *Ctx,
-            comptime build_row_fn: fn (*Ctx, *Self, usize) anyerror!void,
-        ) !void {
-            return self.virtualListItemsWithOptions(key, opts, item_count, row_height, .{ .overscan = overscan }, Ctx, ctx, build_row_fn);
-        }
-
-        pub fn virtualListItemsWithOptions(
-            self: *Self,
-            key: anytype,
-            opts: ContainerOptions,
-            item_count: usize,
-            row_height: f32,
-            config: VirtualListConfig,
-            comptime Ctx: type,
-            ctx: *Ctx,
-            comptime build_row_fn: fn (*Ctx, *Self, usize) anyerror!void,
+            opts: VirtualListOptions,
+            ctx: anytype,
+            comptime build_row_fn: fn (@TypeOf(ctx), *Self, usize) anyerror!void,
         ) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .virtual_list, .none);
             self.staged.nodes.items[idx].role = .listbox;
-            try self.applyContainerOpts(idx, opts);
+            try self.applyContainerOpts(idx, opts.container);
             try self.staged.addProp(idx, .{ .tag = .clip_mode, .value = .{ .clip_val = .bounds } });
 
             const Trampoline = struct {
@@ -1269,7 +1193,7 @@ pub fn View(comptime Action: type) type {
                     rec_ctx: ?*anyopaque,
                     rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
                 ) anyerror!void {
-                    const typed_ctx: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx.?));
                     const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
                     var writer: Self = .{
                         .staged = st,
@@ -1282,82 +1206,43 @@ pub fn View(comptime Action: type) type {
                     try build_row_fn(typed_ctx, &writer, row_idx);
                 }
             };
-            try self.staged.virtual_lists.append(self.staged.allocator, .{
+
+            var entry: descriptor.StagedVirtualList = .{
                 .node_index = idx,
-                .item_count = item_count,
-                .row_height = @max(row_height, 1.0),
-                .overscan = config.overscan,
+                .item_count = 0,
+                .row_height = 1.0,
+                .overscan = opts.overscan,
                 .ctx = ctx,
                 .build_row_fn = Trampoline.call,
-                .active_key = config.active_key,
-                .active_index = config.active_index,
-                .reveal_seq = config.reveal_seq,
-                .active_item_id_source = if (config.active_item_id_from) |r| r.node else null,
-                .active_index_source = if (config.active_index_from) |r| r.node else null,
-                .reveal_seq_source = if (config.reveal_seq_from) |r| r.node else null,
-                .reveal_on_resize = config.reveal_on_resize,
-            });
-        }
-
-        /// Variable-height virtualized scrollable list backed by `FenwickHeights`
-        /// (`O(log N)` prefix sums, visible-range lookup, and active-row reveal).
-        pub fn virtualListVariable(
-            self: *Self,
-            key: anytype,
-            opts: ContainerOptions,
-            row_heights: []const f32,
-            config: VirtualListConfig,
-            comptime Ctx: type,
-            ctx: *Ctx,
-            comptime build_row_fn: fn (*Ctx, *Self, usize) anyerror!void,
-        ) !void {
-            try self.ensureEpoch();
-            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .virtual_list, .none);
-            self.staged.nodes.items[idx].role = .listbox;
-            try self.applyContainerOpts(idx, opts);
-            try self.staged.addProp(idx, .{ .tag = .clip_mode, .value = .{ .clip_val = .bounds } });
-            const copied_heights = try self.staged.copyF32Slice(row_heights);
-
-            const Trampoline = struct {
-                fn call(
-                    raw_ctx: ?*anyopaque,
-                    st: *descriptor.StagedTree,
-                    g: *reactive.Graph,
-                    diag_raw: *anyopaque,
-                    parent_idx: u32,
-                    row_idx: usize,
-                    rec_ctx: ?*anyopaque,
-                    rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
-                ) anyerror!void {
-                    const typed_ctx: *Ctx = @ptrCast(@alignCast(raw_ctx.?));
-                    const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
-                    var writer: Self = .{
-                        .staged = st,
-                        .graph = g,
-                        .diagnostic = typed_diag,
-                        .parent_index = parent_idx,
-                        .epoch = st.epoch,
-                        .recorder = .{ .ctx = rec_ctx, .record_fn = rec_fn },
-                    };
-                    try build_row_fn(typed_ctx, &writer, row_idx);
-                }
+                .reveal_on_resize = opts.reveal_on_resize,
             };
-            try self.staged.virtual_lists.append(self.staged.allocator, .{
-                .node_index = idx,
-                .item_count = row_heights.len,
-                .row_height = if (row_heights.len > 0) @max(row_heights[0], 1.0) else 32.0,
-                .row_heights = copied_heights,
-                .overscan = config.overscan,
-                .ctx = ctx,
-                .build_row_fn = Trampoline.call,
-                .active_key = config.active_key,
-                .active_index = config.active_index,
-                .reveal_seq = config.reveal_seq,
-                .active_item_id_source = if (config.active_item_id_from) |r| r.node else null,
-                .active_index_source = if (config.active_index_from) |r| r.node else null,
-                .reveal_seq_source = if (config.reveal_seq_from) |r| r.node else null,
-                .reveal_on_resize = config.reveal_on_resize,
-            });
+            switch (opts.rows) {
+                .uniform => |rows| {
+                    entry.item_count = rows.count;
+                    entry.row_height = @max(rows.height, 1.0);
+                },
+                .heights => |heights| {
+                    entry.item_count = heights.len;
+                    entry.row_height = if (heights.len > 0) @max(heights[0], 1.0) else 32.0;
+                    entry.row_heights = try self.staged.copyF32Slice(heights);
+                },
+            }
+            if (opts.active_item) |item| switch (item) {
+                .fixed => |id| entry.active_key = if (id == 0) null else ids.Key.item(id),
+                .cell => |src| entry.active_item_id_source = src.node,
+                .themed => {},
+            };
+            if (opts.active_index) |index| switch (index) {
+                .fixed => |i| entry.active_index = if (i == std.math.maxInt(u64)) null else @intCast(i),
+                .cell => |src| entry.active_index_source = src.node,
+                .themed => {},
+            };
+            switch (opts.reveal_seq) {
+                .fixed => |seq| entry.reveal_seq = seq,
+                .cell => |src| entry.reveal_seq_source = src.node,
+                .themed => {},
+            }
+            try self.staged.virtual_lists.append(self.staged.allocator, entry);
         }
 
         pub fn combobox(self: *Self, key: anytype, name: []const u8) !Self {
@@ -1397,11 +1282,9 @@ pub fn View(comptime Action: type) type {
             if (opts.accessible_name.len > 0) {
                 node.accessible_name_slice = try self.staged.copyString(opts.accessible_name);
             }
-            if (opts.width) |w| try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = w } });
-            if (opts.height) |h| try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = h } });
-            if (opts.flex_grow != 0) try self.staged.addProp(idx, .{ .tag = .flex_grow, .value = .{ .f32_val = opts.flex_grow } });
+            try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
-            if (opts.background) |bg| try self.staged.addProp(idx, .{ .tag = .background_color, .value = .{ .color = bg } });
+            if (opts.background) |bg| try self.setProp(idx, .background_color, bg);
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             if (opts.paint_fn) |pfn| {
                 try self.staged.canvases.append(self.staged.allocator, .{
@@ -1414,19 +1297,17 @@ pub fn View(comptime Action: type) type {
 
         /// Map a child component writer whose actions wrap into `Action`
         /// (`PickerAction -> ShellAction`, spec/39-authoring.md).
-        /// Pass a caller-lived `ActionMapperStorage` slot so the forwarding
-        /// thunk never points into an expired stack frame during this build epoch.
         pub fn child(
             self: *Self,
             key: anytype,
             comptime ChildAction: type,
             comptime wrap_fn: fn (ChildAction) Action,
-            adapter_slot: *ChildActionAdapter(ChildAction, Action),
         ) !View(ChildAction) {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .stack, .none);
             self.staged.nodes.items[idx].role = .group;
-            adapter_slot.* = .{
+            const adapter = try self.staged.text_arena.allocator().create(ChildActionAdapter(ChildAction, Action));
+            adapter.* = .{
                 .parent = self.recorder,
                 .wrap_fn = wrap_fn,
             };
@@ -1437,7 +1318,7 @@ pub fn View(comptime Action: type) type {
                 .parent_index = idx,
                 .epoch = self.epoch,
                 .recorder = .{
-                    .ctx = adapter_slot,
+                    .ctx = adapter,
                     .record_fn = ChildActionAdapter(ChildAction, Action).forward,
                 },
             };

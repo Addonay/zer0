@@ -1,11 +1,66 @@
-//! zer0 desktop UI foundation.
-pub const desktop = @import("desktop.zig");
-pub const cozmic = @import("cozmic");
-pub const wuffs = @import("wuffs");
-pub const wio = @import("wio");
+//! zer0: a native, retained desktop UI library.
+//!
+//! Applications need only the names in the first three groups. zer0's own
+//! dependencies (cozmic, zafi, wuffs, gpu, wio) are implementation details and
+//! are deliberately not re-exported. A custom host that drives the renderer
+//! itself imports the `gpu` and `wio` modules from the zer0 package directly.
+const wio = @import("wio");
+const types = @import("app/types.zig");
+const utils = @import("utils/root.zig");
+
+// Running an app
+pub const entry = @import("app/entry.zig").entry;
+pub const run = app.runWindow;
+pub const runWith = app.runWindowWith;
+pub const WindowOptions = types.WindowOptions;
+pub const DragEvent = types.DragEvent;
+pub const MotionRequest = types.MotionRequest;
+pub const dark_theme = types.dark_theme;
+pub const light_theme = types.light_theme;
+
+// Describing a view
+pub const View = ui.View;
+pub const Input = ui.Input;
+pub const Key = ui.Key;
+pub const KeyEvent = ui.KeyEvent;
+pub const PaintList = ui.PaintList;
+pub const Color = core.color.Rgba;
+pub const Point = core.geometry.Point;
+pub const Size = core.geometry.Size;
+pub const Rect = core.geometry.Rect;
+pub const Insets = core.geometry.Insets;
+pub const CornerRadii = core.geometry.CornerRadii;
+
+// Holding state
+pub const Graph = reactive.Graph;
+pub const Cell = reactive.Cell;
+pub const Memo = reactive.Memo;
+pub const Read = reactive.Read;
+pub const Reads = reactive.Reads;
+pub const Tx = reactive.Tx;
+
+// Subsystems
+pub const app = @import("app.zig");
+pub const ui = @import("ui/root.zig");
+pub const reactive = @import("reactive/root.zig");
+pub const motion = @import("motion/root.zig");
+pub const hmr = @import("hmr/root.zig");
+pub const core = @import("core/root.zig");
+
+// Custom hosts and fullscreen shaders
+pub const scene = @import("scene/root.zig");
+pub const renderer = @import("renderer/root.zig");
+pub const surface = @import("surface/root.zig");
+
+/// Allocation counters for tests and benchmarks.
+pub const metrics = utils.metrics;
+
 /// High-level platform capabilities facade (displays/monitors, system theme,
 /// power, locale, multi-MIME clipboard, multi-click, keyboard/mouse/pen state).
 pub const platform = struct {
+    pub const Window = wio.Window;
+    pub const Event = wio.Event;
+    pub const Key = wio.Key;
     pub const DisplayId = wio.DisplayId;
     pub const invalid_display_id = wio.invalid_display_id;
     pub const DisplayRect = wio.DisplayRect;
@@ -52,118 +107,24 @@ pub const platform = struct {
     pub const getLastScrollMeta = wio.getLastScrollMeta;
     pub const setDoubleClickConfig = wio.setDoubleClickConfig;
 };
-const geo = @import("geometry.zig");
-pub const core = @import("core/root.zig");
-pub const utils = @import("utils/root.zig");
-pub const reactive = @import("reactive/root.zig");
-pub const ui = @import("ui/root.zig");
-pub const motion = @import("motion/root.zig");
-pub const scene = @import("scene/root.zig");
-/// Compatibility namespace. Generic tooling lives in gpu.spirv.
-pub const spirv = struct {
-    pub const spec = gpu.spirv.spec;
-    pub const types = gpu.spirv.types;
-    pub const module = gpu.spirv.module;
-    pub const validator = gpu.spirv.validator;
-    pub const reflect = gpu.spirv.reflect;
-    pub const disasm = gpu.spirv.disasm;
-    pub const Op = gpu.spirv.Op;
-    pub const Capability = gpu.spirv.Capability;
-    pub const ExecutionModel = gpu.spirv.ExecutionModel;
-    pub const StorageClass = gpu.spirv.StorageClass;
-    pub const Decoration = gpu.spirv.Decoration;
-    pub const BuiltIn = gpu.spirv.BuiltIn;
-    pub const GlslStd450 = gpu.spirv.GlslStd450;
-    pub const ModuleBuilder = gpu.spirv.ModuleBuilder;
-    pub const ModuleReflection = gpu.spirv.ModuleReflection;
-    pub const shaders = @import("renderer/shaders.zig");
-};
-pub const gpu = @import("gpu");
-pub const renderer = @import("renderer/root.zig");
-pub const app = @import("app.zig");
-pub const hmr = @import("hmr/root.zig");
 
-/// Zero-boilerplate unified app entrypoint for both normal executables (`.hmr = false`)
-/// and live Hot Module Reload guests (`.hmr = true`).
-///
-/// Usage:
-/// ```zig
-/// pub const main = zer0.entry(MyApp, .{ .title = "My App", .width = 800, .height = 600 });
-/// ```
-pub fn entry(comptime App: type, comptime options: hmr.ExportOptions) fn (@import("std").process.Init) anyerror!void {
-    const std = @import("std");
-    const builtin = @import("builtin");
-    const Holder = struct {
-        comptime {
-            if (builtin.output_mode == .Lib) {
-                hmr.exportApp(App, options);
-            }
-        }
-        fn main(init: std.process.Init) anyerror!void {
-            if (builtin.output_mode == .Exe) {
-                var args = init.minimal.args.iterate();
-                _ = args.next();
-                var smoke = false;
-                var trace = false;
-                while (args.next()) |arg| {
-                    if (std.mem.eql(u8, arg, "--smoke")) {
-                        smoke = true;
-                    } else if (std.mem.eql(u8, arg, "--trace")) {
-                        trace = true;
-                    } else {
-                        return error.UnknownOption;
-                    }
-                }
-                try app.runWindow(App, init.gpa, init.io, .{
-                    .title = options.title,
-                    .width = options.width,
-                    .height = options.height,
-                    .transparent = options.transparent,
-                    .custom_chrome = options.custom_chrome,
-                    .escape_quits = options.escape_quits,
-                    .frame_limit = if (smoke) 3 else null,
-                    .trace = trace,
-                    .clear_color = .{
-                        .r = options.clear_r,
-                        .g = options.clear_g,
-                        .b = options.clear_b,
-                        .a = options.clear_a,
-                    },
-                });
-            }
-        }
-    };
-    return Holder.main;
-}
-pub const Point = geo.Point;
-pub const Size = geo.Size;
-pub const Rect = geo.Rect;
-pub const Text = @import("text.zig").Text;
-pub const Center = @import("layout.zig").Center;
-pub const Spring = @import("motion.zig").Spring;
-pub const SurfaceEvent = @import("desktop.zig").Event;
-pub const SurfaceOptions = @import("desktop.zig").Options;
-pub const runSurface = @import("desktop.zig").run;
 test {
-    _ = geo;
-    _ = core;
-    _ = utils;
-    _ = reactive;
-    _ = ui;
-    _ = motion;
-    _ = scene;
-    _ = spirv;
-    _ = renderer;
     _ = app;
-    _ = @import("app_routing_test.zig");
-    _ = @import("app_structural_test.zig");
-    _ = @import("app_audit_test.zig");
-    _ = @import("app_api_breadth_test.zig");
-    _ = @import("platform_input_test.zig");
-    _ = @import("hmr_test.zig");
-    _ = Text;
-    _ = Center;
-    _ = Spring;
-    _ = gpu;
-    _ = wio;
+    _ = ui;
+    _ = reactive;
+    _ = motion;
+    _ = hmr;
+    _ = core;
+    _ = scene;
+    _ = renderer;
+    _ = surface;
+    _ = utils;
+    _ = @import("experimental/root.zig");
+    _ = @import("tests/routing.zig");
+    _ = @import("tests/structural.zig");
+    _ = @import("tests/audit.zig");
+    _ = @import("tests/api_breadth.zig");
+    _ = @import("tests/bindings.zig");
+    _ = @import("tests/platform_input.zig");
+    _ = @import("tests/hmr.zig");
 }

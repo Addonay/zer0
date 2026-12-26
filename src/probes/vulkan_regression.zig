@@ -5,10 +5,10 @@
 //! compatibility (`depth_format = .depth`).
 const std = @import("std");
 const zer0 = @import("zer0");
-const gpu = zer0.gpu;
+const gpu = @import("gpu");
 const scene = zer0.scene;
 const renderer_mod = zer0.renderer;
-const vk = renderer_mod.vulkan;
+const vk = gpu.vulkan;
 
 const Pixel = struct {
     r: u8,
@@ -891,11 +891,8 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
         defer allocator.free(pixels);
         try std.testing.expect(small.atlas_uploads > 1);
         try std.testing.expect(try small.loadSystemFonts(io) > 0);
-        var red = zer0.cozmic.Attrs.init(allocator);
-        defer red.deinit();
-        _ = red.with_color(zer0.cozmic.Color.rgb(255, 0, 0));
         snap.paint.clear();
-        _ = try probe.update(&small, .{ .text = "Red", .spans = &.{.{ .text = "Red", .attrs = red }} });
+        _ = try probe.update(&small, .{ .text = "Red", .spans = &.{.{ .text = "Red", .color = zer0.Color.fromHex(0xff0000ff) }} });
         _ = try probe.emitToSnapshot(&small, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 0, 0, .white_opaque, scene.ids.MountId.init(1, 1), 2);
         try std.testing.expect(snap.paint.ops.items.len > 0 and snap.paint.ops.items[0].color.g == 0);
         const emoji_path = "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf";
@@ -1316,7 +1313,7 @@ fn runMilestoneF(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
 fn runMilestoneG(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *renderer_mod.GpuRenderer) !void {
     const ui = zer0.ui;
     const reactive = zer0.reactive;
-    const metrics = zer0.utils.metrics;
+    const metrics = zer0.metrics;
 
     var astats: metrics.AllocatorStats = .{};
     var counter: metrics.Counting = .{ .child = allocator, .stats = &astats };
@@ -1331,7 +1328,7 @@ fn runMilestoneG(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
 
     const list_m = try tree.allocMount(.virtual_list, ui.ids.Key.name("vlist"), .none);
     try tree.appendChild(tree.root_id, list_m);
-    tree.resolve(list_m).?.rect = zer0.core.geometry.Rect.init(20, 20, 200, 100);
+    tree.resolve(list_m).?.rect = zer0.Rect.init(20, 20, 200, 100);
     try tree.getProps(list_m).?.items.append(alloc, .{ .tag = .clip_mode, .value = .{ .clip_val = .bounds } });
 
     const keys = try alloc.alloc(u64, 10_000);
@@ -1406,8 +1403,8 @@ fn runMilestoneH(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     renderer.materials = .{ .ctx = &fctx, .resolve_fn = FoilCtx.resolve };
     defer renderer.materials = null;
 
-    // 1. Compare MotionEngine critically damped spring against legacy src/motion.zig control.
-    var ctrl = zer0.Spring{ .target = 1.0 };
+    // 1. Compare MotionEngine critically damped spring against legacy src/surface/spring.zig control.
+    var ctrl = zer0.surface.Spring{ .target = 1.0 };
     var me = motion.engine.MotionEngine.init(allocator);
     defer me.deinit();
     const tid = try me.startSpring(
@@ -1814,20 +1811,20 @@ fn runMilestoneK(
             });
             var row1 = try root.row(.r1, .{ .gap = 12, .align_items = .center });
             try row1.button(.qbtn, .{ .label = "Quiet", .variant = .quiet, .width = .{ .px = 90 }, .height = .{ .px = 34 } });
-            try row1.checkbox(.cb, .{ .label = "Check", .checked = true });
-            try row1.toggleSwitch(.sw, .{ .label = "On", .checked = true });
+            try row1.checkbox(.cb, .{ .label = "Check", .checked = .val(true) });
+            try row1.toggleSwitch(.sw, .{ .label = "On", .checked = .val(true) });
             try row1.badge(.bdg, "OK", .{ .variant = .success });
 
             var row2 = try root.row(.r2, .{ .gap = 12, .align_items = .center });
-            try row2.slider(.sl, .{ .value = 0.6, .width = .{ .px = 120 }, .height = .{ .px = 28 } });
+            try row2.slider(.sl, .{ .value = .val(0.6), .width = .{ .px = 120 }, .height = .{ .px = 28 } });
             try row2.progress(.pr, .{ .value = .{ .fixed = 0.75 }, .width = .{ .px = 120 }, .height = .{ .px = 10 } });
             try row2.image(.img, .{ .texture_id = 7, .width = .{ .px = 40 }, .height = .{ .px = 40 }, .corner_radius = 6 });
             try row2.canvasWith(.cv, .{ .width = .{ .px = 64 }, .height = .{ .px = 40 }, .paint_fn = paintCanvas });
 
             var g = try root.gradient(.grad, .{
                 .kind = .linear,
-                .start_color = core.color.Rgba.fromHex(0x2563ebff),
-                .end_color = core.color.Rgba.fromHex(0xec4899ff),
+                .start_color = .val(core.color.Rgba.fromHex(0x2563ebff)),
+                .end_color = .val(core.color.Rgba.fromHex(0xec4899ff)),
                 .container = .{
                     .width = .{ .px = 260 },
                     .height = .{ .px = 64 },
@@ -1840,7 +1837,7 @@ fn runMilestoneK(
                 .height = .{ .px = 36 },
                 .corner_radius = 8,
                 .backdrop_blur = 6.0,
-                .glass_tint = core.color.Rgba.rgbHex(0xffffff, 0.25),
+                .glass_tint = .val(core.color.Rgba.rgbHex(0xffffff, 0.25)),
             });
         }
 
@@ -1892,7 +1889,7 @@ fn runMilestoneK(
     }
 
     // 2. Switch to Light Theme and verify quiet button + background pixels become bright!
-    _ = try reactive.batch.setAndFlush(&rt.graph, rt.app.light, true);
+    try rt.app.light.set(true);
     try rt.renderOffscreen(core.time.Instant.fromNs(16_000_000), 0.0, 1.0, &target, scene.color_space.LinearPremul.black_opaque);
     const light_px = try readbackTarget(allocator, dev, &target);
     defer allocator.free(light_px);

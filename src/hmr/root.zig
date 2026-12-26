@@ -24,7 +24,6 @@ pub const StateWriter = state.StateWriter;
 pub const StateReader = state.StateReader;
 pub const OpaqueAction = abi.OpaqueAction;
 pub const GuestVTable = abi.GuestVTable;
-pub const ExportOptions = guest.ExportOptions;
 pub const exportApp = guest.exportApp;
 pub const GuestModule = loader.GuestModule;
 pub const FileWatcher = watcher.FileWatcher;

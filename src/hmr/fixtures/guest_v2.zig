@@ -7,24 +7,24 @@ const FixtureAppV2 = struct {
     pub const Action = union(enum) {
         inc,
         dec,
-        note_changed,
+        note_changed: []const u8,
     };
 
     allocator: std.mem.Allocator,
-    graph: *zer0.reactive.Graph,
-    count: zer0.reactive.Cell(i64),
-    doubled: zer0.reactive.Memo(i64),
+    graph: *zer0.Graph,
+    count: zer0.Cell(i64),
+    doubled: zer0.Memo(i64),
     unused_flag: bool = true,
     step_size: i64 = 1,
     custom_note: []u8,
 
-    fn computeDerived(r: *zer0.reactive.reads.Reads, c: zer0.reactive.Cell(i64)) anyerror!i64 {
+    fn computeDerived(r: *zer0.Reads, c: zer0.Cell(i64)) anyerror!i64 {
         return (try r.get(c)) * 3;
     }
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.reactive.Graph, _: void) !FixtureAppV2 {
-        const count = try zer0.reactive.Cell(i64).create(graph, 5);
-        const doubled = try zer0.reactive.Memo(i64).create(graph, count, computeDerived);
+    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !FixtureAppV2 {
+        const count = try zer0.Cell(i64).create(graph, 5);
+        const doubled = try zer0.Memo(i64).create(graph, count, computeDerived);
         const note = try allocator.dupe(u8, "init-v2");
         return .{
             .allocator = allocator,
@@ -51,16 +51,16 @@ const FixtureAppV2 = struct {
         }
     }
 
-    pub fn view(self: *FixtureAppV2, v: *zer0.ui.View(Action)) !void {
+    pub fn view(self: *FixtureAppV2, v: *zer0.View(Action)) !void {
         var root = try v.column(.root, .{
             .width = .fill,
             .height = .fill,
-            .padding = zer0.core.geometry.Insets.all(12),
+            .padding = zer0.Insets.all(12),
             .gap = 8,
         });
         try root.label(.banner, "v2-hot-reloaded", .{});
-        try root.number(i64, .count_readout, .{ .cell = self.count });
-        try root.number(i64, .derived_readout, .{ .read = self.doubled.readOnly() });
+        try root.number(.count_readout, self.count, .{});
+        try root.number(.derived_readout, self.doubled, .{});
         try root.label(.note_label, self.custom_note, .{});
         try root.button(.inc_btn, .{
             .label = "Inc +10",
@@ -72,7 +72,7 @@ const FixtureAppV2 = struct {
             .initial_text = "seed",
             .width = .{ .px = 240 },
             .height = .{ .px = 34 },
-            .change = .note_changed,
+            .change = .to(.note_changed),
         });
         var sc = try root.scroll(.scroller, .{
             .width = .{ .px = 240 },
@@ -82,24 +82,20 @@ const FixtureAppV2 = struct {
         for (0..12) |i| {
             var buf: [24]u8 = undefined;
             const txt = std.fmt.bufPrint(&buf, "Row {d}", .{i}) catch "Row";
-            try sc.label(zer0.ui.ids.Key.item(@intCast(i + 1)), txt, .{});
+            try sc.label(zer0.Key.item(@intCast(i + 1)), txt, .{});
         }
     }
 
     pub fn onAction(self: *FixtureAppV2, action: Action) !void {
-        const cur = try self.count.peek(self.graph);
+        const cur = try self.count.get();
         switch (action) {
-            .inc => _ = try zer0.reactive.batch.setAndFlush(self.graph, self.count, cur + 10),
-            .dec => _ = try zer0.reactive.batch.setAndFlush(self.graph, self.count, cur - 1),
-            .note_changed => {},
-        }
-    }
-
-    pub fn onTextChange(self: *FixtureAppV2, action: Action, text: []const u8) !void {
-        if (action == .note_changed) {
-            const dup = try self.allocator.dupe(u8, text);
-            self.allocator.free(self.custom_note);
-            self.custom_note = dup;
+            .inc => try self.count.set(cur + 10),
+            .dec => try self.count.set(cur - 1),
+            .note_changed => |text| {
+                const dup = try self.allocator.dupe(u8, text);
+                self.allocator.free(self.custom_note);
+                self.custom_note = dup;
+            },
         }
     }
 };

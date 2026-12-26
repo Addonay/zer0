@@ -7,7 +7,7 @@
 //! `DebugAllocator`.
 const std = @import("std");
 const z = @import("zer0");
-const wio = z.wio;
+const wio = @import("wio");
 const platform = z.platform;
 
 pub fn main(init: std.process.Init) !void {

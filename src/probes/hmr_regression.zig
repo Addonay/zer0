@@ -10,6 +10,7 @@
 //! - Zero memory leaks under `DebugAllocator`.
 const std = @import("std");
 const zer0 = @import("zer0");
+const gpu = @import("gpu");
 
 const dummy_sig: zer0.renderer.gpu_renderer.TargetSignature = .{
     .color_format = .rgba8,
@@ -50,7 +51,7 @@ fn clickButton(rt: *zer0.app.UiRuntime(zer0.hmr.HmrHostApp), key: anytype) !void
     const rect = rt.host.layout.worldRectOf(&rt.host.tree, m) orelse return error.StaleMount;
     const cx = rect.origin.x + rect.size.width * 0.5;
     const cy = rect.origin.y + rect.size.height * 0.5;
-    const pt = zer0.core.geometry.Point.init(cx, cy);
+    const pt = zer0.Point.init(cx, cy);
     try rt.handlePointer(.{ .kind = .down, .position = pt, .button = zer0.ui.input_router.PointerButton.left });
     try rt.handlePointer(.{ .kind = .up, .position = pt, .button = zer0.ui.input_router.PointerButton.left });
 }
@@ -93,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
     const v3_path = args.next() orelse return error.MissingV3Path;
     const v4_path = args.next() orelse return error.MissingV4Path;
 
-    var dev = try zer0.gpu.Device.init(alloc, .{
+    var dev = try gpu.Device.init(alloc, .{
         .backend = .dummy,
         .defaults = .{ .color_format = .rgba8, .depth_format = .depth },
     });
@@ -104,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
         init.io,
         &dev,
         1,
-        zer0.core.geometry.Size.init(480, 360),
+        zer0.Size.init(480, 360),
         zer0.hmr.host.InitCtx{
             .io = init.io,
             .config = zer0.hmr.HostConfig{
@@ -286,11 +287,11 @@ fn dumpVulkanOverlayPreviews(
 ) !void {
     const W: u32 = 1086;
     const H: u32 = 840;
-    const vk = zer0.renderer.vulkan;
+    const vk = gpu.vulkan;
     var ctx = try vk.Context.init(.headless, .any);
     defer ctx.deinit();
 
-    var dev = try zer0.gpu.Device.init(alloc, .{
+    var dev = try gpu.Device.init(alloc, .{
         .backend = ctx.device_options(),
         .defaults = .{ .color_format = .srgb8a8, .depth_format = .depth },
     });
@@ -310,7 +311,7 @@ fn dumpVulkanOverlayPreviews(
         io,
         &dev,
         1,
-        zer0.core.geometry.Size.init(@floatFromInt(W), @floatFromInt(H)),
+        zer0.Size.init(@floatFromInt(W), @floatFromInt(H)),
         zer0.hmr.host.InitCtx{
             .io = io,
             .config = zer0.hmr.HostConfig{
@@ -323,19 +324,19 @@ fn dumpVulkanOverlayPreviews(
     defer rt.destroy();
 
     const sample_err =
-        "src/counter_main.zig:115:27: error: use of undeclared identifier 'undefined_step_value'\n" ++
+        "examples/counter.zig:115:27: error: use of undeclared identifier 'undefined_step_value'\n" ++
         "            .increment => cur + undefined_step_value,\n" ++
         "                          ^~~~~~~~~~~~~~~~~~~~~~~~~~\n" ++
-        "src/counter_main.zig:112:12: note: inside function 'CounterApp.onAction'\n" ++
+        "examples/counter.zig:112:12: note: inside function 'CounterApp.onAction'\n" ++
         "    pub fn onAction(self: *CounterApp, action: Action) !void {\n" ++
         "           ^~~~~~~~\n" ++
         "referenced by:\n" ++
-        "    CounterApp.onAction: src/counter_main.zig:112:12\n" ++
+        "    CounterApp.onAction: examples/counter.zig:112:12\n" ++
         "    HmrHostApp.onAction: src/hmr/host.zig:688:42\n" ++
         "    std.start.callMain: /usr/lib/zig/lib/std/start.zig:512:5\n" ++
         "    14 reference(s) hidden; use '-freference-trace=16' to see all references\n" ++
-        "src/counter_main.zig:119:53: error: expected type 'i64', found '[]const u8'\n" ++
-        "        _ = try zer0.reactive.batch.setAndFlush(self.graph, self.count, next);\n" ++
+        "examples/counter.zig:119:53: error: expected type 'i64', found '[]const u8'\n" ++
+        "        try self.count.set(next);\n" ++
         "                                                    ^~~~\n";
 
     rt.app.overlay.setBuildError(sample_err);

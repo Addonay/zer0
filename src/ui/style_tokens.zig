@@ -65,6 +65,31 @@ pub const builtin_tokens = struct {
     pub const text_disabled: ids.StyleTokenId = 19;
 };
 
+/// Theme in effect outside any `View.theme`. Registered first by every runtime.
+pub const default_theme = ids.ThemeId.init(0, 1);
+
+/// Theme colours by name, for `.background = .theme(.surface)`. For a colour
+/// added by a custom theme, pass its token id: `@enumFromInt(id)`.
+pub const ThemeColor = enum(ids.StyleTokenId) {
+    background = builtin_tokens.background,
+    surface = builtin_tokens.surface,
+    surface_raised = builtin_tokens.surface_raised,
+    foreground = builtin_tokens.foreground,
+    muted = builtin_tokens.muted_foreground,
+    disabled = builtin_tokens.text_disabled,
+    border = builtin_tokens.subtle_border,
+    accent = builtin_tokens.accent,
+    accent_hover = builtin_tokens.accent_hover,
+    accent_press = builtin_tokens.accent_press,
+    focus_ring = builtin_tokens.focus_ring,
+    danger = builtin_tokens.danger,
+    success = builtin_tokens.success,
+    warning = builtin_tokens.warning,
+    input = builtin_tokens.input_bg,
+    track = builtin_tokens.track_bg,
+    _,
+};
+
 /// Immutable published theme snapshot with pre-resolved aliases.
 pub const Theme = struct {
     id: ids.ThemeId,

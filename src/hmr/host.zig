@@ -688,22 +688,16 @@ pub const HmrHostApp = struct {
         }
     }
 
-    pub fn onTextChange(self: *HmrHostApp, act: Action, text: []const u8) !void {
+    /// Called by `UiRuntime` in place of filling the payload itself.
+    pub fn forwardPayload(self: *HmrHostApp, act: Action, value: anytype) !void {
         if (act.len == error_overlay.host_action_sentinel) return;
-        const cb = self.guest.vtable.on_text_change orelse return;
         const s = act.slice();
-        if (cb(self.guest_app, s.ptr, s.len, text.ptr, text.len) != @intFromEnum(abi.StatusCode.ok)) {
-            return error.GuestActionFailed;
-        }
-    }
-
-    pub fn onValueChange(self: *HmrHostApp, act: Action, value: f32) !void {
-        if (act.len == error_overlay.host_action_sentinel) return;
-        const cb = self.guest.vtable.on_value_change orelse return;
-        const s = act.slice();
-        if (cb(self.guest_app, s.ptr, s.len, value) != @intFromEnum(abi.StatusCode.ok)) {
-            return error.GuestActionFailed;
-        }
+        const status = switch (@TypeOf(value)) {
+            f32 => (self.guest.vtable.on_value_change orelse return)(self.guest_app, s.ptr, s.len, value),
+            []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
+            else => @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
+        };
+        if (status != @intFromEnum(abi.StatusCode.ok)) return error.GuestActionFailed;
     }
 
     pub fn onDragEvent(self: *HmrHostApp, act: Action, ev: input_mod.DragEvent) !void {

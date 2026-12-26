@@ -7,7 +7,7 @@ const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const gpu = @import("gpu");
 const renderer_mod = @import("../renderer/root.zig");
-const vk = renderer_mod.vulkan;
+const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
 
 pub fn mapCursor(shape: ui.props.CursorShape) wio.Cursor {

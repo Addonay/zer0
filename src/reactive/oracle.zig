@@ -174,14 +174,14 @@ pub fn runDifferentialOracle(allocator: std.mem.Allocator, seed: u64, steps: usi
 
         // Randomly query subset or all derived nodes to stress lazy `.check` skipping.
         if ((step & 1) == 0) {
-            try std.testing.expectEqual(model.top(), try m.top.get(&g));
+            try std.testing.expectEqual(model.top(), try m.top.peek(&g));
         } else {
-            try std.testing.expectEqual(model.b0(), try m.b0.get(&g));
-            try std.testing.expectEqual(model.b1(), try m.b1.get(&g));
-            try std.testing.expectEqual(model.b2(), try m.b2.get(&g));
-            try std.testing.expectEqual(model.b3(), try m.b3.get(&g));
-            try std.testing.expectEqual(model.b4(), try m.b4.get(&g));
-            try std.testing.expectEqual(model.top(), try m.top.get(&g));
+            try std.testing.expectEqual(model.b0(), try m.b0.peek(&g));
+            try std.testing.expectEqual(model.b1(), try m.b1.peek(&g));
+            try std.testing.expectEqual(model.b2(), try m.b2.peek(&g));
+            try std.testing.expectEqual(model.b3(), try m.b3.peek(&g));
+            try std.testing.expectEqual(model.b4(), try m.b4.peek(&g));
+            try std.testing.expectEqual(model.top(), try m.top.peek(&g));
         }
 
         g.verifyInvariants();
@@ -205,13 +205,13 @@ test "differential oracle catches deliberately corrupted revision via invariant"
         }
     };
     const m = try memo_mod.Memo(i64).create(&g, Ctx{ .a = a }, Ctx.run);
-    try std.testing.expectEqual(@as(i64, 11), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 11), try m.peek(&g));
 
     // Deliberately inject a stale observed_rev on the edge to verify detection.
     const edge_id = g.edges.depsOf(m.nodeId().slot)[0];
     g.edges.edgeAtMut(edge_id).observed_rev = 999;
     g.resolveNode(m.nodeId()).?.state = .check;
     // Checking must notice observed_rev mismatch (1 != 999) and recompute cleanly!
-    try std.testing.expectEqual(@as(i64, 11), try m.get(&g));
+    try std.testing.expectEqual(@as(i64, 11), try m.peek(&g));
     try std.testing.expectEqual(@as(u64, 1), g.edges.edgeAt(edge_id).observed_rev);
 }
