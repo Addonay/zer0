@@ -651,6 +651,7 @@ test {
     _ = keymap;
     _ = sys;
     _ = system;
+    _ = wayland;
 }
 
 test "headless platform runs a window through its lifecycle" {

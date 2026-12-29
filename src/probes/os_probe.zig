@@ -12,9 +12,54 @@
 //!   --frames                         request a frame after every frame
 //!   --text-input                     enable the input method
 //!   --no-decorations                 ask for an undecorated window
+//!   --vulkan                         present frames through a Vulkan swapchain
+//!   --lock locked|confined           constrain the pointer once it enters
 const std = @import("std");
 const zer0 = @import("zer0");
+const gpu = @import("gpu");
 const os = zer0.os;
+
+/// Clears the window through zer0's Vulkan swapchain, so compositors that
+/// map a surface only once it has content (Wayland) show and focus it.
+const Presenter = struct {
+    ctx: gpu.vulkan.Context,
+    swapchain: gpu.vulkan.WindowSwapchain,
+    dev: gpu.Device,
+
+    fn create(gpa: std.mem.Allocator, win: *os.Window) !*Presenter {
+        const native: gpu.vulkan.NativeSurface = switch (win.nativeSurface()) {
+            .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
+            .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
+            .none => return error.NoNativeSurface,
+        };
+        const self = try gpa.create(Presenter);
+        errdefer gpa.destroy(self);
+        self.ctx = try gpu.vulkan.Context.init(if (native == .wayland) .wayland else .x11, .any);
+        errdefer self.ctx.deinit();
+        const px = win.pixelSize();
+        self.swapchain = try gpu.vulkan.WindowSwapchain.init(&self.ctx, native, px.width, px.height, .{ .externally_paced = true });
+        errdefer self.swapchain.deinit();
+        self.dev = try gpu.Device.init(gpa, .{ .backend = self.ctx.device_options(), .defaults = .{ .color_format = self.swapchain.color_format, .depth_format = .depth } });
+        return self;
+    }
+
+    fn draw(self: *Presenter, win: *os.Window) void {
+        const px = win.pixelSize();
+        const image = (self.swapchain.acquire(px.width, px.height) catch return) orelse return;
+        var pass = self.dev.beginPass(.{ .target = .{ .swapchain = image }, .colors = &.{.{ .load = .{ .clear = .{ 0.1, 0.2, 0.3, 1 } } }} });
+        pass.end();
+        self.dev.commit();
+        self.swapchain.present() catch {};
+    }
+
+    fn destroy(self: *Presenter, gpa: std.mem.Allocator) void {
+        self.ctx.wait_idle();
+        self.dev.deinit();
+        self.swapchain.deinit();
+        self.ctx.deinit();
+        gpa.destroy(self);
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -31,6 +76,8 @@ pub fn main(init: std.process.Init) !void {
     var frames = false;
     var text_input = false;
     var decorations: os.Decorations = .system;
+    var vulkan = false;
+    var lock: os.PointerLock = .none;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
             backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
@@ -52,6 +99,10 @@ pub fn main(init: std.process.Init) !void {
             frames = true;
         } else if (std.mem.eql(u8, a, "--text-input")) {
             text_input = true;
+        } else if (std.mem.eql(u8, a, "--lock")) {
+            lock = std.meta.stringToEnum(os.PointerLock, args.next() orelse return error.MissingValue) orelse return error.BadLock;
+        } else if (std.mem.eql(u8, a, "--vulkan")) {
+            vulkan = true;
         } else if (std.mem.eql(u8, a, "--no-decorations")) {
             decorations = .none;
         }
@@ -71,10 +122,14 @@ pub fn main(init: std.process.Init) !void {
     try out.print("theme {s}\n", .{@tagName(plat.theme())});
     try out.flush();
     if (clip_set) |text| try plat.setClipboardText(target, text);
+    const presenter: ?*Presenter = if (vulkan) try Presenter.create(gpa, win) else null;
+    defer if (presenter) |p| p.destroy(gpa);
     if (text_input) win.setTextInput(.{ .area = .{ .x = 10, .y = 10, .width = 200, .height = 24 }, .caret = .{ .x = 12, .y = 12, .width = 1, .height = 20 } });
 
     const deadline = plat.now() + ms * std.time.ns_per_ms;
     var asked = false;
+    var retried = false;
+    var wait_change = false;
     while (true) {
         const t = plat.now();
         if (t >= deadline) break;
@@ -86,9 +141,25 @@ pub fn main(init: std.process.Init) !void {
                     try out.flush();
                     return;
                 },
-                .frame => if (frames) win.requestFrame(),
+                .frame => {
+                    if (frames or presenter != null) win.requestFrame();
+                    if (presenter) |p| p.draw(win);
+                },
                 .visible => |v| if (v and clip_get and !asked) {
                     asked = true;
+                    _ = plat.readClipboardText(target);
+                },
+                // Wayland hands the selection over only once the window has focus.
+                .clipboard_data => |c| if (c.bytes == null and !retried) {
+                    retried = true;
+                    wait_change = true;
+                },
+                .pointer_enter => if (lock != .none) {
+                    try out.print("lock {s} {}\n", .{ @tagName(lock), win.setPointerLock(lock) });
+                    lock = .none;
+                },
+                .clipboard_changed => |which| if (wait_change and which == target) {
+                    wait_change = false;
                     _ = plat.readClipboardText(target);
                 },
                 else => {},
@@ -109,6 +180,7 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .resized => |r| try out.print(" {d}x{d} px {d}x{d} scale {d:.2}", .{ r.logical.width, r.logical.height, r.pixels.width, r.pixels.height, r.scale }),
         .focus, .visible, .decorations => |b| try out.print(" {}", .{b}),
         .pointer_enter, .pointer_motion, .moved => |p| try out.print(" {d:.1},{d:.1}", .{ p.x, p.y }),
+        .relative_motion => |r| try out.print(" {d:.1},{d:.1}", .{ r.dx, r.dy }),
         .pointer_button => |b| try out.print(" {s} {s} clicks {d} at {d:.1},{d:.1}", .{ @tagName(b.button), if (b.down) "down" else "up", b.clicks, b.x, b.y }),
         .scroll => |s| try out.print(" dx {d:.2} dy {d:.2} steps {d:.2},{d:.2} {s} {s}", .{ s.dx, s.dy, s.steps_x, s.steps_y, @tagName(s.source), @tagName(s.phase) }),
         .key => |k| try out.print(" {s} physical {s} {s}{s} sym 0x{x} ctrl {} shift {}", .{ @tagName(k.key), @tagName(k.physical), if (k.down) "down" else "up", if (k.repeat) " repeat" else "", k.keysym, k.mods.ctrl, k.mods.shift }),

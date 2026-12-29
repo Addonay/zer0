@@ -122,7 +122,7 @@ pub const Lib = struct {
 
     pub fn open(names: []const [:0]const u8) ?Lib {
         for (names) |name| {
-            if (std.c.dlopen(name, .{ .LAZY = true, .LOCAL = true })) |h| return .{ .handle = h };
+            if (std.c.dlopen(name, .{ .LAZY = true })) |h| return .{ .handle = h };
         }
         return null;
     }
@@ -136,11 +136,11 @@ pub const Lib = struct {
     /// names are the C symbol names. Optional fields may be missing.
     pub fn load(self: Lib, table: anytype) bool {
         const T = @typeInfo(@TypeOf(table)).pointer.child;
-        inline for (@typeInfo(T).@"struct".fields) |f| {
-            const name = f.name ++ "";
-            switch (@typeInfo(f.type)) {
-                .optional => |o| @field(table, f.name) = self.sym(o.child, name),
-                else => @field(table, f.name) = self.sym(f.type, name) orelse return false,
+        const info = @typeInfo(T).@"struct";
+        inline for (info.field_names, info.field_types) |name, F| {
+            switch (@typeInfo(F)) {
+                .optional => |o| @field(table, name) = self.sym(o.child, name),
+                else => @field(table, name) = self.sym(F, name) orelse return false,
             }
         }
         return true;
