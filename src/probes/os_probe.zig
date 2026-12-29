@@ -13,6 +13,7 @@
 //!   --text-input                     enable the input method
 //!   --no-decorations                 ask for an undecorated window
 //!   --vulkan                         present frames through a Vulkan swapchain
+//!   --lock locked|confined           constrain the pointer once it enters
 const std = @import("std");
 const zer0 = @import("zer0");
 const gpu = @import("gpu");
@@ -76,6 +77,7 @@ pub fn main(init: std.process.Init) !void {
     var text_input = false;
     var decorations: os.Decorations = .system;
     var vulkan = false;
+    var lock: os.PointerLock = .none;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
             backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
@@ -97,6 +99,8 @@ pub fn main(init: std.process.Init) !void {
             frames = true;
         } else if (std.mem.eql(u8, a, "--text-input")) {
             text_input = true;
+        } else if (std.mem.eql(u8, a, "--lock")) {
+            lock = std.meta.stringToEnum(os.PointerLock, args.next() orelse return error.MissingValue) orelse return error.BadLock;
         } else if (std.mem.eql(u8, a, "--vulkan")) {
             vulkan = true;
         } else if (std.mem.eql(u8, a, "--no-decorations")) {
@@ -150,6 +154,10 @@ pub fn main(init: std.process.Init) !void {
                     retried = true;
                     wait_change = true;
                 },
+                .pointer_enter => if (lock != .none) {
+                    try out.print("lock {s} {}\n", .{ @tagName(lock), win.setPointerLock(lock) });
+                    lock = .none;
+                },
                 .clipboard_changed => |which| if (wait_change and which == target) {
                     wait_change = false;
                     _ = plat.readClipboardText(target);
@@ -172,6 +180,7 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .resized => |r| try out.print(" {d}x{d} px {d}x{d} scale {d:.2}", .{ r.logical.width, r.logical.height, r.pixels.width, r.pixels.height, r.scale }),
         .focus, .visible, .decorations => |b| try out.print(" {}", .{b}),
         .pointer_enter, .pointer_motion, .moved => |p| try out.print(" {d:.1},{d:.1}", .{ p.x, p.y }),
+        .relative_motion => |r| try out.print(" {d:.1},{d:.1}", .{ r.dx, r.dy }),
         .pointer_button => |b| try out.print(" {s} {s} clicks {d} at {d:.1},{d:.1}", .{ @tagName(b.button), if (b.down) "down" else "up", b.clicks, b.x, b.y }),
         .scroll => |s| try out.print(" dx {d:.2} dy {d:.2} steps {d:.2},{d:.2} {s} {s}", .{ s.dx, s.dy, s.steps_x, s.steps_y, @tagName(s.source), @tagName(s.phase) }),
         .key => |k| try out.print(" {s} physical {s} {s}{s} sym 0x{x} ctrl {} shift {}", .{ @tagName(k.key), @tagName(k.physical), if (k.down) "down" else "up", if (k.repeat) " repeat" else "", k.keysym, k.mods.ctrl, k.mods.shift }),

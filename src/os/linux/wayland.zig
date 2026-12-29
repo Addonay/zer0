@@ -407,8 +407,7 @@ pub const Platform = struct {
             const item = sel.find(wl.str(a[0])) orelse return sys.closeFd(fd);
             if (!current) return sys.closeFd(fd);
             self.serve(fd, item.bytes);
-        } else if (ev == .cancelled) {
-            if (!current) return drop(src);
+        } else if (ev == .cancelled and current) {
             sel.clear(self);
             sel.cancel_reported = true;
             self.core.push(.{ .data = .{ .clipboard_changed = target } });
