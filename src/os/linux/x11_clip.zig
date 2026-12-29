@@ -314,6 +314,13 @@ pub fn read(p: *x11.Platform, target: types.ClipboardTarget, mime: []const u8, r
         p.alloc.free(m);
         return answer(p, target, mime, request, null);
     };
+    // A MIME-list probe in flight must not hold up the caller's 2 s budget:
+    // restart it after this read. Its late reply is told apart by target.
+    if (active(p, slot)) |i| if (p.sel.reads.items[i].kind == .targets) {
+        var r = p.sel.reads.orderedRemove(i);
+        freeRead(p.alloc, &r);
+        probe(p, slot);
+    };
     startNext(p, slot);
 }
 
@@ -348,6 +355,7 @@ pub fn onNotify(p: *x11.Platform, ev: *const abi.SelectionEvent) void {
     const slot = slotOf(p, ev.selection) orelse return;
     const i = active(p, slot) orelse return;
     const r = &p.sel.reads.items[i];
+    if (ev.target != r.target) return;
     if (ev.property == abi.None) return fail(p, i);
     const prop = p.getProp(p.helper, propAtom(p, slot), abi.AnyPropertyType, true) orelse return fail(p, i);
     defer prop.deinit(p);

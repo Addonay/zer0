@@ -149,6 +149,15 @@ check "clipboard MIME list of a foreign owner" has "$TMP/cget.log" "mimes text/p
 "$PROBE" --backend x11 --ms 300 --clip-set 'own ✓' --clip-get >"$TMP/own.log" 2>&1
 check "own selection read back locally" bash -c "grep -q 'event clipboard_data text/plain;charset=utf-8 \"own ✓\"' $TMP/own.log && grep -q 'mimes text/plain;charset=utf-8 text/plain UTF8_STRING STRING TEXT' $TMP/own.log"
 
+"$CLIENT" hog 4000 >/dev/null &
+HOG_PID=$!
+sleep 0.3
+START=$(date +%s%N)
+"$PROBE" --backend x11 --ms 3000 --clip-get >"$TMP/hog.log" 2>&1
+ELAPSED_MS=$(( ($(date +%s%N) - START) / 1000000 ))
+check "unresponsive owner: read fails after the 2 s timeout, pump never blocks" bash -c "grep -q 'event clipboard_data text/plain;charset=utf-8 (none)' $TMP/hog.log && test $ELAPSED_MS -lt 4500"
+wait "$HOG_PID"
+
 probe "$TMP/pset.log" 1500 --primary --clip-set 'primary sel'
 timeout 3 xclip -o -selection primary >"$TMP/prim_out.txt"
 finish

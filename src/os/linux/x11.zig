@@ -492,6 +492,7 @@ pub const Platform = struct {
                 w.pixels = px;
             }
             w.pushResize();
+            self.core.push(.{ .window = w.win.id, .data = .{ .moved = .{ .x = @as(f32, @floatFromInt(w.pos[0])) / scale, .y = @as(f32, @floatFromInt(w.pos[1])) / scale } } });
         }
         self.monitors.refresh(self, true);
     }
@@ -827,6 +828,9 @@ pub const Window = struct {
                 mask |= abi.CWColormap;
             }
         }
+        errdefer if (self.colormap != 0) {
+            _ = x.XFreeColormap(plat.dpy, self.colormap);
+        };
         self.xwin = x.XCreateWindow(plat.dpy, plat.root, 0, 0, self.pixels[0], self.pixels[1], 0, depth, 1, visual, mask, &attrs);
         if (self.xwin == 0) return error.BackendFailed;
         errdefer _ = x.XDestroyWindow(plat.dpy, self.xwin);
@@ -1303,14 +1307,19 @@ pub const Window = struct {
     }
 
     fn applyHints(self: *Window) void {
+        self.applyHintsFor(self.pixels);
+    }
+
+    /// WM_NORMAL_HINTS; a fixed-size window pins min and max to `size`.
+    fn applyHintsFor(self: *Window, size: [2]c_uint) void {
         var h: [18]c_ulong = @splat(0);
         if (self.user_pos) {
             h[0] |= 1 | 4;
             h[1] = @bitCast(@as(c_long, self.pos[0]));
             h[2] = @bitCast(@as(c_long, self.pos[1]));
         }
-        const min: ?[2]c_uint = if (!self.resizable) self.pixels else if (self.min) |m| self.toPixels(m) else null;
-        const max: ?[2]c_uint = if (!self.resizable) self.pixels else if (self.max) |m| self.toPixels(m) else null;
+        const min: ?[2]c_uint = if (!self.resizable) size else if (self.min) |m| self.toPixels(m) else null;
+        const max: ?[2]c_uint = if (!self.resizable) size else if (self.max) |m| self.toPixels(m) else null;
         if (min) |m| {
             h[0] |= 16;
             h[5] = m[0];
@@ -1447,10 +1456,7 @@ pub const Window = struct {
 
     pub fn setSize(self: *Window, size: types.LogicalSize) void {
         const px = self.toPixels(size);
-        if (!self.resizable) {
-            self.pixels = px;
-            self.applyHints();
-        }
+        if (!self.resizable) self.applyHintsFor(px);
         _ = self.plat.x.XResizeWindow(self.plat.dpy, self.xwin, px[0], px[1]);
     }
 

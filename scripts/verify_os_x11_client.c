@@ -7,6 +7,8 @@
  *   verify_os_x11_client leave WIN X Y   the same drag, then XdndLeave
  *   verify_os_x11_client close WIN       WM_DELETE_WINDOW
  *   verify_os_x11_client ping  WIN       _NET_WM_PING, wait for the reply
+ *   verify_os_x11_client hog   MS        own CLIPBOARD and never answer for MS
+ *                                        milliseconds
  *   verify_os_x11_client wm    MS        a stand-in EWMH window manager for MS
  *                                        milliseconds: claims _NET_SUPPORTING_WM_CHECK,
  *                                        applies _NET_WM_STATE requests to the
@@ -157,6 +159,16 @@ static int fake_wm(long ms) {
 int main(int argc, char **argv) {
     if (argc < 3 || !(d = XOpenDisplay(NULL))) return 2;
     if (!strcmp(argv[1], "wm")) return fake_wm(atol(argv[2]));
+    if (!strcmp(argv[1], "hog")) {
+        Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
+        XSetSelectionOwner(d, atom("CLIPBOARD"), w, CurrentTime);
+        XFlush(d);
+        puts("hogging");
+        fflush(stdout);
+        struct timespec ts = {atol(argv[2]) / 1000, (atol(argv[2]) % 1000) * 1000000};
+        nanosleep(&ts, NULL);
+        return 0;
+    }
     Window win = strtoul(argv[2], NULL, 0);
     if ((!strcmp(argv[1], "drop") || !strcmp(argv[1], "leave")) && argc >= 5)
         return drag(win, atoi(argv[3]), atoi(argv[4]), !strcmp(argv[1], "drop"));
