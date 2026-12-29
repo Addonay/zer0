@@ -56,7 +56,6 @@ pub const surface = @import("surface/root.zig");
 /// Allocation counters for tests and benchmarks.
 pub const metrics = utils.metrics;
 
-
 test {
     _ = app;
     _ = ui;

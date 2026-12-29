@@ -33,15 +33,15 @@ fn presentDummy(rt: anytype, t_ns: i64, w: u32, h: u32) !void {
 
 test "display lookup: point and rect resolve across negative origins, union bounds" {
     const list = [_]os.Display{
-        .{ .id = @enumFromInt(20), .primary = true, .bounds = .{ .x = 0, .y = 0, .width = 2560, .height = 1440 }, .refresh_mhz = 59_940 },
-        .{ .id = @enumFromInt(10), .bounds = .{ .x = -1080, .y = 0, .width = 1080, .height = 1920 }, .scale = 1.5, .orientation = .portrait },
+        .{ .id = @fromBackingInt(@intCast(20)), .primary = true, .bounds = .{ .x = 0, .y = 0, .width = 2560, .height = 1440 }, .refresh_mhz = 59_940 },
+        .{ .id = @fromBackingInt(@intCast(10)), .bounds = .{ .x = -1080, .y = 0, .width = 1080, .height = 1920 }, .scale = 1.5, .orientation = .portrait },
     };
-    try std.testing.expectEqual(@as(u32, 10), @intFromEnum(os.displayAt(&list, -500, 900).?.id));
-    try std.testing.expectEqual(@as(u32, 20), @intFromEnum(os.displayAt(&list, 100, 100).?.id));
+    try std.testing.expectEqual(@as(u32, 10), @backingInt(os.displayAt(&list, -500, 900).?.id));
+    try std.testing.expectEqual(@as(u32, 20), @backingInt(os.displayAt(&list, 100, 100).?.id));
     try std.testing.expect(os.displayAt(&list, 5000, 5000) == null);
-    try std.testing.expectEqual(@as(u32, 20), @intFromEnum(os.displayForRect(&list, .{ .x = 100, .y = 100, .width = 400, .height = 300 }).?.id));
+    try std.testing.expectEqual(@as(u32, 20), @backingInt(os.displayForRect(&list, .{ .x = 100, .y = 100, .width = 400, .height = 300 }).?.id));
     // A rect straddling two displays goes to the one holding most of it.
-    try std.testing.expectEqual(@as(u32, 10), @intFromEnum(os.displayForRect(&list, .{ .x = -900, .y = 10, .width = 1000, .height = 100 }).?.id));
+    try std.testing.expectEqual(@as(u32, 10), @backingInt(os.displayForRect(&list, .{ .x = -900, .y = 10, .width = 1000, .height = 100 }).?.id));
     const u = os.desktopBounds(&list);
     try std.testing.expectEqual(@as(f32, -1080), u.x);
     try std.testing.expectEqual(@as(f32, 3640), u.width);
@@ -272,7 +272,7 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
     try rt.handleOsDrop(.end);
     try rt.handleSystemThemeChanged(.dark);
     try rt.handleClipboardChanged(.clipboard);
-    try rt.handleDisplayEvent(.{ .data = .{ .display_added = @enumFromInt(1) } });
+    try rt.handleDisplayEvent(.{ .data = .{ .display_added = @fromBackingInt(@intCast(1)) } });
 
     try std.testing.expectEqual(@as(usize, 1), rt.app.touch_events);
     try std.testing.expectEqual(@as(usize, 1), rt.app.pen_events);

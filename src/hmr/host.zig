@@ -260,7 +260,7 @@ pub const HmrHostApp = struct {
         var raw_app: ?*anyopaque = null;
         var err_buf: [256]u8 = undefined;
         var err_len: usize = 0;
-        if (mod.vtable.create(&allocator, graph, &raw_app, &err_buf, err_buf.len, &err_len) != @intFromEnum(abi.StatusCode.ok) or raw_app == null) {
+        if (mod.vtable.create(&allocator, graph, &raw_app, &err_buf, err_buf.len, &err_len) != @backingInt(abi.StatusCode.ok) or raw_app == null) {
             std.debug.print("HMR initial guest create failed: {s}\n", .{err_buf[0..err_len]});
             return error.GuestCreateFailed;
         }
@@ -413,7 +413,7 @@ pub const HmrHostApp = struct {
         var next_app: ?*anyopaque = null;
         var err_buf: [256]u8 = undefined;
         var err_len: usize = 0;
-        const created_ok = next_mod.vtable.create(&self.allocator, self.graph, &next_app, &err_buf, err_buf.len, &err_len) == @intFromEnum(abi.StatusCode.ok) and next_app != null;
+        const created_ok = next_mod.vtable.create(&self.allocator, self.graph, &next_app, &err_buf, err_buf.len, &err_len) == @backingInt(abi.StatusCode.ok) and next_app != null;
         if (!created_ok) {
             const msg = if (err_len > 0) err_buf[0..err_len] else "guest create() failed";
             try self.rollbackToOld(runtime, old_mod, msg);
@@ -486,7 +486,7 @@ pub const HmrHostApp = struct {
         var restored_app: ?*anyopaque = null;
         var eb: [128]u8 = undefined;
         var el: usize = 0;
-        if (old_mod.vtable.create(&self.allocator, self.graph, &restored_app, &eb, eb.len, &el) != @intFromEnum(abi.StatusCode.ok) or restored_app == null) {
+        if (old_mod.vtable.create(&self.allocator, self.graph, &restored_app, &eb, eb.len, &el) != @backingInt(abi.StatusCode.ok) or restored_app == null) {
             return error.RollbackFailed;
         }
         var dummy: usize = 0;
@@ -649,7 +649,7 @@ pub const HmrHostApp = struct {
             err_buf.len,
             &err_len,
         );
-        if (rc != @intFromEnum(abi.StatusCode.ok)) {
+        if (rc != @backingInt(abi.StatusCode.ok)) {
             return error.GuestViewFailed;
         }
 
@@ -690,7 +690,7 @@ pub const HmrHostApp = struct {
             return;
         }
         const s = act.slice();
-        if (self.guest.vtable.on_action(self.guest_app, s.ptr, s.len) != @intFromEnum(abi.StatusCode.ok)) {
+        if (self.guest.vtable.on_action(self.guest_app, s.ptr, s.len) != @backingInt(abi.StatusCode.ok)) {
             self.overlay.setRuntimeError("Guest onAction() returned an error during event dispatch");
             self.overlay_dirty = true;
         }
@@ -705,7 +705,7 @@ pub const HmrHostApp = struct {
             []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
             else => @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
         };
-        if (status != @intFromEnum(abi.StatusCode.ok)) return error.GuestActionFailed;
+        if (status != @backingInt(abi.StatusCode.ok)) return error.GuestActionFailed;
     }
 
     pub fn onDragEvent(self: *HmrHostApp, act: Action, ev: input_mod.DragEvent) !void {
@@ -713,14 +713,14 @@ pub const HmrHostApp = struct {
         const cb = self.guest.vtable.on_drag_event orelse return;
         const s = act.slice();
         const wire: abi.HmrDragEvent = .{
-            .phase = @intFromEnum(ev.phase),
+            .phase = @backingInt(ev.phase),
             .gesture_id = ev.gesture_id,
             .total_dx = ev.total_dx,
             .total_dy = ev.total_dy,
             .dx = ev.dx,
             .dy = ev.dy,
         };
-        if (cb(self.guest_app, s.ptr, s.len, &wire) != @intFromEnum(abi.StatusCode.ok)) {
+        if (cb(self.guest_app, s.ptr, s.len, &wire) != @backingInt(abi.StatusCode.ok)) {
             return error.GuestActionFailed;
         }
     }
@@ -732,7 +732,7 @@ pub const HmrHostApp = struct {
         }
         const cb = self.guest.vtable.on_key_event orelse return false;
         var handled = false;
-        if (cb(self.guest_app, &ev, &handled) != @intFromEnum(abi.StatusCode.ok)) {
+        if (cb(self.guest_app, &ev, &handled) != @backingInt(abi.StatusCode.ok)) {
             return error.GuestActionFailed;
         }
         return handled;
@@ -756,15 +756,15 @@ pub const HmrHostApp = struct {
         }
         if (self.overlay.hasErrors()) self.overlay_dirty = true;
         const cb = self.guest.vtable.on_system_theme_changed orelse return;
-        _ = cb(self.guest_app, @intFromEnum(theme));
+        _ = cb(self.guest_app, @backingInt(theme));
     }
 
     pub fn onPenEvent(self: *HmrHostApp, ev: os.PenEvent) !void {
         const cb = self.guest.vtable.on_pen_event orelse return;
         const wire: abi.HmrPenEvent = .{
             .pen_id = ev.pen,
-            .tool = @intFromEnum(ev.tool),
-            .kind = @intFromEnum(ev.phase),
+            .tool = @backingInt(ev.tool),
+            .kind = @backingInt(ev.phase),
             .x = ev.x,
             .y = ev.y,
             .pressure = ev.pressure,
@@ -793,7 +793,7 @@ pub const HmrHostApp = struct {
 
     pub fn onTouchEvent(self: *HmrHostApp, ev: runtime_mod.TouchEvent) !void {
         const cb = self.guest.vtable.on_touch_event orelse return;
-        _ = cb(self.guest_app, ev.id, @intFromEnum(ev.kind), ev.position.x, ev.position.y);
+        _ = cb(self.guest_app, ev.id, @backingInt(ev.kind), ev.position.x, ev.position.y);
     }
 
     pub fn onGestureEvent(self: *HmrHostApp, ev: runtime_mod.GestureEvent) !void {
