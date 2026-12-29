@@ -31,6 +31,8 @@ const builtin = @import("builtin");
 pub const types = @import("types.zig");
 pub const queue = @import("queue.zig");
 pub const keymap = @import("linux/keymap.zig");
+/// zer0's own D-Bus client, for portals, accessibility and input methods.
+pub const dbus = @import("linux/dbus.zig");
 const sys = @import("linux/sys.zig");
 const system = @import("linux/system.zig");
 const wayland = @import("linux/wayland.zig");

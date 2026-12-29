@@ -950,7 +950,7 @@ pub fn parseMessage(bytes: []const u8) DecodeError!Message {
     const serial = readU32(bytes[8..12], big);
     if (serial == 0) return error.BadHeader;
     var m: Message = .{
-        .kind = @enumFromInt(bytes[1]),
+        .kind = @fromBackingInt(@intCast(bytes[1])),
         .flags = @bitCast(bytes[2]),
         .serial = serial,
         .big_endian = big,
@@ -961,7 +961,7 @@ pub fn parseMessage(bytes: []const u8) DecodeError!Message {
     var have_sig = false;
     while (fields.more()) {
         var f = try fields.structure();
-        const code: Field = @enumFromInt(try f.byte());
+        const code: Field = @fromBackingInt(@intCast(try f.byte()));
         var v = try f.variant();
         const want: u8 = switch (code) {
             .path => 'o',
@@ -1056,7 +1056,7 @@ pub fn encodeMessage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), h: Header,
         out.* = w.buf;
     }
     try w.byte('l');
-    try w.byte(@intFromEnum(h.kind));
+    try w.byte(@backingInt(h.kind));
     try w.byte(@bitCast(h.flags));
     try w.byte(1);
     try w.uint32(@intCast(body.len));
@@ -1065,7 +1065,7 @@ pub fn encodeMessage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), h: Header,
     inline for (.{ .{ "path", Field.path, "o" }, .{ "interface", Field.interface, "s" }, .{ "member", Field.member, "s" }, .{ "error_name", Field.error_name, "s" }, .{ "destination", Field.destination, "s" } }) |spec| {
         if (@field(h, spec[0])) |v| {
             try w.beginStruct();
-            try w.byte(@intFromEnum(spec[1]));
+            try w.byte(@backingInt(spec[1]));
             try w.beginVariant(spec[2]);
             if (spec[2][0] == 'o') try w.objectPath(v) else try w.string(v);
             try w.endVariant();
@@ -1073,9 +1073,9 @@ pub fn encodeMessage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), h: Header,
         }
     }
     if (h.reply_serial != 0) {
-        try w.put(.{ @intFromEnum(Field.reply_serial), Variant(u32){ .value = h.reply_serial } });
+        try w.put(.{ @backingInt(Field.reply_serial), Variant(u32){ .value = h.reply_serial } });
     }
-    if (sig.len > 0) try w.put(.{ @intFromEnum(Field.signature), Variant(Signature){ .value = .{ .sig = sig } } });
+    if (sig.len > 0) try w.put(.{ @backingInt(Field.signature), Variant(Signature){ .value = .{ .sig = sig } } });
     try w.endArray();
     try w.pad(8);
     if (w.buf.items.len - start + body.len > @min(limit, max_message_size)) return error.MessageTooLarge;
@@ -1487,7 +1487,7 @@ pub const Connection = struct {
         const answer = try self.callArgs(busCall("RequestName"), .{ name, @as(u32, @bitCast(flags)) }, timeout_ns);
         if (answer.kind != .method_return) return error.CallFailed;
         var r = answer.reader();
-        return @enumFromInt(try r.uint32());
+        return @fromBackingInt(@intCast(try r.uint32()));
     }
 
     /// Answer `call` with the body written so far, unless it asked for no reply.

@@ -1,41 +1,213 @@
-//! Desktop state that belongs to no window: colour theme, power and locales.
+//! Desktop state that belongs to no window: colour theme, accent colour,
+//! contrast and motion preferences, power and locales.
 //!
-//! The theme comes from the XDG desktop portal over zer0's own D-Bus client
-//! when one is available (see `dbus.zig`), with `GTK_THEME` and
-//! `ZER0_THEME` as fallbacks. Power comes from `/sys/class/power_supply`.
+//! Appearance comes from the XDG desktop portal's Settings interface over
+//! zer0's own D-Bus client (`dbus.zig`), live through `fd()`/`dispatch()`,
+//! with `ZER0_THEME` and `GTK_THEME` as fallbacks. Power comes from
+//! `/sys/class/power_supply`.
 const std = @import("std");
 const types = @import("../types.zig");
 const sys = @import("sys.zig");
 const dbus = @import("dbus.zig");
 
+const portal_name = "org.freedesktop.portal.Desktop";
+const portal_path = "/org/freedesktop/portal/desktop";
+const settings_iface = "org.freedesktop.portal.Settings";
+/// How long `init` waits for the portal before carrying on. Late answers
+/// still arrive through `dispatch`.
+const startup_timeout_ns = 250 * std.time.ns_per_ms;
+
+const Setting = enum {
+    color_scheme,
+    accent_color,
+    contrast,
+    enable_animations,
+
+    fn namespace(s: Setting) []const u8 {
+        return if (s == .enable_animations) "org.gnome.desktop.interface" else "org.freedesktop.appearance";
+    }
+
+    fn key(s: Setting) []const u8 {
+        return switch (s) {
+            .color_scheme => "color-scheme",
+            .accent_color => "accent-color",
+            .contrast => "contrast",
+            .enable_animations => "enable-animations",
+        };
+    }
+
+    fn find(ns: []const u8, k: []const u8) ?Setting {
+        for (std.enums.values(Setting)) |s| {
+            if (std.mem.eql(u8, s.namespace(), ns) and std.mem.eql(u8, s.key(), k)) return s;
+        }
+        return null;
+    }
+};
+
+/// An outstanding portal read: its serial, and whether it already fell
+/// back from `ReadOne` to the older `Read`.
+const Pending = struct { serial: u32 = 0, legacy: bool = false };
+
 pub const System = struct {
     allocator: std.mem.Allocator,
+    env_theme: types.Theme,
     cached_theme: types.Theme,
+    bus: ?dbus.Connection = null,
+    pending: [std.enums.values(Setting).len]Pending = @splat(.{}),
+    /// Portal `color-scheme`: 0 no preference, 1 dark, 2 light.
+    color_scheme: u32 = 0,
+    accent: ?[3]f32 = null,
+    high_contrast: bool = false,
+    reduce_motion: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) System {
-        return .{ .allocator = allocator, .cached_theme = themeFromEnv() };
+        const env_theme = themeFromEnv();
+        var self: System = .{ .allocator = allocator, .env_theme = env_theme, .cached_theme = env_theme };
+        self.bus = dbus.Connection.session(allocator, .{ .timeout_ns = startup_timeout_ns }) catch null;
+        if (self.bus != null) self.startPortal() catch self.dropBus();
+        self.cached_theme = self.computeTheme();
+        return self;
     }
 
     pub fn deinit(self: *System) void {
+        self.dropBus();
         self.* = undefined;
+    }
+
+    fn dropBus(self: *System) void {
+        if (self.bus) |*b| b.deinit();
+        self.bus = null;
+    }
+
+    /// Subscribe to changes, then ask for every setting in one burst and
+    /// give the portal a short while to answer.
+    fn startPortal(self: *System) dbus.Error!void {
+        const b = &self.bus.?;
+        try b.addMatch(.{ .sender = portal_name, .path = portal_path, .interface = settings_iface, .member = "SettingChanged" });
+        for (std.enums.values(Setting)) |s| try self.request(s, false);
+        const deadline = sys.nowNs() + startup_timeout_ns;
+        while (self.waiting()) {
+            while (try b.dispatch()) |m| self.handle(&m);
+            const now = sys.nowNs();
+            if (!self.waiting() or now >= deadline or !try b.wait(deadline - now)) break;
+        }
+    }
+
+    fn waiting(self: *const System) bool {
+        for (self.pending) |p| if (p.serial != 0) return true;
+        return false;
+    }
+
+    fn request(self: *System, s: Setting, legacy: bool) dbus.Error!void {
+        const h = dbus.methodCall(portal_name, portal_path, settings_iface, if (legacy) "Read" else "ReadOne");
+        self.pending[@backingInt(s)] = .{ .serial = try self.bus.?.sendArgs(h, .{ s.namespace(), s.key() }), .legacy = legacy };
+    }
+
+    fn handle(self: *System, m: *const dbus.Message) void {
+        if (m.isSignal(settings_iface, "SettingChanged")) {
+            if (!std.mem.eql(u8, m.path orelse "", portal_path)) return;
+            var r = m.reader();
+            const ns = r.string() catch return;
+            const k = r.string() catch return;
+            if (Setting.find(ns, k)) |s| self.apply(s, &r);
+            return;
+        }
+        for (&self.pending, 0..) |*p, i| {
+            if (p.serial == 0 or !m.isReplyTo(p.serial)) continue;
+            const s: Setting = @fromBackingInt(@intCast(i));
+            const legacy = p.legacy;
+            p.* = .{};
+            if (m.kind == .method_return) {
+                var r = m.reader();
+                self.apply(s, &r);
+            } else if (!legacy and std.mem.eql(u8, m.error_name orelse "", "org.freedesktop.DBus.Error.UnknownMethod")) {
+                // Portal versions before 2 only have `Read`.
+                self.request(s, true) catch {};
+            }
+            return;
+        }
+    }
+
+    /// Store a setting from a reader positioned at its variant. `Read`
+    /// wraps the value in a second variant, so unwrap as many as there are.
+    fn apply(self: *System, s: Setting, r: *dbus.Reader) void {
+        var v = r.variant() catch return;
+        while (v.peek() == 'v') v = v.variant() catch return;
+        switch (s) {
+            .color_scheme => self.color_scheme = readUint(&v) orelse 0,
+            .contrast => self.high_contrast = (readUint(&v) orelse 0) == 1,
+            .enable_animations => self.reduce_motion = !(v.boolean() catch true),
+            .accent_color => self.accent = readAccent(&v),
+        }
+    }
+
+    fn computeTheme(self: *const System) types.Theme {
+        return switch (self.color_scheme) {
+            1 => .dark,
+            2 => .light,
+            else => self.env_theme,
+        };
     }
 
     /// Descriptor to poll for live setting changes, if any.
     pub fn fd(self: *const System) ?sys.fd_t {
-        _ = self;
-        return null;
+        return if (self.bus) |*b| b.fd() else null;
     }
 
-    /// Process readable input on `fd()`. Returns a new theme when it changed.
+    /// Process readable input on `fd()`. Returns the new theme when it
+    /// changed; accent, contrast and motion are updated in place.
     pub fn dispatch(self: *System) ?types.Theme {
-        _ = self;
-        return null;
+        const b = if (self.bus) |*b| b else return null;
+        while (true) {
+            const m = b.dispatch() catch {
+                self.dropBus();
+                break;
+            } orelse break;
+            self.handle(&m);
+        }
+        const before = self.cached_theme;
+        self.cached_theme = self.computeTheme();
+        return if (self.cached_theme != before) self.cached_theme else null;
     }
 
     pub fn theme(self: *const System) types.Theme {
         return self.cached_theme;
     }
+
+    /// The desktop accent colour as sRGB components in 0..1, if set.
+    pub fn accentColor(self: *const System) ?[3]f32 {
+        return self.accent;
+    }
+
+    pub fn highContrast(self: *const System) bool {
+        return self.high_contrast;
+    }
+
+    /// True when the desktop asks for fewer animations.
+    pub fn reduceMotion(self: *const System) bool {
+        return self.reduce_motion;
+    }
 };
+
+fn readUint(r: *dbus.Reader) ?u32 {
+    return switch (r.peek() orelse return null) {
+        'u' => r.uint32() catch null,
+        'i' => std.math.cast(u32, r.int32() catch return null),
+        else => null,
+    };
+}
+
+/// `(ddd)` with every component in 0..1; anything else means "not set".
+fn readAccent(r: *dbus.Reader) ?[3]f32 {
+    var c = r.structure() catch return null;
+    var out: [3]f32 = undefined;
+    for (&out) |*o| {
+        const d = c.double() catch return null;
+        if (!(d >= 0 and d <= 1)) return null;
+        o.* = @floatCast(d);
+    }
+    return if (c.more()) null else out;
+}
 
 fn themeFromEnv() types.Theme {
     if (sys.env("ZER0_THEME")) |v| {
@@ -158,4 +330,39 @@ test "power info does not fail" {
 
 test {
     _ = dbus;
+}
+
+fn applyBody(sys_: *System, s: Setting, body: anytype) !void {
+    var w: dbus.Writer = .init(std.testing.allocator);
+    defer w.deinit();
+    try w.put(body);
+    var r = try dbus.Reader.init(w.bytes(), w.signature(), false);
+    sys_.apply(s, &r);
+}
+
+test "portal values map to theme, accent, contrast and motion" {
+    const V = dbus.Variant;
+    var s: System = .{ .allocator = std.testing.allocator, .env_theme = .unknown, .cached_theme = .unknown };
+    try applyBody(&s, .color_scheme, V(u32){ .value = 1 });
+    try std.testing.expectEqual(types.Theme.dark, s.computeTheme());
+    // `Read` (portal version 1) wraps the value in a second variant.
+    try applyBody(&s, .color_scheme, V(V(u32)){ .value = .{ .value = 2 } });
+    try std.testing.expectEqual(types.Theme.light, s.computeTheme());
+    try applyBody(&s, .color_scheme, V(u32){ .value = 0 });
+    try std.testing.expectEqual(types.Theme.unknown, s.computeTheme());
+    s.env_theme = .dark;
+    try std.testing.expectEqual(types.Theme.dark, s.computeTheme());
+    try applyBody(&s, .accent_color, V(struct { f64, f64, f64 }){ .value = .{ 0.2, 0.4, 1.0 } });
+    try std.testing.expectEqual([3]f32{ 0.2, 0.4, 1.0 }, s.accentColor().?);
+    try applyBody(&s, .accent_color, V(struct { f64, f64, f64 }){ .value = .{ -1, 0, 0 } });
+    try std.testing.expect(s.accentColor() == null);
+    try applyBody(&s, .contrast, V(u32){ .value = 1 });
+    try std.testing.expect(s.highContrast());
+    try applyBody(&s, .enable_animations, V(bool){ .value = false });
+    try std.testing.expect(s.reduceMotion());
+    // A value of the wrong type leaves a sane default.
+    try applyBody(&s, .color_scheme, V([]const u8){ .value = "dark" });
+    try std.testing.expectEqual(@as(u32, 0), s.color_scheme);
+    try std.testing.expectEqual(Setting.contrast, Setting.find("org.freedesktop.appearance", "contrast").?);
+    try std.testing.expect(Setting.find("org.freedesktop.appearance", "nope") == null);
 }

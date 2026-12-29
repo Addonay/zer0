@@ -230,6 +230,22 @@ pub fn build(b: *std.Build) !void {
     run_os_probe.addPassthruArgs();
     b.step("os-probe", "Open one zer0.os window and print its events").dependOn(&run_os_probe.step);
 
+    // dbus-probe: end-to-end checks of zer0's D-Bus client (scripts/verify_os_dbus.sh).
+    const dbus_probe_exe = b.addExecutable(.{
+        .name = "zer0-dbus-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/dbus_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    const install_dbus_probe = b.addInstallArtifact(dbus_probe_exe, .{});
+    const run_dbus_probe = b.addRunArtifact(dbus_probe_exe);
+    run_dbus_probe.addPassthruArgs();
+    run_dbus_probe.step.dependOn(&install_dbus_probe.step);
+    b.step("dbus-probe", "Run zer0's D-Bus end-to-end probe").dependOn(&run_dbus_probe.step);
+
     const tests = b.addTest(.{
         .name = "zer0",
         .root_module = lib,
