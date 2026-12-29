@@ -17,6 +17,8 @@
 //!   --lock locked|confined           constrain the pointer once mapped or entered
 //!   --mode MODE                      initial normal|maximized|fullscreen|minimized
 //!   --set-mode MODE                  change the mode after the first frame
+//!   --set-title TEXT                 change the title after the first frame
+//!   --set-decorations system|none    change the decorations after the first frame
 //!   --clip-file PATH                 own the clipboard with a file's bytes
 //!   --press-actions                  left press: startMove, right: startResize,
 //!                                    middle: showWindowMenu, requestAttention, activate
@@ -87,6 +89,8 @@ pub fn main(init: std.process.Init) !void {
     var lock: os.PointerLock = .none;
     var mode: os.WindowMode = .normal;
     var set_mode: ?os.WindowMode = null;
+    var set_title: ?[]const u8 = null;
+    var set_decorations: ?os.Decorations = null;
     var clip_file: ?[]const u8 = null;
     var press_actions = false;
     while (args.next()) |a| {
@@ -122,6 +126,10 @@ pub fn main(init: std.process.Init) !void {
             mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
         } else if (std.mem.eql(u8, a, "--set-mode")) {
             set_mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--set-title")) {
+            set_title = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, a, "--set-decorations")) {
+            set_decorations = std.meta.stringToEnum(os.Decorations, args.next() orelse return error.MissingValue) orelse return error.BadDecorations;
         } else if (std.mem.eql(u8, a, "--clip-file")) {
             clip_file = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--press-actions")) {
@@ -174,6 +182,14 @@ pub fn main(init: std.process.Init) !void {
                     if (set_mode) |m| {
                         set_mode = null;
                         win.setMode(m);
+                    }
+                    if (set_title) |new_title| {
+                        set_title = null;
+                        win.setTitle(new_title);
+                    }
+                    if (set_decorations) |d| {
+                        set_decorations = null;
+                        win.setDecorations(d);
                     }
                 },
                 .visible => |v| if (v and !asked) {

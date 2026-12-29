@@ -2,7 +2,8 @@
 //!
 //! Speaks the protocol straight through libwayland-client (see wl_proto.zig)
 //! with no generated C, libdecor or helper threads: xdg-shell windows with
-//! server-side decorations when offered, fractional scaling through a
+//! server-side decorations when offered and zer0's own frame otherwise
+//! (wl_frame.zig), fractional scaling through a
 //! viewport, xkbcommon keyboards with client-side repeat folded into the poll
 //! timeout, text-input-v3, clipboard and primary selection served and read
 //! through non-blocking pipes, drag and drop, cursor-shape-v1 with an
@@ -14,6 +15,7 @@ const sys = @import("sys.zig");
 const keymap = @import("keymap.zig");
 const wl = @import("wl_proto.zig");
 const xcursor = @import("wl_cursor.zig");
+const wf = @import("wl_frame.zig");
 
 const Event = types.Event;
 const Modifiers = types.Modifiers;
@@ -37,6 +39,7 @@ const SigSet = [1024 / @bitSizeOf(c_ulong)]c_ulong;
 /// Globals bound once from the registry. The field type names the protocol.
 const Globals = struct {
     compositor: ?*wl.wl_compositor.Object = null,
+    subcompositor: ?*wf.wl_subcompositor.Object = null,
     shm: ?*wl.wl_shm.Object = null,
     wm_base: ?*wl.xdg_wm_base.Object = null,
     data_devices: ?*wl.wl_data_device_manager.Object = null,
@@ -120,6 +123,8 @@ pub const Platform = struct {
     dead: bool = false,
     /// Startup roundtrips are over; outputs found later count as added.
     ready: bool = false,
+    /// The theme frames were last drawn in.
+    theme: types.Theme = .unknown,
 
     fn gpa(self: *const Platform) std.mem.Allocator {
         return self.core.allocator;
@@ -234,6 +239,13 @@ pub const Platform = struct {
         return null;
     }
 
+    /// The window and frame part a surface belongs to, for frame subsurfaces.
+    fn frameFor(self: *const Platform, surface: ?*wl.Proxy) ?FramePart {
+        const s = surface orelse return null;
+        for (self.windows.items) |w| if (w.frame) |f| if (f.partOf(s)) |part| return .{ .w = w, .part = part };
+        return null;
+    }
+
     fn outputFor(self: *const Platform, out: ?*wl.Proxy) ?*Output {
         const o = out orelse return null;
         for (self.outputs.items) |item| if (wl.proxy(item.output) == o) return item;
@@ -269,6 +281,12 @@ pub const Platform = struct {
         if (self.dead) {
             _ = sys.pollFds(extra, timeout_ns);
             return;
+        }
+        // root.zig reads theme changes after the backend pumps; redraw frames on the next pass.
+        const theme = self.core.theme();
+        if (theme != self.theme) {
+            self.theme = theme;
+            for (self.windows.items) |w| w.syncFrame(true);
         }
         const d = self.display;
         while (wl.c.wl_display_prepare_read(d) != 0) {
@@ -510,6 +528,8 @@ pub const Platform = struct {
         return cc;
     }
 };
+
+const FramePart = struct { w: *Window, part: wf.Part };
 
 const CachedCursor = struct {
     cursor: types.Cursor,
@@ -872,7 +892,7 @@ const Output = struct {
         const id = displayId(self.name);
         if (self.plat.ready) self.plat.core.push(.{ .data = if (self.announced) .{ .display_changed = id } else .{ .display_added = id } });
         self.announced = true;
-        for (self.plat.windows.items) |w| w.updateScale();
+        for (self.plat.windows.items) |w| w.rescale();
     }
 };
 
@@ -906,6 +926,10 @@ const Seat = struct {
     cursor_surface: ?*wl.wl_surface.Object = null,
 
     focus: ?*Window = null,
+    /// The window whose frame the pointer is over; `focus` is null then.
+    frame_win: ?*Window = null,
+    frame_part: wf.Part = .top,
+    frame_hit: wf.Hit = .none,
     x: f32 = 0,
     y: f32 = 0,
     enter_serial: u32 = 0,
@@ -1005,6 +1029,7 @@ const Seat = struct {
     /// Clear every reference to a window that is going away.
     fn forget(self: *Seat, w: *Window) void {
         if (self.focus == w) self.focus = null;
+        self.forgetFrame(w);
         if (self.kb_focus == w) {
             self.kb_focus = null;
             self.repeat_key = 0;
@@ -1018,6 +1043,12 @@ const Seat = struct {
         for (self.tools.items) |t| if (t.win == w) {
             t.win = null;
         };
+    }
+
+    fn forgetFrame(self: *Seat, w: *Window) void {
+        if (self.frame_win != w) return;
+        self.frame_win = null;
+        self.frame_hit = .none;
     }
 
     fn onSeat(self: *Seat, _: *wl.wl_seat.Object, ev: wl.wl_seat.Ev, a: [*]Arg) void {
@@ -1051,6 +1082,7 @@ const Seat = struct {
             dropDevice(self.pointer.?, 3);
             self.pointer = null;
             self.focus = null;
+            self.frame_win = null;
         }
     }
 
@@ -1058,24 +1090,42 @@ const Seat = struct {
         switch (ev) {
             .enter => {
                 self.enter_serial = a[0].u;
-                self.focus = self.plat.windowFor(a[1].o);
                 self.x = wl.fixed(a[2]);
                 self.y = wl.fixed(a[3]);
+                if (self.plat.frameFor(a[1].o)) |f| {
+                    self.frame_win = f.w;
+                    self.frame_part = f.part;
+                    self.frame_hit = f.w.frameHit(self.framePos(f.w));
+                    f.w.frameHover(self.frame_hit);
+                    return self.applyCursor();
+                }
+                self.focus = self.plat.windowFor(a[1].o);
                 const w = self.focus orelse return;
                 w.push(.{ .pointer_enter = .{ .x = self.x, .y = self.y } });
                 self.applyCursor();
             },
             .leave => {
+                if (self.frame_win) |w| w.frameHover(.none);
+                self.frame_win = null;
+                self.frame_hit = .none;
                 if (self.focus) |w| w.push(.pointer_leave);
                 self.focus = null;
             },
             .motion => {
                 self.x = wl.fixed(a[1]);
                 self.y = wl.fixed(a[2]);
+                if (self.frame_win) |w| {
+                    const hit = w.frameHit(self.framePos(w));
+                    if (hit == self.frame_hit) return;
+                    self.frame_hit = hit;
+                    w.frameHover(hit);
+                    return self.applyCursor();
+                }
                 if (self.focus) |w| w.push(.{ .pointer_motion = .{ .x = self.x, .y = self.y } });
             },
             .button => {
                 self.plat.noteSerial(self, a[0].u);
+                if (self.frame_win) |w| return self.frameButton(w, a[2].u, a[3].u == 1);
                 const w = self.focus orelse return;
                 const code = a[2].u;
                 const button: types.MouseButton = switch (code) {
@@ -1139,13 +1189,36 @@ const Seat = struct {
         if (ax.stop) w.push(.{ .scroll = .{ .source = ax.source, .phase = .stop, .inverted = ax.inverted, .x = self.x, .y = self.y } });
     }
 
+    /// The pointer in content coordinates while it is over a frame part.
+    fn framePos(self: *const Seat, w: *const Window) types.LogicalPoint {
+        const o = w.frame.?.origin(self.frame_part);
+        return .{ .x = o.x + self.x, .y = o.y + self.y };
+    }
+
+    fn frameButton(self: *Seat, w: *Window, code: u32, down: bool) void {
+        const p = self.framePos(w);
+        const hit = w.frameHit(p);
+        switch (code) {
+            0x110 => if (down) {
+                w.framePress(self, hit, self.clicks.press(.left, sys.nowNs(), p.x, p.y));
+            } else w.frameRelease(hit),
+            0x111 => if (down and hit == .caption) wl.call(w.toplevel, .show_window_menu, .{ self.seat, self.plat.serial, int(p.x), int(p.y) }),
+            else => {},
+        }
+    }
+
     fn applyCursor(self: *Seat) void {
         const ptr = self.pointer orelse return;
+        if (self.frame_win) |w| return self.showCursor(ptr, w, self.frame_hit.cursor());
         const w = self.focus orelse return;
         if (!w.cursor_visible or w.lock == .locked) return wl.call(ptr, .set_cursor, .{ self.enter_serial, null, 0, 0 });
-        if (self.cursor_shape) |dev| return wl.call(dev, .set_shape, .{ self.enter_serial, shapeOf(w.cursor) });
+        self.showCursor(ptr, w, w.cursor);
+    }
+
+    fn showCursor(self: *Seat, ptr: *wl.wl_pointer.Object, w: *const Window, cursor: types.Cursor) void {
+        if (self.cursor_shape) |dev| return wl.call(dev, .set_shape, .{ self.enter_serial, shapeOf(cursor) });
         const scale: u32 = @intFromFloat(@max(1, @ceil(w.win.state.scale)));
-        const cc = self.plat.cursorBuffer(w.cursor, scale) orelse return;
+        const cc = self.plat.cursorBuffer(cursor, scale) orelse return;
         if (self.cursor_surface == null) self.cursor_surface = wl.create(self.plat.g.compositor.?, .create_surface, .{});
         const surf = self.cursor_surface orelse return;
         wl.call(surf, .set_buffer_scale, .{scale});
@@ -1340,6 +1413,12 @@ const Seat = struct {
         switch (ev) {
             .down => {
                 self.plat.noteSerial(self, a[0].u);
+                if (self.plat.frameFor(a[2].o)) |f| {
+                    const o = f.w.frame.?.origin(f.part);
+                    const hit = f.w.frameHit(.{ .x = o.x + wl.fixed(a[4]), .y = o.y + wl.fixed(a[5]) });
+                    if (hit.isButton()) return f.w.frameAction(hit);
+                    return f.w.framePress(self, hit, 1);
+                }
                 const w = self.plat.windowFor(a[2].o) orelse return;
                 for (&self.touches) |*t| if (t.win == null) {
                     t.* = .{ .id = a[3].i, .win = w, .x = wl.fixed(a[4]), .y = wl.fixed(a[5]) };
@@ -1705,8 +1784,23 @@ pub const Window = struct {
     max_size: ?types.LogicalSize = null,
     resizable: bool = true,
     decorations: types.Decorations,
+    /// The compositor draws the frame. Assumed while a decoration manager
+    /// exists and has not answered yet, so no frame flashes up first.
     server_decorated: bool = false,
     reported: struct { logical: types.LogicalSize = .{ .width = 0, .height = 0 }, scale: f32 = 0, decorations: ?bool = null } = .{},
+    /// zer0's own frame, while `framed()`.
+    frame: ?*wf.Frame = null,
+    frame_mode: wf.Mode = .normal,
+    frame_hover: wf.Hit = .none,
+    frame_pressed: wf.Hit = .none,
+    /// Building the frame failed; the application has to draw one.
+    frame_failed: bool = false,
+    /// The window geometry last sent; once sent it has to be kept current.
+    geometry: ?wf.Box = null,
+    /// Frame insets included in the size limits last sent.
+    limit_insets: wf.Insets = .{},
+    title: [256]u8 = undefined,
+    title_len: usize = 0,
     /// Scales the compositor prefers, 0 until announced, and our guess before.
     fractional_120: u32 = 0,
     buffer_scale: i32 = 0,
@@ -1761,6 +1855,7 @@ pub const Window = struct {
         if (g.decorations) |m| {
             self.decoration = wl.create(m, .get_toplevel_decoration, .{toplevel});
             if (self.decoration) |d| wl.listen(d, self, onDecoration);
+            self.server_decorated = self.decoration != null;
             self.requestDecorations();
         }
         self.setTitle(options.title);
@@ -1793,6 +1888,7 @@ pub const Window = struct {
             break;
         };
         if (self.frame_cb) |cb| wl.release(cb);
+        if (self.frame) |f| f.destroy();
         dropOpt(&self.token);
         dropOpt(&self.locked);
         dropOpt(&self.confined);
@@ -1845,22 +1941,34 @@ pub const Window = struct {
         const activated = self.has(4);
         var mode: types.WindowMode = if (self.has(2)) .fullscreen else if (self.has(1)) .maximized else .normal;
         if (st.mode == .minimized and !activated) mode = .minimized;
+        const tiled = self.pending.states & tiled_states != 0;
+        self.frame_mode = if (self.has(2)) .fullscreen else if (self.has(1)) .maximized else if (tiled) .tiled else .normal;
+        // Configured sizes are window geometry, which includes our frame.
+        const ins = self.frameInsets();
+        const fx: f32 = @floatFromInt(ins.left + ins.right);
+        const fy: f32 = @floatFromInt(ins.top + ins.bottom);
         if (self.pending.width > 0 and self.pending.height > 0) {
-            const size: types.LogicalSize = .{ .width = @floatFromInt(self.pending.width), .height = @floatFromInt(self.pending.height) };
-            self.logical = if (mode == .normal and self.pending.states & tiled_states == 0) self.clamp(size) else size;
+            const size: types.LogicalSize = .{
+                .width = @max(1, @as(f32, @floatFromInt(self.pending.width)) - fx),
+                .height = @max(1, @as(f32, @floatFromInt(self.pending.height)) - fy),
+            };
+            self.logical = if (mode == .normal and !tiled) self.clamp(size) else size;
         } else {
             var size = self.clamp(self.wanted);
-            if (self.pending.bounds[0] > 0) size.width = @min(size.width, @as(f32, @floatFromInt(self.pending.bounds[0])));
-            if (self.pending.bounds[1] > 0) size.height = @min(size.height, @as(f32, @floatFromInt(self.pending.bounds[1])));
+            if (self.pending.bounds[0] > 0) size.width = @max(1, @min(size.width, @as(f32, @floatFromInt(self.pending.bounds[0])) - fx));
+            if (self.pending.bounds[1] > 0) size.height = @max(1, @min(size.height, @as(f32, @floatFromInt(self.pending.bounds[1])) - fy));
             self.logical = size;
         }
         if (first) self.guessScale();
-        self.updateScale();
+        const resized = self.updateScale();
         self.reportDecorations();
         if (mode != st.mode) self.push(.{ .mode = mode });
         const visible = !self.has(9);
         if (first or visible != st.visible) self.push(.{ .visible = visible });
         if (activated != st.focused) self.push(.{ .focus = activated });
+        // A new size reaches the screen with the application's next frame;
+        // anything else the frame shows needs a commit of its own.
+        self.syncFrame(!resized);
         if (first) {
             if (self.activate_on_map) self.useStartupToken();
             self.push(.frame);
@@ -1904,11 +2012,12 @@ pub const Window = struct {
 
     /// Report size, scale and pixel size when they change, and keep the
     /// surface's viewport (any scale) or buffer scale (integers) in step.
-    fn updateScale(self: *Window) void {
-        if (!self.configured) return;
+    /// Returns true when it reported a change.
+    fn updateScale(self: *Window) bool {
+        if (!self.configured) return false;
         const logical = self.logical;
         const s = self.scale();
-        if (logical.eql(self.reported.logical) and s == self.reported.scale) return;
+        if (logical.eql(self.reported.logical) and s == self.reported.scale) return false;
         if (self.viewport) |vp| {
             wl.call(vp, .set_destination, .{ int(logical.width), int(logical.height) });
         } else if (int(s) != self.applied_buffer_scale) {
@@ -1922,15 +2031,141 @@ pub const Window = struct {
             .pixels = .{ .width = @intFromFloat(@round(logical.width * s)), .height = @intFromFloat(@round(logical.height * s)) },
             .scale = s,
         } });
-        for (self.plat.seats.items) |seat| if (seat.focus == self and seat.cursor_shape == null) seat.applyCursor();
+        for (self.plat.seats.items) |seat| if ((seat.focus == self or seat.frame_win == self) and seat.cursor_shape == null) seat.applyCursor();
+        return true;
     }
 
+    /// Size or scale changed outside a configure.
+    fn rescale(self: *Window) void {
+        if (self.updateScale()) self.syncFrame(false);
+    }
+
+    /// `decorations = true` tells the application to draw its own frame:
+    /// it asked for none, or neither the compositor nor zer0 can draw one.
     fn reportDecorations(self: *Window) void {
         if (!self.configured) return;
-        const client = self.decorations == .none or !self.server_decorated;
+        const client = self.decorations == .none or (!self.server_decorated and !self.canFrame());
         if (self.reported.decorations == client) return;
         self.reported.decorations = client;
         self.push(.{ .decorations = client });
+    }
+
+    // ---- zer0's frame --------------------------------------------------------
+
+    fn canFrame(self: *const Window) bool {
+        return !self.frame_failed and self.plat.g.subcompositor != null and self.plat.g.shm != null;
+    }
+
+    /// zer0 draws the frame: system decorations wanted, the compositor declines.
+    fn framed(self: *const Window) bool {
+        return self.decorations == .system and !self.server_decorated and self.canFrame();
+    }
+
+    fn frameLayout(self: *const Window) wf.Layout {
+        return .{ .width = int(self.logical.width), .height = int(self.logical.height), .mode = self.frame_mode, .resizable = self.resizable };
+    }
+
+    fn frameInsets(self: *const Window) wf.Insets {
+        return if (self.framed()) self.frameLayout().insets() else .{};
+    }
+
+    fn frameHit(self: *const Window, p: types.LogicalPoint) wf.Hit {
+        return self.frameLayout().hit(p.x, p.y);
+    }
+
+    /// Create, update or remove the frame and keep the window geometry and
+    /// size limits in step. With `look_only` nothing waits for the
+    /// application's next frame, so the content surface is committed here.
+    fn syncFrame(self: *Window, look_only: bool) void {
+        if (!self.configured) return;
+        const layout = self.frameLayout();
+        var commit = false;
+        if (self.framed() and self.frame == null) {
+            const g = &self.plat.g;
+            self.frame = wf.Frame.create(self.plat.gpa(), .{ .compositor = g.compositor.?, .subcompositor = g.subcompositor.?, .shm = g.shm.?, .viewporter = g.viewporter }, self.surface) catch blk: {
+                self.frame_failed = true;
+                self.reportDecorations();
+                break :blk null;
+            };
+        } else if (!self.framed()) if (self.frame) |f| {
+            for (self.plat.seats.items) |seat| seat.forgetFrame(self);
+            f.destroy();
+            self.frame = null;
+            self.frame_hover = .none;
+            self.frame_pressed = .none;
+            commit = true;
+        };
+        if (self.frame) |f| commit = f.update(.{
+            .layout = layout,
+            .scale = self.scale(),
+            .dark = self.plat.core.theme() == .dark,
+            .focused = self.win.state.focused,
+            .hover = self.frame_hover,
+            .pressed = self.frame_pressed,
+            .title = self.title[0..self.title_len],
+        }) or commit;
+        if (self.frame != null or self.geometry != null) {
+            const geo: wf.Box = if (self.frame != null) layout.geometry() else .{ .w = layout.width, .h = layout.height };
+            if (self.geometry == null or !std.meta.eql(self.geometry.?, geo)) {
+                wl.call(self.xdg_surface, .set_window_geometry, .{ geo.x, geo.y, geo.w, geo.h });
+                self.geometry = geo;
+                commit = true;
+            }
+        }
+        if (!self.frameInsets().eql(self.limit_insets)) {
+            self.sendSizeLimits();
+            commit = true;
+        }
+        if (commit and look_only) wl.call(self.surface, .commit, .{});
+    }
+
+    /// Hover only changes pixels over the buttons.
+    fn frameHover(self: *Window, hit: wf.Hit) void {
+        const hover: wf.Hit = if (hit.isButton()) hit else .none;
+        const pressed: wf.Hit = if (hit == .none) .none else self.frame_pressed;
+        if (hover == self.frame_hover and pressed == self.frame_pressed) return;
+        self.frame_hover = hover;
+        self.frame_pressed = pressed;
+        self.syncFrame(true);
+    }
+
+    fn framePress(self: *Window, seat: *Seat, hit: wf.Hit, clicks: u8) void {
+        if (hit.isButton()) {
+            self.frame_pressed = hit;
+            return self.syncFrame(true);
+        }
+        if (hit == .caption) {
+            if (clicks == 2 and self.resizable) {
+                seat.clicks.reset();
+                return self.toggleMaximized();
+            }
+            return wl.call(self.toplevel, .move, .{ seat.seat, self.plat.serial });
+        }
+        if (hit.edge()) |e| self.resizeWith(seat, e);
+    }
+
+    /// A button fires when released over the button it was pressed on.
+    fn frameRelease(self: *Window, hit: wf.Hit) void {
+        const pressed = self.frame_pressed;
+        if (pressed == .none) return;
+        self.frame_pressed = .none;
+        self.syncFrame(true);
+        if (hit == pressed) self.frameAction(hit);
+    }
+
+    fn frameAction(self: *Window, hit: wf.Hit) void {
+        switch (hit) {
+            .close => self.push(.close_requested),
+            .maximize => self.toggleMaximized(),
+            .minimize => self.setMode(.minimized),
+            else => {},
+        }
+    }
+
+    fn toggleMaximized(self: *Window) void {
+        if (self.win.state.mode == .maximized) {
+            wl.call(self.toplevel, .unset_maximized, .{});
+        } else wl.call(self.toplevel, .set_maximized, .{});
     }
 
     fn onSurface(self: *Window, _: *wl.wl_surface.Object, ev: wl.wl_surface.Ev, a: [*]Arg) void {
@@ -1943,7 +2178,7 @@ pub const Window = struct {
             .leave => if (self.plat.outputFor(a[0].o)) |o| self.outputLeft(o.name),
             .preferred_buffer_scale => {
                 self.buffer_scale = @max(1, a[0].i);
-                self.updateScale();
+                self.rescale();
             },
             .preferred_buffer_transform => {},
         }
@@ -1964,17 +2199,17 @@ pub const Window = struct {
             const id = displayId(self.entered.items[0]);
             if (id != self.win.state.display) self.push(.{ .window_display = id });
         }
-        self.updateScale();
+        self.rescale();
     }
 
     fn onFractional(self: *Window, _: *wl.wp_fractional_scale_v1.Object, _: wl.wp_fractional_scale_v1.Ev, a: [*]Arg) void {
         self.fractional_120 = @max(1, a[0].u);
-        self.updateScale();
+        self.rescale();
     }
 
+    /// The xdg_surface configure that follows applies the new mode.
     fn onDecoration(self: *Window, _: *wl.zxdg_toplevel_decoration_v1.Object, _: wl.zxdg_toplevel_decoration_v1.Ev, a: [*]Arg) void {
         self.server_decorated = a[0].u == 2;
-        self.reportDecorations();
     }
 
     fn requestDecorations(self: *Window) void {
@@ -2000,6 +2235,8 @@ pub const Window = struct {
     pub fn setTitle(self: *Window, title: []const u8) void {
         var buf: [1024]u8 = undefined;
         wl.call(self.toplevel, .set_title, .{cstr(&buf, title)});
+        self.title_len = cstr(&self.title, title).len;
+        self.syncFrame(true);
     }
 
     /// Wayland clients size themselves only while floating; elsewhere the
@@ -2008,16 +2245,27 @@ pub const Window = struct {
         self.wanted = size;
         if (!self.configured or self.win.state.mode != .normal or self.pending.states & tiled_states != 0) return;
         self.logical = self.clamp(size);
-        self.updateScale();
+        self.rescale();
     }
 
+    /// Limits are window geometry, so they include zer0's frame; 0 stays
+    /// "no limit".
     fn sendSizeLimits(self: *Window) void {
         const none: types.LogicalSize = .{ .width = 0, .height = 0 };
         const fixed: ?types.LogicalSize = if (self.resizable) null else self.logical;
         const min = fixed orelse self.min_size orelse none;
         const max = fixed orelse self.max_size orelse none;
-        wl.call(self.toplevel, .set_min_size, .{ int(min.width), int(min.height) });
-        wl.call(self.toplevel, .set_max_size, .{ int(max.width), int(max.height) });
+        const ins = self.frameInsets();
+        self.limit_insets = ins;
+        const fx = ins.left + ins.right;
+        const fy = ins.top + ins.bottom;
+        const S = struct {
+            fn grow(v: f32, by: i32) i32 {
+                return if (int(v) > 0) int(v) + by else 0;
+            }
+        };
+        wl.call(self.toplevel, .set_min_size, .{ S.grow(min.width, fx), S.grow(min.height, fy) });
+        wl.call(self.toplevel, .set_max_size, .{ S.grow(max.width, fx), S.grow(max.height, fy) });
     }
 
     /// Size limits are double-buffered surface state; commit them now so they
@@ -2042,11 +2290,16 @@ pub const Window = struct {
     pub fn setResizable(self: *Window, resizable: bool) void {
         self.resizable = resizable;
         self.commitLimits();
+        self.syncFrame(true);
     }
 
+    /// With a decoration manager the compositor answers with a configure,
+    /// which applies the change; without one it applies now.
     pub fn setDecorations(self: *Window, decorations: types.Decorations) void {
         self.decorations = decorations;
         self.requestDecorations();
+        if (self.decoration != null) return;
+        self.syncFrame(true);
         self.reportDecorations();
     }
 
@@ -2135,7 +2388,10 @@ pub const Window = struct {
     }
 
     pub fn startResize(self: *Window, edge: types.ResizeEdge) void {
-        const seat = self.plat.activeSeat() orelse return;
+        self.resizeWith(self.plat.activeSeat() orelse return, edge);
+    }
+
+    fn resizeWith(self: *Window, seat: *Seat, edge: types.ResizeEdge) void {
         const edges: u32 = switch (edge) {
             .top => 1,
             .bottom => 2,
@@ -2213,6 +2469,7 @@ pub const Window = struct {
 test {
     _ = wl;
     _ = xcursor;
+    _ = wf;
 }
 
 test "uri lists decode to local paths" {
