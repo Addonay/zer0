@@ -222,7 +222,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/os_probe.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "zer0", .module = lib }},
+            .imports = &.{ .{ .name = "zer0", .module = lib }, .{ .name = "gpu", .module = gpu_dep.module("gpu") } },
         }),
     });
     b.installArtifact(os_probe_exe);
