@@ -253,18 +253,21 @@ pub const LabelCache = struct {
         }
         if (self.free_labels.items.len >= 64) {
             // Pool reached bounded capacity: evict oldest retired entry (FIFO) to reuse its Cozmic buffer capacity.
-            var reused = self.free_labels.orderedRemove(0);
-            reused.shape_count = 0;
-            return reused;
+            return self.reuseOldest();
         }
         return renderer_mod.ShapedLabel.init(self.allocator, cfg.font_size, cfg.line_height) catch |err| {
-            if (self.free_labels.items.len > 0) {
-                var reused = self.free_labels.orderedRemove(0);
-                reused.shape_count = 0;
-                return reused;
-            }
+            if (self.free_labels.items.len > 0) return self.reuseOldest();
             return err;
         };
+    }
+
+    /// Both counters must restart together: a leftover quad stamp would match the
+    /// next shape and draw the previous owner's glyphs.
+    fn reuseOldest(self: *LabelCache) renderer_mod.ShapedLabel {
+        var reused = self.free_labels.orderedRemove(0);
+        reused.shape_count = 0;
+        reused.cached_quads_shape = 0;
+        return reused;
     }
 
     pub fn get(self: *const LabelCache, mount: ui.ids.MountId) ?CachedLabel {
@@ -1470,4 +1473,21 @@ test "theme colours follow the theme in effect, including custom tokens" {
     const pink = LinearPremul.fromSrgb(1.0, 0.0, @as(f32, 0xaa) / 255.0, 1.0);
     try std.testing.expectEqual(pink, ThemePalette.fromTheme(themes.get(custom).?).color(.{ .token = brand }));
     try std.testing.expectEqual(LinearPremul.transparent, ThemePalette.fromTheme(themes.get(light).?).color(.{ .token = brand }));
+}
+
+test "a reused label never draws its previous owner's glyphs" {
+    const a = std.testing.allocator;
+    var cache = LabelCache.init(a);
+    defer cache.deinit();
+    for (0..64) |_| {
+        var old = try renderer_mod.ShapedLabel.init(a, 12, 15);
+        errdefer old.deinit();
+        old.shape_count = 1;
+        old.cached_quads_shape = 1;
+        try cache.free_labels.append(a, old);
+    }
+    var label = try cache.acquireLabelFor(.{ .text = "new", .font_size = 12, .line_height = 15 });
+    defer label.deinit();
+    label.shape_count += 1; // what the next reshape does
+    try std.testing.expect(label.cached_quads_shape != label.shape_count);
 }

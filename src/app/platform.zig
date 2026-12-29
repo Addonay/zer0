@@ -274,8 +274,11 @@ pub fn runWindowWith(
     var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{ .transparent = options.transparent, .linear_blending = options.linear_blending });
     defer surface.deinit();
 
+    var backend = ctx.device_options();
+    // Each draw takes up to two sets, and draws past the limit are skipped.
+    backend.vulkan.descriptor_set_capacity = 16 * 1024;
     var dev = try gpu.Device.init(allocator, .{
-        .backend = ctx.device_options(),
+        .backend = backend,
         .defaults = .{ .color_format = surface.color_format, .depth_format = .depth },
     });
     defer dev.deinit();

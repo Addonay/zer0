@@ -279,18 +279,13 @@ pub const Tx = struct {
         defer final_indices.deinit(self.graph.allocator);
         try final_indices.ensureTotalCapacity(self.graph.allocator, self.writes.items.len);
         {
+            var seen: std.AutoHashMapUnmanaged(ids.CellId, void) = .empty;
+            defer seen.deinit(self.graph.allocator);
+            try seen.ensureTotalCapacity(self.graph.allocator, @intCast(self.writes.items.len));
             var i = self.writes.items.len;
             while (i > 0) {
                 i -= 1;
-                const cid = self.writes.items[i].cell_id;
-                var seen = false;
-                for (final_indices.items) |kept| {
-                    if (self.writes.items[kept].cell_id.eql(cid)) {
-                        seen = true;
-                        break;
-                    }
-                }
-                if (!seen) final_indices.appendAssumeCapacity(i);
+                if (!seen.getOrPutAssumeCapacity(self.writes.items[i].cell_id).found_existing) final_indices.appendAssumeCapacity(i);
             }
         }
 
@@ -484,4 +479,17 @@ test "transaction savepoint rolls back nested edits and validators abort commit"
     try std.testing.expectError(error.InvalidBusinessState, bad_tx.commit());
     bad_tx.rollback();
     try std.testing.expectEqual(@as(i64, 15), try a.peek(&g));
+}
+
+test "a large transaction keeps the last write to each cell" {
+    var graph = graph_mod.Graph.init(std.testing.allocator);
+    defer graph.deinit();
+    var cells: [500]cell_mod.Cell(u32) = undefined;
+    for (&cells) |*c| c.* = try cell_mod.Cell(u32).create(&graph, 0);
+    var tx = try Tx.begin(&graph);
+    defer tx.deinit();
+    for (0..3) |pass| for (cells, 0..) |c, i| try tx.set(c, @intCast(pass * 1000 + i));
+    const result = try tx.commit();
+    try std.testing.expectEqual(@as(usize, 500), result.changed_cells);
+    for (cells, 0..) |c, i| try std.testing.expectEqual(@as(u32, @intCast(2000 + i)), try c.peek(&graph));
 }
