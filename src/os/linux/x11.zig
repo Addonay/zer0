@@ -867,6 +867,8 @@ pub const Window = struct {
         self.createIc();
         self.applyCursor();
         self.pushResize();
+        // The window manager draws the frame; with Decorations.none there is none.
+        plat.core.push(.{ .window = win.id, .data = .{ .decorations = false } });
         if (options.visible) self.setVisible(true);
         _ = x.XFlush(plat.dpy);
         return self;
