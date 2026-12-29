@@ -2482,3 +2482,65 @@ fn maskedOffset(text: []const u8, byte: usize) u32 {
     const chars = std.unicode.utf8CountCodepoints(text[0..@min(byte, text.len)]) catch byte;
     return @intCast(chars * 3);
 }
+
+test "accessibility nodes mirror the semantic tree and requests are validated" {
+    const TestApp = struct {
+        pub const Action = union(enum) { inc };
+        graph: *reactive.Graph,
+        count: reactive.Cell(i64),
+
+        pub fn init(graph: *reactive.Graph) !@This() {
+            return .{ .graph = graph, .count = try reactive.Cell(i64).create(graph, 0) };
+        }
+
+        pub fn view(self: *@This(), v: *ui.View(Action)) !void {
+            var card = try v.panel(.card, .{ .padding = .all(10), .gap = 8 });
+            try card.number(.value, self.count, .{});
+            try card.button(.inc_btn, .{ .label = "+", .accessible_name = "Increment", .width = .{ .px = 60 }, .height = .{ .px = 40 }, .activate = .inc });
+        }
+
+        pub fn onAction(self: *@This(), _: Action) !void {
+            try self.count.set(try self.count.get() + 1);
+        }
+    };
+    var dev = try gpu.Device.init(std.testing.allocator, .{ .backend = .dummy, .defaults = .{ .color_format = .rgba8, .depth_format = .depth } });
+    defer dev.deinit();
+    const rt = try UiRuntime(TestApp).create(std.testing.allocator, std.testing.io, &dev, 1, core.geometry.Size.init(300, 200));
+    defer rt.destroy();
+    std.testing.allocator.free((try rt.host.endFrame(core.time.Instant.fromNs(0))).semantic_patches);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const nodes = try rt.accessNodes(arena.allocator());
+    var button: ?os.AccessNode = null;
+    for (nodes, 0..) |n, i| {
+        try std.testing.expect(n.id != 0);
+        // Pre-order: a parent always comes before its children.
+        if (n.parent != 0) {
+            var seen = false;
+            for (nodes[0..i]) |p| seen = seen or p.id == n.parent;
+            try std.testing.expect(seen);
+        }
+        if (n.role == .button) button = n;
+    }
+    const b = button.?;
+    try std.testing.expectEqualStrings("Increment", b.name);
+    try std.testing.expect(b.states.actionable and b.states.focusable and b.parent != 0);
+    try std.testing.expect(b.bounds.x >= 10 and b.bounds.width == 60);
+    try std.testing.expectEqual(b.id, accessId(mountOfAccessId(b.id)));
+
+    const snap = rt.host.a11y.snapshot_version;
+    try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.accepted, try rt.handleAccessibilityRequest(.{ .node = b.id, .snapshot = snap, .action = .activate }));
+    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.stale_snapshot, try rt.handleAccessibilityRequest(.{ .node = b.id, .snapshot = snap -% 1, .action = .activate }));
+    try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.stale_mount, try rt.handleAccessibilityRequest(.{ .node = b.id +% 0x100000000, .snapshot = snap, .action = .focus }));
+    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.accepted, try rt.handleAccessibilityRequest(.{ .node = b.id, .snapshot = snap, .action = .focus }));
+    try std.testing.expect(rt.host.focus.current().eql(mountOfAccessId(b.id)));
+
+    std.testing.allocator.free((try rt.host.endFrame(core.time.Instant.fromNs(16_000_000))).semantic_patches);
+    var saw_count = false;
+    for (try rt.accessNodes(arena.allocator())) |n| saw_count = saw_count or (n.role == .label and std.mem.eql(u8, n.name, "1"));
+    try std.testing.expect(saw_count);
+    try std.testing.expect(rt.accessStamp() != 0);
+}

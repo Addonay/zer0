@@ -12,6 +12,10 @@
  *                                        the cache, kept current by those
  *                                        events alone, now has it
  *   verify_os_a11y_client listen MS      print events for MS milliseconds
+ *   verify_os_a11y_client retree MS      print the tree, follow events for MS
+ *                                        milliseconds, print the tree again:
+ *                                        the second walk comes from the cache
+ *                                        as the events left it
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -237,6 +241,13 @@ int main(int argc, char **argv) {
         check(err, "DoAction");
         printf("ok do \"%s\" -> %d\n", argv[2], ok);
         listen_for(atol(argv[3]));
+        walk(app, 0, &count);
+        printf("ok tree %d\n", count);
+    } else if (strcmp(argv[1], "retree") == 0 && argc >= 3) {
+        walk(app, 0, &count);
+        printf("ok tree %d\n", count);
+        count = 0;
+        listen_for(atol(argv[2]));
         walk(app, 0, &count);
         printf("ok tree %d\n", count);
     } else if (strcmp(argv[1], "listen") == 0 && argc >= 3) {

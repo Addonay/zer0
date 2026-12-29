@@ -64,6 +64,8 @@ pub const Bridge = struct {
     /// Connect to the accessibility bus and embed under the registry. Errors
     /// mean there is no accessibility bus; the platform then runs without.
     pub fn connect(platform: *os.Platform) !*Bridge {
+        // The switch GTK and Qt honour for turning their bridges off.
+        if (sys.env("NO_AT_BRIDGE")) |v| if (std.mem.eql(u8, v, "1")) return error.Disabled;
         var session = try dbus.Connection.session(platform.allocator, .{ .timeout_ns = startup_timeout_ns });
         defer session.deinit();
         // Ask for the address and the screen reader flag in one round trip.
@@ -169,6 +171,7 @@ pub const Bridge = struct {
             }
         }
         try win.spare.build(nodes);
+        if (!is_new) try self.findReordered(&win.cur, &win.spare);
         std.mem.swap(Tree, &win.cur, &win.spare);
         if (is_new) {
             var p: PathBuf = undefined;
@@ -219,8 +222,7 @@ pub const Bridge = struct {
     fn emitChanges(self: *Bridge, win: *Win, old: *const Tree, new: *const Tree) void {
         var p: PathBuf = undefined;
         var q: PathBuf = undefined;
-        const reordered = self.findReordered(old, new) orelse return self.emitWholeTree(win, new);
-        var budget: u32 = max_structural_events;
+        const reordered = &self.scratch_reordered;
         for (old.nodes.items, 0..) |*n, i| {
             const parent = old.links.items[i].parent;
             const parent_id = if (parent == none) 0 else old.nodes.items[parent].id;
@@ -228,8 +230,6 @@ pub const Bridge = struct {
             if (parent != none and new_parent == null) continue; // the parent's removal covers it
             const moved = if (new.find(n.id)) |ni| new.parentId(ni) != parent_id or reordered.isSet(if (new_parent) |np| np + 1 else 0) else true;
             if (!moved) continue;
-            if (budget == 0) break;
-            budget -= 1;
             const parent_path = if (parent == none) win.path(&q) else win.nodePath(&q, parent_id);
             self.emit(parent_path, event_object, "ChildrenChanged", "remove", @intCast(old.links.items[i].index), 0, .{ .ref = win.nodePath(&p, n.id) });
         }
@@ -244,8 +244,6 @@ pub const Bridge = struct {
             if (fresh) {
                 if (n.states.focused) focus = i;
                 if (link.parent != none and old.find(parent_id) == null) continue; // inside an added subtree
-                if (budget == 0) continue;
-                budget -= 1;
                 const parent_path = if (link.parent == none) win.path(&q) else win.nodePath(&q, parent_id);
                 self.emit(parent_path, event_object, "ChildrenChanged", "add", @intCast(link.index), 0, .{ .ref = path });
                 if (old_i == null) continue;
@@ -274,13 +272,13 @@ pub const Bridge = struct {
         if (focus) |i| self.emitFocus(win, i);
     }
 
-    /// Parents (by new index + 1; 0 is the window) whose surviving children
-    /// are no longer in their old relative order. Null when out of memory.
-    fn findReordered(self: *Bridge, old: *const Tree, new: *const Tree) ?*std.DynamicBitSetUnmanaged {
+    /// Mark in `scratch_reordered` the parents (by new index + 1; 0 is the
+    /// window) whose surviving children are no longer in their old order.
+    fn findReordered(self: *Bridge, old: *const Tree, new: *const Tree) !void {
         const n = new.nodes.items.len + 1;
-        self.scratch_last.resize(self.allocator, n) catch return null;
+        try self.scratch_last.resize(self.allocator, n);
         @memset(self.scratch_last.items, none);
-        self.scratch_reordered.resize(self.allocator, n, false) catch return null;
+        try self.scratch_reordered.resize(self.allocator, n, false);
         self.scratch_reordered.unsetAll();
         for (new.links.items, 0..) |link, i| {
             const oi = old.find(new.nodes.items[i].id) orelse continue;
@@ -290,17 +288,6 @@ pub const Bridge = struct {
             const last = &self.scratch_last.items[slot];
             if (last.* != none and old_index < last.*) self.scratch_reordered.set(slot);
             last.* = old_index;
-        }
-        return &self.scratch_reordered;
-    }
-
-    /// Fallback when diffing is impossible: tell clients the window's
-    /// children were replaced.
-    fn emitWholeTree(self: *Bridge, win: *Win, new: *const Tree) void {
-        var p: PathBuf = undefined;
-        var q: PathBuf = undefined;
-        for (new.kids.items[0..new.top_count], 0..) |c, i| {
-            self.emit(win.path(&q), event_object, "ChildrenChanged", "add", @intCast(i), 0, .{ .ref = win.nodePath(&p, new.nodes.items[c].id) });
         }
     }
 
@@ -1045,10 +1032,6 @@ pub const Bridge = struct {
         return .{ @intFromFloat(@round(x0)), full[1], @intFromFloat(@round(wf * (b - a) / count)), full[3] };
     }
 };
-
-/// Above this many child additions and removals in one update, the rest
-/// are not announced; clients re-read children when they next look.
-const max_structural_events = 256;
 
 fn rectInts(b: types.LogicalRect) [4]i32 {
     return .{ toInt(b.x), toInt(b.y), toInt(b.width), toInt(b.height) };
