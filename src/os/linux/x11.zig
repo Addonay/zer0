@@ -451,7 +451,7 @@ pub const Platform = struct {
     }
 
     fn loadCursor(self: *Platform, c: types.Cursor) abi.Cursor {
-        const slot = &self.cursors[@intFromEnum(c)];
+        const slot = &self.cursors[@backingInt(c)];
         if (slot.* != 0) return slot.*;
         if (self.xcursor) |xc| {
             slot.* = xc.XcursorLibraryLoadCursor(self.dpy, c.themeName());

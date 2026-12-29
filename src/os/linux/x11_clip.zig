@@ -138,6 +138,10 @@ fn propAtom(p: *const x11.Platform, slot: Slot) Atom {
     };
 }
 
+fn slotFor(target: types.ClipboardTarget) Slot {
+    return if (target == .primary) .primary else .clipboard;
+}
+
 fn slotOf(p: *const x11.Platform, selection: Atom) ?Slot {
     if (selection == p.atoms.CLIPBOARD) return .clipboard;
     if (selection == abi.XA.PRIMARY) return .primary;
@@ -157,7 +161,7 @@ const text_aliases = [_][]const u8{ types.text_mime, "text/plain", "UTF8_STRING"
 
 pub fn set(p: *x11.Platform, target: types.ClipboardTarget, items: []const types.ClipboardItem) !void {
     const a = p.alloc;
-    const o = &p.sel.owned[@intFromEnum(target)];
+    const o = &p.sel.owned[@backingInt(target)];
     o.clear(a);
     errdefer o.clear(a);
     var text_blob: ?usize = null;
@@ -176,8 +180,9 @@ pub fn set(p: *x11.Platform, target: types.ClipboardTarget, items: []const types
         if (o.byAtom(p.intern(m)) == null) try addOffer(p, o, m, b);
     };
     o.time = p.last_time;
-    _ = p.x.XSetSelectionOwner(p.dpy, selAtom(p, @enumFromInt(@intFromEnum(target))), p.helper, o.time);
-    if (p.x.XGetSelectionOwner(p.dpy, selAtom(p, @enumFromInt(@intFromEnum(target)))) != p.helper) return error.ClipboardRefused;
+    const sel = selAtom(p, slotFor(target));
+    _ = p.x.XSetSelectionOwner(p.dpy, sel, p.helper, o.time);
+    if (p.x.XGetSelectionOwner(p.dpy, sel) != p.helper) return error.ClipboardRefused;
     o.active = true;
 }
 
@@ -199,7 +204,7 @@ pub fn onRequest(p: *x11.Platform, req: *const abi.SelectionRequestEvent) void {
     } };
     const slot = slotOf(p, req.selection) orelse return;
     if (slot == .dnd) return;
-    const o = &p.sel.owned[@intFromEnum(slot)];
+    const o = &p.sel.owned[@backingInt(slot)];
     if (o.active and (req.time == abi.CurrentTime or req.time >= o.time)) {
         const prop = if (req.property == abi.None) req.target else req.property;
         if (serve(p, o, req.requestor, req.target, prop, true)) reply.selection.property = prop;
@@ -265,7 +270,7 @@ pub fn onRequestorProperty(p: *x11.Platform, ev: *const abi.PropertyEvent) void 
 pub fn onClear(p: *x11.Platform, selection: Atom) void {
     const slot = slotOf(p, selection) orelse return;
     if (slot == .dnd) return;
-    p.sel.owned[@intFromEnum(slot)].clear(p.alloc);
+    p.sel.owned[@backingInt(slot)].clear(p.alloc);
     if (p.fixes == null) changed(p, slot);
 }
 
@@ -273,13 +278,13 @@ pub fn onClear(p: *x11.Platform, selection: Atom) void {
 pub fn onOwnerChange(p: *x11.Platform, ev: *const abi.XFixesSelectionEvent) void {
     const slot = slotOf(p, ev.selection) orelse return;
     if (slot == .dnd or ev.owner == p.helper) return;
-    p.sel.owned[@intFromEnum(slot)].clear(p.alloc);
+    p.sel.owned[@backingInt(slot)].clear(p.alloc);
     changed(p, slot);
 }
 
 fn changed(p: *x11.Platform, slot: Slot) void {
-    freeNames(p.alloc, &p.sel.foreign[@intFromEnum(slot)]);
-    p.core.push(.{ .data = .{ .clipboard_changed = @enumFromInt(@intFromEnum(slot)) } });
+    freeNames(p.alloc, &p.sel.foreign[@backingInt(slot)]);
+    p.core.push(.{ .data = .{ .clipboard_changed = if (slot == .primary) .primary else .clipboard } });
     probe(p, slot);
 }
 
@@ -292,7 +297,7 @@ pub fn probe(p: *x11.Platform, slot: Slot) void {
 }
 
 pub fn mimes(p: *x11.Platform, target: types.ClipboardTarget) []const []const u8 {
-    const i = @intFromEnum(target);
+    const i = @backingInt(target);
     if (p.sel.owned[i].active) return p.sel.owned[i].mimes.items;
     return p.sel.foreign[i].items;
 }
@@ -300,9 +305,9 @@ pub fn mimes(p: *x11.Platform, target: types.ClipboardTarget) []const []const u8
 // ---- reading ---------------------------------------------------------------
 
 pub fn read(p: *x11.Platform, target: types.ClipboardTarget, mime: []const u8, request: u32) void {
-    const o = &p.sel.owned[@intFromEnum(target)];
+    const o = &p.sel.owned[@backingInt(target)];
     if (o.active) return answer(p, target, mime, request, o.byMime(mime));
-    const slot: Slot = @enumFromInt(@intFromEnum(target));
+    const slot = slotFor(target);
     if (p.x.XGetSelectionOwner(p.dpy, selAtom(p, slot)) == abi.None) return answer(p, target, mime, request, null);
     const m = p.alloc.dupe(u8, mime) catch return answer(p, target, mime, request, null);
     p.sel.reads.append(p.alloc, .{ .slot = slot, .kind = .{ .user = request }, .mime = m, .target = readAtom(p, mime) }) catch {
@@ -409,7 +414,7 @@ fn complete(p: *x11.Platform, i: usize, ok: bool, type_atom: Atom) void {
 }
 
 fn storeTargets(p: *x11.Platform, slot: Slot, data: []const u8) void {
-    const list = &p.sel.foreign[@intFromEnum(slot)];
+    const list = &p.sel.foreign[@backingInt(slot)];
     freeNames(p.alloc, list);
     var atoms: [256]Atom = undefined;
     var n: usize = 0;

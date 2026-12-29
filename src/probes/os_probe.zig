@@ -87,7 +87,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &fw.interface;
     try out.print("backend {s}\n", .{@tagName(plat.backend())});
     for (plat.displays()) |d| {
-        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {} modes {d} mm {d}x{d}\n", .{ @intFromEnum(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary, d.modes.len, d.physical_mm[0], d.physical_mm[1] });
+        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {} modes {d} mm {d}x{d}\n", .{ @backingInt(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary, d.modes.len, d.physical_mm[0], d.physical_mm[1] });
     }
     try out.print("theme {s}\n", .{@tagName(plat.theme())});
     try out.flush();
@@ -170,7 +170,7 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .mode => |m| try out.print(" {s}", .{@tagName(m)}),
         .clipboard_data => |c| if (c.bytes) |b| try out.print(" {s} \"{s}\"", .{ c.mime, b }) else try out.print(" {s} (none)", .{c.mime}),
         .clipboard_changed => |t| try out.print(" {s}", .{@tagName(t)}),
-        .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@intFromEnum(d)}),
+        .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@backingInt(d)}),
         .theme_changed => |t| try out.print(" {s}", .{@tagName(t)}),
         .relative_motion => |r| try out.print(" {d:.1},{d:.1}", .{ r.dx, r.dy }),
         .touch => |t| try out.print(" {d} {s} {d:.1},{d:.1}", .{ t.id, @tagName(t.phase), t.x, t.y }),
