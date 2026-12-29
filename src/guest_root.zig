@@ -3,7 +3,7 @@
 //!
 //! Lives at `src/guest_root.zig` alongside `src/root.zig` so all pure-Zig core
 //! modules (`core`, `utils`, `reactive`, `ui`, `motion`, `scene`, `hmr`) live
-//! inside the module path WITHOUT pulling in `gpu`, Vulkan, `wio` C translate-c,
+//! inside the module path WITHOUT pulling in `gpu`, Vulkan, the window system,
 //! FreeType/HarfBuzz, Wuffs, Zafi, or the 16 SPIR-V shader targets.
 const types = @import("app/types.zig");
 

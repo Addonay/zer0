@@ -1,7 +1,6 @@
 const std = @import("std");
 const z = @import("zer0");
 const gpu = @import("gpu");
-const wio = @import("wio");
 const vk = gpu.vulkan;
 const scene = z.scene;
 const Snapshot = scene.snapshot.SceneSnapshot;
@@ -497,7 +496,10 @@ pub const Canvas = struct {
     shift: bool = false,
     close: bool = false,
     maximized: bool = false,
-    window: *wio.Window,
+    window: *z.os.Window,
+    paste_request: u32 = 0,
+    paste_fn: ?*const fn (?*anyopaque, []const u8) void = null,
+    paste_data: ?*anyopaque = null,
     icons: z.ui.window_icons.Set = z.ui.window_icons.default,
     snap: *Snapshot = undefined,
     engine: *z.renderer.TextEngine,
@@ -560,11 +562,17 @@ pub const Canvas = struct {
         const s = c.snap;
         _ = try c.label.emitToSnapshot(c.engine, s, s.transforms.root_id, s.clips.root_id, s.effects.root_id, x, y, rgba(rgb), owner, c.frame);
     }
+    pub fn setClipboardText(c: *Canvas, bytes: []const u8) void {
+        c.window.platform.setClipboardText(.clipboard, bytes) catch {};
+    }
+    /// Read the clipboard; `cb.function` runs when the text arrives.
+    pub fn getClipboardText(c: *Canvas, cb: struct { function: *const fn (?*anyopaque, []const u8) void, data: ?*anyopaque }) void {
+        c.paste_fn = cb.function;
+        c.paste_data = cb.data;
+        c.paste_request = c.window.platform.readClipboardText(.clipboard);
+    }
     pub fn startMove(c: *Canvas) void {
-        switch (wio.backend.active) {
-            .wayland => c.window.backend.wayland.startMove(),
-            .x11 => c.window.backend.x11.startMove(),
-        }
+        c.window.startMove();
     }
     pub fn toggleMaximize(c: *Canvas) void {
         c.maximized = !c.maximized;
@@ -572,9 +580,28 @@ pub const Canvas = struct {
     }
 };
 
-fn mapKey(k: wio.Key) Key {
-    if (k == .kp_enter) return .enter;
-    return std.meta.stringToEnum(Key, @tagName(k)) orelse .other;
+fn mapKey(k: z.os.Key) Key {
+    return switch (k.unified()) {
+        .delete => .delete,
+        .backspace => .backspace,
+        .space => .space,
+        .enter => .enter,
+        .escape => .escape,
+        .arrow_left => .left,
+        .arrow_right => .right,
+        .arrow_up => .up,
+        .arrow_down => .down,
+        .home => .home,
+        .end => .end,
+        .key_a => .a,
+        .key_c => .c,
+        .key_v => .v,
+        .key_x => .x,
+        .key_z => .z,
+        .key_y => .y,
+        .key_s => .s,
+        else => .other,
+    };
 }
 
 pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
@@ -585,23 +612,22 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--smoke")) smoke = true else return error.UnknownOption;
     }
-    try wio.init(.{ .allocator = a, .io = init.io, .eventFn = wio.EventQueue.eventFn });
-    defer wio.deinit();
-    var events: wio.EventQueue = .empty;
-    defer events.deinit();
-    var size: wio.Size = .{ .width = options.width, .height = options.height };
-    var win = try wio.Window.create(.{ .title = options.title, .app_id = "zer0-example", .event_fn_data = &events, .size = size, .scale = 1, .custom_chrome = options.chrome });
+    const plat = try z.os.Platform.init(.{ .allocator = a, .app_id = "zer0-example" });
+    defer plat.deinit();
+    const win = try plat.createWindow(.{
+        .title = options.title,
+        .size = .{ .width = @floatFromInt(options.width), .height = @floatFromInt(options.height) },
+        .decorations = if (options.chrome) .none else .system,
+    });
     defer win.destroy();
-    if (options.typing) win.enableTextInput(.{});
-    const native: vk.NativeSurface = switch (wio.backend.nativeSurface(win.backend)) {
-        .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
-        .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
-    };
+    if (options.typing) win.setTextInput(.{});
+    const native = try z.app.platform.nativeSurface(win);
     var ctx = try vk.Context.init(switch (native) {
         .x11 => .x11,
         .wayland => .wayland,
     }, .any);
     defer ctx.deinit();
+    var size = win.pixelSize();
     var surface = try vk.WindowSwapchain.init(&ctx, native, size.width, size.height, .{ .linear_blending = false });
     defer surface.deinit();
     var dev = try gpu.Device.init(a, .{ .backend = ctx.device_options(), .defaults = .{ .color_format = surface.color_format, .depth_format = .depth } });
@@ -619,52 +645,56 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
     var label = try z.renderer.ShapedLabel.init(a, 16, 22);
     defer label.deinit();
     defer ctx.wait_idle();
-    var c: Canvas = .{ .window = &win, .icons = options.icons, .width = @floatFromInt(size.width), .height = @floatFromInt(size.height), .engine = &te, .label = &label, .io = init.io };
+    var c: Canvas = .{ .window = win, .icons = options.icons, .width = win.logicalSize().width, .height = win.logicalSize().height, .engine = &te, .label = &label, .io = init.io };
     var dirty = true;
-    var visible = false;
+    var wait: ?u64 = 0;
     while (!c.close) {
-        wio.update();
-        while (events.pop()) |event| {
+        plat.pump(wait);
+        while (plat.next()) |event| {
             dirty = true;
-            switch (event) {
-                .close => return,
-                .visible => visible = true,
-                .hidden => visible = false,
+            switch (event.data) {
+                .close_requested => return,
                 .mode => |mode| c.maximized = mode == .maximized,
-                .size_physical => |s| size = s,
-                .size_logical => |s| {
-                    c.width = @floatFromInt(s.width);
-                    c.height = @floatFromInt(s.height);
+                .resized => |r| {
+                    size = r.pixels;
+                    c.width = r.logical.width;
+                    c.height = r.logical.height;
                 },
                 .modifiers => |m| {
-                    c.ctrl = m.control;
+                    c.ctrl = m.ctrl;
                     c.shift = m.shift;
                 },
-                .mouse => |p| {
-                    c.mx = @floatFromInt(p.x);
-                    c.my = @floatFromInt(p.y);
+                .pointer_enter, .pointer_motion => |p| {
+                    c.mx = p.x;
+                    c.my = p.y;
                     try state.event(&c, .move);
                 },
-                .mouse_leave => {
+                .pointer_leave => {
                     c.mx = -1;
                     c.my = -1;
                     try state.event(&c, .leave);
                 },
-                .unfocused => {
+                .focus => |f| if (!f) {
                     c.ctrl = false;
                     c.shift = false;
                     try state.event(&c, .blur);
                 },
-                .mouse_press => |b| if (b == .left) try state.event(&c, .down),
-                .mouse_release => |b| if (b == .left) try state.event(&c, .up),
-                .scroll_vertical => |dy| try state.event(&c, .{ .wheel = dy }),
-                .char => |cp| if (!c.ctrl and cp >= 32 and cp != 127) try state.event(&c, .{ .character = cp }),
-                .key_press, .key_repeat => |k| try state.event(&c, .{ .key = mapKey(k.physical) }),
+                .pointer_button => |b| if (b.button == .left) try state.event(&c, if (b.down) .down else .up),
+                .scroll => |s| if (s.dy != 0) try state.event(&c, .{ .wheel = s.dy / 40.0 }),
+                .text => |t| if (!c.ctrl) {
+                    var it = (std.unicode.Utf8View.init(t) catch continue).iterator();
+                    while (it.nextCodepoint()) |cp| if (cp >= 32 and cp != 127) try state.event(&c, .{ .character = cp });
+                },
+                .key => |k| if (k.down) try state.event(&c, .{ .key = mapKey(k.physical) }),
+                .clipboard_data => |d| if (d.request == c.paste_request) {
+                    c.paste_request = 0;
+                    if (d.bytes) |bytes| if (c.paste_fn) |f| f(c.paste_data, bytes);
+                },
                 else => {},
             }
             if (c.close) return;
         }
-        const drawable = visible and size.width > 0 and size.height > 0 and c.width > 0 and c.height > 0;
+        const drawable = win.isVisible() and size.width > 0 and size.height > 0 and c.width > 0 and c.height > 0;
         if (drawable and (dirty or smoke)) {
             const scale = @as(f64, @floatFromInt(size.width)) / c.width;
             var snap = try Snapshot.init(a, @fromBackingInt(@intCast(c.frame + 1)), .{ .device = 1, .surface = 1, .scene = c.frame + 1, .sequence = 0 }, scene.geometry.Rect.init(0, 0, c.width, c.height), scale);
@@ -684,6 +714,6 @@ pub fn run(init: std.process.Init, state: anytype, options: Options) !void {
                 dirty = false;
             }
         }
-        wio.wait(.{ .timeout_ns = if (drawable and (dirty or smoke)) 10 * std.time.ns_per_ms else null });
+        wait = if (drawable and (dirty or smoke)) 0 else null;
     }
 }

@@ -129,7 +129,7 @@ if __name__ == "__main__":
     if os.environ.get("ZER0_XVFB_CHILD") != "1":
         env = dict(os.environ, XDG_SESSION_TYPE="x11", ZER0_XVFB_CHILD="1")
         env.pop("WAYLAND_DISPLAY", None)
-        lvp = Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
+        lvp = next((p for p in (Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"), Path("/usr/share/vulkan/icd.d/lvp_icd.json")) if p.exists()), Path("/usr/share/vulkan/icd.d/lvp_icd.json"))
         if lvp.exists():
             env["VK_DRIVER_FILES"] = str(lvp)
         os.execvpe("xvfb-run", ["xvfb-run", "-a", "-s", "-screen 0 1400x960x24",

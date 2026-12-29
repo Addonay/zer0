@@ -398,6 +398,45 @@ pub const Platform = struct {
     }
 };
 
+/// The display containing a point in desktop logical coordinates.
+pub fn displayAt(list: []const Display, x: f32, y: f32) ?Display {
+    for (list) |d| if (d.bounds.contains(x, y)) return d;
+    return null;
+}
+
+/// The display that holds the largest part of a rectangle, or null when the
+/// rectangle touches none.
+pub fn displayForRect(list: []const Display, r: LogicalRect) ?Display {
+    var best: ?Display = null;
+    var best_area: f32 = 0;
+    for (list) |d| {
+        const w = @min(r.x + r.width, d.bounds.x + d.bounds.width) - @max(r.x, d.bounds.x);
+        const h = @min(r.y + r.height, d.bounds.y + d.bounds.height) - @max(r.y, d.bounds.y);
+        if (w <= 0 or h <= 0) continue;
+        if (w * h > best_area) {
+            best_area = w * h;
+            best = d;
+        }
+    }
+    return best;
+}
+
+/// Smallest rectangle covering every display.
+pub fn desktopBounds(list: []const Display) LogicalRect {
+    if (list.len == 0) return .{};
+    var x0 = list[0].bounds.x;
+    var y0 = list[0].bounds.y;
+    var x1 = x0 + list[0].bounds.width;
+    var y1 = y0 + list[0].bounds.height;
+    for (list[1..]) |d| {
+        x0 = @min(x0, d.bounds.x);
+        y0 = @min(y0, d.bounds.y);
+        x1 = @max(x1, d.bounds.x + d.bounds.width);
+        y1 = @max(y1, d.bounds.y + d.bounds.height);
+    }
+    return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
+}
+
 pub fn isTextMime(mime: []const u8) bool {
     return std.mem.startsWith(u8, mime, "text/plain") or
         std.mem.eql(u8, mime, "UTF8_STRING") or

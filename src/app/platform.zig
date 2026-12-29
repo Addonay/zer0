@@ -1,8 +1,13 @@
-//! Native Linux window host (`runWindow`) connecting `wio` + Vulkan swapchain
-//! presentation to `UiRuntime(App)`, including IME text input lifecycle,
-//! clipboard hooks, key repeat, and strict prepare-before-acquire promotion.
+//! Native window host (`runWindow`): connects `zer0.os` and a Vulkan
+//! swapchain to `UiRuntime(App)`, including IME, clipboard, drag and drop,
+//! frame pacing and strict prepare-before-acquire promotion.
+//!
+//! Frame pacing: on Wayland the compositor paces the window through frame
+//! callbacks, so the host draws only after a `.frame` event and never blocks
+//! on a hidden window (the swapchain uses mailbox). On X11 the FIFO swapchain
+//! paces presentation.
 const std = @import("std");
-const wio = @import("wio");
+const os = @import("../os/root.zig");
 const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const gpu = @import("gpu");
@@ -10,7 +15,7 @@ const renderer_mod = @import("../renderer/root.zig");
 const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
 
-pub fn mapCursor(shape: ui.props.CursorShape) wio.Cursor {
+pub fn mapCursor(shape: ui.props.CursorShape) os.Cursor {
     return switch (shape) {
         .default => .default,
         .pointer => .pointer,
@@ -24,170 +29,46 @@ pub fn mapCursor(shape: ui.props.CursorShape) wio.Cursor {
     };
 }
 
-pub fn mapKeyCode(key: wio.Key) ?ui.input_router.KeyCode {
-    return switch (key) {
-        .tab => .tab,
-        .space => .space,
-        .enter, .kp_enter => .enter,
-        .escape => .escape,
-        .backspace => .backspace,
-        .delete => .delete,
-        .insert => .insert,
-        .print_screen => .print_screen,
-        .pause => .pause,
-        .caps_lock => .caps_lock,
-        .num_lock => .num_lock,
-        .scroll_lock => .scroll_lock,
-        .application => .menu,
-        .up => .arrow_up,
-        .down => .arrow_down,
-        .left => .arrow_left,
-        .right => .arrow_right,
-        .home => .home,
-        .end => .end,
-        .page_up => .page_up,
-        .page_down => .page_down,
-        .a => .key_a,
-        .b => .key_b,
-        .c => .key_c,
-        .d => .key_d,
-        .e => .key_e,
-        .f => .key_f,
-        .g => .key_g,
-        .h => .key_h,
-        .i => .key_i,
-        .j => .key_j,
-        .k => .key_k,
-        .l => .key_l,
-        .m => .key_m,
-        .n => .key_n,
-        .o => .key_o,
-        .p => .key_p,
-        .q => .key_q,
-        .r => .key_r,
-        .s => .key_s,
-        .t => .key_t,
-        .u => .key_u,
-        .v => .key_v,
-        .w => .key_w,
-        .x => .key_x,
-        .y => .key_y,
-        .z => .key_z,
-        .@"0", .kp_0 => .digit_0,
-        .@"1", .kp_1 => .digit_1,
-        .@"2", .kp_2 => .digit_2,
-        .@"3", .kp_3 => .digit_3,
-        .@"4", .kp_4 => .digit_4,
-        .@"5", .kp_5 => .digit_5,
-        .@"6", .kp_6 => .digit_6,
-        .@"7", .kp_7 => .digit_7,
-        .@"8", .kp_8 => .digit_8,
-        .@"9", .kp_9 => .digit_9,
-        .minus => .minus,
-        .equals, .kp_equals => .equals,
-        .left_bracket => .left_bracket,
-        .right_bracket => .right_bracket,
-        .backslash, .iso_backslash => .backslash,
-        .semicolon => .semicolon,
-        .apostrophe => .apostrophe,
-        .grave => .grave,
-        .comma, .kp_comma => .comma,
-        .dot => .period,
-        .slash => .slash,
-        .kp_plus => .kp_add,
-        .kp_minus => .kp_subtract,
-        .kp_star => .kp_multiply,
-        .kp_slash => .kp_divide,
-        .kp_dot => .kp_decimal,
-        .f1 => .f1,
-        .f2 => .f2,
-        .f3 => .f3,
-        .f4 => .f4,
-        .f5 => .f5,
-        .f6 => .f6,
-        .f7 => .f7,
-        .f8 => .f8,
-        .f9 => .f9,
-        .f10 => .f10,
-        .f11 => .f11,
-        .f12 => .f12,
-        .f13 => .f13,
-        .f14 => .f14,
-        .f15 => .f15,
-        .f16 => .f16,
-        .f17 => .f17,
-        .f18 => .f18,
-        .f19 => .f19,
-        .f20 => .f20,
-        .f21 => .f21,
-        .f22 => .f22,
-        .f23 => .f23,
-        .f24 => .f24,
-        .left_shift => .left_shift,
-        .right_shift => .right_shift,
-        .left_control => .left_ctrl,
-        .right_control => .right_ctrl,
-        .left_alt => .left_alt,
-        .right_alt => .right_alt,
-        .left_gui => .left_super,
-        .right_gui => .right_super,
-        else => null,
-    };
-}
-
-pub fn translateKey(key: wio.Key, mods: wio.Modifiers) ?ui.input_router.KeyEvent {
-    const code = mapKeyCode(key) orelse return null;
+/// Translate an OS key event for the input router. Keypad digits and Enter
+/// fold onto their main-block keys; the physical key keeps its position.
+pub fn translateKey(k: os.Event.KeyEvent, timestamp_ns: i64) ?ui.input_router.KeyEvent {
+    if (k.key == .unknown and k.physical == .unknown) return null;
+    const code = if (k.key != .unknown) k.key.unified() else k.physical.unified();
     return .{
         .code = code,
-        .physical = code,
-        .shift = mods.shift,
-        .ctrl = mods.control,
-        .alt = mods.alt,
-        .super = mods.gui,
-        .caps_lock = mods.caps_lock,
-        .num_lock = mods.num_lock,
-        .alt_gr = mods.alt_gr,
-        .down = true,
-    };
-}
-
-pub fn translateKeys(
-    keys: wio.Event.Keys,
-    mods: wio.Modifiers,
-    down: bool,
-    repeat: bool,
-    timestamp_ns: i64,
-) ?ui.input_router.KeyEvent {
-    const logical = mapKeyCode(keys.logical);
-    const physical = mapKeyCode(keys.physical);
-    const code = logical orelse physical orelse return null;
-    return .{
-        .code = code,
-        .physical = physical,
-        .shift = mods.shift,
-        .ctrl = mods.control,
-        .alt = mods.alt,
-        .super = mods.gui,
-        .caps_lock = mods.caps_lock,
-        .num_lock = mods.num_lock,
-        .alt_gr = mods.alt_gr,
-        .repeat = repeat,
-        .down = down,
+        .physical = if (k.physical != .unknown) k.physical.unified() else null,
+        .shift = k.mods.shift,
+        .ctrl = k.mods.ctrl,
+        .alt = k.mods.alt,
+        .super = k.mods.super,
+        .caps_lock = k.mods.caps_lock,
+        .num_lock = k.mods.num_lock,
+        .alt_gr = k.mods.alt_gr,
+        .repeat = k.repeat,
+        .down = k.down,
         .timestamp_ns = timestamp_ns,
     };
 }
 
-pub fn mapMouseButton(btn: wio.MouseButton) u8 {
+pub fn mapMouseButton(btn: os.MouseButton) u8 {
     return switch (btn) {
         .left => ui.input_router.PointerButton.left,
         .right => ui.input_router.PointerButton.right,
         .middle => ui.input_router.PointerButton.middle,
         .back => ui.input_router.PointerButton.back,
-        .forward => ui.input_router.PointerButton.forward,
+        .forward, .other => ui.input_router.PointerButton.forward,
     };
 }
 
-/// Launch a native Linux (Wayland or X11 via `wio` + Vulkan) window hosting `App`.
+pub fn nativeSurface(win: *os.Window) !vk.NativeSurface {
+    return switch (win.nativeSurface()) {
+        .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
+        .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
+        .none => error.NoNativeSurface,
+    };
+}
+
+/// Launch a native window hosting `App`.
 pub fn runWindow(
     comptime App: type,
     allocator: std.mem.Allocator,
@@ -197,7 +78,7 @@ pub fn runWindow(
     return runWindowWith(App, allocator, io, {}, options);
 }
 
-/// Launch a native Linux window passing an explicit application-owned `init_ctx`
+/// Launch a native window passing an explicit application-owned `init_ctx`
 /// into `App.initWith(allocator, graph, init_ctx)` (no process globals needed).
 pub fn runWindowWith(
     comptime App: type,
@@ -209,69 +90,47 @@ pub fn runWindowWith(
     if (options.width == 0 or options.height == 0) return error.InvalidSize;
     if (options.frame_limit == 0) return;
 
-    try wio.init(.{ .allocator = allocator, .io = io, .eventFn = wio.EventQueue.eventFn });
-    defer wio.deinit();
-
-    var events: wio.EventQueue = .empty;
-    defer events.deinit();
-
-    var logical: wio.Size = .{ .width = options.width, .height = options.height };
-    var physical = logical;
-    var scale_hint: f32 = 1.0;
+    const plat = try os.Platform.init(.{ .allocator = allocator, .app_id = options.app_id });
+    defer plat.deinit();
 
     const RuntimeT = runtime_mod.UiRuntime(App);
-    const DropBridge = struct {
-        runtime: ?*RuntimeT = null,
-
-        fn onDrop(raw: ?*anyopaque, data: wio.DropData) void {
-            const br: *@This() = @ptrCast(@alignCast(raw.?));
-            const rt = br.runtime orelse return;
-            switch (data) {
-                .file => |path| rt.handleOsDrop(.{ .file = path }) catch {},
-                .text => |txt| rt.handleOsDrop(.{ .text = txt }) catch {},
-            }
-        }
-    };
-    var drop_bridge: DropBridge = .{};
-
-    const min_size: ?wio.Size = if (options.min_width != null or options.min_height != null)
-        .{ .width = options.min_width orelse 0, .height = options.min_height orelse 0 }
-    else
-        null;
-    const max_size: ?wio.Size = if (options.max_width != null or options.max_height != null)
-        .{ .width = options.max_width orelse 0, .height = options.max_height orelse 0 }
-    else
-        null;
-
-    var window = try wio.Window.create(.{
+    const window = try plat.createWindow(.{
         .title = options.title,
-        .transparent = options.transparent,
-        .custom_chrome = options.custom_chrome,
         .app_id = options.app_id,
-        .size = logical,
-        .scale = 1,
-        .min_size = min_size,
-        .max_size = max_size,
+        .size = .{ .width = @floatFromInt(options.width), .height = @floatFromInt(options.height) },
+        .min_size = if (options.min_width != null or options.min_height != null) .{
+            .width = @floatFromInt(options.min_width orelse 0),
+            .height = @floatFromInt(options.min_height orelse 0),
+        } else null,
+        .max_size = if (options.max_width != null or options.max_height != null) .{
+            .width = @floatFromInt(options.max_width orelse 0),
+            .height = @floatFromInt(options.max_height orelse 0),
+        } else null,
         .resizable = options.resizable,
-        .bordered = options.bordered,
+        .decorations = if (options.custom_chrome or !options.bordered) .none else .system,
+        .transparent = options.transparent,
         .always_on_top = options.always_on_top,
         .opacity = options.opacity,
-        .drop_callback = if (options.accept_drops) .{ .function = DropBridge.onDrop, .data = &drop_bridge } else null,
-        .event_fn_data = &events,
+        .accept_drops = options.accept_drops,
     });
     defer window.destroy();
 
-    const native: vk.NativeSurface = switch (wio.backend.nativeSurface(window.backend)) {
-        .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
-        .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
-    };
+    const native = try nativeSurface(window);
     var ctx = try vk.Context.init(switch (native) {
         .x11 => .x11,
         .wayland => .wayland,
     }, .any);
     defer ctx.deinit();
 
-    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{ .transparent = options.transparent, .linear_blending = options.linear_blending });
+    // Wayland: the compositor paces us with frame callbacks, so the host draws
+    // on `.frame` and the swapchain may use mailbox.
+    const paced = plat.backend() == .wayland;
+    var physical = window.pixelSize();
+    var surface = try vk.WindowSwapchain.init(&ctx, native, physical.width, physical.height, .{
+        .transparent = options.transparent,
+        .linear_blending = options.linear_blending,
+        .externally_paced = paced,
+    });
     defer surface.deinit();
 
     var backend = ctx.device_options();
@@ -284,235 +143,185 @@ pub fn runWindowWith(
     defer dev.deinit();
     defer ctx.wait_idle();
 
-    const runtime = try RuntimeT.createWith(
-        allocator,
-        io,
-        &dev,
-        1,
-        core.geometry.Size.init(@floatFromInt(logical.width), @floatFromInt(logical.height)),
-        init_ctx,
-    );
+    const logical0 = window.logicalSize();
+    const runtime = try RuntimeT.createWith(allocator, io, &dev, 1, core.geometry.Size.init(logical0.width, logical0.height), init_ctx);
     defer runtime.destroy();
-    drop_bridge.runtime = runtime;
-    defer drop_bridge.runtime = null;
     if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
 
     const ClipboardBridge = struct {
-        window: *wio.Window,
-        runtime: ?*RuntimeT,
+        plat: *os.Platform,
+        /// Request id of the outstanding paste, 0 when none.
+        pending: u32 = 0,
 
         fn setText(raw: ?*anyopaque, text: []const u8) void {
             const br: *@This() = @ptrCast(@alignCast(raw.?));
-            br.window.setClipboardText(text);
+            br.plat.setClipboardText(.clipboard, text) catch {};
         }
 
         fn setPrimary(raw: ?*anyopaque, text: []const u8) void {
             const br: *@This() = @ptrCast(@alignCast(raw.?));
-            br.window.setPrimarySelectionText(text);
-        }
-
-        fn onPaste(raw: ?*anyopaque, text: []const u8) void {
-            const br: *@This() = @ptrCast(@alignCast(raw.?));
-            const rt = br.runtime orelse return;
-            rt.handlePasteText(text) catch {};
+            br.plat.setClipboardText(.primary, text) catch {};
         }
 
         fn requestPaste(raw: ?*anyopaque) void {
             const br: *@This() = @ptrCast(@alignCast(raw.?));
-            if (br.runtime == null) return;
-            br.window.getClipboardText(.{
-                .function = onPaste,
-                .data = raw,
-            });
+            br.pending = br.plat.readClipboardText(.clipboard);
         }
 
         fn requestPrimaryPaste(raw: ?*anyopaque) void {
             const br: *@This() = @ptrCast(@alignCast(raw.?));
-            if (br.runtime == null) return;
-            br.window.getPrimarySelectionText(.{
-                .function = onPaste,
-                .data = raw,
-            });
+            br.pending = br.plat.readClipboardText(.primary);
         }
     };
-    var clip_bridge: ClipboardBridge = .{ .window = &window, .runtime = runtime };
-    defer clip_bridge.runtime = null;
+    var clip_bridge: ClipboardBridge = .{ .plat = plat };
     runtime.fields.set_clip_ctx = &clip_bridge;
     runtime.fields.set_clip_fn = ClipboardBridge.setText;
     runtime.fields.request_clip_fn = ClipboardBridge.requestPaste;
     runtime.fields.set_primary_fn = ClipboardBridge.setPrimary;
     runtime.fields.request_primary_fn = ClipboardBridge.requestPrimaryPaste;
+    defer runtime.fields.set_clip_ctx = null;
 
-    // Notify initial OS system theme when App handles theme sync.
-    try runtime.handleSystemThemeChanged(wio.getSystemTheme());
+    try runtime.handleSystemThemeChanged(plat.theme());
 
     var ime_enabled = false;
-    defer if (ime_enabled) window.disableTextInput();
+    defer if (ime_enabled) window.setTextInput(null);
 
     if (options.reduce_motion) runtime.setReduceMotion(true);
     for (options.initial_motions) |req| {
         if (!try runtime.startSpringOn(req)) return error.MotionTargetNotFound;
     }
 
-    var mods: wio.Modifiers = .{};
     var pointer_pos: core.geometry.Point = core.geometry.Point.zero;
     var pointer_inside = false;
     var active_touches: std.StaticBitSet(256) = .empty;
     var touch_positions: [256]core.geometry.Point = @splat(core.geometry.Point.zero);
-    var visible = false;
     var last_cursor: ui.props.CursorShape = .default;
+    // On Wayland, true once the compositor asked for the next frame.
+    var frame_ready = true;
     var last = std.Io.Clock.awake.now(io);
     const start_ns = last.nanoseconds;
+    var wait_ns: ?u64 = 0;
 
     std.debug.print("zer0 {s} / Vulkan / {s}\n", .{ @tagName(native), ctx.device_label() });
 
     while (true) {
-        wio.update();
+        plat.pump(wait_ns);
         const now = std.Io.Clock.awake.now(io);
         const dt = @as(f64, @floatFromInt(@max(0, last.durationTo(now).toNanoseconds()))) / 1e9;
         last = now;
         const event_ts_ns: i64 = @intCast(@max(0, now.nanoseconds - start_ns));
 
-        while (events.pop()) |event| {
-            if (@hasDecl(App, "onNativeEvent")) try runtime.app.onNativeEvent(&window, event);
-            switch (event) {
-                .close => {
+        while (plat.next()) |event| {
+            if (@hasDecl(App, "onNativeEvent")) try runtime.app.onNativeEvent(window, event);
+            const mods = plat.modifiers();
+            switch (event.data) {
+                .close_requested => {
                     if (options.trace) printTrace(runtime);
                     return;
                 },
-                .modifiers => |m| mods = m,
-                .visible => {
-                    visible = true;
+                .visible => runtime.needs_paint = true,
+                .frame => {
+                    frame_ready = true;
+                    runtime.needs_paint = runtime.needs_paint or options.frame_limit != null;
+                },
+                .resized => |r| {
+                    physical = r.pixels;
+                    runtime.setViewport(core.geometry.Size.init(r.logical.width, r.logical.height));
                     runtime.needs_paint = true;
                 },
-                .hidden => visible = false,
-                .draw => runtime.needs_paint = true,
-                .size_physical => |size| {
-                    physical = size;
-                    runtime.needs_paint = true;
-                },
-                .size_logical => |size| {
-                    logical = size;
-                    runtime.setViewport(core.geometry.Size.init(@floatFromInt(size.width), @floatFromInt(size.height)));
-                },
-                .scale => |s| {
-                    if (s > 0) scale_hint = s;
-                    runtime.needs_paint = true;
-                },
-                .mouse => |pos| {
-                    pointer_inside = pos.x >= 0 and pos.y >= 0 and pos.x < logical.width and pos.y < logical.height;
-                    pointer_pos = core.geometry.Point.init(@floatFromInt(pos.x), @floatFromInt(pos.y));
+                .pointer_enter, .pointer_motion => |p| {
+                    pointer_inside = true;
+                    pointer_pos = core.geometry.Point.init(p.x, p.y);
                     try runtime.handlePointer(.{
                         .kind = .move,
                         .position = pointer_pos,
-                        .in_window = pointer_inside,
+                        .in_window = true,
                         .shift = mods.shift,
-                        .ctrl = mods.control,
+                        .ctrl = mods.ctrl,
                         .alt = mods.alt,
-                        .super = mods.gui,
+                        .super = mods.super,
                         .timestamp_ns = event_ts_ns,
                     });
                 },
-                .mouse_precise => |pos| {
-                    const lw: f32 = @floatFromInt(logical.width);
-                    const lh: f32 = @floatFromInt(logical.height);
-                    pointer_inside = pos.x >= 0 and pos.y >= 0 and pos.x < lw and pos.y < lh;
-                    pointer_pos = core.geometry.Point.init(pos.x, pos.y);
-                },
-                .mouse_leave => {
+                .pointer_leave => {
                     pointer_inside = false;
                     runtime.handlePointerLeave();
                 },
-                .unfocused => {
-                    mods = .{};
+                .focus => |focused| if (!focused) {
                     active_touches = .empty;
                     runtime.handleWindowUnfocused();
                 },
-                .mouse_press => |btn| {
-                    pointer_inside = true;
-                    const exact = wio.getMousePosition();
-                    if (exact.x != 0 or exact.y != 0) pointer_pos = core.geometry.Point.init(exact.x, exact.y);
+                .pointer_button => |b| {
+                    pointer_pos = core.geometry.Point.init(b.x, b.y);
+                    if (b.down) pointer_inside = true;
                     try runtime.handlePointer(.{
-                        .kind = .down,
+                        .kind = if (b.down) .down else .up,
                         .position = pointer_pos,
-                        .button = mapMouseButton(btn),
-                        .clicks = wio.getLastClickCount(btn),
-                        .in_window = true,
+                        .button = mapMouseButton(b.button),
+                        .clicks = b.clicks,
+                        .in_window = b.down or pointer_inside,
                         .shift = mods.shift,
-                        .ctrl = mods.control,
+                        .ctrl = mods.ctrl,
                         .alt = mods.alt,
-                        .super = mods.gui,
+                        .super = mods.super,
                         .timestamp_ns = event_ts_ns,
                     });
                 },
-                .mouse_release => |btn| {
-                    try runtime.handlePointer(.{
-                        .kind = .up,
-                        .position = pointer_pos,
-                        .button = mapMouseButton(btn),
-                        .clicks = wio.getLastClickCount(btn),
-                        .in_window = pointer_inside,
-                        .shift = mods.shift,
-                        .ctrl = mods.control,
-                        .alt = mods.alt,
-                        .super = mods.gui,
-                        .timestamp_ns = event_ts_ns,
-                    });
-                },
-                .scroll_vertical => |dy| {
-                    const inv = wio.getLastScrollMeta().inverted;
-                    if (mods.shift) {
-                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dy, .scroll_inverted = inv, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .timestamp_ns = event_ts_ns });
-                    } else {
-                        try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dy = dy, .scroll_inverted = inv, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .timestamp_ns = event_ts_ns });
+                .scroll => |s| {
+                    // The router works in wheel notches of 40 logical points.
+                    var dx = s.dx / 40.0;
+                    var dy = s.dy / 40.0;
+                    if (mods.shift and dx == 0) {
+                        dx = dy;
+                        dy = 0;
                     }
-                },
-                .scroll_horizontal => |dx| {
-                    const inv = wio.getLastScrollMeta().inverted;
-                    try runtime.handlePointer(.{ .kind = .wheel, .position = pointer_pos, .wheel_dx = dx, .scroll_inverted = inv, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .timestamp_ns = event_ts_ns });
+                    if (dx != 0 or dy != 0) try runtime.handlePointer(.{
+                        .kind = .wheel,
+                        .position = pointer_pos,
+                        .wheel_dx = dx,
+                        .wheel_dy = dy,
+                        .scroll_inverted = s.inverted,
+                        .shift = mods.shift,
+                        .ctrl = mods.ctrl,
+                        .alt = mods.alt,
+                        .super = mods.super,
+                        .timestamp_ns = event_ts_ns,
+                    });
                 },
                 .touch => |t| {
-                    const pt = core.geometry.Point.init(@floatFromInt(t.x), @floatFromInt(t.y));
-                    const is_new = !active_touches.isSet(t.id);
-                    active_touches.set(t.id);
-                    touch_positions[t.id] = pt;
-                    try runtime.handleTouch(.{
-                        .id = t.id,
-                        .kind = if (is_new) .down else .move,
-                        .position = pt,
-                    });
-                    // Primary finger synthesizes pointer interaction (SDL3 touch->mouse pattern).
-                    if (t.id == 0) {
+                    const id: u8 = @truncate(t.id);
+                    const pt = core.geometry.Point.init(t.x, t.y);
+                    const was_active = active_touches.isSet(id);
+                    switch (t.phase) {
+                        .down, .move => {
+                            active_touches.set(id);
+                            touch_positions[id] = pt;
+                        },
+                        .up, .cancel => active_touches.unset(id),
+                    }
+                    const kind: runtime_mod.TouchEventKind = switch (t.phase) {
+                        .down => .down,
+                        .move => if (was_active) .move else .down,
+                        .up => .up,
+                        .cancel => .cancel,
+                    };
+                    try runtime.handleTouch(.{ .id = id, .kind = kind, .position = pt });
+                    // The first finger also drives the pointer, as on every desktop.
+                    if (id == 0 and (was_active or t.phase == .down)) {
                         pointer_pos = pt;
-                        pointer_inside = true;
+                        pointer_inside = t.phase != .cancel;
                         try runtime.handlePointer(.{
-                            .kind = if (is_new) .down else .move,
+                            .kind = switch (kind) {
+                                .down => .down,
+                                .move => .move,
+                                .up => .up,
+                                .cancel => .cancel,
+                            },
                             .position = pt,
                             .button = ui.input_router.PointerButton.left,
                             .source = .touch,
                             .pointer_id = t.id,
-                            .in_window = true,
-                            .timestamp_ns = event_ts_ns,
-                        });
-                    }
-                },
-                .touch_end => |te| {
-                    const was_active = active_touches.isSet(te.id);
-                    active_touches.unset(te.id);
-                    const last_pt = touch_positions[te.id];
-                    try runtime.handleTouch(.{
-                        .id = te.id,
-                        .kind = if (te.ignore) .cancel else .up,
-                        .position = last_pt,
-                    });
-                    if (was_active and te.id == 0) {
-                        try runtime.handlePointer(.{
-                            .kind = if (te.ignore) .cancel else .up,
-                            .position = last_pt,
-                            .button = ui.input_router.PointerButton.left,
-                            .source = .touch,
-                            .pointer_id = te.id,
-                            .in_window = !te.ignore,
+                            .in_window = t.phase != .cancel,
                             .timestamp_ns = event_ts_ns,
                         });
                     }
@@ -521,115 +330,79 @@ pub fn runWindowWith(
                     try runtime.handlePen(pen);
                     const pt = core.geometry.Point.init(pen.x, pen.y);
                     pointer_pos = pt;
-                    switch (pen.kind) {
-                        .down => try runtime.handlePointer(.{
-                            .kind = .down,
-                            .position = pt,
-                            .button = ui.input_router.PointerButton.left,
-                            .source = .pen,
-                            .pointer_id = pen.pen_id,
-                            .pressure = pen.pressure,
-                            .tilt_x = pen.tilt_x,
-                            .tilt_y = pen.tilt_y,
-                            .eraser = pen.eraser,
-                            .timestamp_ns = event_ts_ns,
-                        }),
-                        .up => try runtime.handlePointer(.{
-                            .kind = .up,
-                            .position = pt,
-                            .button = ui.input_router.PointerButton.left,
-                            .source = .pen,
-                            .pointer_id = pen.pen_id,
-                            .pressure = 0,
-                            .tilt_x = pen.tilt_x,
-                            .tilt_y = pen.tilt_y,
-                            .eraser = pen.eraser,
-                            .timestamp_ns = event_ts_ns,
-                        }),
-                        .motion => try runtime.handlePointer(.{
-                            .kind = .move,
-                            .position = pt,
-                            .source = .pen,
-                            .pointer_id = pen.pen_id,
-                            .pressure = pen.pressure,
-                            .tilt_x = pen.tilt_x,
-                            .tilt_y = pen.tilt_y,
-                            .eraser = pen.eraser,
-                            .timestamp_ns = event_ts_ns,
-                        }),
-                        .button_down, .button_up => {
-                            const mapped: u8 = switch (pen.button) {
+                    const kind: ?ui.input_router.PointerEventKind = switch (pen.phase) {
+                        .down, .button_down => .down,
+                        .up, .button_up => .up,
+                        .motion => .move,
+                        .proximity_in, .proximity_out => null,
+                    };
+                    if (kind) |k| try runtime.handlePointer(.{
+                        .kind = k,
+                        .position = pt,
+                        .button = switch (pen.phase) {
+                            .button_down, .button_up => switch (pen.button) {
                                 1 => ui.input_router.PointerButton.right,
                                 2 => ui.input_router.PointerButton.middle,
                                 3 => ui.input_router.PointerButton.back,
                                 else => ui.input_router.PointerButton.forward,
-                            };
-                            try runtime.handlePointer(.{
-                                .kind = if (pen.kind == .button_down) .down else .up,
-                                .position = pt,
-                                .button = mapped,
-                                .source = .pen,
-                                .pointer_id = pen.pen_id,
-                                .pressure = pen.pressure,
-                                .tilt_x = pen.tilt_x,
-                                .tilt_y = pen.tilt_y,
-                                .eraser = pen.eraser,
-                                .timestamp_ns = event_ts_ns,
-                            });
+                            },
+                            else => ui.input_router.PointerButton.left,
                         },
-                        .proximity_in, .proximity_out => {},
-                    }
+                        .source = .pen,
+                        .pointer_id = pen.pen,
+                        .pressure = if (pen.phase == .up) 0 else pen.pressure,
+                        .tilt_x = pen.tilt_x,
+                        .tilt_y = pen.tilt_y,
+                        .eraser = pen.tool == .eraser,
+                        .timestamp_ns = event_ts_ns,
+                    });
                 },
-                .gesture_zoom => |z| try runtime.handleGesture(.{ .zoom = z }),
-                .gesture_rotate => |r| try runtime.handleGesture(.{ .rotate = r }),
-                .gesture_commit => try runtime.handleGesture(.commit),
-                .gesture_ignore => try runtime.handleGesture(.cancel),
-                .drop_begin => try runtime.handleOsDrop(.begin),
-                .drop_position => |pos| try runtime.handleOsDrop(.{ .position = core.geometry.Point.init(@floatFromInt(pos.x), @floatFromInt(pos.y)) }),
-                .drop_end => try runtime.handleOsDrop(.end),
-                .display_added, .display_removed, .display_changed, .window_display_changed => try runtime.handleDisplayEvent(event),
-                .clipboard_changed => |upd| try runtime.handleClipboardChanged(upd),
-                .system_theme_changed => |theme| try runtime.handleSystemThemeChanged(theme),
-                .char => |cp| {
-                    if (!mods.control) {
-                        try runtime.handleChar(cp);
-                    }
+                .pinch => |p| switch (p.phase) {
+                    .begin => {},
+                    .update => {
+                        try runtime.handleGesture(.{ .zoom = p.scale });
+                        if (p.rotation != 0) try runtime.handleGesture(.{ .rotate = p.rotation });
+                    },
+                    .end => try runtime.handleGesture(.commit),
+                    .cancel => try runtime.handleGesture(.cancel),
                 },
-                .preview_reset => {
-                    runtime.handlePreeditReset();
+                .drop => |d| switch (d.phase) {
+                    .enter => {
+                        try runtime.handleOsDrop(.begin);
+                        try runtime.handleOsDrop(.{ .position = core.geometry.Point.init(d.x, d.y) });
+                    },
+                    .motion => try runtime.handleOsDrop(.{ .position = core.geometry.Point.init(d.x, d.y) }),
+                    .leave => try runtime.handleOsDrop(.end),
+                    .drop => {
+                        for (d.paths) |path| try runtime.handleOsDrop(.{ .file = path });
+                        if (d.paths.len == 0) if (d.text) |text| try runtime.handleOsDrop(.{ .text = text });
+                        try runtime.handleOsDrop(.end);
+                    },
                 },
-                .preview_char => |cp| {
-                    try runtime.handlePreeditChar(cp);
+                .clipboard_data => |c| if (c.request == clip_bridge.pending) {
+                    clip_bridge.pending = 0;
+                    if (c.bytes) |bytes| try runtime.handlePasteText(bytes);
                 },
-                .preview_cursor => |cursor| {
-                    runtime.handlePreeditCursor(cursor);
+                .display_added, .display_removed, .display_changed, .window_display => try runtime.handleDisplayEvent(event),
+                .clipboard_changed => |target| try runtime.handleClipboardChanged(target),
+                .theme_changed => |theme| try runtime.handleSystemThemeChanged(theme),
+                .text => |text| if (!mods.ctrl and !mods.super) {
+                    var it = (std.unicode.Utf8View.init(text) catch continue).iterator();
+                    while (it.nextCodepoint()) |cp| try runtime.handleChar(cp);
                 },
-                .key_press => |k| {
-                    if (k.physical == .escape) {
-                        if (runtime.drag.mount.isValid() or runtime.isComposing() or runtime.hasOpenOverlay()) {
-                            try runtime.handleKey(.{ .code = .escape, .physical = .escape, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .down = true, .timestamp_ns = event_ts_ns });
-                            continue;
-                        }
-                        if (options.escape_quits) {
+                .preedit => |p| try runtime.handlePreeditText(p.text, .{
+                    std.math.lossyCast(u16, p.cursor_begin orelse @as(u32, @intCast(p.text.len))),
+                    std.math.lossyCast(u16, p.cursor_end orelse @as(u32, @intCast(p.text.len))),
+                }),
+                .key => |k| {
+                    if (k.down and !k.repeat and k.physical == .escape) {
+                        const busy = runtime.drag.mount.isValid() or runtime.isComposing() or runtime.hasOpenOverlay();
+                        if (!busy and options.escape_quits) {
                             if (options.trace) printTrace(runtime);
                             return;
                         }
-                        try runtime.handleKey(.{ .code = .escape, .physical = .escape, .shift = mods.shift, .ctrl = mods.control, .alt = mods.alt, .super = mods.gui, .down = true, .timestamp_ns = event_ts_ns });
-                        continue;
                     }
-                    if (translateKeys(k, mods, true, false, event_ts_ns)) |kev| {
-                        try runtime.handleKey(kev);
-                    }
-                },
-                .key_repeat => |k| {
-                    if (translateKeys(k, mods, true, true, event_ts_ns)) |kev| {
-                        try runtime.handleKey(kev);
-                    }
-                },
-                .key_release => |k| {
-                    if (translateKeys(k, mods, false, false, event_ts_ns)) |kev| {
-                        try runtime.handleKey(kev);
-                    }
+                    if (translateKey(k, event_ts_ns)) |kev| try runtime.handleKey(kev);
                 },
                 else => {},
             }
@@ -637,17 +410,11 @@ pub fn runWindowWith(
             if (runtime.ime_state_changed or (ime_enabled and runtime.ime_area_dirty)) {
                 runtime.ime_state_changed = false;
                 runtime.ime_area_dirty = false;
-                const want_ime = runtime.isInputFocused();
-                if (want_ime) {
-                    const ime_opts = runtime.focusedInputImeOptions() orelse wio.TextInputOptions{};
-                    if (!ime_enabled) {
-                        window.enableTextInput(ime_opts);
-                        ime_enabled = true;
-                    } else {
-                        window.setTextInputArea(ime_opts);
-                    }
+                if (runtime.isInputFocused()) {
+                    window.setTextInput(runtime.focusedInputImeOptions() orelse os.TextInputState{});
+                    ime_enabled = true;
                 } else if (ime_enabled) {
-                    window.disableTextInput();
+                    window.setTextInput(null);
                     ime_enabled = false;
                 }
             }
@@ -664,51 +431,32 @@ pub fn runWindowWith(
         }
 
         if (@hasDecl(App, "onHostTick")) {
-            try runtime.app.onHostTick(runtime, &window, &ctx);
+            try runtime.app.onHostTick(runtime, window, &ctx);
         }
 
-        const drawable = visible and logical.width > 0 and logical.height > 0 and physical.width > 0 and physical.height > 0;
+        const logical = window.logicalSize();
+        const drawable = window.isVisible() and logical.width > 0 and logical.height > 0 and physical.width > 0 and physical.height > 0;
         const active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame();
-        if (drawable and (active or options.frame_limit != null)) {
-            const eff_scale: f64 = if (logical.width > 0)
-                @as(f64, @floatFromInt(physical.width)) / @as(f64, @floatFromInt(logical.width))
-            else
-                @floatCast(scale_hint);
+        var presented = false;
+        if (drawable and (active or options.frame_limit != null) and (!paced or frame_ready)) {
+            const eff_scale: f64 = @as(f64, @floatFromInt(physical.width)) / @as(f64, logical.width);
             const sig: renderer_mod.gpu_renderer.TargetSignature = .{
                 .color_format = surface.color_format,
                 .depth_format = .depth,
                 .sample_count = 1,
             };
-            // STRICT prepare-before-acquire: if prepare fails, NO swapchain image is acquired!
+            // STRICT prepare-before-acquire: if prepare fails, NO swapchain image is acquired.
             const rel_ns: i64 = @intCast(@max(0, now.nanoseconds - start_ns));
-            var prep = try runtime.prepareFrame(
-                core.time.Instant.fromNs(rel_ns),
-                dt,
-                eff_scale,
-                sig,
-                physical.width,
-                physical.height,
-                options.clear_color,
-            );
+            var prep = try runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), dt, eff_scale, sig, physical.width, physical.height, options.clear_color);
+            if (paced) window.requestFrame();
             if (try surface.acquire(physical.width, physical.height)) |sc| {
-                // Verify acquired dimensions actually match prepared candidate viewport!
+                // Verify the acquired extent matches the prepared candidate.
                 if (!runtime.candidateMatchesExtent(sc.width, sc.height)) {
                     runtime.stats.extent_mismatches += 1;
                     runtime.discardCandidate();
-                    physical = .{ .width = @intCast(sc.width), .height = @intCast(sc.height) };
-                    const retry_scale: f64 = if (logical.width > 0)
-                        @as(f64, @floatFromInt(sc.width)) / @as(f64, @floatFromInt(logical.width))
-                    else
-                        @floatCast(scale_hint);
-                    prep = runtime.prepareFrame(
-                        core.time.Instant.fromNs(rel_ns),
-                        0.0,
-                        retry_scale,
-                        sig,
-                        sc.width,
-                        sc.height,
-                        options.clear_color,
-                    ) catch |err| {
+                    physical = .{ .width = sc.width, .height = sc.height };
+                    const retry_scale: f64 = @as(f64, @floatFromInt(sc.width)) / @as(f64, logical.width);
+                    prep = runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), 0.0, retry_scale, sig, sc.width, sc.height, options.clear_color) catch |err| {
                         ctx.wait_idle();
                         surface.needs_recreate = true;
                         runtime.needs_paint = true;
@@ -719,6 +467,8 @@ pub fn runWindowWith(
                         ctx.wait_idle();
                         surface.needs_recreate = true;
                         runtime.needs_paint = true;
+                        frame_ready = true;
+                        wait_ns = 0;
                         continue;
                     }
                 }
@@ -729,10 +479,11 @@ pub fn runWindowWith(
                     runtime.discardCandidate();
                     return err;
                 };
+                presented = true;
                 runtime.stats.draws_emitted += (runtime.renderer.stats.draws_emitted - draws_before);
                 runtime.stats.atlas_uploads = runtime.text.atlas_uploads;
                 runtime.stats.frames_presented += 1;
-                // Promote candidate -> displayed_snap ONLY after successful present().
+                // Promote candidate -> displayed_snap ONLY after a successful present.
                 runtime.promoteCandidate();
                 if (options.trace) printTrace(runtime);
                 if (options.frame_limit == runtime.stats.frames_presented) {
@@ -744,21 +495,26 @@ pub fn runWindowWith(
                 runtime.discardCandidate();
                 runtime.needs_paint = true;
             }
-        } else {
+            // A frame callback rides on a commit; without a present none comes.
+            frame_ready = !paced or !presented;
+        } else if (!active) {
             runtime.stats.idle_waits += 1;
         }
 
-        var wait_ns: ?u64 = if (drawable and (runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or options.frame_limit != null))
-            8 * std.time.ns_per_ms
+        const still_active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or options.frame_limit != null;
+        wait_ns = if (!drawable or !still_active)
+            null
+        else if (paced and !frame_ready)
+            // Wait for the compositor, but never forever if it stops calling back.
+            100 * std.time.ns_per_ms
         else
-            null;
+            0;
         if (@hasDecl(App, "nextHostWaitNs")) {
             const tick_now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
             if (runtime.app.nextHostWaitNs(tick_now)) |hw| {
                 wait_ns = if (wait_ns) |cur| @min(cur, hw) else hw;
             }
         }
-        wio.wait(.{ .timeout_ns = wait_ns });
     }
 }
 

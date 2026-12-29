@@ -3,7 +3,7 @@
 //! - Host-owned `StateBag` with automatic comptime `Cell(T)` & POD field
 //!   preservation + schema-change migration + optional `saveHmrState`/`loadHmrState`.
 //! - Versioned `dlopen` loader (`GuestModule`) with safe transactional rollback.
-//! - Zero-CPU Linux `inotify` watcher (`FileWatcher`) integrated into `wio.wait()`.
+//! - Zero-CPU Linux `inotify` watcher (`FileWatcher`) integrated into `os.Platform.pump`.
 //! - Live SPIR-V shader hot reload + single-worker async `zig build` runner +
 //!   in-window frosted-glass compile-error overlay & reload status toast.
 const std = @import("std");

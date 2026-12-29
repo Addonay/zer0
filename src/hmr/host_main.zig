@@ -1,6 +1,6 @@
 //! Reusable `zer0` HMR dev host executable (`zer0-hmr-host`).
 //!
-//! Compiled ONCE with the full engine (`wio`, Vulkan, `GpuRenderer`, Cozmic,
+//! Compiled ONCE with the full engine (`zer0.os`, Vulkan, `GpuRenderer`, Cozmic,
 //! Zafi, Wuffs) and dynamically loads/reloads any lightweight guest `.so`
 //! exported via `zer0.hmr.exportApp(...)`.
 const std = @import("std");

@@ -1,10 +1,9 @@
 //! zer0: a native, retained desktop UI library.
 //!
 //! Applications need only the names in the first three groups. zer0's own
-//! dependencies (cozmic, zafi, wuffs, gpu, wio) are implementation details and
-//! are deliberately not re-exported. A custom host that drives the renderer
-//! itself imports the `gpu` and `wio` modules from the zer0 package directly.
-const wio = @import("wio");
+//! dependencies (cozmic, zafi, wuffs, gpu) are implementation details and are
+//! deliberately not re-exported. A custom host drives windows through
+//! `zer0.os` and imports the `gpu` module from the zer0 package directly.
 const types = @import("app/types.zig");
 const utils = @import("utils/root.zig");
 
@@ -57,58 +56,6 @@ pub const surface = @import("surface/root.zig");
 /// Allocation counters for tests and benchmarks.
 pub const metrics = utils.metrics;
 
-/// High-level platform capabilities facade (displays/monitors, system theme,
-/// power, locale, multi-MIME clipboard, multi-click, keyboard/mouse/pen state).
-pub const platform = struct {
-    pub const Window = wio.Window;
-    pub const Event = wio.Event;
-    pub const Key = wio.Key;
-    pub const DisplayId = wio.DisplayId;
-    pub const invalid_display_id = wio.invalid_display_id;
-    pub const DisplayRect = wio.DisplayRect;
-    pub const DisplayOrientation = wio.DisplayOrientation;
-    pub const DisplayMode = wio.DisplayMode;
-    pub const DisplayHdr = wio.DisplayHdr;
-    pub const DisplayChangeKind = wio.DisplayChangeKind;
-    pub const DisplayChange = wio.DisplayChange;
-    pub const DisplayInfo = wio.DisplayInfo;
-    pub const DisplayList = wio.DisplayList;
-    pub const SystemTheme = wio.SystemTheme;
-    pub const PowerState = wio.PowerState;
-    pub const PowerInfo = wio.PowerInfo;
-    pub const TextInputPurpose = wio.TextInputPurpose;
-    pub const ScrollSource = wio.ScrollSource;
-    pub const ScrollMeta = wio.ScrollMeta;
-    pub const MousePosition = wio.MousePosition;
-    pub const MouseButtons = wio.MouseButtons;
-    pub const Modifiers = wio.Modifiers;
-    pub const KeyboardState = wio.KeyboardState;
-    pub const MultiClickTracker = wio.MultiClickTracker;
-    pub const PenId = wio.PenId;
-    pub const PenTool = wio.PenTool;
-    pub const PenEventKind = wio.PenEventKind;
-    pub const PenEvent = wio.PenEvent;
-    pub const ClipboardTarget = wio.ClipboardTarget;
-    pub const ClipboardItem = wio.ClipboardItem;
-    pub const ClipboardData = wio.ClipboardData;
-    pub const ClipboardUpdate = wio.ClipboardUpdate;
-    pub const ClipboardProvider = wio.ClipboardProvider;
-    pub const ClipboardStore = wio.ClipboardStore;
-    pub const getDisplays = wio.getDisplays;
-    pub const getPrimaryDisplayId = wio.getPrimaryDisplayId;
-    pub const getSystemTheme = wio.getSystemTheme;
-    pub const getPowerInfo = wio.getPowerInfo;
-    pub const getPreferredLocales = wio.getPreferredLocales;
-    pub const freeStringList = wio.freeStringList;
-    pub const isKeyDown = wio.isKeyDown;
-    pub const getModifiers = wio.getModifiers;
-    pub const getKeyboardState = wio.getKeyboardState;
-    pub const getMouseButtons = wio.getMouseButtons;
-    pub const getMousePosition = wio.getMousePosition;
-    pub const getLastClickCount = wio.getLastClickCount;
-    pub const getLastScrollMeta = wio.getLastScrollMeta;
-    pub const setDoubleClickConfig = wio.setDoubleClickConfig;
-};
 
 test {
     _ = app;

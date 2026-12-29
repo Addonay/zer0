@@ -9,7 +9,6 @@ const is_shader = builtin.target.cpu.arch == .spirv32;
 const std = @import("std");
 const z = if (is_shader) struct {} else @import("zer0");
 const gpu = if (is_shader) struct {} else @import("gpu");
-const wio = if (is_shader) struct {} else @import("wio");
 /// 0 = host, 1 = glass fragment stage, 2 = backdrop fragment stage.
 const shader_stage: u8 = if (is_shader) @import("shader_stage").stage else 0;
 
@@ -841,26 +840,18 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--smoke")) smoke = true else return error.UnknownOption;
     }
 
-    try wio.init(.{ .allocator = a, .io = init.io, .eventFn = wio.EventQueue.eventFn });
-    defer wio.deinit();
-    var events: wio.EventQueue = .empty;
-    defer events.deinit();
-
-    var logical: wio.Size = .{ .width = @intFromFloat(L.design_w), .height = @intFromFloat(L.design_h) };
-    var physical = logical;
-    var win = try wio.Window.create(.{
+    const plat = try z.os.Platform.init(.{ .allocator = a, .app_id = "zer0" });
+    defer plat.deinit();
+    const win = try plat.createWindow(.{
         .title = "zer0  /  Liquid Glass",
         .app_id = "zer0",
-        .event_fn_data = &events,
-        .size = logical,
-        .scale = 1,
+        .size = .{ .width = L.design_w, .height = L.design_h },
     });
     defer win.destroy();
+    var logical = win.logicalSize();
+    var physical = win.pixelSize();
 
-    const native: vk.NativeSurface = switch (wio.backend.nativeSurface(win.backend)) {
-        .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
-        .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
-    };
+    const native = try z.app.platform.nativeSurface(win);
     var ctx = try vk.Context.init(switch (native) {
         .x11 => .x11,
         .wayland => .wayland,
@@ -952,14 +943,14 @@ pub fn main(init: std.process.Init) !void {
     var state: State = .{};
     var animating = false;
     var dirty = true;
-    var visible = false;
+    var wait: ?u64 = 0;
     var last = std.Io.Clock.awake.now(init.io);
     var frames: u64 = 0;
 
     std.debug.print("zer0 {s} / Vulkan / {s}\n", .{ @tagName(native), ctx.device_label() });
 
     while (!state.close) {
-        wio.update();
+        plat.pump(wait);
         const now = std.Io.Clock.awake.now(init.io);
         const dt = @as(f64, @floatFromInt(last.durationTo(now).toNanoseconds())) / 1e9;
         last = now;
@@ -969,52 +960,40 @@ pub fn main(init: std.process.Init) !void {
             dirty = true;
         }
 
-        while (events.pop()) |event| {
-            switch (event) {
-                .close => return,
-                .visible => {
-                    visible = true;
-                    dirty = true;
-                },
-                .hidden => visible = false,
-                .draw => dirty = true,
-                .size_physical => |sz| {
-                    physical = sz;
-                    dirty = true;
-                },
-                .size_logical => |sz| {
-                    logical = sz;
-                    state.width = @floatFromInt(sz.width);
-                    state.height = @floatFromInt(sz.height);
+        while (plat.next()) |event| {
+            switch (event.data) {
+                .close_requested => return,
+                .visible, .frame => dirty = true,
+                .resized => |r| {
+                    physical = r.pixels;
+                    logical = r.logical;
+                    state.width = r.logical.width;
+                    state.height = r.logical.height;
                     state.updateHover();
                     dirty = true;
                 },
-                .mouse => |pos| {
-                    state.mx = @floatFromInt(pos.x);
-                    state.my = @floatFromInt(pos.y);
+                .pointer_enter, .pointer_motion => |pos| {
+                    state.mx = pos.x;
+                    state.my = pos.y;
                     state.pointer_in = true;
                     state.updateHover();
                     dirty = true;
                     animating = true;
                 },
-                .mouse_leave, .unfocused => {
+                .pointer_leave, .focus => {
+                    if (event.data == .focus and event.data.focus) continue;
                     state.pointer_in = false;
                     state.onRelease();
                     state.updateHover();
                     dirty = true;
                     animating = true;
                 },
-                .mouse_press => |btn| if (btn == .left) {
-                    state.onPress();
+                .pointer_button => |b| if (b.button == .left) {
+                    if (b.down) state.onPress() else state.onRelease();
                     dirty = true;
                     animating = true;
                 },
-                .mouse_release => |btn| if (btn == .left) {
-                    state.onRelease();
-                    dirty = true;
-                    animating = true;
-                },
-                .key_press => |key| switch (key.physical) {
+                .key => |key| if (key.down and !key.repeat) switch (key.physical) {
                     .escape => return,
                     .space => {
                         state.frost.target = if (state.frost.target > 0.5) 0.22 else 0.85;
@@ -1028,7 +1007,7 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        const drawable = visible and logical.width > 0 and logical.height > 0 and physical.width > 0 and physical.height > 0;
+        const drawable = win.isVisible() and logical.width > 0 and logical.height > 0 and physical.width > 0 and physical.height > 0;
         if (drawable and (dirty or smoke)) {
             if (try surface.acquire(physical.width, physical.height)) |sc| {
                 // Resize offscreen backdrop & Liquid Glass targets when physical swapchain size changes.
@@ -1046,7 +1025,7 @@ pub fn main(init: std.process.Init) !void {
                 const bs = &backdrop_surface.?;
                 const gs = &glass_surface.?;
 
-                const scale = @as(f64, @floatFromInt(sc.width)) / @as(f64, @floatFromInt(logical.width));
+                const scale = @as(f64, @floatFromInt(sc.width)) / @as(f64, logical.width);
                 var snap = try Snapshot.init(
                     a,
                     @fromBackingInt(frames + 1),
@@ -1121,7 +1100,7 @@ pub fn main(init: std.process.Init) !void {
             } else dirty = true;
         }
 
-        wio.wait(.{ .timeout_ns = if (drawable and (animating or dirty or smoke)) 8 * std.time.ns_per_ms else null });
+        wait = if (drawable and (animating or dirty or smoke)) 0 else null;
     }
 }
 

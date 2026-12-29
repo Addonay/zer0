@@ -9,13 +9,13 @@
 //!   and Vulkan swapchain alive!), and rolls back automatically on failure.
 //! - Live SPIR-V shader hot reload (`UiShaderSlot`) via `inotify` + GPU drain.
 //! - Optional single-thread background `zig build <guest-step>` runner that
-//!   coalesces saves and wakes `wio.wait()` immediately via `wio.cancelWait()`.
+//!   coalesces saves and wakes the event loop immediately via `os.Platform.wake`.
 //! - Built-in frosted-glass in-window compile/reload error overlay & status toast.
 const std = @import("std");
 const core = @import("../core/root.zig");
 const reactive = @import("../reactive/root.zig");
 const ui = @import("../ui/root.zig");
-const wio = @import("wio");
+const os = @import("../os/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const input_mod = @import("../app/input.zig");
 const runtime_mod = @import("../app/runtime.zig");
@@ -65,7 +65,7 @@ pub const HostConfig = struct {
 /// Persistent background `zig build <step> --watch [-fincremental]` daemon that
 /// keeps Zig's AST/ZIR/AIR & linker state warm in RAM for sub-100ms rebuilds.
 /// Streams structured compiler diagnostics to the in-window error overlay and
-/// wakes `wio.wait()` immediately via `wio.cancelWait()`.
+/// wakes the event loop immediately via `os.Platform.wake`.
 pub const WatchDaemon = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -77,6 +77,8 @@ pub const WatchDaemon = struct {
     last_ok: bool = true,
     last_build_ms: u64 = 0,
     last_error: std.ArrayList(u8) = .empty,
+    /// Event loop to wake when a build finishes; set by the host on its first tick.
+    wake_target: std.atomic.Value(?*os.Platform) = .init(null),
 
     pub const DaemonEvent = struct {
         ok: bool,
@@ -201,7 +203,7 @@ pub const WatchDaemon = struct {
                 }
                 self.mutex.unlock(self.io);
                 cycle_buf.clearRetainingCapacity();
-                wio.cancelWait();
+                if (self.wake_target.load(.acquire)) |plat| plat.wake();
             } else if (cycle_buf.items.len > 64 * 1024) {
                 cycle_buf.clearRetainingCapacity();
             }
@@ -235,6 +237,7 @@ pub const HmrHostApp = struct {
     shader_watcher: ?watcher_mod.FileWatcher = null,
     daemon: ?*WatchDaemon = null,
     wake_fds_registered: bool = false,
+    wake_platform: ?*os.Platform = null,
 
     overlay: error_overlay.ErrorOverlayState,
     overlay_dirty: bool = false,
@@ -320,8 +323,10 @@ pub const HmrHostApp = struct {
 
     pub fn deinit(self: *HmrHostApp) void {
         if (self.wake_fds_registered) {
-            if (self.lib_watcher) |*w| if (w.fd()) |fd| wio.unregisterWakeFd(fd);
-            if (self.shader_watcher) |*w| if (w.fd()) |fd| wio.unregisterWakeFd(fd);
+            if (self.wake_platform) |plat| {
+                if (self.lib_watcher) |*w| if (w.fd()) |fd| plat.unwatchFd(fd);
+                if (self.shader_watcher) |*w| if (w.fd()) |fd| plat.unwatchFd(fd);
+            }
             self.wake_fds_registered = false;
         }
         if (self.daemon) |d| d.destroy();
@@ -503,12 +508,15 @@ pub const HmrHostApp = struct {
     pub fn onHostTick(
         self: *HmrHostApp,
         runtime: *runtime_mod.UiRuntime(HmrHostApp),
-        window: *wio.Window,
+        window: *os.Window,
         vk_ctx: anytype,
     ) !void {
         if (!self.wake_fds_registered) {
-            if (self.lib_watcher) |*w| if (w.fd()) |fd| wio.registerWakeFd(fd) catch {};
-            if (self.shader_watcher) |*w| if (w.fd()) |fd| wio.registerWakeFd(fd) catch {};
+            const plat = window.platform;
+            if (self.lib_watcher) |*w| if (w.fd()) |fd| plat.watchFd(fd) catch {};
+            if (self.shader_watcher) |*w| if (w.fd()) |fd| plat.watchFd(fd) catch {};
+            if (self.daemon) |d| d.wake_target.store(plat, .release);
+            self.wake_platform = plat;
             self.wake_fds_registered = true;
         }
 
@@ -517,7 +525,7 @@ pub const HmrHostApp = struct {
         // 0. Flush any pending clipboard copy or Open-in-Editor requests from the Error Overlay.
         if (self.overlay.takePendingClipboard()) |clip_txt| {
             defer self.allocator.free(clip_txt);
-            window.setClipboardText(clip_txt);
+            window.platform.setClipboardText(.clipboard, clip_txt) catch {};
         }
         if (self.overlay.takePendingOpenEditor()) |target_val| {
             var target = target_val;
@@ -740,7 +748,7 @@ pub const HmrHostApp = struct {
         _ = cb(self.guest_app, mount.slot, mount.generation);
     }
 
-    pub fn onSystemThemeChanged(self: *HmrHostApp, theme: wio.SystemTheme) !void {
+    pub fn onSystemThemeChanged(self: *HmrHostApp, theme: os.Theme) !void {
         switch (theme) {
             .dark => self.overlay.syncSystemTheme(true),
             .light => self.overlay.syncSystemTheme(false),
@@ -751,12 +759,12 @@ pub const HmrHostApp = struct {
         _ = cb(self.guest_app, @intFromEnum(theme));
     }
 
-    pub fn onPenEvent(self: *HmrHostApp, ev: wio.PenEvent) !void {
+    pub fn onPenEvent(self: *HmrHostApp, ev: os.PenEvent) !void {
         const cb = self.guest.vtable.on_pen_event orelse return;
         const wire: abi.HmrPenEvent = .{
-            .pen_id = ev.pen_id,
+            .pen_id = ev.pen,
             .tool = @intFromEnum(ev.tool),
-            .kind = @intFromEnum(ev.kind),
+            .kind = @intFromEnum(ev.phase),
             .x = ev.x,
             .y = ev.y,
             .pressure = ev.pressure,
@@ -765,9 +773,9 @@ pub const HmrHostApp = struct {
             .rotation = ev.rotation,
             .distance = ev.distance,
             .button = ev.button,
-            .in_proximity = ev.in_proximity,
-            .tip_down = ev.tip_down,
-            .eraser = ev.eraser,
+            .in_proximity = ev.phase != .proximity_out,
+            .tip_down = ev.pressure > 0,
+            .eraser = ev.tool == .eraser,
         };
         _ = cb(self.guest_app, &wire);
     }

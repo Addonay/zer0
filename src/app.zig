@@ -6,7 +6,7 @@
 //! - `input.zig`: Drag lifecycle and scroll/focus-reveal controllers.
 //! - `scene_prep.zig`: OOM-safe label cache and scene snapshot emission.
 //! - `runtime.zig`: `UiRuntime(App)` orchestrating the retained frame loop.
-//! - `platform.zig`: Native `wio` + Vulkan window host (`runWindow`).
+//! - `platform.zig`: Native `zer0.os` + Vulkan window host (`runWindow`).
 const std = @import("std");
 const core = @import("core/root.zig");
 const reactive = @import("reactive/root.zig");

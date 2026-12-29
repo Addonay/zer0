@@ -1,5 +1,5 @@
 //! Option and event types shared by the window host and the lightweight HMR
-//! guest root. Pure Zig: importing this never pulls in Vulkan, wio or cozmic.
+//! guest root. Pure Zig: importing this never pulls in Vulkan, the window system or cozmic.
 const core = @import("../core/root.zig");
 const motion = @import("../motion/root.zig");
 const scene = @import("../scene/root.zig");

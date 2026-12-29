@@ -8,10 +8,9 @@ const reactive = @import("../reactive/root.zig");
 const ui = @import("../ui/root.zig");
 const scene = @import("../scene/root.zig");
 const gpu = @import("gpu");
-const wio = @import("wio");
+const os = @import("../os/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const app_mod = @import("../app.zig");
-const platform = @import("../root.zig").platform;
 
 const dummy_sig: renderer_mod.gpu_renderer.TargetSignature = .{
     .color_format = .rgba8,
@@ -32,81 +31,29 @@ fn presentDummy(rt: anytype, t_ns: i64, w: u32, h: u32) !void {
     rt.promoteCandidate();
 }
 
-test "platform displays: primary ordering, negative-origin lookup, orientation transforms, and HDR clamping" {
-    const alloc = std.testing.allocator;
-    const raw = [_]platform.DisplayInfo{
-        .{
-            .id = 10,
-            .name = "Left Vertical",
-            .connector = "DP-1",
-            .bounds = .{ .x = -1080, .y = 0, .width = 1080, .height = 1920 },
-            .usable_bounds = .{ .x = -1080, .y = 0, .width = 1080, .height = 1920 },
-            .physical_width_mm = 300,
-            .physical_height_mm = 530,
-            .content_scale = 1.5,
-            .natural_orientation = .landscape,
-            .orientation = wio.display.orientationFromWaylandTransform(true, 1),
-            .current_mode = .{ .width = 1080, .height = 1920, .refresh_rate_mhz = 144_000, .refresh_num = 144, .refresh_den = 1 },
-            .hdr = .{ .enabled = false, .sdr_white_level = 0.5, .hdr_headroom = 2.5 },
-            .is_primary = false,
-        },
-        .{
-            .id = 20,
-            .name = "Center Primary",
-            .connector = "HDMI-A-1",
-            .bounds = .{ .x = 0, .y = 0, .width = 2560, .height = 1440 },
-            .usable_bounds = .{ .x = 0, .y = 32, .width = 2560, .height = 1408 },
-            .physical_width_mm = 600,
-            .physical_height_mm = 340,
-            .content_scale = 1.0,
-            .natural_orientation = .landscape,
-            .orientation = wio.display.orientationFromXrandrRotation(true, 1),
-            .current_mode = .{ .width = 2560, .height = 1440, .refresh_rate_mhz = 59_940, .refresh_num = 60_000, .refresh_den = 1001 },
-            .is_primary = true,
-        },
+test "display lookup: point and rect resolve across negative origins, union bounds" {
+    const list = [_]os.Display{
+        .{ .id = @enumFromInt(20), .primary = true, .bounds = .{ .x = 0, .y = 0, .width = 2560, .height = 1440 }, .refresh_mhz = 59_940 },
+        .{ .id = @enumFromInt(10), .bounds = .{ .x = -1080, .y = 0, .width = 1080, .height = 1920 }, .scale = 1.5, .orientation = .portrait },
     };
-
-    var list = try wio.display.cloneDisplayList(alloc, &raw);
-    defer list.deinit();
-
-    // Primary display is hoisted to index 0.
-    try std.testing.expectEqual(@as(usize, 2), list.items.len);
-    try std.testing.expectEqual(@as(platform.DisplayId, 20), list.items[0].id);
-    try std.testing.expectEqual(@as(platform.DisplayId, 20), list.primary().?.id);
-
-    // HDR values normalized >= 1.0 and enabled when headroom > 1.0.
-    const left = list.findById(10).?;
-    try std.testing.expect(left.hdr.enabled);
-    try std.testing.expectApproxEqAbs(@as(f32, 1.0), left.hdr.sdr_white_level, 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 2.5), left.hdr.hdr_headroom, 1e-5);
-    try std.testing.expectEqual(platform.DisplayOrientation.portrait, left.orientation);
-    try std.testing.expectApproxEqAbs(@as(f32, 144.0), left.dpi(), 1e-4);
-
-    // Negative-X monitor point & rect lookups.
-    try std.testing.expectEqual(@as(platform.DisplayId, 10), list.findForPoint(-500, 900).?.id);
-    try std.testing.expectEqual(@as(platform.DisplayId, 20), list.findForRect(.{ .x = 100, .y = 100, .width = 400, .height = 300 }).?.id);
-
-    // Desktop union bounds spans [-1080..2560) x [0..1920).
-    const u = list.desktopBounds();
-    try std.testing.expect(u.eql(.{ .x = -1080, .y = 0, .width = 3640, .height = 1920 }));
-
-    // NTSC 59.94 Hz calculation.
-    try std.testing.expectApproxEqAbs(@as(f32, 59.94), list.items[0].current_mode.refreshRateHz(), 0.01);
+    try std.testing.expectEqual(@as(u32, 10), @intFromEnum(os.displayAt(&list, -500, 900).?.id));
+    try std.testing.expectEqual(@as(u32, 20), @intFromEnum(os.displayAt(&list, 100, 100).?.id));
+    try std.testing.expect(os.displayAt(&list, 5000, 5000) == null);
+    try std.testing.expectEqual(@as(u32, 20), @intFromEnum(os.displayForRect(&list, .{ .x = 100, .y = 100, .width = 400, .height = 300 }).?.id));
+    // A rect straddling two displays goes to the one holding most of it.
+    try std.testing.expectEqual(@as(u32, 10), @intFromEnum(os.displayForRect(&list, .{ .x = -900, .y = 10, .width = 1000, .height = 100 }).?.id));
+    const u = os.desktopBounds(&list);
+    try std.testing.expectEqual(@as(f32, -1080), u.x);
+    try std.testing.expectEqual(@as(f32, 3640), u.width);
+    try std.testing.expectEqual(@as(f32, 1920), u.height);
+    try std.testing.expectApproxEqAbs(@as(f32, 59.94), list[0].refreshHz(), 0.01);
 }
 
-test "platform keyboard translation covers punctuation, numpad, F13-F24, modifiers, repeat, and release" {
-    const mods: wio.Modifiers = .{
-        .control = true,
-        .left_control = true,
-        .shift = true,
-        .right_shift = true,
-        .caps_lock = true,
-        .num_lock = true,
-        .alt_gr = true,
-    };
+test "platform keyboard translation: layout vs position, keypad folding, modifiers, repeat, release" {
+    const mods: os.Modifiers = .{ .ctrl = true, .shift = true, .caps_lock = true, .num_lock = true, .alt_gr = true };
 
-    // Logical vs physical separation + release + repeat flags.
-    const ev = app_mod.platform.translateKeys(.{ .physical = .q, .logical = .a }, mods, false, false, 12345).?;
+    // AZERTY: the key at QWERTY "q" types "a".
+    const ev = app_mod.platform.translateKey(.{ .key = .key_a, .physical = .key_q, .down = false, .mods = mods }, 12345).?;
     try std.testing.expectEqual(ui.input_router.KeyCode.key_a, ev.code);
     try std.testing.expectEqual(ui.input_router.KeyCode.key_q, ev.physical.?);
     try std.testing.expect(!ev.down);
@@ -114,34 +61,23 @@ test "platform keyboard translation covers punctuation, numpad, F13-F24, modifie
     try std.testing.expect(ev.ctrl and ev.shift and ev.caps_lock and ev.num_lock and ev.alt_gr);
     try std.testing.expectEqual(@as(i64, 12345), ev.timestamp_ns);
 
-    const rep = app_mod.platform.translateKeys(.{ .physical = .minus, .logical = .minus }, .{}, true, true, 99).?;
+    const rep = app_mod.platform.translateKey(.{ .key = .minus, .physical = .minus, .down = true, .repeat = true }, 99).?;
     try std.testing.expectEqual(ui.input_router.KeyCode.minus, rep.code);
     try std.testing.expect(rep.repeat and rep.down);
 
-    // Punctuation, numpad ops, F24, modifiers all translate.
-    try std.testing.expectEqual(ui.input_router.KeyCode.left_bracket, app_mod.platform.mapKeyCode(.left_bracket).?);
-    try std.testing.expectEqual(ui.input_router.KeyCode.kp_add, app_mod.platform.mapKeyCode(.kp_plus).?);
-    try std.testing.expectEqual(ui.input_router.KeyCode.f24, app_mod.platform.mapKeyCode(.f24).?);
-    try std.testing.expectEqual(ui.input_router.KeyCode.right_super, app_mod.platform.mapKeyCode(.right_gui).?);
-    try std.testing.expectEqual(ui.input_router.KeyCode.insert, app_mod.platform.mapKeyCode(.insert).?);
+    // Keypad digits and Enter fold onto the main block; operators stay distinct.
+    try std.testing.expectEqual(ui.input_router.KeyCode.digit_7, app_mod.platform.translateKey(.{ .key = .kp_7, .physical = .kp_7, .down = true }, 0).?.code);
+    try std.testing.expectEqual(ui.input_router.KeyCode.enter, app_mod.platform.translateKey(.{ .key = .kp_enter, .physical = .kp_enter, .down = true }, 0).?.code);
+    try std.testing.expectEqual(ui.input_router.KeyCode.kp_add, app_mod.platform.translateKey(.{ .key = .kp_add, .physical = .kp_add, .down = true }, 0).?.code);
+    try std.testing.expect(app_mod.platform.translateKey(.{ .key = .unknown, .physical = .unknown, .down = true }, 0) == null);
+    // A non-Latin layout still yields the shortcut key from its position.
+    try std.testing.expectEqual(ui.input_router.KeyCode.key_c, app_mod.platform.translateKey(.{ .key = os.keymap.logical(0x6d3, .key_c), .physical = .key_c, .down = true }, 0).?.code);
 
-    // All 5 mouse buttons map cleanly.
     try std.testing.expectEqual(ui.input_router.PointerButton.left, app_mod.platform.mapMouseButton(.left));
     try std.testing.expectEqual(ui.input_router.PointerButton.right, app_mod.platform.mapMouseButton(.right));
     try std.testing.expectEqual(ui.input_router.PointerButton.middle, app_mod.platform.mapMouseButton(.middle));
     try std.testing.expectEqual(ui.input_router.PointerButton.back, app_mod.platform.mapMouseButton(.back));
     try std.testing.expectEqual(ui.input_router.PointerButton.forward, app_mod.platform.mapMouseButton(.forward));
-
-    // Live KeyboardState bitset tracks press/release/clear.
-    var ks: wio.KeyboardState = .{};
-    ks.onKeyDown(@backingInt(wio.Key.a));
-    ks.onKeyDown(@backingInt(wio.Key.left_shift));
-    try std.testing.expect(ks.isDown(@backingInt(wio.Key.a)));
-    try std.testing.expectEqual(@as(usize, 2), ks.count());
-    ks.onKeyUp(@backingInt(wio.Key.a));
-    try std.testing.expect(!ks.isDown(@backingInt(wio.Key.a)));
-    ks.clear();
-    try std.testing.expectEqual(@as(usize, 0), ks.count());
 }
 
 test "TextField supports word selection, word navigation, and word deletion with undo" {
@@ -186,7 +122,7 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
         gesture_zoom_sum: f32 = 0,
         drops_files: usize = 0,
         drops_texts: usize = 0,
-        last_theme: wio.SystemTheme = .unknown,
+        last_theme: os.Theme = .unknown,
         clipboard_notifies: usize = 0,
         display_notifies: usize = 0,
 
@@ -229,7 +165,7 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
             self.touch_events += 1;
         }
 
-        pub fn onPenEvent(self: *@This(), ev: wio.PenEvent) !void {
+        pub fn onPenEvent(self: *@This(), ev: os.PenEvent) !void {
             self.pen_events += 1;
             self.last_pen_pressure = ev.pressure;
         }
@@ -246,15 +182,15 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
             }
         }
 
-        pub fn onSystemThemeChanged(self: *@This(), theme: wio.SystemTheme) !void {
+        pub fn onSystemThemeChanged(self: *@This(), theme: os.Theme) !void {
             self.last_theme = theme;
         }
 
-        pub fn onClipboardChanged(self: *@This(), _: wio.ClipboardUpdate) !void {
+        pub fn onClipboardChanged(self: *@This(), _: os.ClipboardTarget) !void {
             self.clipboard_notifies += 1;
         }
 
-        pub fn onDisplayEvent(self: *@This(), _: wio.Event) !void {
+        pub fn onDisplayEvent(self: *@This(), _: os.Event) !void {
             self.display_notifies += 1;
         }
     };
@@ -302,10 +238,10 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
 
     // 2. IME options return real non-zero bounding area & cursor for the focused field!
     const ime = rt.focusedInputImeOptions().?;
-    try std.testing.expect(ime.area != null);
-    try std.testing.expect(ime.area.?.size.width >= 200);
-    try std.testing.expect(ime.area.?.size.height >= 30);
-    try std.testing.expectEqual(wio.TextInputPurpose.normal, ime.purpose);
+    try std.testing.expect(ime.area.width >= 200);
+    try std.testing.expect(ime.area.height >= 30);
+    try std.testing.expect(ime.caret.x >= ime.area.x and ime.caret.x <= ime.area.x + ime.area.width);
+    try std.testing.expectEqual(os.TextPurpose.normal, ime.purpose);
 
     // 3. Middle-click on focused TextField requests Primary Selection paste (replaces selection!).
     try rt.handlePointer(.{ .kind = .down, .position = field_pt, .button = ui.input_router.PointerButton.middle });
@@ -328,15 +264,15 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
 
     // 6. Touch, Pen, Gesture, OS Drop, System Theme, Clipboard Update, Display events.
     try rt.handleTouch(.{ .id = 0, .kind = .down, .position = field_pt });
-    try rt.handlePen(.{ .pen_id = 1, .tool = .pen, .kind = .motion, .x = 50, .y = 50, .pressure = 0.75, .tilt_x = 15, .in_proximity = true, .tip_down = true });
+    try rt.handlePen(.{ .pen = 1, .tool = .pen, .phase = .motion, .x = 50, .y = 50, .pressure = 0.75, .tilt_x = 15 });
     try rt.handleGesture(.{ .zoom = 1.25 });
     try rt.handleOsDrop(.begin);
     try rt.handleOsDrop(.{ .file = "/tmp/demo.png" });
     try rt.handleOsDrop(.{ .text = "dropped" });
     try rt.handleOsDrop(.end);
     try rt.handleSystemThemeChanged(.dark);
-    try rt.handleClipboardChanged(.{ .target = .system, .owner = false });
-    try rt.handleDisplayEvent(.{ .display_added = 1 });
+    try rt.handleClipboardChanged(.clipboard);
+    try rt.handleDisplayEvent(.{ .data = .{ .display_added = @enumFromInt(1) } });
 
     try std.testing.expectEqual(@as(usize, 1), rt.app.touch_events);
     try std.testing.expectEqual(@as(usize, 1), rt.app.pen_events);
@@ -344,7 +280,7 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
     try std.testing.expectApproxEqAbs(@as(f32, 1.25), rt.app.gesture_zoom_sum, 1e-5);
     try std.testing.expectEqual(@as(usize, 1), rt.app.drops_files);
     try std.testing.expectEqual(@as(usize, 1), rt.app.drops_texts);
-    try std.testing.expectEqual(wio.SystemTheme.dark, rt.app.last_theme);
+    try std.testing.expectEqual(os.Theme.dark, rt.app.last_theme);
     try std.testing.expectEqual(@as(usize, 1), rt.app.clipboard_notifies);
     try std.testing.expectEqual(@as(usize, 1), rt.app.display_notifies);
 }

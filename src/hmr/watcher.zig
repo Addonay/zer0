@@ -1,6 +1,6 @@
 //! Native zero-CPU Linux `inotify` file/directory watcher with smart save
 //! debouncing (handles atomic editor renames like vim/VSCode/Helix cleanly)
-//! and direct integration with `wio.registerWakeFd(watcher.fd())`.
+//! and direct integration with `os.Platform.watchFd(watcher.fd())`.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -159,7 +159,7 @@ pub const FileWatcher = struct {
     }
 
     /// Returns `true` when an event is still inside its debounce window and
-    /// requires a short bounded `wio.wait()` timeout instead of infinite sleep.
+    /// requires a short bounded `pump` timeout instead of infinite sleep.
     pub fn hasPendingDebounce(self: *const FileWatcher) bool {
         return self.pending_since_ns != null;
     }

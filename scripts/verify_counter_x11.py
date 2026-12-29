@@ -21,7 +21,7 @@ import tempfile
 import time
 
 BIN = os.path.abspath("zig-out/bin/zer0-counter")
-LVP_ICD = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+LVP_ICD = next((p for p in ("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", "/usr/share/vulkan/icd.d/lvp_icd.json") if os.path.exists(p)), "/usr/share/vulkan/icd.d/lvp_icd.json")
 
 
 def run(cmd, env=None, check=True):

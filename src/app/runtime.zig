@@ -11,7 +11,7 @@ const ui = @import("../ui/root.zig");
 const motion = @import("../motion/root.zig");
 const scene = @import("../scene/root.zig");
 const gpu = @import("gpu");
-const wio = @import("wio");
+const os = @import("../os/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const structural_mod = @import("structural.zig");
 const editing_mod = @import("editing.zig");
@@ -1325,7 +1325,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Compute the live logical window-space IME caret rectangle and content
         /// purpose for the currently focused `TextField` (SDL3 `SDL_SetTextInputArea`).
-        pub fn focusedInputImeOptions(self: *const Self) ?wio.TextInputOptions {
+        pub fn focusedInputImeOptions(self: *const Self) ?os.TextInputState {
             const cur = self.host.focus.current();
             if (!cur.isValid()) return null;
             const hn = self.host.tree.resolveConst(cur) orelse return null;
@@ -1351,27 +1351,15 @@ pub fn UiRuntime(comptime App: type) type {
             }
 
             var caret_off: f32 = 10.0;
-            var purpose: wio.TextInputPurpose = .normal;
+            var purpose: os.TextPurpose = .normal;
             if (self.fields.getConst(cur)) |entry| {
                 caret_off = std.math.clamp(entry.pad_x + entry.caret_x - entry.scroll_x, 0.0, @max(1.0, width));
                 if (entry.field.password) purpose = .password;
             }
-            const ax: u16 = std.math.lossyCast(u16, @max(0.0, @round(origin_x)));
-            const ay: u16 = std.math.lossyCast(u16, @max(0.0, @round(origin_y)));
-            const aw: u16 = std.math.lossyCast(u16, @max(1.0, @round(width)));
-            const ah: u16 = std.math.lossyCast(u16, @max(1.0, @round(height)));
-            const coff: i16 = std.math.lossyCast(i16, @round(caret_off));
-            const cx: i16 = std.math.lossyCast(i16, @as(i32, ax) + @as(i32, coff));
-            const cy: i16 = std.math.lossyCast(i16, @as(i32, ay) + @as(i32, ah));
             return .{
-                .cursor = .{ .x = cx, .y = cy },
-                .area = .{
-                    .origin = .{ .x = ax, .y = ay },
-                    .size = .{ .width = aw, .height = ah },
-                },
-                .cursor_offset = coff,
+                .area = .{ .x = origin_x, .y = origin_y, .width = @max(1, width), .height = @max(1, height) },
+                .caret = .{ .x = origin_x + caret_off, .y = origin_y, .width = 1, .height = @max(1, height) },
                 .purpose = purpose,
-                .multiline = false,
             };
         }
 
@@ -1640,6 +1628,19 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_paint = true;
         }
 
+        /// Replace the whole input-method composition. An empty string ends it.
+        pub fn handlePreeditText(self: *Self, text: []const u8, cursor: [2]u16) !void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            if (text.len == 0) {
+                self.fields.handlePreeditReset(focused);
+            } else {
+                try self.fields.setPreeditText(&self.host.tree, focused, text);
+                self.fields.handlePreeditCursor(focused, cursor);
+            }
+            self.needs_paint = true;
+        }
+
         pub fn handlePasteText(self: *Self, text: []const u8) !void {
             const focused = self.host.focus.current();
             if (!focused.isValid()) return;
@@ -1670,7 +1671,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        pub fn handlePen(self: *Self, ev: wio.PenEvent) !void {
+        pub fn handlePen(self: *Self, ev: os.PenEvent) !void {
             if (@hasDecl(App, "onPenEvent")) {
                 try self.app.onPenEvent(ev);
                 _ = try self.graph.flushBindings();
@@ -1686,7 +1687,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        pub fn handleSystemThemeChanged(self: *Self, theme: wio.SystemTheme) !void {
+        pub fn handleSystemThemeChanged(self: *Self, theme: os.Theme) !void {
             if (@hasDecl(App, "onSystemThemeChanged")) {
                 try self.app.onSystemThemeChanged(theme);
                 _ = try self.graph.flushBindings();
@@ -1694,7 +1695,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        pub fn handleClipboardChanged(self: *Self, update: wio.ClipboardUpdate) !void {
+        pub fn handleClipboardChanged(self: *Self, update: os.ClipboardTarget) !void {
             if (@hasDecl(App, "onClipboardChanged")) {
                 try self.app.onClipboardChanged(update);
                 _ = try self.graph.flushBindings();
@@ -1702,7 +1703,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        pub fn handleDisplayEvent(self: *Self, event: wio.Event) !void {
+        pub fn handleDisplayEvent(self: *Self, event: os.Event) !void {
             if (@hasDecl(App, "onDisplayEvent")) {
                 try self.app.onDisplayEvent(event);
                 _ = try self.graph.flushBindings();

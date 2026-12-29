@@ -189,9 +189,9 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const PenType = @typeInfo(@TypeOf(App.onPenEvent)).@"fn".param_types[1];
             const typed: PenType = .{
-                .pen_id = ev.pen_id,
+                .pen = ev.pen_id,
                 .tool = @fromBackingInt(@intCast(ev.tool)),
-                .kind = @fromBackingInt(@intCast(ev.kind)),
+                .phase = @fromBackingInt(@intCast(ev.kind)),
                 .x = ev.x,
                 .y = ev.y,
                 .pressure = ev.pressure,
@@ -200,9 +200,6 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
                 .rotation = ev.rotation,
                 .distance = ev.distance,
                 .button = ev.button,
-                .in_proximity = ev.in_proximity,
-                .tip_down = ev.tip_down,
-                .eraser = ev.eraser,
             };
             app_ptr.onPenEvent(typed) catch return @backingInt(abi.StatusCode.err);
             return @backingInt(abi.StatusCode.ok);

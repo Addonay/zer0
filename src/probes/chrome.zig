@@ -1,45 +1,31 @@
-//! Smoke test for the downstream window API. Run on a private Xvfb display.
+//! Smoke test for a transparent, undecorated window. Run on a private Xvfb
+//! display or a headless Wayland compositor.
 const std = @import("std");
 const z = @import("zer0");
 const gpu = @import("gpu");
-const wio = @import("wio");
+const os = z.os;
 const vk = gpu.vulkan;
 
 pub fn main(init: std.process.Init) !void {
-    try wio.init(.{ .allocator = init.gpa, .io = init.io, .eventFn = wio.EventQueue.eventFn });
-    defer wio.deinit();
-    var queue: wio.EventQueue = .empty;
-    defer queue.deinit();
-    var win = try wio.Window.create(.{
-        .event_fn_data = &queue,
-        .custom_chrome = true,
-        .transparent = true,
-    });
+    const plat = try os.Platform.init(.{ .allocator = init.gpa, .app_id = "dev.zer0.chrome" });
+    defer plat.deinit();
+    const win = try plat.createWindow(.{ .title = "zer0 chrome probe", .decorations = .none, .transparent = true, .size = .{ .width = 640, .height = 480 } });
     defer win.destroy();
-    const native: vk.NativeSurface = switch (wio.backend.nativeSurface(win.backend)) {
-        .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
-        .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
-    };
+    const native = try z.app.platform.nativeSurface(win);
     var ctx = try vk.Context.init(switch (native) {
         .x11 => .x11,
         .wayland => .wayland,
     }, .any);
     defer ctx.deinit();
-    var surface = try vk.WindowSwapchain.init(&ctx, native, 640, 480, .{ .transparent = true });
+    const px = win.pixelSize();
+    var surface = try vk.WindowSwapchain.init(&ctx, native, px.width, px.height, .{ .transparent = true });
     defer surface.deinit();
-    wio.update();
-    while (queue.pop()) |event| switch (event) {
-        .mouse_press => |button| if (button == .left) win.startMove() else win.startResize(.bottom_right),
+    plat.pump(0);
+    while (plat.next()) |event| switch (event.data) {
+        .pointer_button => |b| if (b.down) {
+            if (b.button == .left) win.startMove() else win.startResize(.bottom_right);
+        },
         else => {},
     };
-    win.setVisible(false);
-    wio.update();
-    var hidden = false;
-    while (queue.pop()) |event| {
-        if (event == .hidden) hidden = true;
-    }
-    if (!hidden) return error.MissingHiddenEvent;
-    win.setVisible(true);
-    wio.update();
-    std.debug.print("Transparent window on {s}, alpha mode {d}, format {s}\n", .{ @tagName(native), surface.composite_alpha, @tagName(surface.color_format) });
+    std.debug.print("Transparent window on {s}, alpha mode {d}, format {s}, client decorated {}\n", .{ @tagName(native), surface.composite_alpha, @tagName(surface.color_format), win.clientDecorated() });
 }

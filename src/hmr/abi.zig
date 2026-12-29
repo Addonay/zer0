@@ -26,7 +26,7 @@ pub const HmrDragEvent = extern struct {
 
 pub const HmrPenEvent = extern struct {
     pen_id: u32 = 0,
-    tool: u8 = 1,
+    tool: u8 = 0,
     kind: u8 = 4,
     x: f32 = 0,
     y: f32 = 0,
