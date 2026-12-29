@@ -98,6 +98,20 @@ check "pointer enter/motion/leave" bash -c "grep -q 'event pointer_enter' $TMP/p
 check "double click counted" has "$TMP/ptr.log" "event pointer_button left down clicks 2 at 100.0,100.0"
 check "wheel notches as scroll steps" bash -c "grep -q 'event scroll dx 0.00 dy -40.00 steps 0.00,-1.00 wheel' $TMP/ptr.log && grep -q 'event scroll dx 0.00 dy 40.00 steps 0.00,1.00 wheel' $TMP/ptr.log && test \$(grep -c 'event scroll' $TMP/ptr.log) -eq 2"
 
+export ZER0_X11_XINPUT2=0
+probe "$TMP/core.log" 1500
+xdotool mousemove --window "$WIN" 100 100
+xdotool click --repeat 2 --delay 80 1
+xdotool click 4; xdotool click 5
+xdotool mousemove 1000 700
+finish
+probe "$TMP/corelock.log" 1500 --lock locked
+xdotool mousemove_relative 10 5
+finish
+unset ZER0_X11_XINPUT2
+check "core pointer fallback (no XInput2): motion, clicks, wheel, leave" bash -c "grep -q 'event pointer_motion 100.0,100.0' $TMP/core.log && grep -q 'clicks 2 at 100.0,100.0' $TMP/core.log && test \$(grep -c 'event scroll' $TMP/core.log) -eq 2 && grep -q 'event pointer_leave' $TMP/core.log && test \$(grep -c 'event pointer_enter' $TMP/core.log) -eq 1"
+check "core pointer fallback: locked pointer gives relative motion" bash -c "grep -q 'lock locked true' $TMP/corelock.log && grep -q 'event relative_motion' $TMP/corelock.log && ! grep -q 'event pointer_motion' $TMP/corelock.log"
+
 probe "$TMP/lock.log" 1500 --lock locked
 xdotool mousemove_relative 10 5
 finish

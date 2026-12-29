@@ -234,7 +234,9 @@ pub const Platform = struct {
                 rr.XRRSelectInput(self.dpy, self.root, abi.RR.ScreenChangeNotifyMask | abi.RR.CrtcChangeNotifyMask | abi.RR.OutputChangeNotifyMask | abi.RR.ResourceChangeNotifyMask);
             }
         }
-        if (load(abi.Xi, &.{ "libXi.so.6", "libXi.so" })) |xi| {
+        // ZER0_X11_XINPUT2=0 falls back to core pointer events, as on servers without XI2.
+        const want_xi = if (sys.env("ZER0_X11_XINPUT2")) |v| !std.mem.eql(u8, v, "0") else true;
+        if (if (want_xi) load(abi.Xi, &.{ "libXi.so.6", "libXi.so" }) else null) |xi| {
             var ev: c_int = 0;
             var er: c_int = 0;
             if (x.XQueryExtension(self.dpy, "XInputExtension", &self.xi_opcode, &ev, &er) != 0) {
