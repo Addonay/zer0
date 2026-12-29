@@ -13,7 +13,13 @@
 //!   --text-input                     enable the input method
 //!   --no-decorations                 ask for an undecorated window
 //!   --vulkan                         present frames through a Vulkan swapchain
-//!   --lock locked|confined           constrain the pointer once it enters
+//!   --transparent                    ask for an alpha-capable window
+//!   --lock locked|confined           constrain the pointer once mapped or entered
+//!   --mode MODE                      initial normal|maximized|fullscreen|minimized
+//!   --set-mode MODE                  change the mode after the first frame
+//!   --clip-file PATH                 own the clipboard with a file's bytes
+//!   --press-actions                  left press: startMove, right: startResize,
+//!                                    middle: showWindowMenu, requestAttention, activate
 const std = @import("std");
 const zer0 = @import("zer0");
 const gpu = @import("gpu");
@@ -26,7 +32,7 @@ const Presenter = struct {
     swapchain: gpu.vulkan.WindowSwapchain,
     dev: gpu.Device,
 
-    fn create(gpa: std.mem.Allocator, win: *os.Window) !*Presenter {
+    fn create(gpa: std.mem.Allocator, win: *os.Window, transparent: bool) !*Presenter {
         const native: gpu.vulkan.NativeSurface = switch (win.nativeSurface()) {
             .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
             .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
@@ -37,7 +43,7 @@ const Presenter = struct {
         self.ctx = try gpu.vulkan.Context.init(if (native == .wayland) .wayland else .x11, .any);
         errdefer self.ctx.deinit();
         const px = win.pixelSize();
-        self.swapchain = try gpu.vulkan.WindowSwapchain.init(&self.ctx, native, px.width, px.height, .{ .externally_paced = true });
+        self.swapchain = try gpu.vulkan.WindowSwapchain.init(&self.ctx, native, px.width, px.height, .{ .externally_paced = true, .transparent = transparent });
         errdefer self.swapchain.deinit();
         self.dev = try gpu.Device.init(gpa, .{ .backend = self.ctx.device_options(), .defaults = .{ .color_format = self.swapchain.color_format, .depth_format = .depth } });
         return self;
@@ -77,7 +83,12 @@ pub fn main(init: std.process.Init) !void {
     var text_input = false;
     var decorations: os.Decorations = .system;
     var vulkan = false;
+    var transparent = false;
     var lock: os.PointerLock = .none;
+    var mode: os.WindowMode = .normal;
+    var set_mode: ?os.WindowMode = null;
+    var clip_file: ?[]const u8 = null;
+    var press_actions = false;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
             backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
@@ -105,25 +116,41 @@ pub fn main(init: std.process.Init) !void {
             vulkan = true;
         } else if (std.mem.eql(u8, a, "--no-decorations")) {
             decorations = .none;
+        } else if (std.mem.eql(u8, a, "--transparent")) {
+            transparent = true;
+        } else if (std.mem.eql(u8, a, "--mode")) {
+            mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--set-mode")) {
+            set_mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--clip-file")) {
+            clip_file = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, a, "--press-actions")) {
+            press_actions = true;
         }
     }
 
     const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.zer0.probe", .backend = backend });
     defer plat.deinit();
-    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations });
+    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode, .transparent = transparent });
     defer win.destroy();
     var out_buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(init.io, &out_buf);
     const out = &fw.interface;
     try out.print("backend {s}\n", .{@tagName(plat.backend())});
     for (plat.displays()) |d| {
-        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {}\n", .{ @intFromEnum(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary });
+        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {} modes {d} mm {d}x{d}\n", .{ @backingInt(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary, d.modes.len, d.physical_mm[0], d.physical_mm[1] });
     }
     try out.print("theme {s}\n", .{@tagName(plat.theme())});
     try out.flush();
     if (clip_set) |text| try plat.setClipboardText(target, text);
-    const presenter: ?*Presenter = if (vulkan) try Presenter.create(gpa, win) else null;
+    if (clip_file) |path| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(64 << 20));
+        defer gpa.free(bytes);
+        try plat.setClipboardText(target, bytes);
+    }
+    const presenter: ?*Presenter = if (vulkan) try Presenter.create(gpa, win, transparent) else null;
     defer if (presenter) |p| p.destroy(gpa);
+    if (presenter) |p| try out.print("vulkan swapchain {s}\n", .{if (p.swapchain.composite_alpha == 1) "opaque" else "alpha"});
     if (text_input) win.setTextInput(.{ .area = .{ .x = 10, .y = 10, .width = 200, .height = 24 }, .caret = .{ .x = 12, .y = 12, .width = 1, .height = 20 } });
 
     const deadline = plat.now() + ms * std.time.ns_per_ms;
@@ -144,19 +171,44 @@ pub fn main(init: std.process.Init) !void {
                 .frame => {
                     if (frames or presenter != null) win.requestFrame();
                     if (presenter) |p| p.draw(win);
+                    if (set_mode) |m| {
+                        set_mode = null;
+                        win.setMode(m);
+                    }
                 },
-                .visible => |v| if (v and clip_get and !asked) {
+                .visible => |v| if (v and !asked) {
                     asked = true;
-                    _ = plat.readClipboardText(target);
+                    if (clip_get) _ = plat.readClipboardText(target);
+                    // X11 grants a lock as soon as the window is mapped.
+                    if (lock != .none and win.setPointerLock(lock)) {
+                        try out.print("lock {s} true\n", .{@tagName(lock)});
+                        lock = .none;
+                    }
                 },
-                // Wayland hands the selection over only once the window has focus.
-                .clipboard_data => |c| if (c.bytes == null and !retried) {
-                    retried = true;
-                    wait_change = true;
+                .clipboard_data => |c| {
+                    try out.writeAll("mimes");
+                    for (plat.clipboardMimes(c.target)) |m| try out.print(" {s}", .{m});
+                    try out.writeByte('\n');
+                    // Wayland hands the selection over only once the window has focus.
+                    if (c.bytes == null and !retried) {
+                        retried = true;
+                        wait_change = true;
+                    }
                 },
+                // Wayland grants a lock only once the pointer is inside.
                 .pointer_enter => if (lock != .none) {
                     try out.print("lock {s} {}\n", .{ @tagName(lock), win.setPointerLock(lock) });
                     lock = .none;
+                },
+                .pointer_button => |b| if (press_actions and b.down) switch (b.button) {
+                    .left => win.startMove(),
+                    .right => win.startResize(.bottom_right),
+                    .middle => {
+                        win.showWindowMenu(.{ .x = b.x, .y = b.y });
+                        win.requestAttention();
+                        win.activate();
+                    },
+                    else => {},
                 },
                 .clipboard_changed => |which| if (wait_change and which == target) {
                     wait_change = false;
@@ -190,7 +242,7 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .mode => |m| try out.print(" {s}", .{@tagName(m)}),
         .clipboard_data => |c| if (c.bytes) |b| try out.print(" {s} \"{s}\"", .{ c.mime, b }) else try out.print(" {s} (none)", .{c.mime}),
         .clipboard_changed => |t| try out.print(" {s}", .{@tagName(t)}),
-        .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@intFromEnum(d)}),
+        .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@backingInt(d)}),
         .theme_changed => |t| try out.print(" {s}", .{@tagName(t)}),
         .touch => |t| try out.print(" {d} {s} {d:.1},{d:.1}", .{ t.id, @tagName(t.phase), t.x, t.y }),
         .drop => |d| {

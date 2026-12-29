@@ -652,6 +652,7 @@ test {
     _ = sys;
     _ = system;
     _ = wayland;
+    _ = x11;
 }
 
 test "headless platform runs a window through its lifecycle" {
