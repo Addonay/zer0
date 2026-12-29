@@ -242,6 +242,37 @@ check "value change event" "$DIR/cwatch.log" '^event PropertyChange accessible-v
 check "DoAction toggles the checkbox" "$DIR/cwatch.log" '^event StateChanged checked 0 check box "Enable automatic snapshots"'
 stop_app
 
+echo "== counter on Wayland (headless sway)"
+if command -v sway >/dev/null; then
+    printf 'output HEADLESS-1 resolution 1280x800\nseat seat0 fallback true\n' >"$DIR/sway.conf"
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway -c "$DIR/sway.conf" >"$DIR/sway.log" 2>&1 &
+    PIDS+=($!)
+    for ((i = 0; i < 50; i++)); do
+        SOCK=$(ls "$XDG_RUNTIME_DIR"/wayland-[0-9] 2>/dev/null | head -1)
+        [ -n "$SOCK" ] && break
+        sleep 0.1
+    done
+    if [ -n "$SOCK" ]; then
+        if WAYLAND_DISPLAY=$(basename "$SOCK") DISPLAY= start_app zer0-counter "$DIR/wl-counter.log" --trace; then pass "counter on Wayland registered"; else fail "counter on Wayland registered" "see $DIR/wl-counter.log"; fi
+        check "Wayland backend in use" "$DIR/wl-counter.log" '^zer0 wayland'
+        "$PROBE" watch --ms 3500 >"$DIR/wl-watch.log" 2>&1 &
+        PIDS+=($!)
+        wait_for "$DIR/wl-watch.log" '^watching' 5
+        "$PROBE" do Increment >/dev/null 2>&1
+        "$PROBE" focus Decrement >/dev/null 2>&1
+        wait_for "$DIR/wl-watch.log" '^ok watch' 6
+        "$PROBE" tree >"$DIR/wl-tree.log" 2>&1
+        check "Wayland: DoAction updates the count" "$DIR/wl-tree.log" ' label "1" .*text="1"'
+        check "Wayland: extents are window-relative" "$DIR/wl-tree.log" '"Increment" .*extents=[0-9]+,[0-9]+,68,48'
+        check "Wayland: focus event after GrabFocus" "$DIR/wl-watch.log" '^event Focus - 0 push button "Decrement"'
+        stop_app
+    else
+        fail "sway started" "see $DIR/sway.log"
+    fi
+else
+    echo "SKIP sway not installed"
+fi
+
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; fi
 exit $((FAILS > 0))

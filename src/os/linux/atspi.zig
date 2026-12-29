@@ -686,7 +686,7 @@ pub const Bridge = struct {
                 try w.boolean(local[0] >= e[0] and local[1] >= e[1] and local[0] < e[0] + e[2] and local[1] < e[1] + e[3]);
             } else {
                 var p: PathBuf = undefined;
-                const hit = self.hitTest(target, local[0], local[1], &p);
+                const hit = hitTest(target, local[0], local[1], &p);
                 try writeRef(w, if (hit != null) self.bus.uniqueName() else "", hit orelse null_path);
             }
         } else if (eq(u8, member, "GetLayer")) {
@@ -987,8 +987,7 @@ pub const Bridge = struct {
     }
 
     /// The frontmost descendant of `t` under a window-relative point.
-    fn hitTest(self: *Bridge, t: Target, x: i32, y: i32, buf: *PathBuf) ?[]const u8 {
-        _ = self;
+    fn hitTest(t: Target, x: i32, y: i32, buf: *PathBuf) ?[]const u8 {
         const win = targetWin(t) orelse return null;
         const tree = &win.cur;
         const fx: f32 = @floatFromInt(x);
