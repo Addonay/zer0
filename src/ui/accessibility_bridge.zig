@@ -19,8 +19,9 @@ pub const A11yActionResult = enum {
 
 pub const PlatformBridgeStatus = enum {
     /// Semantic tree, role/name/state flags, diffs, and stale-action rejection
-    /// run in-process. Native OS IPC (AT-SPI2 / NSAccessibility / UIA) is not wired.
+    /// run in-process; no screen-reader bridge is connected.
     in_process_only,
+    /// The window host publishes snapshots to the OS bridge (AT-SPI2 on Linux).
     platform_connected,
 };
 
