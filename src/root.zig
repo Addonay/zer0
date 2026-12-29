@@ -46,6 +46,8 @@ pub const reactive = @import("reactive/root.zig");
 pub const motion = @import("motion/root.zig");
 pub const hmr = @import("hmr/root.zig");
 pub const core = @import("core/root.zig");
+/// zer0's own window-system layer: windows, input, clipboard, displays.
+pub const os = @import("os/root.zig");
 
 // Custom hosts and fullscreen shaders
 pub const scene = @import("scene/root.zig");
@@ -127,4 +129,5 @@ test {
     _ = @import("tests/bindings.zig");
     _ = @import("tests/platform_input.zig");
     _ = @import("tests/hmr.zig");
+    _ = os;
 }

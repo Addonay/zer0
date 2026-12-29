@@ -1,0 +1,685 @@
+//! `zer0.os`: zer0's own window-system layer.
+//!
+//! One `Platform` per process owns the connection to the display server, an
+//! event queue and the windows. The application drives it with a pull loop:
+//!
+//! ```zig
+//! var plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.me.app" });
+//! defer plat.deinit();
+//! const win = try plat.createWindow(.{ .title = "Hello", .size = .{ .width = 640, .height = 480 } });
+//! defer win.destroy();
+//! while (true) {
+//!     plat.pump(null); // sleep until something happens
+//!     while (plat.next()) |ev| switch (ev.data) {
+//!         .close_requested => return,
+//!         .key => |k| if (k.down and k.key == .escape) return,
+//!         else => {},
+//!     };
+//! }
+//! ```
+//!
+//! Positions and sizes are logical points (`f32`); `Window.scale()` converts
+//! to device pixels. Text and byte payloads in events stay valid until the
+//! next `pump`. Every call except `Platform.wake` must happen on the thread
+//! that created the platform.
+//!
+//! Backends: Wayland and X11 on Linux and the BSDs, chosen at runtime, plus a
+//! headless backend for tests and servers. `ZER0_BACKEND=wayland|x11|headless`
+//! overrides the choice.
+const std = @import("std");
+const builtin = @import("builtin");
+pub const types = @import("types.zig");
+pub const queue = @import("queue.zig");
+pub const keymap = @import("linux/keymap.zig");
+const sys = @import("linux/sys.zig");
+const system = @import("linux/system.zig");
+const wayland = @import("linux/wayland.zig");
+const x11 = @import("linux/x11.zig");
+
+pub const Key = types.Key;
+pub const Modifiers = types.Modifiers;
+pub const WindowId = types.WindowId;
+pub const DisplayId = types.DisplayId;
+pub const Backend = types.Backend;
+pub const LogicalSize = types.LogicalSize;
+pub const PixelSize = types.PixelSize;
+pub const LogicalPoint = types.LogicalPoint;
+pub const LogicalRect = types.LogicalRect;
+pub const WindowMode = types.WindowMode;
+pub const Decorations = types.Decorations;
+pub const ResizeEdge = types.ResizeEdge;
+pub const Cursor = types.Cursor;
+pub const PointerLock = types.PointerLock;
+pub const MouseButton = types.MouseButton;
+pub const ScrollSource = types.ScrollSource;
+pub const ScrollPhase = types.ScrollPhase;
+pub const TouchPhase = types.TouchPhase;
+pub const GesturePhase = types.GesturePhase;
+pub const TextPurpose = types.TextPurpose;
+pub const TextInputState = types.TextInputState;
+pub const PenTool = types.PenTool;
+pub const PenPhase = types.PenPhase;
+pub const PenEvent = types.PenEvent;
+pub const ClipboardTarget = types.ClipboardTarget;
+pub const ClipboardItem = types.ClipboardItem;
+pub const ClipboardData = types.ClipboardData;
+pub const DropPhase = types.DropPhase;
+pub const DropEvent = types.DropEvent;
+pub const Theme = types.Theme;
+pub const PowerState = types.PowerState;
+pub const PowerInfo = types.PowerInfo;
+pub const DisplayOrientation = types.DisplayOrientation;
+pub const DisplayMode = types.DisplayMode;
+pub const Display = types.Display;
+pub const NativeSurface = types.NativeSurface;
+pub const WindowOptions = types.WindowOptions;
+pub const Event = types.Event;
+pub const ClickTracker = types.ClickTracker;
+pub const EventQueue = queue.EventQueue;
+pub const text_mime = types.text_mime;
+pub const uri_list_mime = types.uri_list_mime;
+
+pub const Options = struct {
+    allocator: std.mem.Allocator,
+    /// Default `app_id` for windows that do not set one.
+    app_id: []const u8 = "zer0",
+    /// Force a backend. Null picks from the environment.
+    backend: ?Backend = null,
+};
+
+pub const InitError = error{ NoDisplay, OutOfMemory, BackendFailed, EventFdFailed };
+
+/// Dispatch helper: call `name` on whichever backend object `impl` holds.
+fn BackendUnion(comptime W: type, comptime X: type) type {
+    return union(Backend) {
+        wayland: *W,
+        x11: *X,
+        headless: void,
+    };
+}
+
+pub const Platform = struct {
+    allocator: std.mem.Allocator,
+    app_id: []const u8,
+    events: EventQueue,
+    waker: sys.Waker,
+    impl: BackendUnion(wayland.Platform, x11.Platform),
+    windows: std.ArrayList(*Window) = .empty,
+    next_window_id: u32 = 1,
+    next_request: u32 = 1,
+    watched: std.ArrayList(sys.fd_t) = .empty,
+    poll_scratch: std.ArrayList(sys.pollfd) = .empty,
+    system: system.System,
+    /// Modifier state as of the last key or modifier event.
+    mods: Modifiers = .{},
+    /// Clipboard contents set on the headless backend.
+    headless_clipboard: [2]std.ArrayList(u8) = .{ .empty, .empty },
+
+    pub fn init(options: Options) InitError!*Platform {
+        const self = try options.allocator.create(Platform);
+        errdefer options.allocator.destroy(self);
+        self.* = .{
+            .allocator = options.allocator,
+            .app_id = options.app_id,
+            .events = .init(options.allocator),
+            .waker = try sys.Waker.init(),
+            .impl = .headless,
+            .system = undefined,
+        };
+        errdefer self.waker.deinit();
+        errdefer self.events.deinit();
+        const choice = options.backend orelse pickBackend() orelse return error.NoDisplay;
+        self.impl = switch (choice) {
+            .headless => .headless,
+            .wayland => if (wayland.Platform.init(self)) |p| .{ .wayland = p } else |err| blk: {
+                if (options.backend != null) return mapInit(err);
+                // An explicit WAYLAND_DISPLAY that fails still leaves X11 (XWayland).
+                const p = x11.Platform.init(self) catch |e2| return mapInit(e2);
+                break :blk .{ .x11 = p };
+            },
+            .x11 => .{ .x11 = x11.Platform.init(self) catch |err| return mapInit(err) },
+        };
+        self.system = system.System.init(self.allocator);
+        return self;
+    }
+
+    fn mapInit(err: anyerror) InitError {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.NoDisplay => error.NoDisplay,
+            else => error.BackendFailed,
+        };
+    }
+
+    fn pickBackend() ?Backend {
+        if (sys.env("ZER0_BACKEND")) |name| {
+            if (std.mem.eql(u8, name, "wayland")) return .wayland;
+            if (std.mem.eql(u8, name, "x11")) return .x11;
+            if (std.mem.eql(u8, name, "headless")) return .headless;
+        }
+        if (sys.env("WAYLAND_DISPLAY") != null or sys.env("WAYLAND_SOCKET") != null) return .wayland;
+        if (sys.env("DISPLAY") != null) return .x11;
+        return null;
+    }
+
+    pub fn deinit(self: *Platform) void {
+        while (self.windows.items.len > 0) self.windows.items[self.windows.items.len - 1].destroy();
+        self.windows.deinit(self.allocator);
+        switch (self.impl) {
+            .headless => {},
+            inline else => |p| p.deinit(),
+        }
+        self.system.deinit();
+        for (&self.headless_clipboard) |*c| c.deinit(self.allocator);
+        self.watched.deinit(self.allocator);
+        self.poll_scratch.deinit(self.allocator);
+        self.waker.deinit();
+        self.events.deinit();
+        const a = self.allocator;
+        self.* = undefined;
+        a.destroy(self);
+    }
+
+    pub fn backend(self: *const Platform) Backend {
+        return std.meta.activeTag(self.impl);
+    }
+
+    // ---- events --------------------------------------------------------
+
+    /// Read pending OS events into the queue. With events already queued this
+    /// never blocks; otherwise it sleeps up to `timeout_ns` (null = forever)
+    /// until input, a wake, a watched descriptor or a backend timer.
+    pub fn pump(self: *Platform, timeout_ns: ?u64) void {
+        self.events.recycle();
+        const timeout: ?u64 = if (!self.events.isEmpty()) 0 else timeout_ns;
+        self.poll_scratch.clearRetainingCapacity();
+        self.poll_scratch.append(self.allocator, .{ .fd = self.waker.fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        for (self.watched.items) |fd| self.poll_scratch.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        if (self.system.fd()) |fd| self.poll_scratch.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        const extra = self.poll_scratch.items;
+        switch (self.impl) {
+            .headless => _ = sys.pollFds(extra, timeout),
+            inline else => |p| p.pump(timeout, extra),
+        }
+        const t = sys.nowNs();
+        if (extra.len > 0 and sys.readable(extra[0]) and self.waker.drain()) {
+            self.push(.{ .time_ns = t, .data = .wake });
+        }
+        for (extra[1..][0..self.watched.items.len]) |p| {
+            if (sys.readable(p)) self.push(.{ .time_ns = t, .data = .{ .fd_ready = p.fd } });
+        }
+        if (self.system.fd() != null and extra.len == self.watched.items.len + 2 and sys.readable(extra[extra.len - 1])) {
+            if (self.system.dispatch()) |new_theme| self.push(.{ .time_ns = t, .data = .{ .theme_changed = new_theme } });
+        }
+    }
+
+    /// Next queued event, or null.
+    pub fn next(self: *Platform) ?Event {
+        return self.events.pop();
+    }
+
+    /// Append an event. Backends use this; tests use it to inject input on
+    /// the headless backend.
+    pub fn push(self: *Platform, event: Event) void {
+        var e = event;
+        if (e.time_ns == 0) e.time_ns = sys.nowNs();
+        switch (e.data) {
+            .key => |k| self.mods = k.mods,
+            .modifiers => |m| self.mods = m,
+            else => {},
+        }
+        if (e.window != .none) {
+            if (self.findWindow(e.window)) |w| w.observe(e);
+        }
+        self.events.push(e);
+    }
+
+    /// Wake a sleeping `pump` from any thread. The wake arrives as `.wake`.
+    pub fn wake(self: *const Platform) void {
+        self.waker.signal();
+    }
+
+    /// Wake `pump` when `fd` becomes readable; it reports `.fd_ready`.
+    pub fn watchFd(self: *Platform, fd: sys.fd_t) !void {
+        for (self.watched.items) |w| if (w == fd) return;
+        try self.watched.append(self.allocator, fd);
+    }
+
+    pub fn unwatchFd(self: *Platform, fd: sys.fd_t) void {
+        for (self.watched.items, 0..) |w, i| if (w == fd) {
+            _ = self.watched.orderedRemove(i);
+            return;
+        };
+    }
+
+    /// Monotonic nanoseconds on the clock events use.
+    pub fn now(_: *const Platform) u64 {
+        return sys.nowNs();
+    }
+
+    // ---- windows ---------------------------------------------------------
+
+    pub fn createWindow(self: *Platform, options: WindowOptions) !*Window {
+        const win = try self.allocator.create(Window);
+        errdefer self.allocator.destroy(win);
+        const id: WindowId = @fromBackingInt(@intCast(self.next_window_id));
+        self.next_window_id += 1;
+        win.* = .{
+            .platform = self,
+            .id = id,
+            .impl = .headless,
+            .state = .{
+                .logical = options.size,
+                .pixels = .{ .width = @intFromFloat(@max(1, @round(options.size.width))), .height = @intFromFloat(@max(1, @round(options.size.height))) },
+                .mode = options.mode,
+                .visible = options.visible,
+            },
+        };
+        try self.windows.append(self.allocator, win);
+        errdefer _ = self.windows.pop();
+        switch (self.impl) {
+            .headless => {
+                if (options.visible) {
+                    self.push(.{ .window = id, .data = .{ .visible = true } });
+                    self.push(.{ .window = id, .data = .{ .resized = .{ .logical = win.state.logical, .pixels = win.state.pixels, .scale = 1 } } });
+                    self.push(.{ .window = id, .data = .frame });
+                }
+            },
+            .wayland => |p| win.impl = .{ .wayland = try wayland.Window.create(p, win, options) },
+            .x11 => |p| win.impl = .{ .x11 = try x11.Window.create(p, win, options) },
+        }
+        return win;
+    }
+
+    pub fn findWindow(self: *const Platform, id: WindowId) ?*Window {
+        for (self.windows.items) |w| if (w.id == id) return w;
+        return null;
+    }
+
+    // ---- displays and system state --------------------------------------
+
+    /// Connected displays, primary first. Valid until the next `pump`.
+    pub fn displays(self: *Platform) []const Display {
+        return switch (self.impl) {
+            .headless => &headless_displays,
+            inline else => |p| p.displays(),
+        };
+    }
+
+    pub fn display(self: *Platform, id: DisplayId) ?Display {
+        for (self.displays()) |d| if (d.id == id) return d;
+        return null;
+    }
+
+    pub fn primaryDisplay(self: *Platform) ?Display {
+        const list = self.displays();
+        return if (list.len > 0) list[0] else null;
+    }
+
+    pub fn theme(self: *Platform) Theme {
+        return self.system.theme();
+    }
+
+    pub fn power(_: *Platform) PowerInfo {
+        return system.power();
+    }
+
+    /// Preferred UI languages as BCP 47 tags, most preferred first. Caller
+    /// frees with `freeLocales`.
+    pub fn locales(_: *Platform, allocator: std.mem.Allocator) ![][]u8 {
+        return system.locales(allocator);
+    }
+
+    pub fn freeLocales(_: *Platform, allocator: std.mem.Allocator, list: [][]u8) void {
+        system.freeLocales(allocator, list);
+    }
+
+    pub fn modifiers(self: *const Platform) Modifiers {
+        return self.mods;
+    }
+
+    // ---- clipboard -------------------------------------------------------
+
+    /// Offer `items` (one per MIME type) on `target`. The bytes are copied.
+    pub fn setClipboard(self: *Platform, target: ClipboardTarget, items: []const ClipboardItem) !void {
+        switch (self.impl) {
+            .headless => {
+                const buf = &self.headless_clipboard[@backingInt(target)];
+                buf.clearRetainingCapacity();
+                for (items) |it| if (isTextMime(it.mime)) {
+                    try buf.appendSlice(self.allocator, it.bytes);
+                    break;
+                };
+            },
+            inline else => |p| try p.setClipboard(target, items),
+        }
+    }
+
+    pub fn setClipboardText(self: *Platform, target: ClipboardTarget, text: []const u8) !void {
+        return self.setClipboard(target, &.{
+            .{ .mime = text_mime, .bytes = text },
+            .{ .mime = "text/plain", .bytes = text },
+            .{ .mime = "UTF8_STRING", .bytes = text },
+            .{ .mime = "STRING", .bytes = text },
+            .{ .mime = "TEXT", .bytes = text },
+        });
+    }
+
+    /// Ask for `target`'s contents as `mime`. The answer arrives later as a
+    /// `.clipboard_data` event carrying the returned request id.
+    pub fn readClipboard(self: *Platform, target: ClipboardTarget, mime: []const u8) u32 {
+        const req = self.next_request;
+        self.next_request +%= 1;
+        if (self.next_request == 0) self.next_request = 1;
+        switch (self.impl) {
+            .headless => {
+                const buf = self.headless_clipboard[@backingInt(target)].items;
+                const bytes: ?[]const u8 = if (isTextMime(mime)) self.events.dupe(buf) else null;
+                self.push(.{ .data = .{ .clipboard_data = .{ .request = req, .target = target, .mime = mime, .bytes = bytes } } });
+            },
+            inline else => |p| p.readClipboard(target, mime, req),
+        }
+        return req;
+    }
+
+    pub fn readClipboardText(self: *Platform, target: ClipboardTarget) u32 {
+        return self.readClipboard(target, text_mime);
+    }
+
+    /// MIME types the current owner of `target` offers. Valid until the next
+    /// `pump`.
+    pub fn clipboardMimes(self: *Platform, target: ClipboardTarget) []const []const u8 {
+        return switch (self.impl) {
+            .headless => if (self.headless_clipboard[@backingInt(target)].items.len > 0) &.{text_mime} else &.{},
+            inline else => |p| p.clipboardMimes(target),
+        };
+    }
+};
+
+pub fn isTextMime(mime: []const u8) bool {
+    return std.mem.startsWith(u8, mime, "text/plain") or
+        std.mem.eql(u8, mime, "UTF8_STRING") or
+        std.mem.eql(u8, mime, "STRING") or
+        std.mem.eql(u8, mime, "TEXT");
+}
+
+const headless_displays = [_]Display{.{
+    .id = @fromBackingInt(@intCast(1)),
+    .name = "HEADLESS-1",
+    .description = "zer0 headless display",
+    .bounds = .{ .width = 1920, .height = 1080 },
+    .work_area = .{ .width = 1920, .height = 1080 },
+    .pixels = .{ .width = 1920, .height = 1080 },
+    .refresh_mhz = 60000,
+    .primary = true,
+}};
+
+pub const Window = struct {
+    platform: *Platform,
+    id: WindowId,
+    impl: BackendUnion(wayland.Window, x11.Window),
+    state: State,
+
+    /// Live window state. Backends keep it current; `Platform.push` also
+    /// folds every event in, so it is always consistent with the queue.
+    pub const State = struct {
+        logical: LogicalSize,
+        pixels: PixelSize,
+        scale: f32 = 1,
+        position: LogicalPoint = .{},
+        mode: WindowMode = .normal,
+        visible: bool = false,
+        focused: bool = false,
+        display: DisplayId = .none,
+        /// True when zer0 must draw the window frame itself.
+        client_decorated: bool = false,
+        pointer: ?LogicalPoint = null,
+    };
+
+    fn observe(self: *Window, e: Event) void {
+        switch (e.data) {
+            .resized => |r| {
+                self.state.logical = r.logical;
+                self.state.pixels = r.pixels;
+                self.state.scale = r.scale;
+            },
+            .moved => |p| self.state.position = p,
+            .mode => |m| self.state.mode = m,
+            .visible => |v| self.state.visible = v,
+            .focus => |f| self.state.focused = f,
+            .window_display => |d| self.state.display = d,
+            .decorations => |c| self.state.client_decorated = c,
+            .pointer_enter, .pointer_motion => |p| self.state.pointer = p,
+            .pointer_leave => self.state.pointer = null,
+            else => {},
+        }
+    }
+
+    pub fn destroy(self: *Window) void {
+        switch (self.impl) {
+            .headless => {},
+            inline else => |w| w.destroy(),
+        }
+        const plat = self.platform;
+        for (plat.windows.items, 0..) |w, i| if (w == self) {
+            _ = plat.windows.swapRemove(i);
+            break;
+        };
+        plat.allocator.destroy(self);
+    }
+
+    pub fn logicalSize(self: *const Window) LogicalSize {
+        return self.state.logical;
+    }
+
+    pub fn pixelSize(self: *const Window) PixelSize {
+        return self.state.pixels;
+    }
+
+    /// Device pixels per logical point (1.25, 1.5, 2 …).
+    pub fn scale(self: *const Window) f32 {
+        return self.state.scale;
+    }
+
+    pub fn isFocused(self: *const Window) bool {
+        return self.state.focused;
+    }
+
+    pub fn isVisible(self: *const Window) bool {
+        return self.state.visible;
+    }
+
+    pub fn mode(self: *const Window) WindowMode {
+        return self.state.mode;
+    }
+
+    pub fn displayId(self: *const Window) DisplayId {
+        return self.state.display;
+    }
+
+    /// True when the compositor will not draw a frame for this window, so the
+    /// application must (zer0's runtime does this automatically).
+    pub fn clientDecorated(self: *const Window) bool {
+        return self.state.client_decorated;
+    }
+
+    pub fn nativeSurface(self: *Window) NativeSurface {
+        return switch (self.impl) {
+            .headless => .none,
+            inline else => |w| w.nativeSurface(),
+        };
+    }
+
+    fn call(self: *Window, comptime name: []const u8, args: anytype) void {
+        switch (self.impl) {
+            .headless => {},
+            inline else => |w| @call(.auto, @field(@TypeOf(w.*), name), .{w} ++ args),
+        }
+    }
+
+    pub fn setTitle(self: *Window, title: []const u8) void {
+        self.call("setTitle", .{title});
+    }
+
+    pub fn setSize(self: *Window, size: LogicalSize) void {
+        if (self.impl == .headless) {
+            self.platform.push(.{ .window = self.id, .data = .{ .resized = .{
+                .logical = size,
+                .pixels = .{ .width = @intFromFloat(@max(1, @round(size.width))), .height = @intFromFloat(@max(1, @round(size.height))) },
+                .scale = 1,
+            } } });
+            return;
+        }
+        self.call("setSize", .{size});
+    }
+
+    pub fn setMinSize(self: *Window, size: ?LogicalSize) void {
+        self.call("setMinSize", .{size});
+    }
+
+    pub fn setMaxSize(self: *Window, size: ?LogicalSize) void {
+        self.call("setMaxSize", .{size});
+    }
+
+    /// Move the window (X11 only; Wayland compositors place windows).
+    pub fn setPosition(self: *Window, pos: LogicalPoint) void {
+        self.call("setPosition", .{pos});
+    }
+
+    pub fn setResizable(self: *Window, resizable: bool) void {
+        self.call("setResizable", .{resizable});
+    }
+
+    pub fn setDecorations(self: *Window, decorations: Decorations) void {
+        self.call("setDecorations", .{decorations});
+    }
+
+    pub fn setMode(self: *Window, m: WindowMode) void {
+        if (self.impl == .headless) {
+            self.platform.push(.{ .window = self.id, .data = .{ .mode = m } });
+            return;
+        }
+        self.call("setMode", .{m});
+    }
+
+    pub fn setVisible(self: *Window, visible: bool) void {
+        if (self.impl == .headless) {
+            self.platform.push(.{ .window = self.id, .data = .{ .visible = visible } });
+            return;
+        }
+        self.call("setVisible", .{visible});
+    }
+
+    pub fn setAlwaysOnTop(self: *Window, on_top: bool) void {
+        self.call("setAlwaysOnTop", .{on_top});
+    }
+
+    pub fn setOpacity(self: *Window, opacity: f32) void {
+        self.call("setOpacity", .{std.math.clamp(opacity, 0, 1)});
+    }
+
+    pub fn setCursor(self: *Window, cursor: Cursor) void {
+        self.call("setCursor", .{cursor});
+    }
+
+    pub fn setCursorVisible(self: *Window, visible: bool) void {
+        self.call("setCursorVisible", .{visible});
+    }
+
+    /// Returns false when the system refused the lock.
+    pub fn setPointerLock(self: *Window, lock: PointerLock) bool {
+        return switch (self.impl) {
+            .headless => true,
+            inline else => |w| w.setPointerLock(lock),
+        };
+    }
+
+    pub fn warpPointer(self: *Window, pos: LogicalPoint) void {
+        self.call("warpPointer", .{pos});
+    }
+
+    /// Begin an interactive move; call from a pointer-press handler.
+    pub fn startMove(self: *Window) void {
+        self.call("startMove", .{});
+    }
+
+    /// Begin an interactive resize; call from a pointer-press handler.
+    pub fn startResize(self: *Window, edge: ResizeEdge) void {
+        self.call("startResize", .{edge});
+    }
+
+    /// Show the system window menu (Wayland) at a window position.
+    pub fn showWindowMenu(self: *Window, pos: LogicalPoint) void {
+        self.call("showWindowMenu", .{pos});
+    }
+
+    pub fn requestAttention(self: *Window) void {
+        self.call("requestAttention", .{});
+    }
+
+    /// Raise and focus, when the system allows it.
+    pub fn activate(self: *Window) void {
+        self.call("activate", .{});
+    }
+
+    /// Enable the input method for a focused text field, update its caret,
+    /// or pass null to disable it.
+    pub fn setTextInput(self: *Window, state: ?TextInputState) void {
+        self.call("setTextInput", .{state});
+    }
+
+    /// Ask for one `.frame` event when the compositor wants the next frame.
+    /// Pace animation by drawing on `.frame`.
+    pub fn requestFrame(self: *Window) void {
+        if (self.impl == .headless) {
+            self.platform.push(.{ .window = self.id, .data = .frame });
+            return;
+        }
+        self.call("requestFrame", .{});
+    }
+
+    pub fn setParent(self: *Window, parent: ?*Window) void {
+        self.call("setParent", .{parent});
+    }
+};
+
+test {
+    _ = types;
+    _ = queue;
+    _ = keymap;
+    _ = sys;
+    _ = system;
+}
+
+test "headless platform runs a window through its lifecycle" {
+    const plat = try Platform.init(.{ .allocator = std.testing.allocator, .backend = .headless });
+    defer plat.deinit();
+    const win = try plat.createWindow(.{ .title = "t", .size = .{ .width = 300, .height = 200 } });
+    plat.pump(0);
+    var saw_resize = false;
+    while (plat.next()) |e| switch (e.data) {
+        .resized => |r| saw_resize = r.logical.width == 300,
+        else => {},
+    };
+    try std.testing.expect(saw_resize);
+    try std.testing.expect(win.isVisible());
+    win.setSize(.{ .width = 640, .height = 480 });
+    plat.push(.{ .window = win.id, .data = .{ .key = .{ .key = .key_a, .physical = .key_a, .down = true, .mods = .{ .ctrl = true } } } });
+    _ = plat.next();
+    try std.testing.expectEqual(@as(f32, 640), win.logicalSize().width);
+    try std.testing.expect(plat.modifiers().ctrl);
+    try std.testing.expect(plat.next().?.data == .key);
+}
+
+test "headless clipboard round trip and wake" {
+    const plat = try Platform.init(.{ .allocator = std.testing.allocator, .backend = .headless });
+    defer plat.deinit();
+    try plat.setClipboardText(.clipboard, "copied ✓");
+    const req = plat.readClipboardText(.clipboard);
+    const e = plat.next().?;
+    try std.testing.expectEqual(req, e.data.clipboard_data.request);
+    try std.testing.expectEqualStrings("copied ✓", e.data.clipboard_data.bytes.?);
+    plat.wake();
+    plat.pump(1000 * std.time.ns_per_ms);
+    try std.testing.expect(plat.next().?.data == .wake);
+}

@@ -14,6 +14,7 @@ pub const color = @import("color.zig");
 pub const easing = @import("easing.zig");
 pub const bezier = @import("bezier.zig");
 pub const edit = @import("edit.zig");
+pub const keys = @import("keys.zig");
 
 pub const Point = geometry.Point;
 pub const Size = geometry.Size;
