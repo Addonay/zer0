@@ -120,6 +120,9 @@ check "clipboard_changed when another client takes over" has "$TMP/cset.log" "ev
 echo -n "from xclip ✓" | xclip -selection clipboard 2>/dev/null
 "$PROBE" --backend x11 --ms 800 --clip-get >"$TMP/cget.log" 2>&1
 check "clipboard: xclip -> zer0" has "$TMP/cget.log" 'event clipboard_data text/plain;charset=utf-8 "from xclip ✓"'
+check "clipboard MIME list of a foreign owner" has "$TMP/cget.log" "mimes text/plain;charset=utf-8 UTF8_STRING"
+"$PROBE" --backend x11 --ms 300 --clip-set 'own ✓' --clip-get >"$TMP/own.log" 2>&1
+check "own selection read back locally" bash -c "grep -q 'event clipboard_data text/plain;charset=utf-8 \"own ✓\"' $TMP/own.log && grep -q 'mimes text/plain;charset=utf-8 text/plain UTF8_STRING STRING TEXT' $TMP/own.log"
 
 probe "$TMP/pset.log" 1500 --primary --clip-set 'primary sel'
 timeout 3 xclip -o -selection primary >"$TMP/prim_out.txt"
@@ -162,6 +165,16 @@ check "live Xft.dpi change rescales (144 dpi -> 1.5)" has "$TMP/dpi.log" "event 
 check "display_changed on scale change" has "$TMP/dpi.log" "event display_changed 1"
 ZER0_SCALE=2 "$PROBE" --backend x11 --ms 300 >"$TMP/env.log" 2>&1
 check "ZER0_SCALE overrides the scale" has "$TMP/env.log" "event resized 480x320 px 960x640 scale 2.00"
+
+# ---- Vulkan on the native handles (Mesa lavapipe) ------------------------------
+if vulkaninfo --summary 2>/dev/null | grep -q VK_KHR_xlib_surface; then
+    "$PROBE" --backend x11 --ms 2000 --vulkan >"$TMP/vk.log" 2>&1
+    check "Vulkan swapchain from nativeSurface" has "$TMP/vk.log" "vulkan swapchain opaque"
+    "$PROBE" --backend x11 --ms 2000 --vulkan --transparent >"$TMP/vka.log" 2>&1
+    check "transparent window: ARGB visual gives an alpha swapchain" has "$TMP/vka.log" "vulkan swapchain alpha"
+else
+    echo "SKIP Vulkan checks (no VK_KHR_xlib_surface)"
+fi
 
 # ---- library tests -------------------------------------------------------------
 check "zig build test-lib" zig build test-lib

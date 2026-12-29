@@ -15,9 +15,12 @@
 //!   --no-decorations                 ask for an undecorated window
 //!   --mode MODE                      initial normal|maximized|fullscreen|minimized
 //!   --lock confined|locked           lock the pointer once mapped
+//!   --transparent                    ask for an alpha-capable window
+//!   --vulkan                         build a Vulkan swapchain on the window
 const std = @import("std");
 const zer0 = @import("zer0");
 const os = zer0.os;
+const vk = @import("gpu").vulkan;
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -37,6 +40,8 @@ pub fn main(init: std.process.Init) !void {
     var clip_file: ?[]const u8 = null;
     var mode: os.WindowMode = .normal;
     var lock: os.PointerLock = .none;
+    var transparent = false;
+    var vulkan = false;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
             backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
@@ -64,6 +69,10 @@ pub fn main(init: std.process.Init) !void {
             clip_file = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--mode")) {
             mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--transparent")) {
+            transparent = true;
+        } else if (std.mem.eql(u8, a, "--vulkan")) {
+            vulkan = true;
         } else if (std.mem.eql(u8, a, "--lock")) {
             lock = std.meta.stringToEnum(os.PointerLock, args.next() orelse return error.MissingValue) orelse return error.BadLock;
         }
@@ -71,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
 
     const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.zer0.probe", .backend = backend });
     defer plat.deinit();
-    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode });
+    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode, .transparent = transparent });
     defer win.destroy();
     var out_buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(init.io, &out_buf);
@@ -103,7 +112,18 @@ pub fn main(init: std.process.Init) !void {
                     try out.flush();
                     return;
                 },
-                .frame => if (frames) win.requestFrame(),
+                .frame => {
+                    if (frames) win.requestFrame();
+                    if (vulkan) {
+                        vulkan = false;
+                        try out.print("vulkan {s}\n", .{vulkanCheck(win, transparent) catch |e| @errorName(e)});
+                    }
+                },
+                .clipboard_data => |c| {
+                    try out.writeAll("mimes");
+                    for (plat.clipboardMimes(c.target)) |m| try out.print(" {s}", .{m});
+                    try out.writeByte('\n');
+                },
                 .visible => |v| if (v and !asked) {
                     asked = true;
                     if (clip_get) _ = plat.readClipboardText(target);
@@ -119,6 +139,20 @@ pub fn main(init: std.process.Init) !void {
         win.scale(),             win.isFocused(),          win.clientDecorated(),
     });
     try out.flush();
+}
+
+/// Create a Vulkan surface and swapchain on the window's native handles.
+fn vulkanCheck(win: *os.Window, transparent: bool) ![]const u8 {
+    const native: vk.NativeSurface = switch (win.nativeSurface()) {
+        .x11 => |x| .{ .x11 = .{ .display = x.display, .window = x.window } },
+        .wayland => |w| .{ .wayland = .{ .display = w.display, .surface = w.surface } },
+        .none => return error.NoNativeSurface,
+    };
+    var ctx = try vk.Context.init(if (native == .x11) .x11 else .wayland, .any);
+    defer ctx.deinit();
+    var swapchain = try vk.WindowSwapchain.init(&ctx, native, win.pixelSize().width, win.pixelSize().height, .{ .transparent = transparent });
+    defer swapchain.deinit();
+    return if (swapchain.composite_alpha == 1) "swapchain opaque" else "swapchain alpha";
 }
 
 fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {

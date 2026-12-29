@@ -1048,35 +1048,35 @@ pub const Window = struct {
 
     fn lookupText(self: *Window, e: *abi.InputEvent) void {
         const p = self.plat;
-        var buf: [256]u8 = undefined;
-        var len: usize = 0;
+        const a = p.core.events.payloadAllocator();
+        var buf: [64]u8 = undefined;
+        var text: []u8 = &buf;
         if (self.ic) |ic| {
             var status: c_int = 0;
-            const n = p.x.Xutf8LookupString(ic, e, &buf, buf.len, null, &status);
+            var n = p.x.Xutf8LookupString(ic, e, &buf, buf.len, null, &status);
+            if (status == abi.XBufferOverflow) {
+                text = a.alloc(u8, @intCast(n)) catch return;
+                n = p.x.Xutf8LookupString(ic, e, text.ptr, n, null, &status);
+            }
             if (status != abi.XLookupChars and status != abi.XLookupBoth) return;
-            len = @intCast(@max(0, n));
+            text = text[0..@intCast(@max(0, n))];
         } else {
             var sym: abi.KeySym = 0;
             _ = p.x.XLookupString(e, null, 0, &sym, null);
             const cp = keymap.keysymToCodepoint(@truncate(sym)) orelse return;
-            len = std.unicode.utf8Encode(cp, &buf) catch return;
+            text = buf[0 .. std.unicode.utf8Encode(cp, &buf) catch return];
         }
-        self.pushText(buf[0..len]);
-    }
-
-    fn pushText(self: *Window, bytes: []const u8) void {
-        var out: [256]u8 = undefined;
-        var n: usize = 0;
-        var it = (std.unicode.Utf8View.init(bytes) catch return).iterator();
+        // Drop control characters (Enter, Tab, Backspace come as keys).
+        const out = a.alloc(u8, text.len) catch return;
+        var len: usize = 0;
+        var it = (std.unicode.Utf8View.init(text) catch return).iterator();
         while (it.nextCodepointSlice()) |s| {
             const cp = std.unicode.utf8Decode(s) catch continue;
             if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) continue;
-            @memcpy(out[n..][0..s.len], s);
-            n += s.len;
+            @memcpy(out[len..][0..s.len], s);
+            len += s.len;
         }
-        if (n == 0) return;
-        const text = self.plat.core.events.dupe(out[0..n]) orelse return;
-        self.plat.core.push(.{ .window = self.win.id, .data = .{ .text = text } });
+        if (len > 0) p.core.push(.{ .window = self.win.id, .data = .{ .text = out[0..len] } });
     }
 
     // ---- pointer -----------------------------------------------------------

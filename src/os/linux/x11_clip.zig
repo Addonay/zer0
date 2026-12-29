@@ -411,12 +411,21 @@ fn complete(p: *x11.Platform, i: usize, ok: bool, type_atom: Atom) void {
 fn storeTargets(p: *x11.Platform, slot: Slot, data: []const u8) void {
     const list = &p.sel.foreign[@intFromEnum(slot)];
     freeNames(p.alloc, list);
-    const atoms = std.mem.bytesAsSlice(c_ulong, data[0 .. data.len - data.len % @sizeOf(c_ulong)]);
+    var atoms: [256]Atom = undefined;
+    var n: usize = 0;
+    for (std.mem.bytesAsSlice(c_ulong, data[0 .. data.len - data.len % @sizeOf(c_ulong)])) |atom| {
+        const at = &p.atoms;
+        if (atom == at.TARGETS or atom == at.TIMESTAMP or atom == at.MULTIPLE or atom == at.SAVE_TARGETS or n == atoms.len) continue;
+        atoms[n] = atom;
+        n += 1;
+    }
+    var names: [256]?[*:0]u8 = @splat(null);
+    if (n == 0) return;
+    _ = p.x.XGetAtomNames(p.dpy, &atoms, @intCast(n), &names);
     var saw_utf8 = false;
     var saw_canonical = false;
-    for (atoms) |atom| {
-        if (atom == p.atoms.TARGETS or atom == p.atoms.TIMESTAMP or atom == p.atoms.MULTIPLE or atom == p.atoms.SAVE_TARGETS) continue;
-        const name = p.x.XGetAtomName(p.dpy, atom) orelse continue;
+    for (names[0..n]) |name_z| {
+        const name = name_z orelse continue;
         defer _ = p.x.XFree(name);
         const s = std.mem.span(name);
         saw_utf8 = saw_utf8 or std.mem.eql(u8, s, "UTF8_STRING");
@@ -424,6 +433,7 @@ fn storeTargets(p: *x11.Platform, slot: Slot, data: []const u8) void {
         const copy = p.alloc.dupe(u8, s) catch continue;
         list.append(p.alloc, copy) catch p.alloc.free(copy);
     }
+    // Readers ask for the canonical MIME; UTF8_STRING serves it.
     if (saw_utf8 and !saw_canonical) {
         const copy = p.alloc.dupe(u8, types.text_mime) catch return;
         list.insert(p.alloc, 0, copy) catch p.alloc.free(copy);

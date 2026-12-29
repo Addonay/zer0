@@ -46,7 +46,6 @@ pub const LeaveNotify = 8;
 pub const FocusIn = 9;
 pub const FocusOut = 10;
 pub const Expose = 12;
-pub const DestroyNotify = 17;
 pub const UnmapNotify = 18;
 pub const MapNotify = 19;
 pub const ReparentNotify = 21;
@@ -90,7 +89,6 @@ pub const NotifyPointer = 5;
 pub const PropertyNewValue = 0;
 pub const PropertyDelete = 1;
 pub const PropModeReplace = 0;
-pub const PropModeAppend = 2;
 
 pub const CWBackPixmap: c_ulong = 1 << 0;
 pub const CWBorderPixel: c_ulong = 1 << 3;
@@ -98,7 +96,6 @@ pub const CWEventMask: c_ulong = 1 << 11;
 pub const CWColormap: c_ulong = 1 << 13;
 
 pub const Success = 0;
-pub const BadAccess = 10;
 pub const GrabSuccess = 0;
 pub const GrabModeAsync = 1;
 pub const RevertToParent = 2;
@@ -525,7 +522,6 @@ pub const X11 = struct {
     XDisplayHeight: *const fn (D, c_int) callconv(.c) c_int,
     XDisplayWidthMM: *const fn (D, c_int) callconv(.c) c_int,
     XDisplayHeightMM: *const fn (D, c_int) callconv(.c) c_int,
-    XExtendedMaxRequestSize: *const fn (D) callconv(.c) c_long,
     XMaxRequestSize: *const fn (D) callconv(.c) c_long,
     XInternAtom: *const fn (D, [*:0]const u8, Bool) callconv(.c) Atom,
     XInternAtoms: *const fn (D, [*]const [*:0]const u8, c_int, Bool, [*]Atom) callconv(.c) c_int,
