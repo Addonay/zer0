@@ -1,0 +1,132 @@
+//! `zig build os-probe -- [options]`: open one window with `zer0.os` and print
+//! every event as one line, for scripted backend checks under Xvfb or a
+//! headless Wayland compositor.
+//!
+//!   --backend wayland|x11|headless   force a backend
+//!   --ms N                           exit after N milliseconds (default 3000)
+//!   --clip-set TEXT                  own the clipboard with TEXT
+//!   --clip-get                       read the clipboard once mapped
+//!   --primary                        use the primary selection instead
+//!   --title TEXT                     window title
+//!   --size WxH                       logical size
+//!   --frames                         request a frame after every frame
+//!   --text-input                     enable the input method
+//!   --no-decorations                 ask for an undecorated window
+const std = @import("std");
+const zer0 = @import("zer0");
+const os = zer0.os;
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    var args = try init.minimal.args.iterateAllocator(gpa);
+    defer args.deinit();
+    _ = args.next();
+    var backend: ?os.Backend = null;
+    var ms: u64 = 3000;
+    var clip_set: ?[]const u8 = null;
+    var clip_get = false;
+    var target: os.ClipboardTarget = .clipboard;
+    var title: []const u8 = "zer0 os probe";
+    var size: os.LogicalSize = .{ .width = 480, .height = 320 };
+    var frames = false;
+    var text_input = false;
+    var decorations: os.Decorations = .system;
+    while (args.next()) |a| {
+        if (std.mem.eql(u8, a, "--backend")) {
+            backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
+        } else if (std.mem.eql(u8, a, "--ms")) {
+            ms = try std.fmt.parseInt(u64, args.next() orelse return error.MissingValue, 10);
+        } else if (std.mem.eql(u8, a, "--clip-set")) {
+            clip_set = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, a, "--clip-get")) {
+            clip_get = true;
+        } else if (std.mem.eql(u8, a, "--primary")) {
+            target = .primary;
+        } else if (std.mem.eql(u8, a, "--title")) {
+            title = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, a, "--size")) {
+            const v = args.next() orelse return error.MissingValue;
+            const x = std.mem.indexOfScalar(u8, v, 'x') orelse return error.BadSize;
+            size = .{ .width = try std.fmt.parseFloat(f32, v[0..x]), .height = try std.fmt.parseFloat(f32, v[x + 1 ..]) };
+        } else if (std.mem.eql(u8, a, "--frames")) {
+            frames = true;
+        } else if (std.mem.eql(u8, a, "--text-input")) {
+            text_input = true;
+        } else if (std.mem.eql(u8, a, "--no-decorations")) {
+            decorations = .none;
+        }
+    }
+
+    const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.zer0.probe", .backend = backend });
+    defer plat.deinit();
+    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations });
+    defer win.destroy();
+    var out_buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(init.io, &out_buf);
+    const out = &fw.interface;
+    try out.print("backend {s}\n", .{@tagName(plat.backend())});
+    for (plat.displays()) |d| {
+        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {}\n", .{ @intFromEnum(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary });
+    }
+    try out.print("theme {s}\n", .{@tagName(plat.theme())});
+    try out.flush();
+    if (clip_set) |text| try plat.setClipboardText(target, text);
+    if (text_input) win.setTextInput(.{ .area = .{ .x = 10, .y = 10, .width = 200, .height = 24 }, .caret = .{ .x = 12, .y = 12, .width = 1, .height = 20 } });
+
+    const deadline = plat.now() + ms * std.time.ns_per_ms;
+    var asked = false;
+    while (true) {
+        const t = plat.now();
+        if (t >= deadline) break;
+        plat.pump(deadline - t);
+        while (plat.next()) |ev| {
+            try printEvent(out, ev);
+            switch (ev.data) {
+                .close_requested => {
+                    try out.flush();
+                    return;
+                },
+                .frame => if (frames) win.requestFrame(),
+                .visible => |v| if (v and clip_get and !asked) {
+                    asked = true;
+                    _ = plat.readClipboardText(target);
+                },
+                else => {},
+            }
+        }
+        try out.flush();
+    }
+    try out.print("state {d}x{d} pixels {d}x{d} scale {d:.2} focused {} client_decorated {}\n", .{
+        win.logicalSize().width, win.logicalSize().height, win.pixelSize().width, win.pixelSize().height,
+        win.scale(),             win.isFocused(),          win.clientDecorated(),
+    });
+    try out.flush();
+}
+
+fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
+    try out.print("event {s}", .{@tagName(ev.data)});
+    switch (ev.data) {
+        .resized => |r| try out.print(" {d}x{d} px {d}x{d} scale {d:.2}", .{ r.logical.width, r.logical.height, r.pixels.width, r.pixels.height, r.scale }),
+        .focus, .visible, .decorations => |b| try out.print(" {}", .{b}),
+        .pointer_enter, .pointer_motion, .moved => |p| try out.print(" {d:.1},{d:.1}", .{ p.x, p.y }),
+        .pointer_button => |b| try out.print(" {s} {s} clicks {d} at {d:.1},{d:.1}", .{ @tagName(b.button), if (b.down) "down" else "up", b.clicks, b.x, b.y }),
+        .scroll => |s| try out.print(" dx {d:.2} dy {d:.2} steps {d:.2},{d:.2} {s} {s}", .{ s.dx, s.dy, s.steps_x, s.steps_y, @tagName(s.source), @tagName(s.phase) }),
+        .key => |k| try out.print(" {s} physical {s} {s}{s} sym 0x{x} ctrl {} shift {}", .{ @tagName(k.key), @tagName(k.physical), if (k.down) "down" else "up", if (k.repeat) " repeat" else "", k.keysym, k.mods.ctrl, k.mods.shift }),
+        .modifiers => |m| try out.print(" ctrl {} shift {} alt {} super {}", .{ m.ctrl, m.shift, m.alt, m.super }),
+        .text => |t| try out.print(" \"{s}\"", .{t}),
+        .preedit => |p| try out.print(" \"{s}\"", .{p.text}),
+        .mode => |m| try out.print(" {s}", .{@tagName(m)}),
+        .clipboard_data => |c| if (c.bytes) |b| try out.print(" {s} \"{s}\"", .{ c.mime, b }) else try out.print(" {s} (none)", .{c.mime}),
+        .clipboard_changed => |t| try out.print(" {s}", .{@tagName(t)}),
+        .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@intFromEnum(d)}),
+        .theme_changed => |t| try out.print(" {s}", .{@tagName(t)}),
+        .touch => |t| try out.print(" {d} {s} {d:.1},{d:.1}", .{ t.id, @tagName(t.phase), t.x, t.y }),
+        .drop => |d| {
+            try out.print(" {s} {d:.1},{d:.1}", .{ @tagName(d.phase), d.x, d.y });
+            for (d.paths) |p| try out.print(" path:{s}", .{p});
+            if (d.text) |t| try out.print(" text:\"{s}\"", .{t});
+        },
+        else => {},
+    }
+    try out.writeByte('\n');
+}

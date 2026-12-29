@@ -216,6 +216,20 @@ pub fn build(b: *std.Build) !void {
     const run_controls_step = b.step("run-controls", "Run the native Controls & Visuals gallery example (pass -Dhmr=true for live HMR)");
     if (!hmr_enabled) run_controls_step.dependOn(&run_controls.step);
 
+    const os_probe_exe = b.addExecutable(.{
+        .name = "zer0-os-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/os_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    b.installArtifact(os_probe_exe);
+    const run_os_probe = b.addRunArtifact(os_probe_exe);
+    run_os_probe.addPassthruArgs();
+    b.step("os-probe", "Open one zer0.os window and print its events").dependOn(&run_os_probe.step);
+
     const tests = b.addTest(.{
         .name = "zer0",
         .root_module = lib,
