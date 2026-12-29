@@ -2098,6 +2098,117 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
+        /// The published semantic snapshot as `zer0.os` accessibility nodes,
+        /// with text resolved and live text-field contents, allocated in
+        /// `arena`. Feed it to `os.Accessibility.update`.
+        pub fn accessNodes(self: *const Self, arena: std.mem.Allocator) ![]os.AccessNode {
+            const sem = self.host.a11y.currentNodes();
+            const out = try arena.alloc(os.AccessNode, sem.len);
+            for (sem, out) |sn, *n| {
+                const name = self.semanticText(sn.name);
+                n.* = .{
+                    .id = accessId(sn.mount),
+                    .parent = if (sn.parent.isValid()) accessId(sn.parent) else 0,
+                    .role = accessRole(sn.role),
+                    .name = name,
+                    .description = self.semanticText(sn.description),
+                    .states = .{
+                        .disabled = sn.flags.disabled,
+                        .focusable = sn.flags.focusable,
+                        .focused = sn.flags.focused,
+                        .selected = sn.flags.selected,
+                        .checked = sn.flags.checked,
+                        .indeterminate = sn.flags.indeterminate,
+                        .expanded = sn.flags.expanded,
+                        .expandable = sn.role == .combobox,
+                        .modal = sn.flags.modal,
+                        .busy = sn.flags.busy,
+                        .actionable = sn.flags.actionable,
+                    },
+                    .bounds = .{ .x = sn.bounds.origin.x, .y = sn.bounds.origin.y, .width = sn.bounds.size.width, .height = sn.bounds.size.height },
+                    .level = sn.heading_level,
+                    .pos_in_set = sn.pos_in_set,
+                    .set_size = sn.set_size,
+                    .active_descendant = if (sn.active_descendant.isValid()) accessId(sn.active_descendant) else 0,
+                };
+                switch (sn.role) {
+                    .slider, .progressbar => if (sn.numeric_f32) |v| {
+                        n.value = .{ .current = v, .min = sn.numeric_min, .max = sn.numeric_max, .step = if (sn.role == .slider) self.readSliderConfig(sn.mount).step else 0 };
+                    },
+                    .text_input => if (self.fields.getConst(sn.mount)) |entry| {
+                        const f = &entry.field;
+                        const r = f.selectionRange();
+                        n.states.editable = !f.read_only;
+                        n.states.protected = f.password;
+                        n.text = if (f.password) .{
+                            // Offsets move onto the three-byte bullets.
+                            .content = try maskText(arena, f.text()),
+                            .caret = maskedOffset(f.text(), f.caret),
+                            .selection_start = maskedOffset(f.text(), r.start),
+                            .selection_end = maskedOffset(f.text(), r.end),
+                        } else .{
+                            .content = f.text(),
+                            .caret = @intCast(f.caret),
+                            .selection_start = @intCast(r.start),
+                            .selection_end = @intCast(r.end),
+                        };
+                    },
+                    .label, .heading, .badge => {
+                        if (name.len == 0) {
+                            if (sn.numeric_value) |v| n.name = try std.fmt.allocPrint(arena, "{d}", .{v}) else if (sn.numeric_f32) |v| n.name = try std.fmt.allocPrint(arena, "{d}", .{v});
+                        }
+                        n.text = .{ .content = n.name };
+                    },
+                    else => {},
+                }
+            }
+            return out;
+        }
+
+        /// Changes whenever `accessNodes` would return something new: a new
+        /// snapshot, or an edit, caret or selection move in the focused field.
+        pub fn accessStamp(self: *const Self) u64 {
+            var h = std.hash.Wyhash.init(self.host.a11y.snapshot_version);
+            const cur = self.host.focus.current();
+            if (self.fields.getConst(cur)) |entry| {
+                h.update(std.mem.asBytes(&.{ entry.field.revision, entry.field.caret, entry.field.anchor }));
+            }
+            return h.final();
+        }
+
+        /// Carry out a request from an assistive technology, refusing ones
+        /// made against an older snapshot or a node that is gone or disabled.
+        pub fn handleAccessibilityRequest(self: *Self, req: os.AccessRequest) !ui.accessibility_bridge.A11yActionResult {
+            const mount = mountOfAccessId(req.node);
+            const verdict = self.host.a11y.validateAction(&self.host.tree, req.snapshot, mount);
+            if (verdict != .accepted) return verdict;
+            switch (req.action) {
+                .activate => if (!try self.dispatchAction(mount, .activate)) self.focusFromAccessibility(mount),
+                .focus => self.focusFromAccessibility(mount),
+                .set_value => |v| {
+                    const hn = self.host.tree.resolveConst(mount) orelse return .stale_mount;
+                    if (hn.kindId() == .slider) {
+                        const cfg = self.readSliderConfig(mount);
+                        try self.setSliderValueAndDispatch(mount, quantizeSliderValue(@floatCast(v), cfg));
+                    }
+                },
+            }
+            return .accepted;
+        }
+
+        fn focusFromAccessibility(self: *Self, mount: ui.ids.MountId) void {
+            if (!self.host.focus.setFocus(&self.host.tree, mount)) return;
+            self.keyboard_focus_visible = true;
+            self.pending_reveal_focus = true;
+            self.updateImeFocusFlag();
+            self.needs_paint = true;
+        }
+
+        fn semanticText(self: *const Self, id: ui.ids.TextId) []const u8 {
+            if (!id.isValid()) return "";
+            return self.host.tree.texts.get(id) orelse "";
+        }
+
         pub fn handleWindowUnfocused(self: *Self) void {
             self.active_slider = ui.ids.MountId.invalid();
             if (self.drag.mount.isValid()) self.cancelActiveDrag() catch {};
@@ -2340,4 +2451,34 @@ pub fn UiRuntime(comptime App: type) type {
             self.promoteCandidate();
         }
     };
+}
+
+/// Accessibility node ids are mount ids, offset so that none is 0.
+pub fn accessId(m: ui.ids.MountId) u64 {
+    return ((@as(u64, m.generation) << 32) | m.slot) +% 1;
+}
+
+pub fn mountOfAccessId(id: u64) ui.ids.MountId {
+    const raw = id -% 1;
+    return .{ .slot = @truncate(raw), .generation = @truncate(raw >> 32) };
+}
+
+pub fn accessRole(role: ui.semantics.Role) os.AccessRole {
+    return switch (role) {
+        .none, .window => .unknown,
+        inline else => |r| @field(os.AccessRole, @tagName(r)),
+    };
+}
+
+/// Password fields expose one bullet per character, as GTK does.
+fn maskText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const n = std.unicode.utf8CountCodepoints(text) catch text.len;
+    const out = try arena.alloc(u8, n * 3);
+    for (0..n) |i| @memcpy(out[i * 3 ..][0..3], "\u{25CF}");
+    return out;
+}
+
+fn maskedOffset(text: []const u8, byte: usize) u32 {
+    const chars = std.unicode.utf8CountCodepoints(text[0..@min(byte, text.len)]) catch byte;
+    return @intCast(chars * 3);
 }

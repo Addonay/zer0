@@ -183,6 +183,13 @@ pub fn runWindowWith(
 
     try runtime.handleSystemThemeChanged(plat.theme());
 
+    // Screen readers see the semantic tree through the platform bridge,
+    // republished whenever the snapshot or the focused field changes.
+    if (plat.accessibility() != null) runtime.host.a11y.platform_status = .platform_connected;
+    var a11y_arena: std.heap.ArenaAllocator = .init(allocator);
+    defer a11y_arena.deinit();
+    var a11y_stamp: ?u64 = null;
+
     var ime_enabled = false;
     defer if (ime_enabled) window.setTextInput(null);
 
@@ -386,6 +393,10 @@ pub fn runWindowWith(
                 .display_added, .display_removed, .display_changed, .window_display => try runtime.handleDisplayEvent(event),
                 .clipboard_changed => |target| try runtime.handleClipboardChanged(target),
                 .theme_changed => |theme| try runtime.handleSystemThemeChanged(theme),
+                .accessibility => |req| {
+                    const verdict = try runtime.handleAccessibilityRequest(req);
+                    if (options.trace) std.debug.print("A11Y {s} node={x} {s}\n", .{ @tagName(req.action), req.node, @tagName(verdict) });
+                },
                 .text => |text| if (!mods.ctrl and !mods.super) {
                     var it = (std.unicode.Utf8View.init(text) catch continue).iterator();
                     while (it.nextCodepoint()) |cp| try runtime.handleChar(cp);
@@ -500,6 +511,16 @@ pub fn runWindowWith(
         } else if (!active) {
             runtime.stats.idle_waits += 1;
         }
+
+        if (plat.accessibility()) |bridge| {
+            const stamp = runtime.accessStamp();
+            if (runtime.host.a11y.has_published and a11y_stamp != stamp) {
+                a11y_stamp = stamp;
+                _ = a11y_arena.reset(.retain_capacity);
+                const nodes = try runtime.accessNodes(a11y_arena.allocator());
+                bridge.update(window, options.title, runtime.host.a11y.snapshot_version, nodes) catch {};
+            }
+        } else runtime.host.a11y.platform_status = .in_process_only;
 
         const still_active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or options.frame_limit != null;
         wait_ns = if (!drawable or !still_active)

@@ -58,7 +58,11 @@ pub const SemanticNode = struct {
     numeric_min: f32 = 0.0,
     numeric_max: f32 = 1.0,
     flags: SemanticFlags = .{},
+    /// Window-space layout rectangle (scroll offsets are not applied).
     bounds: core.geometry.Rect = core.geometry.Rect.zero,
+    /// Nearest ancestor that is itself in the snapshot; invalid at the top.
+    /// Snapshots are pre-order, so the parent always comes first.
+    parent: ids.MountId = ids.MountId.invalid(),
     /// Optional active-descendant mount (e.g. combobox input -> highlighted row).
     active_descendant: ids.MountId = ids.MountId.invalid(),
     /// 1-based ordinal and collection length for assistive announcements.

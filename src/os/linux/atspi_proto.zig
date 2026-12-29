@@ -240,6 +240,10 @@ pub const xml_header =
 ;
 pub const xml_footer = "</node>\n";
 
+pub const cache_xml =
+    \\<interface name="org.a11y.atspi.Cache"><method name="GetItems"><arg type="a((so)(so)(so)iiassusau)" direction="out"/></method><signal name="AddAccessible"><arg type="((so)(so)(so)iiassusau)"/></signal><signal name="RemoveAccessible"><arg type="(so)"/></signal></interface>
+    \\
+;
 const accessible_xml =
     \\<interface name="org.a11y.atspi.Accessible"><property name="Name" type="s" access="read"/><property name="Description" type="s" access="read"/><property name="Parent" type="(so)" access="read"/><property name="ChildCount" type="i" access="read"/><property name="Locale" type="s" access="read"/><property name="AccessibleId" type="s" access="read"/><property name="HelpText" type="s" access="read"/>
     \\<method name="GetChildAtIndex"><arg type="i" direction="in"/><arg type="(so)" direction="out"/></method><method name="GetChildren"><arg type="a(so)" direction="out"/></method><method name="GetIndexInParent"><arg type="i" direction="out"/></method><method name="GetRelationSet"><arg type="a(ua(so))" direction="out"/></method><method name="GetRole"><arg type="u" direction="out"/></method><method name="GetRoleName"><arg type="s" direction="out"/></method><method name="GetLocalizedRoleName"><arg type="s" direction="out"/></method><method name="GetState"><arg type="au" direction="out"/></method><method name="GetAttributes"><arg type="a{ss}" direction="out"/></method><method name="GetApplication"><arg type="(so)" direction="out"/></method><method name="GetInterfaces"><arg type="as" direction="out"/></method></interface>

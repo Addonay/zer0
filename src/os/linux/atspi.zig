@@ -30,6 +30,7 @@ const Interfaces = proto.Interfaces;
 
 pub const root_path = "/org/a11y/atspi/accessible/root";
 const null_path = "/org/a11y/atspi/null";
+const cache_path = "/org/a11y/atspi/cache";
 const path_prefix = "/org/a11y/atspi/accessible/";
 const registry_name = "org.a11y.atspi.Registry";
 const props_iface = "org.freedesktop.DBus.Properties";
@@ -57,6 +58,8 @@ pub const Bridge = struct {
     screen_reader: bool = false,
     /// The connection failed; the platform drops the bridge after `service`.
     broken: bool = false,
+    scratch_last: std.ArrayList(u32) = .empty,
+    scratch_reordered: std.DynamicBitSetUnmanaged = .{},
 
     /// Connect to the accessibility bus and embed under the registry. Errors
     /// mean there is no accessibility bus; the platform then runs without.
@@ -105,6 +108,8 @@ pub const Bridge = struct {
     pub fn deinit(self: *Bridge) void {
         for (self.windows.items) |w| w.destroy(self.allocator);
         self.windows.deinit(self.allocator);
+        self.scratch_last.deinit(self.allocator);
+        self.scratch_reordered.deinit(self.allocator);
         self.bus.deinit();
         const a = self.allocator;
         a.destroy(self);
@@ -204,44 +209,49 @@ pub const Bridge = struct {
     }
 
     /// Signals for the differences between two trees of one window.
+    ///
+    /// Clients such as libatspi cache children lists and state sets and keep
+    /// them current from these events alone, so structure changes are sent
+    /// in an order that replays exactly: every removal first (clients drop a
+    /// child by identity), then every addition in pre-order at its final
+    /// index. A parent whose surviving children changed order has all of
+    /// them removed and added again.
     fn emitChanges(self: *Bridge, win: *Win, old: *const Tree, new: *const Tree) void {
         var p: PathBuf = undefined;
         var q: PathBuf = undefined;
+        const reordered = self.findReordered(old, new) orelse return self.emitWholeTree(win, new);
         var budget: u32 = max_structural_events;
-        // Removals first, reported only where the parent survives.
         for (old.nodes.items, 0..) |*n, i| {
-            if (new.find(n.id) != null) continue;
             const parent = old.links.items[i].parent;
-            if (parent != none and new.find(old.nodes.items[parent].id) == null) continue;
+            const parent_id = if (parent == none) 0 else old.nodes.items[parent].id;
+            const new_parent: ?u32 = if (parent == none) null else new.find(parent_id);
+            if (parent != none and new_parent == null) continue; // the parent's removal covers it
+            const moved = if (new.find(n.id)) |ni| new.parentId(ni) != parent_id or reordered.isSet(if (new_parent) |np| np + 1 else 0) else true;
+            if (!moved) continue;
             if (budget == 0) break;
             budget -= 1;
-            const parent_path = if (parent == none) win.path(&q) else win.nodePath(&q, old.nodes.items[parent].id);
+            const parent_path = if (parent == none) win.path(&q) else win.nodePath(&q, parent_id);
             self.emit(parent_path, event_object, "ChildrenChanged", "remove", @intCast(old.links.items[i].index), 0, .{ .ref = win.nodePath(&p, n.id) });
         }
         var focus: ?u32 = null;
         for (new.nodes.items, 0..) |*n, i_usize| {
             const i: u32 = @intCast(i_usize);
             const link = new.links.items[i];
-            const parent_id = if (link.parent == none) 0 else new.nodes.items[link.parent].id;
-            const old_i = old.find(n.id) orelse {
-                if (link.parent != none and old.find(parent_id) == null) continue;
+            const parent_id = new.parentId(i);
+            const path = win.nodePath(&p, n.id);
+            const old_i = old.find(n.id);
+            const fresh = old_i == null or old.parentId(old_i.?) != parent_id or reordered.isSet(if (link.parent == none) 0 else link.parent + 1);
+            if (fresh) {
+                if (n.states.focused) focus = i;
+                if (link.parent != none and old.find(parent_id) == null) continue; // inside an added subtree
                 if (budget == 0) continue;
                 budget -= 1;
                 const parent_path = if (link.parent == none) win.path(&q) else win.nodePath(&q, parent_id);
-                self.emit(parent_path, event_object, "ChildrenChanged", "add", @intCast(link.index), 0, .{ .ref = win.nodePath(&p, n.id) });
-                if (n.states.focused) focus = i;
-                continue;
-            };
-            const o = &old.nodes.items[old_i];
-            const path = win.nodePath(&p, n.id);
-            const old_parent = old.links.items[old_i].parent;
-            const old_parent_id = if (old_parent == none) 0 else old.nodes.items[old_parent].id;
-            if (old_parent_id != parent_id) {
-                const pp = if (old_parent == none) win.path(&q) else win.nodePath(&q, old_parent_id);
-                self.emit(pp, event_object, "ChildrenChanged", "remove", @intCast(old.links.items[old_i].index), 0, .{ .ref = path });
-                const np = if (link.parent == none) win.path(&q) else win.nodePath(&q, parent_id);
-                self.emit(np, event_object, "ChildrenChanged", "add", @intCast(link.index), 0, .{ .ref = path });
+                self.emit(parent_path, event_object, "ChildrenChanged", "add", @intCast(link.index), 0, .{ .ref = path });
+                if (old_i == null) continue;
             }
+            const o = &old.nodes.items[old_i.?];
+            if (proto.roleOf(o) != proto.roleOf(n)) self.emit(path, event_object, "PropertyChange", "accessible-role", 0, 0, .{ .uint = @backingInt(proto.roleOf(n)) });
             if (!std.mem.eql(u8, o.name, n.name)) self.emit(path, event_object, "PropertyChange", "accessible-name", 0, 0, .{ .str = n.name });
             if (!std.mem.eql(u8, o.description, n.description)) self.emit(path, event_object, "PropertyChange", "accessible-description", 0, 0, .{ .str = n.description });
             if (n.value) |v| if (o.value == null or o.value.?.current != v.current) {
@@ -249,7 +259,8 @@ pub const Bridge = struct {
             };
             const so = proto.statesOf(o);
             const sn = proto.statesOf(n);
-            if (so.bits != sn.bits) for (proto.tracked_states) |st| {
+            // Every changed state is announced: clients patch cached state sets with these.
+            if (so.bits != sn.bits) for (std.enums.values(proto.State)) |st| {
                 if (st == .focused or so.has(st) == sn.has(st)) continue;
                 self.emit(path, event_object, "StateChanged", proto.stateName(st), @intFromBool(sn.has(st)), 0, .{ .int = 0 });
             };
@@ -258,22 +269,56 @@ pub const Bridge = struct {
             if (n.active_descendant != o.active_descendant and n.active_descendant != 0 and new.find(n.active_descendant) != null) {
                 self.emit(path, event_object, "ActiveDescendantChanged", "", 0, 0, .{ .ref = win.nodePath(&q, n.active_descendant) });
             }
-            if (n.text) |t| self.emitTextChanges(path, if (o.text) |ot| ot else .{ .content = "" }, t);
+            if (n.text) |t| self.emitTextChanges(path, if (o.text) |ot| ot else .{ .content = "" }, t, n.role == .text_input);
         }
         if (focus) |i| self.emitFocus(win, i);
     }
 
-    fn emitTextChanges(self: *Bridge, path: []const u8, old: types.AccessText, new: types.AccessText) void {
+    /// Parents (by new index + 1; 0 is the window) whose surviving children
+    /// are no longer in their old relative order. Null when out of memory.
+    fn findReordered(self: *Bridge, old: *const Tree, new: *const Tree) ?*std.DynamicBitSetUnmanaged {
+        const n = new.nodes.items.len + 1;
+        self.scratch_last.resize(self.allocator, n) catch return null;
+        @memset(self.scratch_last.items, none);
+        self.scratch_reordered.resize(self.allocator, n, false) catch return null;
+        self.scratch_reordered.unsetAll();
+        for (new.links.items, 0..) |link, i| {
+            const oi = old.find(new.nodes.items[i].id) orelse continue;
+            if (old.parentId(oi) != new.parentId(@intCast(i))) continue;
+            const slot = if (link.parent == none) 0 else link.parent + 1;
+            const old_index = old.links.items[oi].index;
+            const last = &self.scratch_last.items[slot];
+            if (last.* != none and old_index < last.*) self.scratch_reordered.set(slot);
+            last.* = old_index;
+        }
+        return &self.scratch_reordered;
+    }
+
+    /// Fallback when diffing is impossible: tell clients the window's
+    /// children were replaced.
+    fn emitWholeTree(self: *Bridge, win: *Win, new: *const Tree) void {
+        var p: PathBuf = undefined;
+        var q: PathBuf = undefined;
+        for (new.kids.items[0..new.top_count], 0..) |c, i| {
+            self.emit(win.path(&q), event_object, "ChildrenChanged", "add", @intCast(i), 0, .{ .ref = win.nodePath(&p, new.nodes.items[c].id) });
+        }
+    }
+
+    fn emitTextChanges(self: *Bridge, path: []const u8, old: types.AccessText, new: types.AccessText, editable: bool) void {
         if (proto.textEdit(old.content, new.content)) |e| {
             if (e.removed > 0) self.emit(path, event_object, "TextChanged", "delete", @intCast(e.start), @intCast(e.removed), .{ .str = proto.slice(old.content, @intCast(e.start), @intCast(e.start + e.removed)) });
             if (e.inserted > 0) self.emit(path, event_object, "TextChanged", "insert", @intCast(e.start), @intCast(e.inserted), .{ .str = proto.slice(new.content, @intCast(e.start), @intCast(e.start + e.inserted)) });
         }
+        // Labels have no caret to report.
+        if (!editable) return;
         const old_caret = proto.charOffset(old.content, old.caret);
         const caret = proto.charOffset(new.content, new.caret);
         if (caret != old_caret or !std.mem.eql(u8, old.content, new.content)) {
             self.emit(path, event_object, "TextCaretMoved", "", @intCast(caret), 0, .{ .int = 0 });
         }
-        if (old.selection_start != new.selection_start or old.selection_end != new.selection_end) {
+        const had = old.selection_start != old.selection_end;
+        const has = new.selection_start != new.selection_end;
+        if ((had or has) and (old.selection_start != new.selection_start or old.selection_end != new.selection_end)) {
             self.emit(path, event_object, "TextSelectionChanged", "", 0, 0, .{ .int = 0 });
         }
     }
@@ -287,7 +332,7 @@ pub const Bridge = struct {
         self.emit(path, "org.a11y.atspi.Event.Focus", "Focus", "", 0, 0, .{ .int = 0 });
     }
 
-    const Any = union(enum) { int: i32, str: []const u8, dbl: f64, ref: []const u8 };
+    const Any = union(enum) { int: i32, uint: u32, str: []const u8, dbl: f64, ref: []const u8 };
 
     /// Broadcast one `siiva{sv}` AT-SPI event. Events are best effort: a
     /// full output buffer drops them rather than stalling the UI.
@@ -306,6 +351,10 @@ pub const Bridge = struct {
             .int => |v| {
                 try w.beginVariant("i");
                 try w.int32(v);
+            },
+            .uint => |v| {
+                try w.beginVariant("u");
+                try w.uint32(v);
             },
             .str => |v| {
                 try w.beginVariant("s");
@@ -384,6 +433,14 @@ pub const Bridge = struct {
         const path = m.path orelse return;
         const member = m.member.?;
         const iface = m.interface orelse "";
+        if (std.mem.eql(u8, path, cache_path)) {
+            if (std.mem.eql(u8, member, "GetItems")) return self.cacheItems(m);
+            if (std.mem.eql(u8, member, "Introspect")) {
+                try self.bus.writer().string(proto.xml_header ++ proto.cache_xml ++ proto.xml_footer);
+                return self.bus.reply(m);
+            }
+            return self.bus.replyError(m, error_unknown_method, member);
+        }
         if (std.mem.eql(u8, iface, "org.freedesktop.DBus.Introspectable")) {
             if (!std.mem.eql(u8, member, "Introspect")) return self.bus.replyError(m, error_unknown_method, member);
             return self.introspect(m, self.resolve(path));
@@ -398,6 +455,39 @@ pub const Bridge = struct {
             while (it.next()) |i| if (try self.call(m, target, i, member)) return;
         }
         return self.bus.replyError(m, error_unknown_method, member);
+    }
+
+    /// `Cache.GetItems`: every object at once, so a client's first look at
+    /// the application costs one round trip. Parents precede children.
+    fn cacheItems(self: *Bridge, m: *const dbus.Message) dbus.Error!void {
+        const w = self.bus.writer();
+        try w.beginArray("((so)(so)(so)iiassusau)");
+        try self.writeCacheItem(w, .root);
+        for (self.windows.items) |win| {
+            try self.writeCacheItem(w, .{ .window = win });
+            for (0..win.cur.nodes.items.len) |i| try self.writeCacheItem(w, .{ .node = .{ .win = win, .i = @intCast(i) } });
+        }
+        try w.endArray();
+        return self.bus.reply(m);
+    }
+
+    fn writeCacheItem(self: *Bridge, w: *dbus.Writer, t: Target) dbus.Error!void {
+        var p: PathBuf = undefined;
+        try w.beginStruct();
+        try writeRef(w, self.bus.uniqueName(), self.pathOf(t, &p));
+        try writeRef(w, self.bus.uniqueName(), root_path);
+        try self.writeParent(w, t);
+        try w.int32(self.indexInParent(t));
+        try w.int32(@intCast(self.childCount(t)));
+        try w.beginArray("s");
+        var it = t.interfaces().iterator();
+        while (it.next()) |i| try w.string(i.dbusName());
+        try w.endArray();
+        try w.string(self.nameOf(t));
+        try w.uint32(@backingInt(roleOf(t)));
+        try w.string(if (t == .node) validUtf8(t.node.win.cur.nodes.items[t.node.i].description) else "");
+        try w.put(&self.statesOf(t).words());
+        try w.endStruct();
     }
 
     fn introspect(self: *Bridge, m: *const dbus.Message, target: ?Target) dbus.Error!void {
@@ -1075,6 +1165,11 @@ const Tree = struct {
         return self.index.get(id);
     }
 
+    fn parentId(self: *const Tree, i: u32) u64 {
+        const p = self.links.items[i].parent;
+        return if (p == none) 0 else self.nodes.items[p].id;
+    }
+
     fn focused(self: *const Tree) ?u32 {
         for (self.nodes.items, 0..) |n, i| if (n.states.focused) return @intCast(i);
         return null;
@@ -1368,7 +1463,7 @@ test "updates emit coalesced events for what changed" {
     next[3].value.?.current = 0.6;
     try h.bridge.update(h.win, "Main", 2, next[0..3]);
     try h.signals(&out);
-    try testing.expectEqualStrings("ChildrenChanged:remove:1 PropertyChange:accessible-name:0 TextChanged:delete:0 TextChanged:insert:0 TextCaretMoved::1 StateChanged:focused:1 Focus::0 ", out.items);
+    try testing.expectEqualStrings("ChildrenChanged:remove:1 PropertyChange:accessible-name:0 TextChanged:delete:0 TextChanged:insert:0 StateChanged:focused:1 Focus::0 ", out.items);
 
     next[1].states.checked = true;
     try h.bridge.update(h.win, "Main", 3, next[0..3]);
@@ -1383,4 +1478,39 @@ test "updates emit coalesced events for what changed" {
     h.bridge.removeWindow(h.win.id);
     try h.signals(&out);
     try testing.expectEqualStrings("Destroy::0 ChildrenChanged:remove:0 ", out.items);
+}
+
+test "structure changes replay in order: removals, then additions at final indices" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    const a = [_]types.AccessNode{
+        .{ .id = 1, .role = .listbox },
+        .{ .id = 2, .parent = 1, .role = .option },
+        .{ .id = 3, .parent = 1, .role = .option },
+        .{ .id = 4, .parent = 1, .role = .option },
+        .{ .id = 5, .role = .group },
+    };
+    try h.bridge.update(h.win, "Main", 1, &a);
+    try h.signals(&out);
+    // Insert before the first row and drop the last: only those two are announced.
+    const b = [_]types.AccessNode{ .{ .id = 1, .role = .listbox }, .{ .id = 9, .parent = 1, .role = .option }, a[1], a[2], a[4] };
+    try h.bridge.update(h.win, "Main", 2, &b);
+    try h.signals(&out);
+    try testing.expectEqualStrings("ChildrenChanged:remove:2 ChildrenChanged:add:0 ", out.items);
+    // Swap two rows: the list's survivors are removed and added back in order; a
+    // row moved to another parent is removed there and added here.
+    const c = [_]types.AccessNode{ .{ .id = 1, .role = .listbox }, a[2], .{ .id = 9, .parent = 1, .role = .option }, .{ .id = 5, .role = .group }, .{ .id = 2, .parent = 5, .role = .option } };
+    try h.bridge.update(h.win, "Main", 3, &c);
+    try h.signals(&out);
+    try testing.expectEqualStrings("ChildrenChanged:remove:0 ChildrenChanged:remove:1 ChildrenChanged:remove:2 ChildrenChanged:add:0 ChildrenChanged:add:1 ChildrenChanged:add:0 ", out.items);
+
+    const m = try h.call(cache_path, "org.a11y.atspi.Cache", "GetItems", .{});
+    try testing.expectEqualStrings("a((so)(so)(so)iiassusau)", m.signature);
+    var r = m.reader();
+    var arr = try r.array();
+    var count: usize = 0;
+    while (arr.more()) : (count += 1) try arr.skip();
+    try testing.expectEqual(@as(usize, 2 + c.len), count);
 }

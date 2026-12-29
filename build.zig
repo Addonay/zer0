@@ -243,6 +243,22 @@ pub fn build(b: *std.Build) !void {
     run_dbus_probe.step.dependOn(&install_dbus_probe.step);
     b.step("dbus-probe", "Run zer0's D-Bus end-to-end probe").dependOn(&run_dbus_probe.step);
 
+    // a11y-probe: an AT-SPI2 client for the screen-reader checks (scripts/verify_os_a11y.sh).
+    const a11y_probe_exe = b.addExecutable(.{
+        .name = "zer0-a11y-probe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/a11y_probe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "zer0", .module = lib }},
+        }),
+    });
+    const install_a11y_probe = b.addInstallArtifact(a11y_probe_exe, .{});
+    const run_a11y_probe = b.addRunArtifact(a11y_probe_exe);
+    run_a11y_probe.addPassthruArgs();
+    run_a11y_probe.step.dependOn(&install_a11y_probe.step);
+    b.step("a11y-probe", "Run zer0's AT-SPI2 client probe").dependOn(&run_a11y_probe.step);
+
     const tests = b.addTest(.{
         .name = "zer0",
         .root_module = lib,
