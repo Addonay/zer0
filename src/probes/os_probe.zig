@@ -16,6 +16,8 @@
 //!   --mode MODE                      initial normal|maximized|fullscreen|minimized
 //!   --lock confined|locked           lock the pointer once mapped
 //!   --set-mode MODE                  change the mode after the first frame
+//!   --press-actions                  left press: startMove, right: startResize,
+//!                                    middle: showWindowMenu, requestAttention, activate
 //!   --transparent                    ask for an alpha-capable window
 //!   --vulkan                         build a Vulkan swapchain on the window
 const std = @import("std");
@@ -43,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
     var lock: os.PointerLock = .none;
     var transparent = false;
     var set_mode: ?os.WindowMode = null;
+    var press_actions = false;
     var vulkan = false;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
@@ -71,6 +74,8 @@ pub fn main(init: std.process.Init) !void {
             clip_file = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--mode")) {
             mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--press-actions")) {
+            press_actions = true;
         } else if (std.mem.eql(u8, a, "--set-mode")) {
             set_mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
         } else if (std.mem.eql(u8, a, "--transparent")) {
@@ -126,6 +131,16 @@ pub fn main(init: std.process.Init) !void {
                         vulkan = false;
                         try out.print("vulkan {s}\n", .{vulkanCheck(win, transparent) catch |e| @errorName(e)});
                     }
+                },
+                .pointer_button => |b| if (press_actions and b.down) switch (b.button) {
+                    .left => win.startMove(),
+                    .right => win.startResize(.bottom_right),
+                    .middle => {
+                        win.showWindowMenu(.{ .x = b.x, .y = b.y });
+                        win.requestAttention();
+                        win.activate();
+                    },
+                    else => {},
                 },
                 .clipboard_data => |c| {
                     try out.writeAll("mimes");
