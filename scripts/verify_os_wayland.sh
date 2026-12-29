@@ -82,7 +82,6 @@ check "window reports its display" "$f" '^event window_display [0-9]+'
 check "server-side decorations granted" "$f" '^event decorations false' 'client_decorated false'
 if [ "$(grep -c '^event frame' "$f")" -ge 20 ]; then pass "Vulkan presents and frame callbacks pace it ($(grep -c '^event frame' "$f") frames)"; else fail "Vulkan presentation / frame callbacks"; fi
 check "probe exits cleanly" "$f" '^exit 0$'
-if grep -qi "leak" "$f.err"; then fail "no leaks reported"; else pass "no leaks reported"; fi
 
 f=$work/nodeco.txt
 "$probe" --backend wayland --ms 300 --no-decorations >"$f" 2>&1
@@ -215,6 +214,9 @@ sleep 0.5
 swaymsg output "$new" unplug >/dev/null
 finish_probe "$f"
 check "display added, window moves, display removed" "$f" '^event display_added' '^event resized 1916x1053' '^event display_removed' '^exit 0$'
+
+leaky=$(grep -l "leaked" "$work"/*.txt "$work"/*.err 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
+if [ -z "$leaky" ]; then pass "no leaks in any probe run"; else fail "no leaks in any probe run ($leaky)"; fi
 
 echo
 if [ "$fails" -eq 0 ]; then echo "all Wayland checks passed"; else echo "$fails Wayland check(s) failed"; fi

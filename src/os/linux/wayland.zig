@@ -254,7 +254,7 @@ pub const Platform = struct {
     fn noteSerial(self: *Platform, seat: *Seat, serial: u32) void {
         self.serial = serial;
         self.serial_seat = seat;
-        for (&self.selections, 0..) |*s, i| if (s.pending_bind) self.bindSelection(@enumFromInt(i));
+        for (&self.selections, 0..) |*s, i| if (s.pending_bind) self.bindSelection(@fromBackingInt(@intCast(i)));
     }
 
     fn markDead(self: *Platform) void {
