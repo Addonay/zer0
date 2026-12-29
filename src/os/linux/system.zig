@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const sys = @import("sys.zig");
+const dbus = @import("dbus.zig");
 
 pub const System = struct {
     allocator: std.mem.Allocator,
@@ -153,4 +154,8 @@ test "locale normalization" {
 
 test "power info does not fail" {
     _ = power();
+}
+
+test {
+    _ = dbus;
 }
