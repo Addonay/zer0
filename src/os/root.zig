@@ -649,6 +649,7 @@ test {
     _ = keymap;
     _ = sys;
     _ = system;
+    _ = x11;
 }
 
 test "headless platform runs a window through its lifecycle" {

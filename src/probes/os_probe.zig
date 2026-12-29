@@ -5,6 +5,7 @@
 //!   --backend wayland|x11|headless   force a backend
 //!   --ms N                           exit after N milliseconds (default 3000)
 //!   --clip-set TEXT                  own the clipboard with TEXT
+//!   --clip-file PATH                 own the clipboard with a file's bytes
 //!   --clip-get                       read the clipboard once mapped
 //!   --primary                        use the primary selection instead
 //!   --title TEXT                     window title
@@ -12,6 +13,8 @@
 //!   --frames                         request a frame after every frame
 //!   --text-input                     enable the input method
 //!   --no-decorations                 ask for an undecorated window
+//!   --mode MODE                      initial normal|maximized|fullscreen|minimized
+//!   --lock confined|locked           lock the pointer once mapped
 const std = @import("std");
 const zer0 = @import("zer0");
 const os = zer0.os;
@@ -31,6 +34,9 @@ pub fn main(init: std.process.Init) !void {
     var frames = false;
     var text_input = false;
     var decorations: os.Decorations = .system;
+    var clip_file: ?[]const u8 = null;
+    var mode: os.WindowMode = .normal;
+    var lock: os.PointerLock = .none;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
             backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
@@ -54,23 +60,34 @@ pub fn main(init: std.process.Init) !void {
             text_input = true;
         } else if (std.mem.eql(u8, a, "--no-decorations")) {
             decorations = .none;
+        } else if (std.mem.eql(u8, a, "--clip-file")) {
+            clip_file = args.next() orelse return error.MissingValue;
+        } else if (std.mem.eql(u8, a, "--mode")) {
+            mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--lock")) {
+            lock = std.meta.stringToEnum(os.PointerLock, args.next() orelse return error.MissingValue) orelse return error.BadLock;
         }
     }
 
     const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.zer0.probe", .backend = backend });
     defer plat.deinit();
-    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations });
+    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode });
     defer win.destroy();
     var out_buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(init.io, &out_buf);
     const out = &fw.interface;
     try out.print("backend {s}\n", .{@tagName(plat.backend())});
     for (plat.displays()) |d| {
-        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {}\n", .{ @intFromEnum(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary });
+        try out.print("display {d} {s} {d}x{d}@{d:.2} scale {d:.2} primary {} modes {d} mm {d}x{d}\n", .{ @intFromEnum(d.id), d.name, d.pixels.width, d.pixels.height, d.refreshHz(), d.scale, d.primary, d.modes.len, d.physical_mm[0], d.physical_mm[1] });
     }
     try out.print("theme {s}\n", .{@tagName(plat.theme())});
     try out.flush();
     if (clip_set) |text| try plat.setClipboardText(target, text);
+    if (clip_file) |path| {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(64 << 20));
+        defer gpa.free(bytes);
+        try plat.setClipboardText(target, bytes);
+    }
     if (text_input) win.setTextInput(.{ .area = .{ .x = 10, .y = 10, .width = 200, .height = 24 }, .caret = .{ .x = 12, .y = 12, .width = 1, .height = 20 } });
 
     const deadline = plat.now() + ms * std.time.ns_per_ms;
@@ -87,9 +104,10 @@ pub fn main(init: std.process.Init) !void {
                     return;
                 },
                 .frame => if (frames) win.requestFrame(),
-                .visible => |v| if (v and clip_get and !asked) {
+                .visible => |v| if (v and !asked) {
                     asked = true;
-                    _ = plat.readClipboardText(target);
+                    if (clip_get) _ = plat.readClipboardText(target);
+                    if (lock != .none) try out.print("lock {s} {}\n", .{ @tagName(lock), win.setPointerLock(lock) });
                 },
                 else => {},
             }
@@ -120,6 +138,7 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .clipboard_changed => |t| try out.print(" {s}", .{@tagName(t)}),
         .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@intFromEnum(d)}),
         .theme_changed => |t| try out.print(" {s}", .{@tagName(t)}),
+        .relative_motion => |r| try out.print(" {d:.1},{d:.1}", .{ r.dx, r.dy }),
         .touch => |t| try out.print(" {d} {s} {d:.1},{d:.1}", .{ t.id, @tagName(t.phase), t.x, t.y }),
         .drop => |d| {
             try out.print(" {s} {d:.1},{d:.1}", .{ @tagName(d.phase), d.x, d.y });
