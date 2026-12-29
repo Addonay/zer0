@@ -7,9 +7,15 @@
  *   verify_os_x11_client leave WIN X Y   the same drag, then XdndLeave
  *   verify_os_x11_client close WIN       WM_DELETE_WINDOW
  *   verify_os_x11_client ping  WIN       _NET_WM_PING, wait for the reply
+ *   verify_os_x11_client wm    MS        a stand-in EWMH window manager for MS
+ *                                        milliseconds: claims _NET_SUPPORTING_WM_CHECK,
+ *                                        applies _NET_WM_STATE requests to the
+ *                                        window's property and prints every
+ *                                        client message sent to the root
  */
 #define _POSIX_C_SOURCE 200809L
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,8 +98,65 @@ static int drag(Window target, int x, int y, int do_drop) {
     return 0;
 }
 
+static void apply_state(Window w, long action, Atom a, Atom b) {
+    Atom list[16], type;
+    int n = 0, format;
+    unsigned long count = 0, after;
+    unsigned char *data = NULL;
+    Atom prop = atom("_NET_WM_STATE");
+    if (XGetWindowProperty(d, w, prop, 0, 16, False, XA_ATOM, &type, &format, &count, &after, &data) == Success && data) {
+        for (unsigned long i = 0; i < count && n < 14; i++) list[n++] = ((long *)data)[i];
+        XFree(data);
+    }
+    Atom change[2] = {a, b};
+    for (int c = 0; c < 2; c++) {
+        if (!change[c]) continue;
+        int found = -1;
+        for (int i = 0; i < n; i++) if (list[i] == change[c]) found = i;
+        int on = action == 2 ? found < 0 : action == 1;
+        if (on && found < 0) list[n++] = change[c];
+        if (!on && found >= 0) list[found] = list[--n];
+    }
+    XChangeProperty(d, w, prop, XA_ATOM, 32, PropModeReplace, (unsigned char *)list, n);
+    XFlush(d);
+}
+
+static int fake_wm(long ms) {
+    Window root = DefaultRootWindow(d);
+    Window check = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
+    Atom wm_check = atom("_NET_SUPPORTING_WM_CHECK");
+    XChangeProperty(d, check, wm_check, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&check, 1);
+    XChangeProperty(d, root, wm_check, XA_WINDOW, 32, PropModeReplace, (unsigned char *)&check, 1);
+    XSelectInput(d, root, SubstructureNotifyMask);
+    XFlush(d);
+    puts("wm ready");
+    fflush(stdout);
+    for (long t = 0; t < ms; t += 5) {
+        while (XPending(d)) {
+            XEvent e;
+            XNextEvent(d, &e);
+            if (e.type != ClientMessage) continue;
+            long *l = e.xclient.data.l;
+            char *name = XGetAtomName(d, e.xclient.message_type);
+            if (e.xclient.message_type == atom("_NET_WM_STATE")) {
+                printf("%s %ld %s %s\n", name, l[0], l[1] ? XGetAtomName(d, l[1]) : "0", l[2] ? XGetAtomName(d, l[2]) : "0");
+                apply_state(e.xclient.window, l[0], l[1], l[2]);
+            } else {
+                printf("%s %ld %ld %ld %ld %ld\n", name, l[0], l[1], l[2], l[3], l[4]);
+            }
+            fflush(stdout);
+        }
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+    XDeleteProperty(d, root, wm_check);
+    XFlush(d);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3 || !(d = XOpenDisplay(NULL))) return 2;
+    if (!strcmp(argv[1], "wm")) return fake_wm(atol(argv[2]));
     Window win = strtoul(argv[2], NULL, 0);
     if ((!strcmp(argv[1], "drop") || !strcmp(argv[1], "leave")) && argc >= 5)
         return drag(win, atoi(argv[3]), atoi(argv[4]), !strcmp(argv[1], "drop"));

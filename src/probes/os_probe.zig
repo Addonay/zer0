@@ -15,6 +15,7 @@
 //!   --no-decorations                 ask for an undecorated window
 //!   --mode MODE                      initial normal|maximized|fullscreen|minimized
 //!   --lock confined|locked           lock the pointer once mapped
+//!   --set-mode MODE                  change the mode after the first frame
 //!   --transparent                    ask for an alpha-capable window
 //!   --vulkan                         build a Vulkan swapchain on the window
 const std = @import("std");
@@ -41,6 +42,7 @@ pub fn main(init: std.process.Init) !void {
     var mode: os.WindowMode = .normal;
     var lock: os.PointerLock = .none;
     var transparent = false;
+    var set_mode: ?os.WindowMode = null;
     var vulkan = false;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
@@ -69,6 +71,8 @@ pub fn main(init: std.process.Init) !void {
             clip_file = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--mode")) {
             mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
+        } else if (std.mem.eql(u8, a, "--set-mode")) {
+            set_mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
         } else if (std.mem.eql(u8, a, "--transparent")) {
             transparent = true;
         } else if (std.mem.eql(u8, a, "--vulkan")) {
@@ -114,6 +118,10 @@ pub fn main(init: std.process.Init) !void {
                 },
                 .frame => {
                     if (frames) win.requestFrame();
+                    if (set_mode) |m| {
+                        set_mode = null;
+                        win.setMode(m);
+                    }
                     if (vulkan) {
                         vulkan = false;
                         try out.print("vulkan {s}\n", .{vulkanCheck(win, transparent) catch |e| @errorName(e)});

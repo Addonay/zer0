@@ -68,6 +68,15 @@ check "WM_DELETE_WINDOW gives close_requested" has "$TMP/wm.log" "event close_re
 "$PROBE" --backend x11 --ms 500 --mode fullscreen >"$TMP/fs.log" 2>&1
 check "fullscreen without a WM fills the display" bash -c "grep -q 'event mode fullscreen' $TMP/fs.log && grep -q 'event resized 1280x800 px 1280x800' $TMP/fs.log"
 
+"$CLIENT" wm 2500 >"$TMP/fakewm.txt" &
+WM_PID=$!
+sleep 0.3
+"$PROBE" --backend x11 --ms 700 --set-mode maximized >"$TMP/max.log" 2>&1
+"$PROBE" --backend x11 --ms 700 --set-mode fullscreen >"$TMP/full.log" 2>&1
+wait "$WM_PID"
+check "EWMH: _NET_WM_STATE requests reach the WM" bash -c "grep -q '_NET_WM_STATE 1 _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ' $TMP/fakewm.txt && grep -q '_NET_WM_STATE 1 _NET_WM_STATE_FULLSCREEN 0' $TMP/fakewm.txt"
+check "EWMH: mode read back from _NET_WM_STATE" bash -c "grep -q 'event mode maximized' $TMP/max.log && grep -q 'event mode fullscreen' $TMP/full.log"
+
 # ---- keyboard ----------------------------------------------------------------
 probe "$TMP/keys.log" 2500
 xdotool windowfocus --sync "$WIN"
