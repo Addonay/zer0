@@ -35,6 +35,7 @@ pub const keymap = @import("linux/keymap.zig");
 pub const dbus = @import("linux/dbus.zig");
 const sys = @import("linux/sys.zig");
 const system = @import("linux/system.zig");
+const atspi = @import("linux/atspi.zig");
 const wayland = @import("linux/wayland.zig");
 const x11 = @import("linux/x11.zig");
 
@@ -78,6 +79,14 @@ pub const WindowOptions = types.WindowOptions;
 pub const Event = types.Event;
 pub const ClickTracker = types.ClickTracker;
 pub const EventQueue = queue.EventQueue;
+pub const AccessRole = types.AccessRole;
+pub const AccessStates = types.AccessStates;
+pub const AccessValue = types.AccessValue;
+pub const AccessText = types.AccessText;
+pub const AccessNode = types.AccessNode;
+pub const AccessRequest = types.AccessRequest;
+/// The screen-reader bridge (AT-SPI2). See `Platform.accessibility`.
+pub const Accessibility = atspi.Bridge;
 pub const text_mime = types.text_mime;
 pub const uri_list_mime = types.uri_list_mime;
 
@@ -116,6 +125,8 @@ pub const Platform = struct {
     mods: Modifiers = .{},
     /// Clipboard contents set on the headless backend.
     headless_clipboard: [2]std.ArrayList(u8) = .{ .empty, .empty },
+    a11y: ?*Accessibility = null,
+    a11y_tried: bool = false,
 
     pub fn init(options: Options) InitError!*Platform {
         const self = try options.allocator.create(Platform);
@@ -165,6 +176,7 @@ pub const Platform = struct {
     }
 
     pub fn deinit(self: *Platform) void {
+        self.dropAccessibility();
         while (self.windows.items.len > 0) self.windows.items[self.windows.items.len - 1].destroy();
         self.windows.deinit(self.allocator);
         switch (self.impl) {
@@ -194,11 +206,19 @@ pub const Platform = struct {
     pub fn pump(self: *Platform, timeout_ns: ?u64) void {
         self.events.recycle();
         const timeout: ?u64 = if (!self.events.isEmpty()) 0 else timeout_ns;
-        self.poll_scratch.clearRetainingCapacity();
-        self.poll_scratch.append(self.allocator, .{ .fd = self.waker.fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
-        for (self.watched.items) |fd| self.poll_scratch.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
-        if (self.system.fd()) |fd| self.poll_scratch.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
-        const extra = self.poll_scratch.items;
+        const fds = &self.poll_scratch;
+        fds.clearRetainingCapacity();
+        fds.append(self.allocator, .{ .fd = self.waker.fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        for (self.watched.items) |fd| fds.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        const system_at = fds.items.len;
+        if (self.system.fd()) |fd| fds.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        const a11y_at = fds.items.len;
+        if (self.a11y) |b| fds.append(self.allocator, .{
+            .fd = b.fd(),
+            .events = @as(i16, sys.POLL.IN) | @as(i16, if (b.wantsWrite()) sys.POLL.OUT else 0),
+            .revents = 0,
+        }) catch {};
+        const extra = fds.items;
         switch (self.impl) {
             .headless => _ = sys.pollFds(extra, timeout),
             inline else => |p| p.pump(timeout, extra),
@@ -207,12 +227,16 @@ pub const Platform = struct {
         if (extra.len > 0 and sys.readable(extra[0]) and self.waker.drain()) {
             self.push(.{ .time_ns = t, .data = .wake });
         }
-        for (extra[1..][0..self.watched.items.len]) |p| {
+        if (extra.len > self.watched.items.len) for (extra[1..][0..self.watched.items.len]) |p| {
             if (sys.readable(p)) self.push(.{ .time_ns = t, .data = .{ .fd_ready = p.fd } });
-        }
-        if (self.system.fd() != null and extra.len == self.watched.items.len + 2 and sys.readable(extra[extra.len - 1])) {
+        };
+        if (system_at < a11y_at and system_at < extra.len and sys.readable(extra[system_at])) {
             if (self.system.dispatch()) |new_theme| self.push(.{ .time_ns = t, .data = .{ .theme_changed = new_theme } });
         }
+        if (self.a11y) |b| if (a11y_at < extra.len and extra[a11y_at].revents != 0) {
+            b.service();
+            if (b.broken) self.dropAccessibility();
+        };
     }
 
     /// Next queued event, or null.
@@ -233,7 +257,27 @@ pub const Platform = struct {
         if (e.window != .none) {
             if (self.findWindow(e.window)) |w| w.observe(e);
         }
+        if (e.data == .focus) if (self.a11y) |b| b.windowFocus(e.window, e.data.focus);
         self.events.push(e);
+    }
+
+    // ---- accessibility ---------------------------------------------------
+
+    /// The screen-reader bridge, connected on first use. Null when the
+    /// desktop has no accessibility bus (or the connection was lost). Publish
+    /// each window's tree with `Accessibility.update`; requests from
+    /// assistive technologies arrive as `.accessibility` events.
+    pub fn accessibility(self: *Platform) ?*Accessibility {
+        if (self.a11y == null and !self.a11y_tried) {
+            self.a11y_tried = true;
+            self.a11y = Accessibility.connect(self) catch null;
+        }
+        return self.a11y;
+    }
+
+    fn dropAccessibility(self: *Platform) void {
+        if (self.a11y) |b| b.deinit();
+        self.a11y = null;
     }
 
     /// Wake a sleeping `pump` from any thread. The wake arrives as `.wake`.
@@ -497,6 +541,7 @@ pub const Window = struct {
     }
 
     pub fn destroy(self: *Window) void {
+        if (self.platform.a11y) |b| b.removeWindow(self.id);
         switch (self.impl) {
             .headless => {},
             inline else => |w| w.destroy(),
@@ -690,6 +735,7 @@ test {
     _ = keymap;
     _ = sys;
     _ = system;
+    _ = atspi;
     _ = wayland;
     _ = x11;
 }
