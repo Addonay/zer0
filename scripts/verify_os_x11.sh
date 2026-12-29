@@ -34,6 +34,8 @@ XVFB_PID=$!
 export DISPLAY="$DPY" LC_ALL=C.UTF-8
 for _ in $(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
 xrdb -load /dev/null
+# Xvfb starts with its CRTC unconfigured; configure it so RandR reports a monitor.
+xrandr --output screen --auto
 
 # probe LOG MS ARGS...: start the probe in the background and wait for its window.
 probe() {
@@ -160,9 +162,16 @@ probe "$TMP/dpi.log" 1500
 echo 'Xft.dpi: 144' | xrdb -merge
 finish
 xrdb -load /dev/null
-check "display listed with RandR or screen data" bash -c "grep -Eq '^display 1 [^ ]+ 1280x800@[0-9.]+ scale 1.00 primary true' $TMP/dpi.log"
+check "display listed from RandR (output, modes, size)" bash -c "grep -Eq '^display 1 screen 1280x800@[0-9.]+ scale 1.00 primary true modes 1 mm 339x212' $TMP/dpi.log"
 check "live Xft.dpi change rescales (144 dpi -> 1.5)" has "$TMP/dpi.log" "event resized 480x320 px 720x480 scale 1.50"
 check "display_changed on scale change" has "$TMP/dpi.log" "event display_changed 1"
+probe "$TMP/hot.log" 2000
+xrandr --setmonitor VIRT-1 640/170x400/106+640+400 none
+xrandr --output screen --off 2>/dev/null; xrandr --output screen --auto
+xrandr --delmonitor VIRT-1
+xrandr --output screen --off 2>/dev/null; xrandr --output screen --auto
+finish
+check "RandR hotplug: displays added and removed, ids stable" bash -c "grep -q 'event display_added 2' $TMP/hot.log && grep -q 'event display_removed 2' $TMP/hot.log && test \"\$(grep 'event window_display' $TMP/hot.log | tail -1)\" = 'event window_display 1'"
 ZER0_SCALE=2 "$PROBE" --backend x11 --ms 300 >"$TMP/env.log" 2>&1
 check "ZER0_SCALE overrides the scale" has "$TMP/env.log" "event resized 480x320 px 960x640 scale 2.00"
 
