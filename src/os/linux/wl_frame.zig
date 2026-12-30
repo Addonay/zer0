@@ -388,6 +388,16 @@ const RRect = struct {
         const my = @max(qy, 0);
         return @sqrt(mx * mx + sp(my * my)) + @min(@max(qx, sp(qy)), sp(0)) - sp(rad);
     }
+
+    /// True when the row at `py` crosses only the straight vertical sides,
+    /// at least half a pixel clear of corners and horizontal edges. The
+    /// distance there no longer depends on `py` wherever coverage is below
+    /// 1, so all such rows paint alike.
+    fn straightRow(r: RRect, py: f32) bool {
+        const rad = @min(if (py < r.cy) r.top else r.bottom, @min(r.hw, r.hh));
+        const qy = @abs(py - r.cy) - (r.hh - rad);
+        return qy <= 0 and qy - rad <= -0.5;
+    }
 };
 
 fn segDist(px: V, py: f32, s: [4]f32) V {
@@ -505,12 +515,20 @@ pub fn paint(c: Canvas, look: Look, box: Box) void {
 }
 
 /// Every pixel of the canvas: title bar inside, border band, shadow outside.
+/// Rows that cross only straight sides are computed once and copied.
 fn paintBackground(c: Canvas, outer: RRect, inner: RRect, reach: f32, pal: Palette) void {
     const shadow = sp(pal.shadow * 255);
+    var straight: ?[]const u32 = null;
     var y: u32 = 0;
     while (y < c.height) : (y += 1) {
         const py = @as(f32, @floatFromInt(y)) + 0.5;
         const row = c.px[y * c.width ..][0..c.width];
+        const plain = outer.straightRow(py) and inner.straightRow(py);
+        if (plain) if (straight) |src| {
+            @memcpy(row, src);
+            continue;
+        };
+        if (plain) straight = row;
         var x: u32 = 0;
         while (x < c.width) : (x += lanes) {
             const n = @min(lanes, c.width - x);
@@ -983,6 +1001,32 @@ test "painting: maximized frame is a flat bar with a restore glyph" {
     for ([_][2]u32{ .{ 0, 0 }, .{ 299, 0 }, .{ 0, 35 } }) |p| try t.expectEqual(@as(u32, 0xff), alpha(at(r.c, p[0], p[1])));
 }
 
+test "copied straight rows match rows computed on their own" {
+    const t = std.testing;
+    const pal = palette(false, true);
+    for ([_]f32{ 1, 1.5, 2 }) |s| {
+        const w: u32 = @intFromFloat(@round(318 * s));
+        const h: u32 = @intFromFloat(@round(245 * s));
+        const px = try t.allocator.alloc(u32, w * h);
+        defer t.allocator.free(px);
+        // A whole window's frame in one canvas: corners, straight rows above and below the middle.
+        const m: Map = .{ .ox = -9, .oy = -45, .sx = s, .sy = s };
+        const outer = m.rrect(-1, -37, 302, 238, radius);
+        const inner = m.rrect(0, -36, 300, 236, radius - 1);
+        paintBackground(.{ .px = px, .width = w, .height = h }, outer, inner, margin * s, pal);
+        var one: [1024]u32 = undefined;
+        for (0..h) |y| {
+            const fy: f32 = @floatFromInt(y);
+            var o = outer;
+            var n = inner;
+            o.cy -= fy;
+            n.cy -= fy;
+            paintBackground(.{ .px = one[0..w], .width = w, .height = 1 }, o, n, margin * s, pal);
+            try t.expectEqualSlices(u32, one[0..w], px[y * w ..][0..w]);
+        }
+    }
+}
+
 test "painting stays inside tiny and fractional canvases" {
     for ([_]f32{ 1, 1.25, 1.5, 3 }) |s| for ([_]i32{ 1, 7, 90 }) |w| {
         for (std.enums.values(Part)) |p| {
@@ -994,7 +1038,7 @@ test "painting stays inside tiny and fractional canvases" {
 }
 
 /// Write a part's pixels as a binary PPM over a checkerboard, for eyeballing
-/// the frame: `ZER0_FRAME_PPM=/tmp/frame.ppm zig build test-lib`.
+/// the frame: `ZER0_FRAME_PPM=/tmp/frame.ppm [ZER0_FRAME_SCALE=1.5] zig build test-lib`.
 fn dumpPpm(c: Canvas, path: []const u8) !void {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
@@ -1014,8 +1058,9 @@ fn dumpPpm(c: Canvas, path: []const u8) !void {
 
 test "frame raster dump (opt-in)" {
     const path = std.c.getenv("ZER0_FRAME_PPM") orelse return;
-    const look: Look = .{ .layout = .{ .width = 420, .height = 40 }, .scale = 2, .title = "zer0 — Café Größe (fallback frame)", .hover = .maximize };
-    const r = try testCanvas(look, .top, 2);
+    const scale = if (std.c.getenv("ZER0_FRAME_SCALE")) |v| try std.fmt.parseFloat(f32, std.mem.span(v)) else 2;
+    const look: Look = .{ .layout = .{ .width = 420, .height = 40 }, .scale = scale, .title = "zer0 — Café Größe (fallback frame)", .hover = .maximize };
+    const r = try testCanvas(look, .top, scale);
     defer std.testing.allocator.free(r.px);
     try dumpPpm(r.c, std.mem.span(path));
 }
