@@ -1,4 +1,5 @@
 //! Where common Linux distributions install the UI fonts zer0 prefers.
+const std = @import("std");
 const FontStyle = @import("../renderer/text_system.zig").FontStyle;
 
 pub const Face = struct {
@@ -44,4 +45,39 @@ pub const arabic = [_][]const u8{
     "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
     "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
     "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+    // Without Noto, DejaVu Sans and FreeSerif still cover Arabic.
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
 };
+
+/// The regular face of the first `sans` family installed, written into
+/// `buf`. Null when none is.
+pub fn findSans(io: anytype, buf: []u8) ?[]const u8 {
+    for (sans) |f| {
+        const path = std.fmt.bufPrint(buf, "{s}{s}.ttf", .{ f.prefix, f.regular }) catch continue;
+        if (exists(io, path)) return path;
+    }
+    return null;
+}
+
+/// The first installed font that covers Arabic, preferring one that is not
+/// `other` so a mixed line really falls back to a second face.
+pub fn findArabic(io: anytype, other: ?[]const u8) ?[]const u8 {
+    var fallback: ?[]const u8 = null;
+    for (arabic) |path| {
+        if (!exists(io, path)) continue;
+        if (other) |o| if (std.mem.eql(u8, o, path)) {
+            fallback = fallback orelse path;
+            continue;
+        };
+        return path;
+    }
+    return fallback;
+}
+
+fn exists(io: anytype, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
