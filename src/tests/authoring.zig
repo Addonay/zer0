@@ -472,3 +472,68 @@ test "a resource's attempt is cancelled and its result dropped when its owner un
     try std.testing.expectEqual(@as(u64, 1), h.rt.handle_core.tasks.dropped);
     try std.testing.expectEqual(@as(usize, 0), h.rt.owners.resources.count());
 }
+
+// ---- one graph for several windows ----
+
+const DocView = struct {
+    pub const Action = union(enum) { edit };
+    doc: reactive.Cell(i64),
+    own: reactive.Cell(i64),
+    buf: [16]u8 = undefined,
+
+    pub fn initWith(_: std.mem.Allocator, graph: *reactive.Graph, doc: reactive.Cell(i64)) !DocView {
+        return .{ .doc = doc, .own = try .create(graph, 0) };
+    }
+    pub fn view(self: *DocView, v: *ui.View(Action)) !void {
+        var col = try v.column(.root, .{});
+        try col.label(.value, std.fmt.bufPrint(&self.buf, "{d}", .{try v.read(self.doc)}) catch "", .{});
+        try col.button(.edit, .{ .label = "Edit", .activate = .edit });
+    }
+    pub fn onAction(self: *DocView, act: Action) !void {
+        switch (act) {
+            .edit => try self.doc.set(try self.doc.get() + 1),
+        }
+    }
+};
+
+test "one cell feeds two windows on a shared graph, and closing one frees only its own nodes" {
+    const gpu = @import("gpu");
+    const core = @import("../core/root.zig");
+    const Rt = app_mod.UiRuntime(DocView);
+    const a = std.testing.allocator;
+    var dev = try gpu.Device.init(a, .{ .backend = .dummy, .defaults = .{ .color_format = .rgba8, .depth_format = .depth } });
+    defer dev.deinit();
+    var graph = reactive.Graph.init(a);
+    defer graph.deinit();
+    const doc = try reactive.Cell(i64).create(&graph, 7);
+
+    const size = core.geometry.Size.init(200, 120);
+    const win_a = try Rt.createInGraph(a, std.testing.io, &dev, 1, size, doc, &graph);
+    const win_b = try Rt.createInGraph(a, std.testing.io, &dev, 2, size, doc, &graph);
+    defer win_b.destroy();
+    const sig: @import("../renderer/root.zig").gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
+    const Frame = struct {
+        fn of(rt: *Rt, s: @TypeOf(sig)) !void {
+            _ = try rt.prepareFrame(.fromNs(0), 0, 1.0, s, 200, 120, .black_opaque);
+            rt.promoteCandidate();
+        }
+    };
+    try Frame.of(win_a, sig);
+    try Frame.of(win_b, sig);
+
+    // An action in window A, seen in window B.
+    const edit = (try win_a.resolveMountByKey(.edit)).?;
+    _ = try win_a.dispatchAction(edit, .activate);
+    try Frame.of(win_a, sig);
+    try Frame.of(win_b, sig);
+    const label_b = (try win_b.resolveMountByKey(.value)).?;
+    try std.testing.expectEqualStrings("8", win_b.host.tree.labelOf(label_b).?);
+
+    const own_a = win_a.app.own;
+    const nodes_before = graph.live_nodes;
+    win_a.destroy();
+    try std.testing.expect(!graph.isAlive(own_a.nodeId()));
+    try std.testing.expect(graph.isAlive(doc.nodeId()));
+    try std.testing.expect(graph.live_nodes < nodes_before);
+    try std.testing.expectEqual(@as(i64, 8), try doc.get());
+}

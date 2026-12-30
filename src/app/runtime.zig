@@ -112,6 +112,9 @@ pub fn UiRuntime(comptime App: type) type {
         /// `graph.revision` at the last `pump`: a commit from another
         /// window on a shared graph shows up as a change here.
         seen_revision: u64 = 0,
+        /// Tags the nodes the app makes in `init` and its hooks, so closing
+        /// the window frees them from a shared graph.
+        window_scope: reactive.ids.ScopeId = reactive.ids.ScopeId.invalid(),
         scopes: reactive.ScopeTree,
         /// Owners of `View.scope`s: remembered state and mount hooks.
         owners: ui.owner.Store,
@@ -369,6 +372,10 @@ pub fn UiRuntime(comptime App: type) type {
             self.label_selection = .{};
 
             self.loadDefaultFonts();
+            self.window_scope = (try self.scopes.createRoot()).id;
+            const prev_scope = self.graph.active_scope;
+            self.graph.active_scope = self.window_scope;
+            errdefer self.graph.active_scope = prev_scope;
             self.app = if (@hasDecl(App, "initWith"))
                 try App.initWith(allocator, self.graph, init_ctx)
             else
@@ -377,6 +384,7 @@ pub fn UiRuntime(comptime App: type) type {
             // Work started below may still be running when a later step fails.
             errdefer self.handle_core.stopTasks();
             if (@hasDecl(App, "onStart")) try self.app.onStart(self.handle());
+            self.graph.active_scope = prev_scope;
             _ = try self.scheduler.ensureScope(self.graph, self.host.tree.root_id, true, null, null);
             try self.rebuildAndCommit();
             return self;
@@ -389,6 +397,8 @@ pub fn UiRuntime(comptime App: type) type {
             // Unmount hooks may use the app, so owners go before it.
             self.owners.deinit();
             if (@hasDecl(App, "deinit")) self.app.deinit();
+            // On a shared graph, what this window's app made goes with it.
+            if (!self.owns_graph) _ = self.graph.disposeByScope(self.window_scope);
             if (self.recycle_snap) |*s| s.deinit();
             if (self.candidate_snap) |*s| s.deinit();
             if (self.displayed_snap) |*s| s.deinit();
@@ -465,6 +475,13 @@ pub fn UiRuntime(comptime App: type) type {
         /// through `zer0.Ui`. The window host does this on every turn of its
         /// loop, also for a window that is not being drawn.
         pub fn pump(self: *Self, now: core.time.Instant) !void {
+            // Another window's commit on a shared graph may have changed
+            // what this one shows; its bindings were applied there.
+            if (self.graph.currentRevision() != self.seen_revision) {
+                self.seen_revision = self.graph.currentRevision();
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
             self.owners.pollResources(now.ns);
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
@@ -2910,6 +2927,9 @@ pub fn UiRuntime(comptime App: type) type {
             defer tx.deinit();
             const prev = self.graph.ambient;
             self.graph.ambient = &tx;
+            const prev_scope = self.graph.active_scope;
+            self.graph.active_scope = self.window_scope;
+            defer self.graph.active_scope = prev_scope;
             const result = @call(.auto, hook, args) catch |err| {
                 self.graph.ambient = prev;
                 self.stats.hooks_rolled_back += 1;
