@@ -48,6 +48,7 @@ pub const splitter = @import("splitter.zig");
 pub const shortcuts = @import("shortcuts.zig");
 pub const press_guard = @import("press_guard.zig");
 pub const command_palette = @import("command_palette.zig");
+pub const drag_drop = @import("drag_drop.zig");
 
 pub const Text = text.Text;
 pub const PaintList = custom_paint.PaintList;

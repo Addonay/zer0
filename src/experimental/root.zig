@@ -10,7 +10,6 @@ pub const ui = struct {
     pub const context = @import("ui/context.zig");
     pub const control_state = @import("ui/control_state.zig");
     pub const dialog_host = @import("ui/dialog_host.zig");
-    pub const drag_drop = @import("ui/drag_drop.zig");
     pub const inspector = @import("ui/inspector.zig");
     pub const menu = @import("ui/menu.zig");
     pub const table_model = @import("ui/table_model.zig");

@@ -1,9 +1,13 @@
-//! Headless drag-and-drop & list-reorder session manager supporting pointer
-//! slop threshold, payload type filtering, edge autoscroll velocity, insertion
-//! index calculation, and Escape/blur rollback (spec/50-behavior.md).
+//! Dragging items inside a window: the pointer's slop before a drag starts,
+//! which zone and place it would land in, how fast to scroll near an edge,
+//! and cancelling with Escape (spec/50-behavior.md). `src/app/widget_host.zig`
+//! drives it for `View.dropZone`; it holds no tree and can be tested alone.
 const std = @import("std");
-const core = @import("../../core/root.zig");
-const ids = @import("../../ui/ids.zig");
+const core = @import("../core/root.zig");
+const ids = @import("ids.zig");
+
+/// Which way the items of a zone run.
+pub const Axis = enum(u8) { vertical, horizontal };
 
 pub const Phase = enum(u8) {
     idle,
@@ -37,6 +41,8 @@ pub const DropZone = struct {
     accepts_type: u32,
     index: usize,
     allow_inside: bool = false,
+    /// Placement is by the half of `bounds` the pointer is in along this.
+    axis: Axis = .vertical,
 };
 
 pub const DragOutcome = union(enum) {
@@ -115,10 +121,13 @@ pub const DragController = struct {
         for (zones) |z| {
             if (z.accepts_type != 0 and z.accepts_type != p.type_id) continue;
             if (!z.bounds.contains(self.current_pos)) continue;
-            const rel_y = (self.current_pos.y - z.bounds.origin.y) / @max(z.bounds.size.height, 1.0);
-            const placement: DropPlacement = if (z.allow_inside and rel_y > 0.25 and rel_y < 0.75)
+            const rel = switch (z.axis) {
+                .vertical => (self.current_pos.y - z.bounds.origin.y) / @max(z.bounds.size.height, 1.0),
+                .horizontal => (self.current_pos.x - z.bounds.origin.x) / @max(z.bounds.size.width, 1.0),
+            };
+            const placement: DropPlacement = if (z.allow_inside and rel > 0.25 and rel < 0.75)
                 .inside
-            else if (rel_y < 0.5)
+            else if (rel < 0.5)
                 .before
             else
                 .after;
@@ -193,6 +202,12 @@ pub const DragController = struct {
     }
 };
 
+/// Where an item taken from place `from` lands when it is put back before
+/// place `raw_to` of the same list as it was: one less past where it was.
+pub fn settledIndex(from: usize, raw_to: usize) usize {
+    return if (raw_to > from) raw_to - 1 else raw_to;
+}
+
 /// Compute the adjusted destination index when removing `from` and inserting at `raw_to`.
 pub fn reorderSlice(comptime T: type, items: []T, from: usize, raw_to: usize) usize {
     if (items.len == 0 or from >= items.len) return from;
@@ -207,6 +222,18 @@ pub fn reorderSlice(comptime T: type, items: []T, from: usize, raw_to: usize) us
     }
     items[dest] = moved;
     return dest;
+}
+
+test "a horizontal zone places by the half the pointer is in across it" {
+    var dc: DragController = .{ .slop_px = 2 };
+    const zones = [_]DropZone{.{ .mount = ids.MountId.init(3, 1), .bounds = core.geometry.Rect.init(100, 0, 80, 30), .accepts_type = 1, .index = 4, .axis = .horizontal }};
+    const vp = core.geometry.Rect.init(0, 0, 400, 400);
+    dc.beginPress(1, .init(10, 10), .init(0, 0), .{ .type_id = 1, .source_mount = ids.MountId.init(2, 1), .source_index = 0 });
+    _ = dc.updateMove(1, .init(30, 10), vp, &zones);
+    try std.testing.expectEqual(@as(usize, 4), dc.updateMove(1, .init(120, 10), vp, &zones).moved.target.?.index);
+    try std.testing.expectEqual(@as(usize, 5), dc.updateMove(1, .init(170, 10), vp, &zones).moved.target.?.index);
+    try std.testing.expectEqual(@as(usize, 3), settledIndex(1, 4));
+    try std.testing.expectEqual(@as(usize, 0), settledIndex(1, 0));
 }
 
 test "drag controller enforces slop, filters payload types, autoscrolls, and reorders" {

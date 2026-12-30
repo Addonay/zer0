@@ -720,6 +720,7 @@ pub fn View(comptime Action: type) type {
         pub const rangeSlider = W.rangeSlider;
         pub const tabBar = W.tabBar;
         pub const listItem = W.listItem;
+        pub const dropZone = W.dropZone;
         pub const sheet = W.sheet;
         pub const focusFirst = W.focusFirst;
 

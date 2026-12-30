@@ -837,3 +837,149 @@ test "W9 tree items choose with the keys and Shift, and Right still opens" {
     try expectEqual(@as(usize, 3), h.app().sel.count());
     try expect((try h.accessOf(.docs)).states.selected);
 }
+
+// ---- dragging items ----
+
+const Board = struct {
+    pub const Action = union(enum) { move: ui.widgets.DropMove, columns: ui.widgets.DropMove };
+    todo: std.ArrayList(u8) = .empty,
+    done: std.ArrayList(u8) = .empty,
+    order: [3]u8 = .{ 0, 1, 2 },
+    moves: usize = 0,
+    dirty: bool = false,
+
+    const titles = [_][]const u8{ "Name", "Size", "Kind" };
+
+    pub fn consumeNeedsRebuild(self: *Board) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Board {
+        var b: Board = .{};
+        try b.todo.appendSlice(a, "abcd");
+        try b.done.appendSlice(a, "x");
+        return b;
+    }
+
+    pub fn deinit(self: *Board) void {
+        self.todo.deinit(a);
+        self.done.deinit(a);
+    }
+
+    fn row(_: *Board, v: *View(Action), i: usize) anyerror!void {
+        _ = try v.tableRow(i, .{ .columns = &.{}, .index = i });
+    }
+
+    pub fn view(self: *Board, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var lanes = try root.row(.lanes, .{ .gap = 16 });
+        inline for (.{ "todo", "done" }, 0..) |name, id| {
+            var zone = try lanes.dropZone(@as([]const u8, name), .{ .id = id, .group = 1, .accessible_name = name, .container = .{ .gap = 4, .width = .{ .px = 160 }, .min_height = .{ .px = 120 } }, .move = .to(.move) });
+            for (@field(self, name).items) |c| try zone.listItem(@as(u64, c), .{ .label = &.{c} });
+        }
+        var cols: [3]ui.widgets.Column = undefined;
+        for (&cols, self.order) |*c, o| c.* = .{ .title = titles[o], .width = .{ .px = 100 } };
+        try root.table(.grid, .{ .columns = &cols, .count = 0, .column_move = .to(.columns), .container = .{ .height = .{ .px = 80 } } }, self, row);
+    }
+
+    pub fn onAction(self: *Board, act: Action) !void {
+        self.dirty = true;
+        self.moves += 1;
+        switch (act) {
+            .move => |m| try m.apply(u8, a, &.{ &self.todo, &self.done }),
+            .columns => |m| {
+                const c = self.order[m.from];
+                var rest: [2]u8 = undefined;
+                var n: usize = 0;
+                for (self.order, 0..) |o, i| if (i != m.from) {
+                    rest[n] = o;
+                    n += 1;
+                };
+                var out: [3]u8 = undefined;
+                var k: usize = 0;
+                for (0..3) |i| {
+                    if (i == m.to) out[i] = c else {
+                        out[i] = rest[k];
+                        k += 1;
+                    }
+                }
+                self.order = out;
+            },
+        }
+    }
+};
+
+fn P(x: f32, y: f32) @import("../core/root.zig").geometry.Point {
+    return .init(x, y);
+}
+
+test "W9 dragging an item reorders its list, shows where it goes, and Escape puts it back" {
+    var h = try testing.Harness(Board).init(a, io, .init(800, 500));
+    defer h.deinit();
+    const from = try h.rectOf(.{ .todo, @as(u64, 'a') });
+    const c = try h.rectOf(.{ .todo, @as(u64, 'c') });
+    // Press on "a", move past "c"'s middle, release: it lands after c.
+    try h.moveTo(P(from.origin.x + 20, from.origin.y + 10));
+    try h.press(0, .{});
+    try h.moveTo(P(from.origin.x + 20, from.origin.y + 30));
+    try expect(h.rt.w9.drag.isDragging());
+    try h.moveTo(P(c.origin.x + 20, c.origin.y + c.size.height * 0.75));
+    try expectEqual(@as(u32, 3), h.rt.w9.drop_index);
+    try h.release(0, .{});
+    try std.testing.expectEqualStrings("bcad", h.app().todo.items);
+    // A press and release with no move is still a click.
+    try h.click(.{ .todo, @as(u64, 'b') });
+    try h.expectFocused(.{ .todo, @as(u64, 'b') });
+    try expectEqual(@as(usize, 1), h.app().moves);
+    // Escape in the middle of a drag moves nothing.
+    try h.moveTo(P(from.origin.x + 20, from.origin.y + 10));
+    try h.press(0, .{});
+    try h.moveTo(P(from.origin.x + 20, from.origin.y + 60));
+    try h.key(.escape, .{});
+    try h.release(0, .{});
+    try std.testing.expectEqualStrings("bcad", h.app().todo.items);
+}
+
+test "W9 dragging an item to another zone of its group moves it there" {
+    var h = try testing.Harness(Board).init(a, io, .init(800, 500));
+    defer h.deinit();
+    const x = try h.rectOf(.{ .done, @as(u64, 'x') });
+    try h.drag(.{ .todo, @as(u64, 'b') }, P(x.origin.x + 20, x.origin.y + 2));
+    try std.testing.expectEqualStrings("acd", h.app().todo.items);
+    try std.testing.expectEqualStrings("bx", h.app().done.items);
+    // Below the last item of a zone appends to it.
+    const lane = try h.rectOf(.done);
+    try h.drag(.{ .todo, @as(u64, 'a') }, P(lane.origin.x + 20, lane.bottom() - 4));
+    try std.testing.expectEqualStrings("bxa", h.app().done.items);
+}
+
+test "W9 Alt and the arrow keys move the focused item, within its list and across" {
+    var h = try testing.Harness(Board).init(a, io, .init(800, 500));
+    defer h.deinit();
+    try h.click(.{ .todo, @as(u64, 'b') });
+    try h.key(.arrow_down, .{ .alt = true });
+    try std.testing.expectEqualStrings("acbd", h.app().todo.items);
+    try h.expectFocused(.{ .todo, @as(u64, 'b') });
+    try h.key(.arrow_up, .{ .alt = true });
+    try h.key(.arrow_up, .{ .alt = true });
+    try std.testing.expectEqualStrings("bacd", h.app().todo.items);
+    // At the top it stays.
+    try h.key(.arrow_up, .{ .alt = true });
+    try std.testing.expectEqualStrings("bacd", h.app().todo.items);
+    try h.key(.arrow_right, .{ .alt = true });
+    try std.testing.expectEqualStrings("acd", h.app().todo.items);
+    try std.testing.expectEqualStrings("bx", h.app().done.items);
+    try h.expectFocused(.{ .done, @as(u64, 'b') });
+}
+
+test "W9 table headers reorder by dragging and with Alt+Right" {
+    var h = try testing.Harness(Board).init(a, io, .init(800, 500));
+    defer h.deinit();
+    const kind = try h.rectOf(.{ .grid, .header, 2 });
+    try h.drag(.{ .grid, .header, 0 }, P(kind.right() - 10, kind.origin.y + 10));
+    try expectEqual([3]u8{ 1, 2, 0 }, h.app().order);
+    try h.click(.{ .grid, .header, 0 });
+    try h.key(.arrow_right, .{ .alt = true });
+    try expectEqual([3]u8{ 2, 1, 0 }, h.app().order);
+}

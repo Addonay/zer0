@@ -58,6 +58,13 @@ pub const Extra = struct {
     /// choosing rows.
     shift: bool = false,
     ctrl: bool = false,
+    /// An item of a drop zone being pressed or dragged.
+    drag: ui.drag_drop.DragController = .{},
+    drag_zone: MountId = MountId.invalid(),
+    /// Where it would land: a zone and the place before which it goes, as
+    /// that zone is now.
+    drop_zone: MountId = MountId.invalid(),
+    drop_index: u32 = 0,
 };
 
 /// Ids above every timer an app can start.
@@ -678,6 +685,7 @@ fn multiSelect(tree: *const ui.MountTree, m: MountId) bool {
 /// than one.
 pub fn navKeyWith(rt: anytype, focused: MountId, ev: ui.input_router.KeyEvent) !bool {
     const tree = &rt.host.tree;
+    if (ev.alt and !ev.ctrl and try moveKey(rt, focused, ev.code)) return true;
     if (ev.ctrl and ev.code == .key_a and multiSelect(tree, focused)) {
         const r = selectRow(tree, focused) orelse return false;
         try sendSelect(rt, r.row, r.index, .all);
@@ -689,6 +697,286 @@ pub fn navKeyWith(rt: anytype, focused: MountId, ev: ui.input_router.KeyEvent) !
     const r = selectRow(tree, now) orelse return true;
     try sendSelect(rt, r.row, r.index, if (ev.shift and multiSelect(tree, now)) .extend else .replace);
     return true;
+}
+
+// ---- dragging items between places ----
+
+const drag_drop = ui.drag_drop;
+const ZoneSpec = ui.widgets.ZoneSpec;
+
+fn zoneSpec(tree: *const ui.MountTree, zone: MountId) ?ZoneSpec {
+    return ZoneSpec.unpack((tree.propOf(zone, .drop_zone) orelse return null).int_val);
+}
+
+/// The drop zone `m` is an item of, and its place there: `m` or the
+/// nearest node above it that is a child of a zone.
+fn zoneItem(tree: *const ui.MountTree, m: MountId) ?struct { zone: MountId, item: MountId, index: u32 } {
+    var cur = m;
+    var guard: usize = 0;
+    while (guard < 8) : (guard += 1) {
+        const parent = parentOf(tree, cur) orelse return null;
+        if (zoneSpec(tree, parent) != null) {
+            return .{ .zone = parent, .item = cur, .index = @intCast(itemIndex(tree, parent, cur) orelse return null) };
+        }
+        if ((tree.resolveConst(cur).?.flags & HotNode.flag_portal) != 0) return null;
+        cur = parent;
+    }
+    return null;
+}
+
+/// Place of `item` among the shown children of `zone`.
+fn itemIndex(tree: *const ui.MountTree, zone: MountId, item: MountId) ?usize {
+    var slot = (tree.resolveConst(zone) orelse return null).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if (slot == item.slot) return i;
+        if (n.isVisible() and !n.isExiting()) i += 1;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+fn itemCount(tree: *const ui.MountTree, zone: MountId) usize {
+    var slot = (tree.resolveConst(zone) orelse return 0).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) : (slot = tree.hot.items[slot].next_sibling) {
+        const n = tree.hot.items[slot];
+        if (n.isVisible() and !n.isExiting()) i += 1;
+    }
+    return i;
+}
+
+fn nthItem(tree: *const ui.MountTree, zone: MountId, index: usize) ?MountId {
+    var slot = (tree.resolveConst(zone) orelse return null).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) : (slot = tree.hot.items[slot].next_sibling) {
+        const n = tree.hot.items[slot];
+        if (!n.isVisible() or n.isExiting()) continue;
+        if (i == index) return MountId.init(slot, n.generation);
+        i += 1;
+    }
+    return null;
+}
+
+/// A press on an item of a drop zone may become a drag once it moves far
+/// enough. Until then it is an ordinary press.
+pub fn dragPress(rt: anytype, target: MountId, at: core.geometry.Point) void {
+    const tree = &rt.host.tree;
+    rt.w9.drag.reset();
+    const zi = zoneItem(tree, target) orelse return;
+    // Only a press on the item itself, not on a control inside it.
+    if (!zi.item.eql(target)) return;
+    const spec = zoneSpec(tree, zi.zone).?;
+    const r = windowRect(rt, zi.item) orelse return;
+    rt.w9.drag.beginPress(0, at, r.origin, .{ .type_id = @as(u32, spec.group) + 1, .source_mount = zi.item, .source_index = zi.index });
+    rt.w9.drag_zone = zi.zone;
+}
+
+/// Places items of every zone of `group` can be dropped at: each item
+/// stands for the stretch of its zone from halfway to the item before to
+/// halfway to the item after, so gaps between items count too, and the room
+/// after the last item stands for the end.
+fn dropZones(rt: anytype, group: u16, out: *std.ArrayList(drag_drop.DropZone)) !void {
+    const tree = &rt.host.tree;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        const zone = MountId.init(@intCast(slot), hn.generation);
+        const spec = zoneSpec(tree, zone) orelse continue;
+        if (spec.group != group or !isShown(tree, zone)) continue;
+        const box = windowRect(rt, zone) orelse continue;
+        const across = spec.axis == .horizontal;
+        const count = itemCount(tree, zone);
+        var start = if (across) box.origin.x else box.origin.y;
+        for (0..count) |i| {
+            const r = windowRect(rt, nthItem(tree, zone, i).?) orelse continue;
+            const end = if (i + 1 == count) (if (across) r.right() else r.bottom()) else blk: {
+                const next = windowRect(rt, nthItem(tree, zone, i + 1).?) orelse r;
+                break :blk if (across) (r.right() + next.origin.x) * 0.5 else (r.bottom() + next.origin.y) * 0.5;
+            };
+            const bounds = if (across) Rect.init(start, box.origin.y, @max(1, end - start), box.size.height) else Rect.init(box.origin.x, start, box.size.width, @max(1, end - start));
+            try out.append(rt.allocator, .{ .mount = zone, .bounds = bounds, .accepts_type = @as(u32, group) + 1, .index = i, .axis = spec.axis });
+            start = end;
+        }
+        // Past the last item, or anywhere in an empty zone: the end.
+        const far = if (across) box.right() else box.bottom();
+        if (far > start) {
+            const tail = if (across) Rect.init(start, box.origin.y, far - start, box.size.height) else Rect.init(box.origin.x, start, box.size.width, far - start);
+            try out.append(rt.allocator, .{ .mount = zone, .bounds = tail, .accepts_type = @as(u32, group) + 1, .index = count, .axis = spec.axis });
+        }
+    }
+}
+
+/// A pointer move while an item is pressed or dragged. True when the drag
+/// owns the move.
+pub fn dragMove(rt: anytype, at: core.geometry.Point) !bool {
+    const d = &rt.w9.drag;
+    if (!d.isActive()) return false;
+    const tree = &rt.host.tree;
+    const p = d.payload.?;
+    if (!tree.isAlive(p.source_mount)) {
+        d.reset();
+        return false;
+    }
+    var zones: std.ArrayList(drag_drop.DropZone) = .empty;
+    defer zones.deinit(rt.allocator);
+    try dropZones(rt, @intCast(p.type_id - 1), &zones);
+    const was_dragging = d.isDragging();
+    const out = d.updateMove(0, at, Rect.init(0, 0, rt.host.viewport.width, rt.host.viewport.height), zones.items);
+    if (out == .none) return was_dragging;
+    if (out == .started) {
+        // A drag, not a click: the press no longer counts.
+        rt.host.input.releaseCapture();
+        rt.host.input.press.cancel();
+        hideTip(rt);
+        try announceItem(rt, "Dragging", p.source_mount);
+    }
+    if (d.active_target) |t| {
+        rt.w9.drop_zone = t.mount;
+        rt.w9.drop_index = @intCast(@min(t.index, itemCount(tree, t.mount)));
+    } else rt.w9.drop_zone = MountId.invalid();
+    rt.needs_paint = true;
+    return true;
+}
+
+/// The pointer was released. True when it ended a drag, which then owns
+/// the release: no click follows.
+pub fn dragRelease(rt: anytype) !bool {
+    const d = &rt.w9.drag;
+    if (!d.isActive()) return false;
+    const dragging = d.isDragging();
+    const source = d.payload.?.source_mount;
+    const from = d.payload.?.source_index;
+    _ = d.release(0);
+    if (!dragging) return false;
+    rt.needs_paint = true;
+    defer rt.w9.drop_zone = MountId.invalid();
+    if (!rt.w9.drop_zone.isValid() or !rt.host.tree.isAlive(rt.w9.drag_zone)) return true;
+    try moveItem(rt, source, rt.w9.drag_zone, @intCast(from), rt.w9.drop_zone, rt.w9.drop_index);
+    return true;
+}
+
+/// Escape while dragging puts the item back. True when there was a drag.
+pub fn dragCancel(rt: anytype) !bool {
+    const d = &rt.w9.drag;
+    if (!d.isDragging()) return false;
+    const source = d.payload.?.source_mount;
+    _ = d.cancel();
+    rt.w9.drop_zone = MountId.invalid();
+    rt.needs_paint = true;
+    try announceItem(rt, "Put back", source);
+    return true;
+}
+
+/// Send the move of the item at `from` in `src` to before place `raw_to`
+/// of `dst`, counted with the item still where it was.
+fn moveItem(rt: anytype, item: MountId, src: MountId, from: u32, dst: MountId, raw_to: u32) !void {
+    const tree = &rt.host.tree;
+    const a = zoneSpec(tree, src) orelse return;
+    const b = zoneSpec(tree, dst) orelse return;
+    const same = src.eql(dst);
+    const to: u32 = if (same) @intCast(drag_drop.settledIndex(from, raw_to)) else raw_to;
+    if (same and to == from) return;
+    // The zone it lands in says what to do; else the one it left.
+    const act = rt.actions.get(.{ .mount = dst, .event = .value_change }) orelse rt.actions.get(.{ .mount = src, .event = .value_change }) orelse return;
+    const key = tree.keyOf(item);
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.DropMove{ .from_list = a.id, .from = from, .to_list = b.id, .to = to });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+    rt.needs_paint = true;
+    // Keep focus on the item in its new place, found again by its key.
+    if (tree.isAlive(rt.host.focus.current()) and rt.host.focus.current().eql(item)) rt.handle().focus(key);
+    var buf: [64]u8 = undefined;
+    const said = std.fmt.bufPrint(&buf, "Moved to place {d} of {d}", .{ to + 1, itemCount(tree, dst) + @intFromBool(!same) }) catch "Moved";
+    try rt.queueAnnouncement(said, false);
+}
+
+fn announceItem(rt: anytype, what: []const u8, item: MountId) !void {
+    var buf: [160]u8 = undefined;
+    const name = accessibleText(&rt.host.tree, item);
+    try rt.queueAnnouncement(std.fmt.bufPrint(&buf, "{s} {s}", .{ what, name }) catch what, false);
+}
+
+/// Alt and an arrow key along a drop zone move the focused item one place;
+/// Alt and an arrow across it, to the zone beside, in the same group.
+fn moveKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !bool {
+    const tree = &rt.host.tree;
+    const zi = zoneItem(tree, focused) orelse return false;
+    const spec = zoneSpec(tree, zi.zone).?;
+    const across = spec.axis == .horizontal;
+    const dir: i32 = switch (code) {
+        .arrow_up => if (across) return otherZone(rt, zi.zone, zi.item, zi.index, spec, -1) else -1,
+        .arrow_down => if (across) return otherZone(rt, zi.zone, zi.item, zi.index, spec, 1) else 1,
+        .arrow_left => if (across) -1 else return otherZone(rt, zi.zone, zi.item, zi.index, spec, -1),
+        .arrow_right => if (across) 1 else return otherZone(rt, zi.zone, zi.item, zi.index, spec, 1),
+        else => return false,
+    };
+    const count = itemCount(tree, zi.zone);
+    const want = @as(i64, zi.index) + dir;
+    if (want < 0 or want >= count) return true;
+    // Before the place it moves to, counted with the item still there.
+    const raw: u32 = @intCast(if (dir > 0) want + 1 else want);
+    try moveItem(rt, zi.item, zi.zone, zi.index, zi.zone, raw);
+    return true;
+}
+
+fn otherZone(rt: anytype, zone: MountId, item: MountId, index: u32, spec: ZoneSpec, dir: i32) !bool {
+    const tree = &rt.host.tree;
+    // Zones of the group in the order they are in the tree.
+    var prev: ?MountId = null;
+    var found = false;
+    var next: ?MountId = null;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        const m = MountId.init(@intCast(slot), hn.generation);
+        const s = zoneSpec(tree, m) orelse continue;
+        if (s.group != spec.group or !isShown(tree, m)) continue;
+        if (m.eql(zone)) {
+            found = true;
+            continue;
+        }
+        if (!found) prev = m else if (next == null) next = m;
+    }
+    const to = (if (dir < 0) prev else next) orelse return true;
+    try moveItem(rt, item, zone, index, to, @intCast(@min(index, itemCount(tree, to))));
+    return true;
+}
+
+/// The line where a dragged item would land, and a faint copy of the item
+/// under the pointer.
+pub fn paintDrop(rt: anytype, ec: *const scene_prep.EmitContext, snap: *scene.snapshot.SceneSnapshot) !void {
+    const d = &rt.w9.drag;
+    if (!d.isDragging()) return;
+    const tree = &rt.host.tree;
+    const source = d.payload.?.source_mount;
+    const palette = scene_prep.paletteFor(ec, source);
+    const t = snap.transforms.root_id;
+    if (windowRect(rt, source)) |r| {
+        const at = d.previewOrigin();
+        const ghost = scene.geometry.Rect.init(at.x, at.y, r.size.width, r.size.height);
+        try snap.paint.emitRoundedRect(t, snap.clips.root_id, snap.effects.root_id, .{ .rect = ghost, .radii = scene.geometry.CornerRadii.uniform(6) }, scene_prep.encodeForTarget(palette.surface_raised.scaleAlpha(0.7), ec.target_is_srgb), MountId.invalid());
+    }
+    const zone = rt.w9.drop_zone;
+    if (!zone.isValid()) return;
+    const spec = zoneSpec(tree, zone) orelse return;
+    const box = windowRect(rt, zone) orelse return;
+    const count = itemCount(tree, zone);
+    const across = spec.axis == .horizontal;
+    // Halfway between the items it falls between, or at an end.
+    const pos: f32 = if (count == 0)
+        (if (across) box.origin.x + 2 else box.origin.y + 2)
+    else if (rt.w9.drop_index >= count) blk: {
+        const r = windowRect(rt, nthItem(tree, zone, count - 1).?) orelse return;
+        break :blk if (across) r.right() else r.bottom();
+    } else blk: {
+        const r = windowRect(rt, nthItem(tree, zone, rt.w9.drop_index).?) orelse return;
+        if (rt.w9.drop_index == 0) break :blk if (across) r.origin.x else r.origin.y;
+        const before = windowRect(rt, nthItem(tree, zone, rt.w9.drop_index - 1).?) orelse r;
+        break :blk if (across) (before.right() + r.origin.x) * 0.5 else (before.bottom() + r.origin.y) * 0.5;
+    };
+    const line = if (across) scene.geometry.Rect.init(pos - 1, box.origin.y, 2, box.size.height) else scene.geometry.Rect.init(box.origin.x, pos - 1, box.size.width, 2);
+    try snap.paint.emitRoundedRect(t, snap.clips.root_id, snap.effects.root_id, .{ .rect = line, .radii = scene.geometry.CornerRadii.uniform(1) }, scene_prep.encodeForTarget(palette.primary_bg, ec.target_is_srgb), MountId.invalid());
 }
 
 // ---- range sliders ----

@@ -333,6 +333,9 @@ pub fn TableOptions(comptime Action: type) type {
         column_resize: ?Handler(Action, ColumnWidth) = null,
         /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
         multi_select: bool = false,
+        /// Headers can be dragged, or moved with Alt+Left and Alt+Right, to
+        /// reorder the columns. The app reorders its columns and cells.
+        column_move: ?Handler(Action, DropMove) = null,
         accessible_name: []const u8 = "",
         container: view.ContainerOptions = .{ .flex_grow = 1 },
     };
@@ -566,9 +569,66 @@ pub const SelectEvent = extern struct {
 /// A table column's new width, as `column_resize` sends it.
 pub const ColumnWidth = extern struct { column: u32, width: f32 };
 
+/// An item dragged to a new place, by the pointer or Alt and the arrow keys,
+/// as a drop zone's `move` sends it. The app moves the item: it is taken out
+/// of place `from` of list `from_list` and put at place `to` of `to_list`,
+/// `to` counting after it was taken out. Lists are the zones' `id`s.
+pub const DropMove = extern struct {
+    from_list: u32,
+    from: u32,
+    to_list: u32,
+    to: u32,
+
+    /// Carry out the move on the app's lists, `lists[id]` being the zone
+    /// with that `id`. Lists that hold their items in place need room for
+    /// one more.
+    pub fn apply(m: DropMove, comptime T: type, allocator: std.mem.Allocator, lists: []const *std.ArrayList(T)) !void {
+        if (m.from_list >= lists.len or m.to_list >= lists.len) return error.NoSuchList;
+        const src = lists[m.from_list];
+        if (m.from >= src.items.len) return error.NoSuchItem;
+        const dst = lists[m.to_list];
+        // Make room first, so nothing is lost when that fails.
+        if (src != dst) try dst.ensureUnusedCapacity(allocator, 1);
+        const item = src.orderedRemove(m.from);
+        dst.insertAssumeCapacity(@min(m.to, dst.items.len), item);
+    }
+};
+
 /// The value structs widgets send inside actions. Hot reload carries them
 /// across as bytes, so they hold no pointers.
-pub const struct_payloads = .{ Range, SelectEvent, ColumnWidth };
+pub const struct_payloads = .{ Range, SelectEvent, ColumnWidth, DropMove };
+
+/// What `drop_zone` holds: a zone's id, group and axis, in one number.
+pub const ZoneSpec = struct {
+    id: u32,
+    group: u16,
+    axis: @import("drag_drop.zig").Axis,
+
+    pub fn pack(z: ZoneSpec) i64 {
+        return @bitCast(@as(u64, z.id) | @as(u64, z.group) << 32 | @as(u64, @backingInt(z.axis)) << 48);
+    }
+
+    pub fn unpack(v: i64) ZoneSpec {
+        const u: u64 = @bitCast(v);
+        return .{ .id = @truncate(u), .group = @truncate(u >> 32), .axis = @fromBackingInt(@as(u8, @truncate(u >> 48))) };
+    }
+};
+
+pub fn DropZoneOptions(comptime Action: type) type {
+    return struct {
+        /// Which list this is, in the `DropMove`s it sends.
+        id: u32 = 0,
+        /// Items move between zones of the same group, and stay out of others.
+        group: u16 = 0,
+        axis: @import("drag_drop.zig").Axis = .vertical,
+        accessible_name: []const u8 = "",
+        /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
+        multi_select: bool = false,
+        container: view.ContainerOptions = .{ .gap = 2 },
+        /// An item was dropped here, or moved with Alt and the arrow keys.
+        move: ?Handler(Action, DropMove) = null,
+    };
+}
 
 /// Which rows of a list, tree or table are chosen, kept by the app and fed
 /// the `SelectEvent`s its rows send. Rows are counted from 0.
@@ -1439,12 +1499,17 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         /// The titles above a table's rows. `table` adds it by itself.
         pub fn tableHeader(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize)) !void {
-            return tableHeaderWith(self, key, columns, sort, change, null);
+            return tableHeaderWith(self, key, columns, sort, change, null, null);
         }
 
-        fn tableHeaderWith(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize), resized: ?Handler(Action, ColumnWidth)) !void {
+        fn tableHeaderWith(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize), resized: ?Handler(Action, ColumnWidth), moved: ?Handler(Action, DropMove)) !void {
             var row = try self.row(key, .{ .height = .{ .px = 34 }, .flex_shrink = 0, .background = .theme(.surface) });
             row.setRole(.table_row);
+            if (moved) |h| {
+                // The header is a zone of its own: its cells reorder among themselves.
+                try row.addLateProp(row.parent_index, .{ .tag = .drop_zone, .value = .{ .int_val = (ZoneSpec{ .id = 0, .group = column_group, .axis = .horizontal }).pack() } });
+                try row.recordAction(row.parent_index, .value_change, h.action);
+            }
             const in_table = tableOf(self, self.parent_index);
             for (columns, 0..) |c, i| {
                 const sorted = if (sort) |s| s.column == i else false;
@@ -1452,14 +1517,14 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 var o = cellOptions(c, columnWidth(self, in_table, i));
                 o.position = .relative;
                 if (act != null) o.states = .{ .hover = .{ .background = .theme(.surface_raised) } };
-                var head = if (act) |a| try row.interactive(i, o, .{ .accessible_name = c.title, .activate = a }) else try row.row(i, o);
+                var head = if (act != null or moved != null) try row.interactive(i, o, .{ .accessible_name = c.title, .activate = act }) else try row.row(i, o);
                 // The cell is a column, so the line must span it to honour the alignment.
-                var cell = if (act != null) try head.row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true }) else head;
+                var cell = if (act != null or moved != null) try head.row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true }) else head;
                 const at = row.lastIndex().?;
                 nodeOf(&row, at).role = .column_header;
                 // Screen readers say which way a sorted column runs.
                 if (sorted) nodeOf(&row, at).tip_slice = if (sort.?.descending) "Sorted descending" else "Sorted ascending";
-                try cell.label(.title, c.title, .{ .font_size = 13, .weight = 600, .color = .theme(if (sorted) .foreground else .muted), .overflow = .ellipsis, .pointer_transparent = act != null });
+                try cell.label(.title, c.title, .{ .font_size = 13, .weight = 600, .color = .theme(if (sorted) .foreground else .muted), .overflow = .ellipsis, .pointer_transparent = act != null or moved != null });
                 if (sorted) try cell.glyph(.order, if (sort.?.descending) .arrow_down else .arrow_up, .{ .size = 12, .color = .theme(.muted) });
                 if (c.resizable and in_table != null) {
                     // A thin grip over the column's right edge.
@@ -1546,6 +1611,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         const table_note: ids.Key = .name("zer0:table");
 
+        /// The drop group of table headers, apart from any an app would pick.
+        const column_group: u16 = 0xc01;
+
         fn columnPath(table_path: widget.PathId, column: usize) widget.PathId {
             return widget.childPath(table_path, ids.Key.item(@as(u64, 0xc0_1000_0000) + column));
         }
@@ -1571,7 +1639,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             box.setRole(.table);
             if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
             if (opts.multi_select) try box.addLateProp(box.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
-            try tableHeaderWith(&box, .header, opts.columns, opts.sort, opts.sort_change, opts.column_resize);
+            try tableHeaderWith(&box, .header, opts.columns, opts.sort, opts.sort_change, opts.column_resize, opts.column_move);
             try box.divider(.line, .{});
             if (box.staged.widgets) |store| {
                 // Tell the rows, built later on their own, which table they are in.
@@ -2060,6 +2128,22 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return body;
         }
 
+        /// A list whose items can be dragged to another place in it, or to
+        /// another zone of the same group, with a line showing where they
+        /// will land. Every row added directly to it is an item. From the
+        /// keyboard, Alt and the arrow keys along it move the focused item one
+        /// place; with Shift too, to the zone before or after.
+        pub fn dropZone(self: *Self, key: anytype, opts: DropZoneOptions(Action)) !Self {
+            var w = if (opts.axis == .vertical) try self.column(key, opts.container) else try self.row(key, opts.container);
+            w.setRole(.list);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            try w.arrowKeys(if (opts.axis == .vertical) .vertical else .horizontal);
+            try w.addLateProp(w.parent_index, .{ .tag = .drop_zone, .value = .{ .int_val = (ZoneSpec{ .id = opts.id, .group = opts.group, .axis = opts.axis }).pack() } });
+            if (opts.multi_select) try w.addLateProp(w.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
+            if (opts.move) |h| try w.recordAction(w.parent_index, .value_change, h.action);
+            return w;
+        }
+
         /// A ring that fills as work gets done, or turns while nobody knows how long.
         pub fn progressRing(self: *Self, key: anytype, opts: ProgressRingOptions) !void {
             try self.icon(key, 0, .{
@@ -2181,6 +2265,28 @@ test "a selection follows plain, Ctrl, Shift and all choices" {
     try std.testing.expectEqual(@as(usize, 0), sel.count());
 }
 
+test "a drop move carries an item within a list and between lists" {
+    const al = std.testing.allocator;
+    var todo: std.ArrayList(u8) = .empty;
+    defer todo.deinit(al);
+    var done: std.ArrayList(u8) = .empty;
+    defer done.deinit(al);
+    try todo.appendSlice(al, "abcd");
+    try done.appendSlice(al, "x");
+    const lists = [_]*std.ArrayList(u8){ &todo, &done };
+    try (DropMove{ .from_list = 0, .from = 0, .to_list = 0, .to = 2 }).apply(u8, al, &lists);
+    try std.testing.expectEqualStrings("bcad", todo.items);
+    try (DropMove{ .from_list = 0, .from = 3, .to_list = 1, .to = 0 }).apply(u8, al, &lists);
+    try std.testing.expectEqualStrings("bca", todo.items);
+    try std.testing.expectEqualStrings("dx", done.items);
+    try (DropMove{ .from_list = 1, .from = 1, .to_list = 0, .to = 99 }).apply(u8, al, &lists);
+    try std.testing.expectEqualStrings("bcax", todo.items);
+    try std.testing.expectError(error.NoSuchItem, (DropMove{ .from_list = 1, .from = 5, .to_list = 0, .to = 0 }).apply(u8, al, &lists));
+    try std.testing.expectError(error.NoSuchList, (DropMove{ .from_list = 4, .from = 0, .to_list = 0, .to = 0 }).apply(u8, al, &lists));
+    const spec: ZoneSpec = .{ .id = 70000, .group = 513, .axis = .horizontal };
+    try std.testing.expectEqual(spec, ZoneSpec.unpack(spec.pack()));
+}
+
 test "table stripes differ from the rows and the surface in both built-in themes" {
     var reg = @import("style_tokens.zig").ThemeRegistry.init(std.testing.allocator);
     defer reg.deinit();
@@ -2223,6 +2329,7 @@ const TestAction = union(enum) {
     span: Range,
     choose: SelectEvent,
     width: ColumnWidth,
+    moved: DropMove,
     go,
     stop: u32,
     back,
@@ -2296,8 +2403,11 @@ fn testBuild(v: *view.View(TestAction)) !void {
         .sort = .{ .column = 0 },
         .sort_change = .to(.pick),
         .column_resize = .to(.width),
+        .column_move = .to(.moved),
         .multi_select = true,
     }, &ctx, testRow);
+    var zone = try v.dropZone(.todo, .{ .id = 1, .group = 2, .accessible_name = "To do", .move = .to(.moved) });
+    try zone.listItem(.first, .{ .label = "First" });
     var items = try v.list(.items, .{ .multi_select = true });
     try items.listItem(0, .{ .label = "One", .detail = "1 KB", .glyph = .copy, .index = 0, .selected = true, .select = .to(.choose), .activate = .go });
     try testRow(&ctx, v, 1);

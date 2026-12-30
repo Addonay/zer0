@@ -2019,6 +2019,10 @@ pub fn UiRuntime(comptime App: type) type {
                 break :blk core.geometry.Point.init(pt.x, pt.y);
             } else null;
 
+            // An item of a drop zone being dragged owns the pointer.
+            if (ev.kind == .move and try widgets_mod.dragMove(self, ev.position)) return;
+            if (ev.kind == .up and try widgets_mod.dragRelease(self)) return;
+            if (ev.kind == .cancel) _ = try widgets_mod.dragCancel(self);
             if (self.divider.mount.isValid()) {
                 if (ev.kind == .up or ev.kind == .cancel or !self.host.tree.isAlive(self.divider.mount)) {
                     self.divider = .{};
@@ -2074,6 +2078,7 @@ pub fn UiRuntime(comptime App: type) type {
                         self.drag = .{};
                     }
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
+                        widgets_mod.dragPress(self, out.captured_target, ev.position);
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
                         if (try widgets_mod.dragStart(self, out.captured_target, ev.position)) {
                             self.drag = .{};
@@ -2295,6 +2300,7 @@ pub fn UiRuntime(comptime App: type) type {
                 try self.cancelActiveDrag();
                 return;
             }
+            if (ev.code == .escape and try widgets_mod.dragCancel(self)) return;
             if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
                 if (try self.app.onKeyEvent(ev)) {
                     _ = try self.graph.flushBindings();
@@ -2784,6 +2790,7 @@ pub fn UiRuntime(comptime App: type) type {
                 );
                 try scene_prep.emitTree(&ec, &snap, pm, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, true);
             }
+            try widgets_mod.paintDrop(self, &ec, &snap);
             try widgets_mod.paintTip(self, &ec, &snap);
 
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
