@@ -36,7 +36,9 @@ pub const keymap = @import("linux/keymap.zig");
 pub const dbus = @import("linux/dbus.zig");
 const sys = @import("linux/sys.zig");
 const system = @import("linux/system.zig");
+const portal = @import("linux/portal.zig");
 const atspi = @import("linux/atspi.zig");
+const uri_list = @import("linux/uri_list.zig");
 const wayland = @import("linux/wayland.zig");
 const x11 = @import("linux/x11.zig");
 
@@ -96,6 +98,25 @@ pub const AccessNode = types.AccessNode;
 pub const AccessRequest = types.AccessRequest;
 /// The screen-reader bridge (AT-SPI2). See `Platform.accessibility`.
 pub const Accessibility = atspi.Bridge;
+pub const ServiceStatus = types.ServiceStatus;
+pub const FileDialogKind = types.FileDialogKind;
+pub const FileFilter = types.FileFilter;
+pub const FileChoice = types.FileChoice;
+pub const FileChoiceOption = types.FileChoiceOption;
+pub const FileChoiceValue = types.FileChoiceValue;
+pub const FileDialogOptions = types.FileDialogOptions;
+pub const FileDialogResult = types.FileDialogResult;
+pub const OpenHow = types.OpenHow;
+pub const OpenResult = types.OpenResult;
+pub const Notification = types.Notification;
+pub const NotificationButton = types.NotificationButton;
+pub const NotificationUrgency = types.NotificationUrgency;
+pub const NotificationEvent = types.NotificationEvent;
+pub const NotificationEventKind = types.NotificationEventKind;
+pub const NotificationCloseReason = types.NotificationCloseReason;
+pub const Inhibit = types.Inhibit;
+/// The headless backend's stand-in desktop, see `Platform.fakeServices`.
+pub const FakeServices = portal.Fake;
 pub const text_mime = types.text_mime;
 pub const uri_list_mime = types.uri_list_mime;
 
@@ -105,6 +126,17 @@ pub const Options = struct {
     app_id: []const u8 = "zer0",
     /// Force a backend. Null picks from the environment.
     backend: ?Backend = null,
+    /// Who answers file dialogs, notifications and the like.
+    services: Services = .auto,
+
+    pub const Services = enum {
+        /// The desktop over the session bus, or the fake on headless.
+        auto,
+        /// Always the session bus, also headless (tests with a fake portal).
+        bus,
+        /// Always `FakeServices`.
+        fake,
+    };
 };
 
 pub const InitError = error{ NoDisplay, OutOfMemory, BackendFailed, EventFdFailed };
@@ -130,6 +162,8 @@ pub const Platform = struct {
     watched: std.ArrayList(sys.fd_t) = .empty,
     poll_scratch: std.ArrayList(sys.pollfd) = .empty,
     system: system.System,
+    /// File dialogs, opening, notifications and inhibiting.
+    services: portal.Services,
     /// Modifier state as of the last key or modifier event.
     mods: Modifiers = .{},
     /// Clipboard contents set on the headless backend.
@@ -147,6 +181,7 @@ pub const Platform = struct {
             .waker = try sys.Waker.init(),
             .impl = .headless,
             .system = undefined,
+            .services = undefined,
         };
         errdefer self.waker.deinit();
         errdefer self.events.deinit();
@@ -162,7 +197,34 @@ pub const Platform = struct {
             .x11 => .{ .x11 = x11.Platform.init(self) catch |err| return mapInit(err) },
         };
         self.system = system.System.init(self.allocator);
+        const fake = switch (options.services) {
+            .auto => choice == .headless,
+            .bus => false,
+            .fake => true,
+        };
+        self.services = .init(self.allocator, &self.system.bus, .{ .ctx = self, .push = sinkPush, .arena = sinkArena }, self.app_id, fake);
+        self.system.listener = .{ .ctx = self, .message = busMessage, .dropped = busDropped };
         return self;
+    }
+
+    fn sinkPush(ctx: *anyopaque, window: WindowId, data: Event.Data) void {
+        const self: *Platform = @ptrCast(@alignCast(ctx));
+        self.push(.{ .window = window, .data = data });
+    }
+
+    fn sinkArena(ctx: *anyopaque) std.mem.Allocator {
+        const self: *Platform = @ptrCast(@alignCast(ctx));
+        return self.events.payloadAllocator();
+    }
+
+    fn busMessage(ctx: *anyopaque, m: *const dbus.Message) void {
+        const self: *Platform = @ptrCast(@alignCast(ctx));
+        _ = self.services.handle(m);
+    }
+
+    fn busDropped(ctx: *anyopaque) void {
+        const self: *Platform = @ptrCast(@alignCast(ctx));
+        self.services.dropped();
     }
 
     fn mapInit(err: anyerror) InitError {
@@ -192,6 +254,7 @@ pub const Platform = struct {
             .headless => {},
             inline else => |p| p.deinit(),
         }
+        self.services.deinit();
         self.system.deinit();
         for (&self.headless_clipboard) |*c| if (c.*) |*held| held.deinit();
         self.watched.deinit(self.allocator);
@@ -220,7 +283,11 @@ pub const Platform = struct {
         fds.append(self.allocator, .{ .fd = self.waker.fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
         for (self.watched.items) |fd| fds.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
         const system_at = fds.items.len;
-        if (self.system.fd()) |fd| fds.append(self.allocator, .{ .fd = fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
+        if (self.system.fd()) |fd| fds.append(self.allocator, .{
+            .fd = fd,
+            .events = @as(i16, sys.POLL.IN) | @as(i16, if (self.system.wantsWrite()) sys.POLL.OUT else 0),
+            .revents = 0,
+        }) catch {};
         const a11y_at = fds.items.len;
         if (self.a11y) |b| fds.append(self.allocator, .{
             .fd = b.fd(),
@@ -239,7 +306,7 @@ pub const Platform = struct {
         if (extra.len > self.watched.items.len) for (extra[1..][0..self.watched.items.len]) |p| {
             if (sys.readable(p)) self.push(.{ .time_ns = t, .data = .{ .fd_ready = p.fd } });
         };
-        if (system_at < a11y_at and system_at < extra.len and sys.readable(extra[system_at])) {
+        if (system_at < a11y_at and system_at < extra.len and extra[system_at].revents != 0) {
             const before = self.system.appearance();
             self.system.dispatch();
             const after = self.system.appearance();
@@ -406,6 +473,92 @@ pub const Platform = struct {
         return self.mods;
     }
 
+    // ---- desktop services ------------------------------------------------
+
+    fn newRequest(self: *Platform) u32 {
+        const req = self.next_request;
+        self.next_request +%= 1;
+        if (self.next_request == 0) self.next_request = 1;
+        return req;
+    }
+
+    fn handleOf(self: *Platform, window: ?*Window, buf: []u8) []const u8 {
+        _ = self;
+        return if (window) |w| w.parentHandle(buf) else "";
+    }
+
+    /// Ask the user for files to open, a place to save, or a folder, with
+    /// the desktop's own dialog (the XDG FileChooser portal). Returns at
+    /// once; the answer comes later as a `.file_dialog` event carrying the
+    /// returned request id, `failed` when no dialog can be shown. The
+    /// options are copied.
+    pub fn showFileDialog(self: *Platform, options: FileDialogOptions) u32 {
+        const req = self.newRequest();
+        var buf: [128]u8 = undefined;
+        self.services.showFileDialog(req, options, self.handleOf(self.findWindow(options.parent), &buf));
+        return req;
+    }
+
+    /// Close an open file dialog, or give up on an open request. Its event
+    /// reports `cancelled` at once. False when it already finished.
+    pub fn cancelRequest(self: *Platform, request: u32) bool {
+        return self.services.cancel(request);
+    }
+
+    /// Open a link with the user's default application for it, through the
+    /// OpenURI portal. A `file:` URI goes to `openPath`. Answered by an
+    /// `.open_result` event with the returned id.
+    pub fn openUri(self: *Platform, uri: []const u8, parent: ?*Window) u32 {
+        if (std.ascii.startsWithIgnoreCase(uri, "file:")) {
+            var stack: [8192]u8 = undefined;
+            var fba: std.heap.FixedBufferAllocator = .init(&stack);
+            if (uri_list.parse(fba.allocator(), uri)) |list| {
+                if (list.paths.len == 1) return self.openPath(list.paths[0], .open, parent);
+            } else |_| {}
+        }
+        const req = self.newRequest();
+        var buf: [128]u8 = undefined;
+        self.services.openUri(req, if (parent) |w| w.id else .none, uri, self.handleOf(parent, &buf));
+        return req;
+    }
+
+    /// Open a local file or folder with its default application, or show
+    /// it selected in the file manager. Answered by `.open_result`.
+    pub fn openPath(self: *Platform, path: []const u8, how: OpenHow, parent: ?*Window) u32 {
+        const req = self.newRequest();
+        var buf: [128]u8 = undefined;
+        self.services.openPath(req, if (parent) |w| w.id else .none, path, how, self.handleOf(parent, &buf));
+        return req;
+    }
+
+    /// Show a desktop notification (org.freedesktop.Notifications, else the
+    /// Notification portal). Clicks, closing and failure arrive as
+    /// `.notification` events with the returned id. The notification is
+    /// copied.
+    pub fn notify(self: *Platform, notification: Notification) u32 {
+        const id = self.newRequest();
+        self.services.notify(id, notification);
+        return id;
+    }
+
+    /// Take a notification down; `.notification` reports it `closed`.
+    pub fn closeNotification(self: *Platform, id: u32) void {
+        self.services.closeNotification(id);
+    }
+
+    /// The stand-in desktop of the headless backend (or `Options.services =
+    /// .fake`): set what dialogs answer and see what was asked. Null when
+    /// the real desktop answers.
+    pub fn fakeServices(self: *Platform) ?*FakeServices {
+        return if (self.services.fake) |*f| f else null;
+    }
+
+    /// With `fakeServices`: report a click on a notification, as a desktop
+    /// would.
+    pub fn fakeNotificationAction(self: *Platform, id: u32, action: []const u8, activation_token: ?[]const u8) void {
+        if (self.services.fake != null) self.services.fakeActivate(id, action, activation_token);
+    }
+
     // ---- clipboard -------------------------------------------------------
 
     /// Offer `items` (one per MIME type) on `target`. The bytes are copied.
@@ -527,6 +680,9 @@ pub const Window = struct {
     drop_types: std.ArrayList([]u8) = .empty,
     /// What the window answers the drag over it.
     drop_action: DragAction = .copy,
+    /// What `setInhibit` asked for, and how much of idle the backend keeps.
+    inhibit: Inhibit = .{},
+    native_idle: types.IdleInhibit = .unavailable,
 
     /// Live window state. Backends keep it current; `Platform.push` also
     /// folds every event in, so it is always consistent with the queue.
@@ -565,6 +721,7 @@ pub const Window = struct {
 
     pub fn destroy(self: *Window) void {
         if (self.platform.a11y) |b| b.removeWindow(self.id);
+        if (self.inhibit.any()) self.platform.services.setInhibit(self.id, .{}, "", "");
         switch (self.impl) {
             .headless => {},
             inline else => |w| w.destroy(),
@@ -847,6 +1004,49 @@ pub const Window = struct {
     pub fn setParent(self: *Window, parent: ?*Window) void {
         self.call("setParent", .{parent});
     }
+
+    /// Keep the session from going idle, suspending or ending while this
+    /// window lives, for `reason` (shown by some desktops). An empty set
+    /// lets go. Idle goes to the compositor where it can keep it
+    /// (Wayland's idle-inhibit, which holds while the window shows), the
+    /// rest to the Inhibit portal, and idle falls back to
+    /// org.freedesktop.ScreenSaver; X11 also suspends the X screen saver.
+    pub fn setInhibit(self: *Window, flags: Inhibit, reason: []const u8) void {
+        self.inhibit = flags;
+        self.native_idle = switch (self.impl) {
+            .headless => .unavailable,
+            inline else => |w| w.setIdleInhibit(flags.idle),
+        };
+        var bus = flags;
+        if (self.native_idle == .full) bus.idle = false;
+        var buf: [128]u8 = undefined;
+        self.platform.services.setInhibit(self.id, bus, reason, self.parentHandle(&buf));
+    }
+
+    /// What is held for this window right now: `setInhibit` minus what the
+    /// desktop refused or has not granted yet.
+    pub fn inhibited(self: *const Window) Inhibit {
+        var held = self.platform.services.inhibited(self.id);
+        if (self.inhibit.idle and self.native_idle != .unavailable) held.idle = true;
+        return held;
+    }
+
+    /// The handle a portal dialog uses to stay above this window:
+    /// `x11:` and the window id in hex, or `wayland:` and an exported
+    /// xdg-foreign handle. Empty when there is none (yet).
+    pub fn parentHandle(self: *Window, buf: []u8) []const u8 {
+        return switch (self.impl) {
+            .headless => "",
+            inline else => |w| w.exportHandle(buf),
+        };
+    }
+
+    /// Raise and focus the window with an activation token from elsewhere:
+    /// a notification's `activation_token`, or one handed over by another
+    /// application. Without a token the system may only mark it urgent.
+    pub fn activateWith(self: *Window, token: []const u8) void {
+        self.call("activateWith", .{token});
+    }
 };
 
 test {
@@ -858,6 +1058,7 @@ test {
     _ = keymap;
     _ = sys;
     _ = system;
+    _ = portal;
     _ = atspi;
     _ = wayland;
     _ = x11;
@@ -894,4 +1095,42 @@ test "headless clipboard round trip and wake" {
     plat.wake();
     plat.pump(1000 * std.time.ns_per_ms);
     try std.testing.expect(plat.next().?.data == .wake);
+}
+
+test "headless desktop services answer through events" {
+    const plat = try Platform.init(.{ .allocator = std.testing.allocator, .backend = .headless });
+    defer plat.deinit();
+    const win = try plat.createWindow(.{});
+    while (plat.next()) |_| {}
+    const fake = plat.fakeServices().?;
+    fake.paths = &.{ "/tmp/a.txt", "/tmp/b c.txt" };
+    const filters = [_]FileFilter{.{ .name = "Text", .globs = &.{"*.txt"} }};
+    const req = plat.showFileDialog(.{ .parent = win.id, .multiple = true, .filters = &filters, .current_filter = 0 });
+    const e = plat.next().?;
+    try std.testing.expectEqual(win.id, e.window);
+    try std.testing.expectEqual(req, e.data.file_dialog.request);
+    try std.testing.expectEqual(@as(usize, 2), e.data.file_dialog.paths.len);
+    try std.testing.expectEqual(@as(?usize, 0), e.data.file_dialog.filter);
+    // A file: URI is opened as a path.
+    const opened = plat.openUri("file:///tmp/a%20b", win);
+    try std.testing.expectEqual(opened, plat.next().?.data.open_result.request);
+    try std.testing.expectEqualStrings("/tmp/a b", fake.last_uri.get());
+    _ = plat.openPath("/tmp", .show_in_folder, null);
+    try std.testing.expectEqual(ServiceStatus.accepted, plat.next().?.data.open_result.status);
+    try std.testing.expect(!plat.cancelRequest(req));
+    const note = plat.notify(.{ .title = "Done" });
+    plat.fakeNotificationAction(note, "default", "token");
+    const act = plat.next().?.data.notification;
+    try std.testing.expectEqual(note, act.id);
+    try std.testing.expectEqualStrings("token", act.activation_token.?);
+    plat.closeNotification(note);
+    try std.testing.expectEqual(NotificationEventKind.closed, plat.next().?.data.notification.kind);
+    win.setInhibit(.{ .idle = true, .logout = true }, "testing");
+    try std.testing.expect(win.inhibited().eql(.{ .idle = true, .logout = true }));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("", win.parentHandle(&buf));
+    win.activateWith("token");
+    // A destroyed window lets go of what it held.
+    win.destroy();
+    try std.testing.expectEqual(@as(usize, 0), plat.services.inhibitors.items.len);
 }

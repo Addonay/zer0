@@ -395,6 +395,184 @@ pub const Display = struct {
     }
 };
 
+// ---- desktop services ------------------------------------------------------
+
+/// What a backend's own idle inhibitor achieves, see BACKENDS.md.
+pub const IdleInhibit = enum(u8) {
+    /// None: idle has to go to the session bus.
+    unavailable,
+    /// Something, but the session may still go idle on its own (X11's
+    /// screen saver suspension): the bus is asked as well.
+    partial,
+    /// The compositor keeps the session awake while the window shows.
+    full,
+};
+
+/// How a request to the desktop (a file dialog, opening a file) ended.
+pub const ServiceStatus = enum(u8) {
+    /// The user confirmed, or the desktop did what was asked.
+    accepted,
+    /// The user dismissed the dialog, or the application cancelled it.
+    cancelled,
+    /// No service could do it: no session bus, no portal, an error reply, or
+    /// the bus went away while the request was open.
+    failed,
+};
+
+pub const FileDialogKind = enum(u8) { open, save, folder };
+
+/// One entry of a file dialog's type list. A file matches when it matches
+/// any glob or MIME type.
+pub const FileFilter = struct {
+    /// What the user sees, such as "Images".
+    name: []const u8,
+    /// Shell globs such as `*.png`; matched case-sensitively by most dialogs.
+    globs: []const []const u8 = &.{},
+    /// MIME types such as `image/png`, or `image/*`.
+    mimes: []const []const u8 = &.{},
+};
+
+pub const FileChoiceOption = struct { id: []const u8, label: []const u8 };
+
+/// An extra control in a file dialog: a drop-down list when `options` is
+/// not empty, otherwise a check box whose values are "true" and "false".
+pub const FileChoice = struct {
+    id: []const u8,
+    label: []const u8,
+    options: []const FileChoiceOption = &.{},
+    /// The option id selected at first, or "true"/"false" for a check box.
+    initial: []const u8 = "",
+};
+
+/// See `Platform.showFileDialog`.
+pub const FileDialogOptions = struct {
+    kind: FileDialogKind = .open,
+    /// The window the dialog belongs to; it stays above it and, when
+    /// `modal`, blocks it.
+    parent: WindowId = .none,
+    title: []const u8 = "",
+    /// Text of the confirm button; null leaves the dialog's own ("Open").
+    accept_label: ?[]const u8 = null,
+    /// Let the user pick more than one file (open and folder).
+    multiple: bool = false,
+    modal: bool = true,
+    filters: []const FileFilter = &.{},
+    /// Index into `filters` selected at first.
+    current_filter: ?usize = null,
+    /// The folder the dialog starts in, an absolute path.
+    folder: ?[]const u8 = null,
+    /// Save: the suggested file name.
+    file_name: ?[]const u8 = null,
+    /// Save: an existing file to save over, an absolute path. Dialogs start
+    /// in its folder with its name.
+    file: ?[]const u8 = null,
+    choices: []const FileChoice = &.{},
+};
+
+/// The answer to one choice of a file dialog.
+pub const FileChoiceValue = struct { id: []const u8, value: []const u8 };
+
+/// Delivered as `Event.Data.file_dialog`. Slices live until the next `pump`.
+pub const FileDialogResult = struct {
+    request: u32,
+    status: ServiceStatus,
+    /// The chosen local files, decoded from `uris`.
+    paths: []const []const u8 = &.{},
+    /// The chosen files as the dialog gave them, `file:` URIs as a rule.
+    uris: []const []const u8 = &.{},
+    /// Index of the filter selected when the dialog closed, if known.
+    filter: ?usize = null,
+    choices: []const FileChoiceValue = &.{},
+};
+
+pub const OpenHow = enum(u8) {
+    /// Open with the user's default application.
+    open,
+    /// Show the containing folder with the item selected.
+    show_in_folder,
+};
+
+/// Delivered as `Event.Data.open_result` for `openUri` and `openPath`.
+pub const OpenResult = struct {
+    request: u32,
+    status: ServiceStatus,
+};
+
+pub const NotificationUrgency = enum(u8) { low, normal, critical };
+
+pub const NotificationButton = struct {
+    /// Sent back in `NotificationEvent.action`.
+    id: []const u8,
+    label: []const u8,
+};
+
+/// See `Platform.notify`.
+pub const Notification = struct {
+    title: []const u8,
+    /// Plain text; it is escaped for servers that read markup.
+    body: []const u8 = "",
+    /// An icon name from the icon theme, or an absolute path to an image.
+    icon: ?[]const u8 = null,
+    urgency: NotificationUrgency = .normal,
+    buttons: []const NotificationButton = &.{},
+    /// Clicking the notification itself is reported as action "default".
+    default_action: bool = true,
+    /// A freedesktop category such as "im.received" or "transfer.complete".
+    category: ?[]const u8 = null,
+    /// Milliseconds on screen; null leaves it to the server.
+    timeout_ms: ?u32 = null,
+};
+
+pub const NotificationEventKind = enum(u8) {
+    /// The user clicked the notification or one of its buttons.
+    activated,
+    /// It went away: expired, dismissed, or closed by `closeNotification`.
+    closed,
+    /// No notification service took it.
+    failed,
+};
+
+pub const NotificationCloseReason = enum(u8) { unknown, expired, dismissed, closed_by_app };
+
+/// Delivered as `Event.Data.notification`. Slices live until the next `pump`.
+pub const NotificationEvent = struct {
+    /// What `Platform.notify` returned.
+    id: u32,
+    kind: NotificationEventKind,
+    /// On `activated`: the button id, or "default" for the notification.
+    action: []const u8 = "",
+    /// On `activated`, when the server sent one: pass it to
+    /// `Window.activateWith` to raise the window the user meant.
+    activation_token: ?[]const u8 = null,
+    /// On `closed`.
+    reason: NotificationCloseReason = .unknown,
+};
+
+/// What `Window.setInhibit` keeps the session from doing while the window
+/// lives. `sleep` is the portal's "suspend" (a Zig keyword).
+pub const Inhibit = packed struct(u8) {
+    /// Blanking the screen, locking or going idle.
+    idle: bool = false,
+    /// Suspending the machine.
+    sleep: bool = false,
+    /// Ending the session (logging out, shutting down).
+    logout: bool = false,
+    _pad: u5 = 0,
+
+    pub fn any(self: Inhibit) bool {
+        return self.idle or self.sleep or self.logout;
+    }
+
+    pub fn eql(a: Inhibit, b: Inhibit) bool {
+        return @as(u8, @bitCast(a)) == @as(u8, @bitCast(b));
+    }
+
+    /// The portal's `Inhibit` flags: 1 logout, 2 user switch, 4 suspend, 8 idle.
+    pub fn portalFlags(self: Inhibit) u32 {
+        return @as(u32, @intFromBool(self.logout)) | @as(u32, @intFromBool(self.sleep)) << 2 | @as(u32, @intFromBool(self.idle)) << 3;
+    }
+};
+
 /// Native handles a GPU swapchain needs. The pointers stay valid until the
 /// window is destroyed.
 pub const NativeSurface = union(enum) {
@@ -497,6 +675,12 @@ pub const Event = struct {
         /// An assistive technology (a screen reader) asked to act on a node
         /// published with `Accessibility.update`.
         accessibility: AccessRequest,
+        /// A file dialog from `Platform.showFileDialog` closed.
+        file_dialog: FileDialogResult,
+        /// `Platform.openUri` or `openPath` finished.
+        open_result: OpenResult,
+        /// Something happened to a notification from `Platform.notify`.
+        notification: NotificationEvent,
     };
 
     pub const Resize = struct {
@@ -756,6 +940,12 @@ test "click tracker counts double and triple clicks" {
     try std.testing.expectEqual(@as(u8, 1), t.press(.left, 2000 * std.time.ns_per_ms, 11, 11));
     try std.testing.expectEqual(@as(u8, 1), t.press(.right, 2100 * std.time.ns_per_ms, 11, 11));
     try std.testing.expectEqual(@as(u8, 1), t.press(.right, 2200 * std.time.ns_per_ms, 40, 11));
+}
+
+test "inhibit flags map to the portal's" {
+    try std.testing.expectEqual(@as(u32, 8), (Inhibit{ .idle = true }).portalFlags());
+    try std.testing.expectEqual(@as(u32, 13), (Inhibit{ .idle = true, .sleep = true, .logout = true }).portalFlags());
+    try std.testing.expect(!(Inhibit{}).any());
 }
 
 test "cursor names" {

@@ -621,6 +621,11 @@ pub const Xfixes = struct {
     XFixesQueryExtension: *const fn (D, *c_int, *c_int) callconv(.c) Bool,
     XFixesSelectSelectionInput: *const fn (D, Window, Atom, c_ulong) callconv(.c) void,
 };
+/// libXss, the MIT-SCREEN-SAVER extension.
+pub const Xss = struct {
+    XScreenSaverQueryExtension: *const fn (D, *c_int, *c_int) callconv(.c) Bool,
+    XScreenSaverSuspend: *const fn (D, Bool) callconv(.c) void,
+};
 pub const XFixesSetSelectionOwnerNotifyMask: c_ulong = 1;
 pub const XFixesSelectionNotify = 0;
 /// XFixesSelectionNotifyEvent: header, window, subtype, owner, selection.

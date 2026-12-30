@@ -44,6 +44,14 @@ const Setting = enum {
     }
 };
 
+/// Who gets the messages `System` does not use, and hears when the bus
+/// drops: the desktop services in portal.zig.
+pub const Listener = struct {
+    ctx: *anyopaque,
+    message: *const fn (ctx: *anyopaque, m: *const dbus.Message) void,
+    dropped: *const fn (ctx: *anyopaque) void,
+};
+
 /// An outstanding portal read: its serial, and whether it already fell
 /// back from `ReadOne` to the older `Read`.
 const Pending = struct { serial: u32 = 0, legacy: bool = false };
@@ -59,6 +67,7 @@ pub const System = struct {
     accent: ?[3]f32 = null,
     high_contrast: bool = false,
     reduce_motion: bool = false,
+    listener: ?Listener = null,
 
     pub fn init(allocator: std.mem.Allocator) System {
         const env_theme = themeFromEnv();
@@ -75,8 +84,10 @@ pub const System = struct {
     }
 
     fn dropBus(self: *System) void {
+        const had = self.bus != null;
         if (self.bus) |*b| b.deinit();
         self.bus = null;
+        if (had) if (self.listener) |l| l.dropped(l.ctx);
     }
 
     /// Subscribe to changes, then ask for every setting in one burst and
@@ -112,6 +123,11 @@ pub const System = struct {
             if (Setting.find(ns, k)) |s| self.apply(s, &r);
             return;
         }
+        if (!self.handleReply(m)) if (self.listener) |l| l.message(l.ctx, m);
+    }
+
+    /// A reply to one of the settings reads. False for any other message.
+    fn handleReply(self: *System, m: *const dbus.Message) bool {
         for (&self.pending, 0..) |*p, i| {
             if (p.serial == 0 or !m.isReplyTo(p.serial)) continue;
             const s: Setting = @fromBackingInt(@intCast(i));
@@ -124,8 +140,9 @@ pub const System = struct {
                 // Portal versions before 2 only have `Read`.
                 self.request(s, true) catch {};
             }
-            return;
+            return true;
         }
+        return false;
     }
 
     /// Store a setting from a reader positioned at its variant. `Read`
@@ -154,8 +171,13 @@ pub const System = struct {
         return if (self.bus) |*b| b.fd() else null;
     }
 
-    /// Process readable input on `fd()`; compare `appearance` before and
-    /// after to see what changed.
+    /// Output is waiting for the socket; poll `fd()` for writing too.
+    pub fn wantsWrite(self: *const System) bool {
+        return if (self.bus) |*b| b.wantsWrite() else false;
+    }
+
+    /// Write pending output and process readable input on `fd()`; compare
+    /// `appearance` before and after to see what changed.
     pub fn dispatch(self: *System) void {
         const b = if (self.bus) |*b| b else return;
         while (true) {
