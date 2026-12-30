@@ -335,6 +335,14 @@ pub fn build(b: *std.Build) !void {
     b.step("test-goldens", "Compare rendered frames with the PNG goldens (Vulkan, e.g. lavapipe)").dependOn(&run_goldens.step);
     check.dependOn(&goldens.step);
 
+    // The spec's reference models (spec/checks), which import nothing of zer0.
+    const contracts = b.addTest(.{
+        .name = "contracts",
+        .root_module = b.createModule(.{ .root_source_file = b.path("spec/checks/contracts.zig"), .target = target, .optimize = optimize }),
+    });
+    b.step("test-contracts", "Run the specification's reference-model checks").dependOn(&b.addRunArtifact(contracts).step);
+    check.dependOn(&contracts.step);
+
     const bench_exe = b.addExecutable(.{
         .name = "list-perf-bench",
         .root_module = b.createModule(.{

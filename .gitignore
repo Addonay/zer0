@@ -2,3 +2,5 @@
 .zig-*
 zig-*
 /.benches/
+/src/tests/goldens/*.actual.png
+/src/tests/goldens/*.diff.png
