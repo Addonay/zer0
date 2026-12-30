@@ -431,7 +431,10 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         /// A list hanging from `anchor` that scrolls when it does not fit.
         fn hangingList(self: *Self, key: ids.Key, target: widget.PathId, how: widget.Overlay, role: semantics.Role, min_width: f32) !Self {
-            var outer = try self.floating(key, onSurface(.{ .min_width = .{ .px = min_width } }), how, null);
+            // A list that matches its anchor gets that width as its least width
+            // from the runtime, which only applies while none is set here.
+            const least: ?props.Length = if (how.flags.match_width) null else .{ .px = min_width };
+            var outer = try self.floating(key, onSurface(.{ .min_width = least }), how, null);
             outer.setRole(.none);
             try react(self, outer.parent_index, .on_dismiss, .close, target, 0);
             var inner = try outer.scroll(.items, .{ .padding = .all(4), .gap = 1, .flex_shrink = 1, .min_height = .{ .px = 0 } });
@@ -1026,7 +1029,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 if (act != null) o.states = .{ .hover = .{ .background = .theme(.surface_raised) } };
                 var cell = if (act) |a| blk: {
                     const w = try row.interactive(i, o, .{ .accessible_name = c.title, .activate = a });
-                    break :blk try @constCast(&w).row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .flex_grow = 1, .justify_content = o.justify_content, .pointer_transparent = true });
+                    // The cell is a column, so the line must span it to honour the alignment.
+                    break :blk try @constCast(&w).row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true });
                 } else try row.row(i, o);
                 const at = row.lastIndex().?;
                 nodeOf(&row, at).role = .column_header;
@@ -1151,6 +1155,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                         .corner_radius = 6,
                         .font_size = 14,
                         .enabled = .val(allowed),
+                        // Focus lands on the chosen day when the calendar opens.
+                        .selected = .val(chosen),
                         .style = .{
                             .background = if (chosen) .theme(.accent) else null,
                             .foreground = .theme(if (chosen) .background else if (d.month != month) .disabled else if (is_today) .accent else .foreground),
