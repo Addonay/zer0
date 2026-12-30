@@ -10,7 +10,12 @@ pub fn Handler(comptime Action: type, comptime Payload: type) type {
 
         pub fn to(comptime tag: anytype) @This() {
             const name = @tagName(tag);
-            const placeholder: Payload = if (Payload == []const u8) "" else std.mem.zeroes(Payload);
+            const placeholder: Payload = if (Payload == []const u8)
+                ""
+            else if (@typeInfo(Payload) == .error_union)
+                error.Pending
+            else
+                std.mem.zeroes(Payload);
             if (@typeInfo(Action) != .@"union" or !@hasField(Action, name)) {
                 @compileError("Action needs a variant `" ++ name ++ ": " ++ @typeName(Payload) ++ "`");
             }

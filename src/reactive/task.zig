@@ -309,6 +309,16 @@ pub fn ResultOf(comptime work: anytype) type {
     return @typeInfo(@TypeOf(work)).@"fn".return_type.?;
 }
 
+/// `ResultOf` as an action carries it: any error set becomes `anyerror`, so
+/// the action can name the type whatever `work` can fail with.
+pub fn PayloadOf(comptime work: anytype) type {
+    const R = ResultOf(work);
+    return switch (@typeInfo(R)) {
+        .error_union => |e| anyerror!e.payload,
+        else => R,
+    };
+}
+
 test "latest wins, owners cancel, and dropped results are discarded" {
     var reg = Registry.init(std.testing.allocator, std.testing.io);
     defer reg.deinit();

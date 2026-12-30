@@ -248,3 +248,62 @@ test "text the app changes under a composition moves it along instead of droppin
     try h.frame();
     try expectEqual(@as(usize, 0), h.rt.fields.get(m).?.field.preeditText().len);
 }
+
+const Loading = struct {
+    pub const Action = union(enum) { loaded: anyerror!u32 };
+    last: ?anyerror!u32 = null,
+
+    pub fn init(_: *reactive.Graph) !Loading {
+        return .{};
+    }
+
+    pub fn view(_: *Loading, v: *ui.View(Action)) !void {
+        var root = try v.column(.root, .{ .align_items = .start });
+        try root.image(.pixels, .{ .texture = 3 }, .{ .width = .{ .px = 20 }, .height = .{ .px = 20 } });
+    }
+
+    fn load(n: u32) !u32 {
+        if (n == 0) return error.FileNotFound;
+        return n;
+    }
+
+    pub fn onAction(self: *Loading, act: Action) !void {
+        self.last = act.loaded;
+    }
+};
+
+test "work that can fail delivers its error or its value" {
+    var h = try testing.Harness(Loading).init(a, io, .init(100, 100));
+    defer h.deinit();
+    for ([_]u32{ 5, 0 }) |n| {
+        h.app().last = null;
+        try h.handle().run(Loading.load, .{n}, .to(.loaded));
+        var tries: usize = 0;
+        while (h.app().last == null and tries < 2000) : (tries += 1) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            try h.frame();
+        }
+        const got = h.app().last orelse return error.NeverDelivered;
+        if (n == 0) try std.testing.expectError(error.FileNotFound, got) else try expectEqual(n, try got);
+    }
+}
+
+test "the handle sets, replaces and removes pixels, and tells the time" {
+    var h = try testing.Harness(Loading).init(a, io, .init(100, 100));
+    defer h.deinit();
+    const ui_handle = h.handle();
+    try std.testing.expectError(error.InvalidExtent, ui_handle.setTexture(3, 2, 2, &.{ 1, 2, 3 }));
+    try ui_handle.setTexture(3, 1, 1, &.{ 255, 0, 0, 255 });
+    try h.frame();
+    try expectEqual(@as(u32, 1), h.rt.owned_textures.get(3).?.width);
+    try ui_handle.setTexture(3, 2, 1, &.{ 255, 0, 0, 255, 0, 255, 0, 255 });
+    try h.frame();
+    try expectEqual(@as(u32, 2), h.rt.owned_textures.get(3).?.width);
+    ui_handle.removeTexture(3);
+    try h.frame();
+    try expect(!h.rt.owned_textures.contains(3));
+    // Still queued when the window closes, so it must be freed.
+    try ui_handle.setTexture(4, 1, 1, &.{ 0, 0, 0, 0 });
+    const t = ui_handle.now();
+    try expect(!t.isAfter(ui_handle.now()));
+}
