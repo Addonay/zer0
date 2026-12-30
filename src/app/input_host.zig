@@ -122,6 +122,8 @@ pub const InputHost = struct {
     picked_seq: u64 = 0,
     /// A pick made because content moved, not the pointer: no move handlers run.
     synthetic: bool = false,
+    /// The left button is down (whoever took the press).
+    pressed: bool = false,
 
     stats: struct {
         thumb_drags: u64 = 0,
@@ -130,6 +132,8 @@ pub const InputHost = struct {
         touch_scrolls: u64 = 0,
         node_events: u64 = 0,
         repicks: u64 = 0,
+        auto_scrolls: u64 = 0,
+        context_keys: u64 = 0,
     } = .{},
 
     pub fn init(allocator: std.mem.Allocator) InputHost {
@@ -153,6 +157,7 @@ pub const InputHost = struct {
         self.prune(&rt.host.tree);
         try self.advanceGlides(rt, @min(dt_s, 0.1));
         try self.repeatPaging(rt);
+        try self.autoScroll(rt, @min(dt_s, 0.1));
         try self.repick(rt);
     }
 
@@ -791,6 +796,93 @@ pub const InputHost = struct {
         return prevent;
     }
 
+    // ---- auto-scroll while dragging out ----
+
+    /// How far `p` is past the edges of `r` along each axis: negative before,
+    /// positive after, 0 inside.
+    fn beyond(r: Rect, p: Point) [2]f32 {
+        const x: f32 = if (p.x < r.origin.x) p.x - r.origin.x else if (p.x > r.origin.x + r.size.width) p.x - (r.origin.x + r.size.width) else 0;
+        const y: f32 = if (p.y < r.origin.y) p.y - r.origin.y else if (p.y > r.origin.y + r.size.height) p.y - (r.origin.y + r.size.height) else 0;
+        return .{ x, y };
+    }
+
+    /// Pixels per second for a pointer `d` past the edge: faster the further
+    /// out, up to a limit.
+    fn speed(d: f32) f32 {
+        const s = std.math.clamp(@abs(d), 0, 80) * 12;
+        return if (d < 0) -s else s;
+    }
+
+    /// Whether the press is a drag that wants what it is in to scroll when
+    /// the pointer leaves it: selecting text, a node's own drag handlers, or
+    /// dragging a draggable button.
+    fn dragWantsScroll(self: *const InputHost, rt: anytype, cap: MountId) bool {
+        const hn = rt.host.tree.resolveConst(cap) orelse return false;
+        if (hn.kindId() == .input) return true;
+        if (rt.label_selection.selecting) return true;
+        if (self.node_capture.isValid()) return true;
+        return rt.hasActiveDrag();
+    }
+
+    /// While a drag that selects or moves things is held outside the text
+    /// area or the scroll area it started in, scroll that way and let the
+    /// drag see the content that came under the pointer.
+    fn autoScroll(self: *InputHost, rt: anytype, dt_s: f64) !void {
+        if (!self.pressed or dt_s <= 0) return;
+        const cap = if (self.node_capture.isValid()) self.node_capture else rt.host.input.captured;
+        if (!cap.isValid() or !rt.host.tree.isAlive(cap) or !self.dragWantsScroll(rt, cap)) return;
+        const dt: f32 = @floatCast(dt_s);
+        var moved = false;
+        const hn = rt.host.tree.resolveConst(cap).?;
+        if (hn.kindId() == .input) {
+            const r = widget_host.windowRect(rt, cap) orelse return;
+            const d = beyond(r, self.pointer);
+            if ((d[0] != 0 or d[1] != 0) and rt.fields.scrollBy(cap, speed(d[0]) * dt, speed(d[1]) * dt)) moved = true;
+        } else if (ScrollController.nearestScrollAncestor(&rt.host.tree, cap)) |sm| {
+            const r = widget_host.windowRect(rt, sm) orelse return;
+            const d = beyond(r, self.pointer);
+            if (d[1] != 0 and @abs(try rt.scroll.scrollChainFrom(&rt.host.tree, &rt.motions, sm, speed(d[1]) * dt)) > 0.001) moved = true;
+            if (d[0] != 0 and @abs(try rt.scroll.scrollChainXFrom(&rt.host.tree, &rt.motions, sm, speed(d[0]) * dt)) > 0.001) moved = true;
+        }
+        if (!moved) return;
+        self.stats.auto_scrolls += 1;
+        self.animating = true;
+        rt.stats.scroll_events = rt.scroll.scroll_events;
+        rt.needs_paint = true;
+        // The drag goes on over what scrolled under the still pointer.
+        self.synthetic = true;
+        defer self.synthetic = false;
+        try rt.handlePointer(.{ .kind = .move, .position = self.pointer, .timestamp_ns = self.now_ns });
+    }
+
+    // ---- context menu from the keyboard ----
+
+    /// The Menu key or Shift+F10: open the context menu of the focused node
+    /// (or the nearest node around it that has one), placed at its middle.
+    pub fn contextMenuKey(self: *InputHost, rt: anytype, ev: ui.input_router.KeyEvent) !bool {
+        if (!ev.down or !(ev.code == .menu or (ev.code == .f10 and ev.shift and !ev.ctrl and !ev.alt))) return false;
+        var cur: ?MountId = rt.host.focus.current();
+        var guard: usize = 0;
+        while (cur) |m| : (guard += 1) {
+            if (!m.isValid() or guard > 256 or !rt.host.tree.isAlive(m)) return false;
+            const has = rt.host.tree.propOf(m, .on_secondary) != null or hasAction(rt, m, .secondary_activate);
+            if (has) {
+                const r = widget_host.windowRect(rt, m) orelse return false;
+                // Menus opened "here" open at the pointer; from the keyboard
+                // that is the middle of what has focus.
+                const was = rt.pointer;
+                rt.pointer = .init(r.origin.x + r.size.width * 0.5, r.origin.y + r.size.height * 0.5);
+                defer rt.pointer = was;
+                _ = try rt.dispatchAction(m, .secondary_activate);
+                rt.keyboard_focus_visible = true;
+                self.stats.context_keys += 1;
+                return true;
+            }
+            cur = parentOf(&rt.host.tree, m);
+        }
+        return false;
+    }
+
     // ---- right to left ----
 
     /// The key as widgets should take it: in a widget that runs right to
@@ -840,6 +932,12 @@ pub const InputHost = struct {
             self.pointer = ev.position;
             if (ev.kind == .move or ev.kind == .down) self.pointer_in_window = ev.in_window;
             if (!self.synthetic) self.picked_seq = rt.displayed_frame_seq;
+            if (ev.button == ui.input_router.PointerButton.left) switch (ev.kind) {
+                .down => self.pressed = true,
+                .up, .cancel => self.pressed = false,
+                else => {},
+            };
+            if (ev.kind == .cancel) self.pressed = false;
         }
         if (!self.synthetic and self.node_capture.isValid() == false) {
             if (try self.barPointer(rt, ev, hit)) return true;

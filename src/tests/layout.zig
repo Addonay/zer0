@@ -824,3 +824,112 @@ test "right to left mirrors rows, grids and arrow keys, and a subtree can go bac
     try h.frame();
     try expect((try h.rectOf(.{ .row, .first })).origin.x < (try h.rectOf(.{ .row, .second })).origin.x);
 }
+
+// ---- context menu keys, link cursor, auto-scroll ----
+
+const Extras = struct {
+    pub const Action = union(enum) { copy, link: []const u8, pad: ui.node_input.PointerInfo };
+    last_pad_y: f32 = 0,
+    pad_moves: u32 = 0,
+
+    pub fn init(_: *reactive.Graph) !Extras {
+        return .{};
+    }
+
+    pub fn view(self: *Extras, v: *View(Action)) !void {
+        _ = self;
+        var root = try v.column(.root, .{ .gap = 8, .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var area = try root.interactive(.area, .{ .width = .{ .px = 200 }, .height = .{ .px = 60 } }, .{ .accessible_name = "Area" });
+        try area.label(.hint, "Area", .{});
+        if (try area.contextMenu(.context, .{})) |m| {
+            var menu = m;
+            try menu.menuItem(.copy, .{ .label = "Copy", .activate = .copy });
+        }
+        try root.richText(.para, &.{
+            .{ .text = "Link", .link = "here" },
+            .{ .text = " and then a good deal of plain text" },
+        }, .{ .font_size = 14, .link = .to(.link), .width = .{ .px = 360 } });
+        try root.label(.quote, "Selectable words", .{ .selectable = true, .font_size = 14 });
+        var notes = try root.row(.notes_row, .{ .gap = 8 });
+        try notes.textArea(.notes, .{ .width = .{ .px = 200 }, .rows = 3, .font_size = 14 });
+        var s = try notes.scroll(.list, .{ .width = .{ .px = 120 }, .height = .{ .px = 80 } });
+        _ = try s.panel(.pad, .{ .height = .{ .px = 400 }, .background = .val(core.color.Rgba.white) });
+        try s.on(.{ .pointer_down = .to(.pad), .pointer_move = .to(.pad) });
+    }
+
+    pub fn onAction(self: *Extras, act: Action) !void {
+        switch (act) {
+            .pad => |p| {
+                self.last_pad_y = p.y;
+                self.pad_moves += 1;
+            },
+            else => {},
+        }
+    }
+};
+
+test "the Menu key and Shift+F10 open the focused node's context menu at its middle" {
+    var h = try testing.Harness(Extras).init(a, io, .init(600, 500));
+    defer h.deinit();
+    try h.click(.area);
+    try h.expectFocused(.area);
+    try h.key(.menu, .{});
+    try h.expectShown(.copy);
+    const area = try h.rectOf(.area);
+    const item = try h.rectOf(.copy);
+    try expect(item.origin.y >= area.origin.y + area.size.height / 2 - 1);
+    try h.key(.escape, .{});
+    try h.expectHidden(.copy);
+    try h.key(.f10, .{ .shift = true });
+    try h.expectShown(.copy);
+    try expectEqual(@as(u64, 2), h.rt.input_host.stats.context_keys);
+}
+
+test "the pointer shows a hand over a link in rich text and a text cursor over selectable text" {
+    var h = try testing.Harness(Extras).init(a, io, .init(600, 500));
+    defer h.deinit();
+    const para = try h.rectOf(.para);
+    try h.moveTo(.init(para.origin.x + 8, para.origin.y + para.size.height / 2));
+    try expectEqual(ui.props.CursorShape.pointer, h.rt.cursorShape());
+    try h.moveTo(.init(para.origin.x + 200, para.origin.y + para.size.height / 2));
+    try expectEqual(ui.props.CursorShape.default, h.rt.cursorShape());
+    try h.hover(.quote);
+    try expectEqual(ui.props.CursorShape.text, h.rt.cursorShape());
+}
+
+test "dragging out of a text area or a scroll area scrolls it while held" {
+    var h = try testing.Harness(Extras).init(a, io, .init(600, 500));
+    defer h.deinit();
+    // Fill the text area well past its three lines.
+    try h.click(.notes);
+    for (0..20) |_| {
+        try h.typeText("line");
+        try h.key(.enter, .{});
+    }
+    try h.key(.home, .{ .ctrl = true });
+    const notes = try h.find(.notes);
+    try expectApprox(@as(f32, 0), h.rt.fields.getConst(notes).?.scroll_y, 0.5);
+    const r = try h.rectOf(.notes);
+    try h.moveTo(.init(r.origin.x + 20, r.origin.y + 10));
+    try h.press(0, .{});
+    try h.moveTo(.init(r.origin.x + 20, r.origin.y + r.size.height + 40));
+    try h.advance(300);
+    try expect(h.rt.fields.getConst(notes).?.scroll_y > 20);
+    try expect(h.rt.fields.getConst(notes).?.field.hasSelection());
+    try h.release(0, .{});
+    const stopped = h.rt.fields.getConst(notes).?.scroll_y;
+    try h.advance(200);
+    try expectEqual(stopped, h.rt.fields.getConst(notes).?.scroll_y);
+
+    // A node's own drag in a scroll area: the area scrolls and the node sees
+    // the pointer over what came under it.
+    const list = try h.rectOf(.list);
+    try h.moveTo(.init(list.origin.x + 20, list.origin.y + 20));
+    try h.press(0, .{});
+    try h.moveTo(.init(list.origin.x + 20, list.origin.y + list.size.height + 30));
+    const before = h.app().last_pad_y;
+    try h.advance(300);
+    try expect((try h.rt.scrollOffsetOf(.list)) > 20);
+    try expect(h.app().last_pad_y > before + 20);
+    try h.release(0, .{});
+}

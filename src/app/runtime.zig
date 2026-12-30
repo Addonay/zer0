@@ -1483,7 +1483,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         /// Resolve the desired native mouse cursor shape for the current hover/capture/drag state.
-        pub fn cursorShape(self: *const Self) ui.props.CursorShape {
+        pub fn cursorShape(self: *Self) ui.props.CursorShape {
             if (self.hasActiveDrag()) return .grabbing;
             const target = if (self.host.input.captured.isValid())
                 self.host.input.captured
@@ -1499,6 +1499,18 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
             const kind = hn.kindId();
+            if (kind == .label or kind == .heading) {
+                // A hand over a link in rich text, a text cursor over text
+                // that can be selected.
+                if (text_select.hasLinks(&self.host.tree, target)) {
+                    if (self.displayed_snap) |*snap| {
+                        if (scene.picking.screenToMountLocal(snap, target, self.pointer.x, self.pointer.y)) |p| {
+                            if (text_select.linkAt(self, target, core.geometry.Point.init(@floatCast(p.x), @floatCast(p.y))) != null) return .pointer;
+                        }
+                    }
+                }
+                if (text_select.isSelectable(&self.host.tree, target)) return .text;
+            }
             if (!hn.isEnabled()) {
                 return switch (kind) {
                     .button, .option_row, .checkbox, .toggle_switch, .radio, .slider, .tab, .input, .control => .not_allowed,
@@ -2423,6 +2435,9 @@ pub fn UiRuntime(comptime App: type) type {
                     .ignored => {},
                 }
             }
+
+            // The Menu key and Shift+F10 open the focused node's context menu.
+            if (try self.input_host.contextMenuKey(self, ev)) return;
 
             // Never let Space activate or scroll a focused text input; Wio `.char`
             // delivers `' '` exactly once when text input is enabled.
