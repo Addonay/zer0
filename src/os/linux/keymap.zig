@@ -155,9 +155,12 @@ pub fn fromKeysym(sym: u32) ?Key {
     }
 }
 
-/// The logical key for a keysym, falling back to the physical key.
+/// The logical key for a keysym. A keysym without a `Key` falls back to the
+/// physical key when that types a character, and a key without a keysym (no
+/// keymap) always does.
 pub fn logical(sym: u32, physical: Key) Key {
-    return fromKeysym(sym) orelse physical;
+    if (fromKeysym(sym)) |k| return k;
+    return if (sym == 0 or physical.isPrintable()) physical else .unknown;
 }
 
 /// Keysym to Unicode for the Latin-1 and direct-Unicode ranges, used when an
@@ -186,6 +189,10 @@ test "evdev and keysym tables agree on common keys" {
     try std.testing.expectEqual(Key.kp_9, fromKeysym(0xffb9).?);
     // Cyrillic "es" falls back to the physical key.
     try std.testing.expectEqual(Key.key_c, logical(0x6d3, .key_c));
+    // A virtual keyboard may put "é" on evdev code 1 (Escape) or 14 (Backspace).
+    try std.testing.expectEqual(Key.unknown, logical(0xe9, fromEvdev(1)));
+    try std.testing.expectEqual(Key.unknown, logical(0xe9, fromEvdev(14)));
+    try std.testing.expectEqual(Key.escape, logical(0, .escape));
     try std.testing.expectEqual(@as(?u21, 'é'), keysymToCodepoint(0xe9));
     try std.testing.expectEqual(@as(?u21, 0x20ac), keysymToCodepoint(0x10020ac));
     try std.testing.expectEqual(@as(?u21, null), keysymToCodepoint(0xff0d));

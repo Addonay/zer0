@@ -30,12 +30,12 @@ pub fn mapCursor(shape: ui.props.CursorShape) os.Cursor {
 }
 
 /// Translate an OS key event for the input router. Keypad digits and Enter
-/// fold onto their main-block keys; the physical key keeps its position.
+/// fold onto their main-block keys; the physical key keeps its position. A key
+/// that means nothing in `Key` (a typed "é") is left to its `.text` event.
 pub fn translateKey(k: os.Event.KeyEvent, timestamp_ns: i64) ?ui.input_router.KeyEvent {
-    if (k.key == .unknown and k.physical == .unknown) return null;
-    const code = if (k.key != .unknown) k.key.unified() else k.physical.unified();
+    if (k.key == .unknown) return null;
     return .{
-        .code = code,
+        .code = k.key.unified(),
         .physical = if (k.physical != .unknown) k.physical.unified() else null,
         .shift = k.mods.shift,
         .ctrl = k.mods.ctrl,
@@ -406,7 +406,7 @@ pub fn runWindowWith(
                     std.math.lossyCast(u16, p.cursor_end orelse @as(u32, @intCast(p.text.len))),
                 }),
                 .key => |k| {
-                    if (k.down and !k.repeat and k.physical == .escape) {
+                    if (k.down and !k.repeat and k.key == .escape) {
                         const busy = runtime.drag.mount.isValid() or runtime.isComposing() or runtime.hasOpenOverlay();
                         if (!busy and options.escape_quits) {
                             if (options.trace) printTrace(runtime);

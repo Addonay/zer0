@@ -147,6 +147,21 @@ pub const Key = enum(u8) {
         };
     }
 
+    /// True for main-block keys that type a character. Only these may stand in
+    /// for a keysym that has no `Key`: the position of a Cyrillic letter still
+    /// names a shortcut, but virtual keyboards number their keys arbitrarily,
+    /// so a typed "é" can sit where Escape or Backspace would be.
+    pub fn isPrintable(k: Key) bool {
+        return switch (k) {
+            .key_a, .key_b, .key_c, .key_d, .key_e, .key_f, .key_g, .key_h, .key_i, .key_j, .key_k, .key_l, .key_m => true,
+            .key_n, .key_o, .key_p, .key_q, .key_r, .key_s, .key_t, .key_u, .key_v, .key_w, .key_x, .key_y, .key_z => true,
+            .digit_0, .digit_1, .digit_2, .digit_3, .digit_4, .digit_5, .digit_6, .digit_7, .digit_8, .digit_9 => true,
+            .minus, .equals, .left_bracket, .right_bracket, .backslash, .iso_backslash => true,
+            .semicolon, .apostrophe, .grave, .comma, .period, .slash => true,
+            else => false,
+        };
+    }
+
     /// Fold keypad keys onto their main-block equivalents (`kp_1` → `digit_1`).
     /// Widgets that do not care where a digit came from match on the result.
     pub fn unified(k: Key) Key {
