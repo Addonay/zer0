@@ -2,7 +2,17 @@
 
 ## Unreleased
 
+### Added
+- Forty-one small examples in `examples/small/`, one idea each: `zig build run-hello-world`,
+  `run-data-table`, `run-drag-drop`, `run-window-kinds` and so on. The README lists them.
+- `zer0.images`: decoding picture files to pixels, and an animation frame by frame.
+- Photos are shown the right way up, as their EXIF note says.
+
 ### Fixed
+- Closing a window while one of its pictures was still decoding could crash.
+- Pictures set with `Ui.setTexture` came out too light on most displays.
+- A text field that starts with text showed only the end of it until it was used.
+- Slanting lines drawn with `PaintList.line` have smooth edges.
 - Rebuilding a page no longer recreates the cells of its virtual grids, which lost the focus and the
   widget state inside them.
 - A window no longer gets slower the longer things on it come and go.

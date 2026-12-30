@@ -287,6 +287,10 @@ jobs:
           done
           exit $failed
 
+      - name: verify_small_examples.py
+        if: ${{ !cancelled() }}
+        run: python3 scripts/verify_small_examples.py --out logs/small 2>&1 | tee logs/verify_small_examples.log
+
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4

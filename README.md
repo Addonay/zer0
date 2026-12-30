@@ -240,6 +240,27 @@ their own steps in `build.zig`, not the table, but the commands are the same.
 with live hot reload. `zig build run-motion-probe`, `zig build os-probe`,
 `zig build dbus-probe` and `zig build a11y-probe` run window-system probes.
 
+### Small examples
+
+[examples/small/](examples/small/) has one idea to a file, each short enough to
+read in one go. Every file is a whole program that can be copied out; here they
+share one executable to keep the build quick. Run one with
+`zig build run-<name>`, and list them all with `zig-out/bin/zer0-small --list`
+after `zig build examples`.
+
+| | |
+|---|---|
+| First steps | hello-world, composition, shared-state, testing |
+| Text | text-layout, text-wrap, typography, text-input |
+| Layout | grid-layout, scrolling, deep-tree |
+| Lists | uniform-list, bottom-list, data-table |
+| Painting | gradients, shadows, opacity, patterns, vector-icon, painting |
+| Pictures | images, image-loading, photo-grid, gif |
+| Motion | springs, spinners |
+| Input and focus | drag-drop, focus-ring, tab-order, pressure |
+| Popups | anchors, popovers, menus, notifications |
+| Windows | window-kinds, window-position, window-moving, window-shadow, quit-on-close, move-between-windows, window-on-demand |
+
 ## Build steps
 
 | Step | What it does |

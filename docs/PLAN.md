@@ -87,6 +87,9 @@ Written after the merge (`src/tests/presentation.zig` tests all of it):
 | F, optimisation | Under way. 0.8.0: text areas. Next release: hash table upkeep, grid cells kept across rebuilds, colour conversion. Still open: draw batching (102 draws on the widgets page), rebuilding only the scope a widget is in, `wp_presentation`, damage tracking |
 | Opening and resizing long text areas | Every line is laid out: 0.2 s and 33 ms at 10,000 lines. Editing is fast since 0.8.0 |
 | M6 Windows and macOS | Out of scope for now |
+| Colour emoji on systems whose emoji font is COLRv1 (Fedora) | Open: they are left blank. `cozmic` draws COLRv1 only with its own FreeType (`-Dsystem-libs=false`), not the system's |
+| Layer shell windows (panels, docks, overlays on Wayland) | Open: not offered. ZUI's example of one is the only one not carried over |
+| SVG files | Open: `examples/small/vector_icon.zig` draws a path's `d` on a canvas |
 
 ## 0.3 What was asked for in this round, in Don's words, and the order
 

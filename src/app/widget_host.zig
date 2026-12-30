@@ -2045,7 +2045,7 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .close_menus => try closeMenus(rt),
         .repaint => {},
         .service => |call| try services.run(rt, call),
-        .texture => |t| if (t.pixels) |p| try rt.createRgbaTexture(t.id, t.width, t.height, p) else rt.unregisterTexture(t.id),
+        .texture => |t| if (t.pixels) |p| try rt.createPictureTexture(t.id, t.width, t.height, p) else rt.unregisterTexture(t.id),
         .animate, .play, .stop_timeline, .burst => try rt.motion_host.runCommand(rt, c),
         .window => |wc| switch (wc) {
             .chrome => |what| windowDo(rt, what),

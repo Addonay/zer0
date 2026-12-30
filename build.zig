@@ -143,6 +143,21 @@ pub fn build(b: *std.Build) !void {
         b.step(b.fmt("run-{s}", .{spec.name}), b.fmt("Run {s}", .{spec.name})).dependOn(&launch.step);
         examples.dependOn(&b.addInstallArtifact(example, .{}).step);
     }
+    // The small examples share one executable, see `examples/small/main.zig`.
+    const small_module = b.createModule(.{
+        .root_source_file = b.path("examples/small/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = host_imports,
+    });
+    const small_exe = b.addExecutable(.{ .name = "zer0-small", .root_module = small_module });
+    examples.dependOn(&b.addInstallArtifact(small_exe, .{}).step);
+    for (@import("examples/small/names.zig").all) |name| {
+        const launch = b.addRunArtifact(small_exe);
+        launch.addArg(name);
+        launch.addPassthruArgs();
+        b.step(b.fmt("run-{s}", .{name}), b.fmt("Run {s}", .{name})).dependOn(&launch.step);
+    }
     const exe = b.addExecutable(.{ .name = "zer0", .root_module = b.createModule(.{ .root_source_file = b.path("examples/afterglow.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "zer0", .module = lib }} }) });
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
@@ -323,6 +338,10 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     check.dependOn(&b.addRunArtifact(document_tests).step);
+    // So do the small examples.
+    const small_tests = b.addRunArtifact(b.addTest(.{ .name = "small-example-tests", .root_module = small_module }));
+    check.dependOn(&small_tests.step);
+    b.step("test-small", "Run the tests kept in the small examples").dependOn(&small_tests.step);
 
     const probe_exe = b.addExecutable(.{
         .name = "vulkan-regression",

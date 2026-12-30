@@ -827,7 +827,7 @@ pub const FieldRegistry = struct {
         const entry = try self.ensureField(tree, mount);
         const disp = try entry.ensureDisplayText(self.allocator);
         // Before its first layout a text area has no width to wrap at. It is
-        // shaped once it has one, see `reflowMultiline`.
+        // shaped once it has one, see `reflow`.
         if (entry.field.multiline and entry.shaped == null) {
             if (tree.resolveConst(mount)) |hn| if (hn.rect.size.width <= 0) return false;
         }
@@ -855,18 +855,21 @@ pub const FieldRegistry = struct {
         return reshaped;
     }
 
-    /// Reshape multi-line fields whose box changed size in the layout that
-    /// just ran: their wrapping depends on the width, which the shaping
-    /// before layout could only guess. Returns whether any reshaped.
-    pub fn reflowMultiline(self: *FieldRegistry, text_engine: *renderer_mod.TextEngine, tree: *ui.tree.MountTree, family: ?[]const u8) !bool {
+    /// Fit the text of fields whose box changed size in the layout that just
+    /// ran, since the shaping before it could only guess the width. Multi-line
+    /// fields wrap again; the others only scroll. Returns whether any reshaped.
+    pub fn reflow(self: *FieldRegistry, text_engine: *renderer_mod.TextEngine, tree: *ui.tree.MountTree, family: ?[]const u8) !bool {
         var any = false;
         var it = self.entries.iterator();
         while (it.next()) |kv| {
             const entry = kv.value_ptr;
-            if (!entry.field.multiline) continue;
             const hn = tree.resolveConst(kv.key_ptr.*) orelse continue;
             if (!hn.isVisible()) continue;
             const inner_w = @max(hn.rect.size.width - entry.pad_x * 2, 16.0);
+            if (!entry.field.multiline) {
+                if (inner_w != entry.last_inner_w) entry.revealCaret(inner_w);
+                continue;
+            }
             const inner_h = @max(hn.rect.size.height - entry.pad_y * 2, 8.0);
             if (inner_w == entry.last_inner_w and inner_h == entry.last_inner_h) continue;
             const explicit: ?f32 = if (tree.propOf(kv.key_ptr.*, .font_size)) |p| p.f32_val else null;

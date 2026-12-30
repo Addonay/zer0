@@ -382,7 +382,12 @@ pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.Scene
                     const w = @max(ln.width, 1.0);
                     const ang = std.math.atan2(@as(f64, dy), @as(f64, dx));
                     const ltx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(ln.from.x, ln.from.y, 0).mul(scene.geometry.Mat4.rotationZ(ang)));
-                    try snap.paint.emitSolidRect(ltx, clip, c.eff, core.geometry.Rect.init(0, -w * 0.5, len, w), lin(ln.color, srgb), c.mount);
+                    const r = core.geometry.Rect.init(0, -w * 0.5, len, w);
+                    // A slanting line needs smooth edges, which only the
+                    // rounded box has. Level and upright ones stay crisp.
+                    if (dx != 0 and dy != 0) {
+                        try snap.paint.emitRoundedRect(ltx, clip, c.eff, .{ .rect = r, .radii = .uniform(0) }, lin(ln.color, srgb), c.mount);
+                    } else try snap.paint.emitSolidRect(ltx, clip, c.eff, r, lin(ln.color, srgb), c.mount);
                 }
             },
             .push_clip => |r| if (cd + 1 < clips.len) {

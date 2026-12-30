@@ -9,5 +9,8 @@ The upstream snapshots under .ref are excluded from builds. The following source
 | [Cozmic](https://github.com/Addonay/cozmic/tree/60f33b6259c4f76bcae2ea9335afb3835c8fc17d) | 0.3.0 | Pinned Zig package for Unicode handling. |
 | [Wuffs](https://github.com/google/wuffs) | 0.4.0-alpha.13+4116.20261212 | Pure Zig port in [src/images](src/images/README.md). The C reference is preserved in commit `7f39bd9`. See the [MIT license](src/images/LICENSE-MIT). |
 | [Roboto](https://github.com/googlefonts/roboto-2) | 2.138 | `src/tests/fonts/Roboto-Regular.ttf`, used only by the pixel goldens so they do not depend on installed fonts. Apache License 2.0. |
+| [Lilex](https://github.com/mishamyrt/Lilex) | as in GPUI's examples | `examples/small/assets/Lilex-Regular.ttf`, used by the typography example. SIL Open Font License 1.1, in `Lilex-OFL.txt` beside it. |
+
+The subjects of `examples/small` follow the examples of GPUI and its Zig port ZUI (Apache License 2.0 and MIT). The code is written for zer0 and the pictures were made for it.
 
 The Zig dependency pins follow the local ZUI build manifest for reproducibility. The sibling repositories are not build dependencies. The custom Afterglow shaders are separate from the imported GPU code.

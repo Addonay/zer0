@@ -462,6 +462,7 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer if (@hasDecl(App, "deinit")) self.app.deinit();
             // Work started below may still be running when a later step fails.
             errdefer self.handle_core.stopTasks();
+            errdefer self.images.stop();
             if (@hasDecl(App, "onStart")) try self.app.onStart(self.handle());
             self.graph.active_scope = prev_scope;
             _ = try self.scheduler.ensureScope(self.graph, self.host.tree.root_id, true, null, null);
@@ -498,7 +499,6 @@ pub fn UiRuntime(comptime App: type) type {
             self.focus_scratch.deinit(self.allocator);
             self.command_scratch.deinit(self.allocator);
             self.services.deinit(self.allocator);
-            self.handle_core.deinit();
             self.looks.deinit();
             self.widgets.deinit();
             self.portal_scratch.deinit(self.allocator);
@@ -512,6 +512,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.canvases.deinit(self.allocator);
             // Before the textures: the cache releases its own through them.
             self.images.deinit();
+            // After the cache, which waits for its decodes: one that is just
+            // finishing wakes the window through this.
+            self.handle_core.deinit();
             self.image_bindings.deinit(self.allocator);
             self.deinitMaterialBindings();
             self.materials.deinit();
@@ -854,13 +857,17 @@ pub fn UiRuntime(comptime App: type) type {
             tex.view = view;
         }
 
+        /// Pictures are sRGB. On an sRGB target the sampler decodes them to
+        /// linear light, as the target expects.
+        pub fn createPictureTexture(self: *Self, id: u32, width: u32, height: u32, pixels: []const u8) !void {
+            try self.createTextureWithFormat(id, width, height, if (self.last_target_is_srgb) .srgb8a8 else .rgba8, pixels);
+        }
+
         fn imageUploader(self: *Self) image_cache_mod.Uploader {
             const Fn = struct {
                 fn upload(raw: *anyopaque, id: u32, w: u32, h: u32, px: []const u8) anyerror!void {
                     const rt: *Self = @ptrCast(@alignCast(raw));
-                    // Pictures are sRGB. On an sRGB target the sampler decodes
-                    // them to linear light, as the target expects.
-                    try rt.createTextureWithFormat(id, w, h, if (rt.last_target_is_srgb) .srgb8a8 else .rgba8, px);
+                    try rt.createPictureTexture(id, w, h, px);
                 }
                 fn release(raw: *anyopaque, id: u32) void {
                     const rt: *Self = @ptrCast(@alignCast(raw));
@@ -3420,7 +3427,7 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
             try text_select.refresh(self);
-            if (try self.fields.reflowMultiline(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
+            if (try self.fields.reflow(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
             try self.labels.fitLines(&self.text, &self.host.tree, self.primary_family, self.host.layout.stats.layout_runs);
 
             const scene_t = profile_mod.mark(self.profile);

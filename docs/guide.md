@@ -341,6 +341,9 @@ alpha). Setting the same id again replaces the picture:
 try self.ui.?.setTexture(9, 2, 1, &.{ 255, 0, 0, 255, 0, 0, 255, 255 });
 ```
 
+`zer0.images` decodes picture files to pixels, for apps that need them, and
+gives the frames of an animation. `examples/small/gif.zig` plays a GIF this way.
+
 ## Menus, dialogs and popups
 
 Menus are built in the view. A menu returns `null` when it is closed, so its

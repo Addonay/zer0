@@ -11,6 +11,7 @@
 //! texture stays until the soft budget needs its room.
 const std = @import("std");
 const wuffs = @import("wuffs");
+const exif = @import("exif.zig");
 const ui = @import("../ui/root.zig");
 
 pub const Source = ui.image_source.Source;
@@ -140,6 +141,17 @@ pub const Job = struct {
             .max_dimension = self.limits.max_dimension,
             .max_pixel_bytes = pixel_bytes,
         });
+        const how = exif.orientation(bytes);
+        if (how == .normal) return;
+        if (self.cancelled.load(.acquire)) return error.Canceled;
+        const image = &self.image.?;
+        const upright = try exif.turned(a, image.pixels, image.width, image.height, how);
+        a.free(image.pixels);
+        image.pixels = upright;
+        if (how.swapsSides()) {
+            std.mem.swap(u32, &image.width, &image.height);
+            image.stride = @as(usize, image.width) * 4;
+        }
     }
 };
 
@@ -182,13 +194,19 @@ pub const ImageCache = struct {
     }
 
     /// Cancels and waits for every decode, then releases every texture.
-    pub fn deinit(self: *ImageCache) void {
+    /// Cancel every decode and wait until none runs. Nothing calls the waker
+    /// after this unless something new is requested.
+    pub fn stop(self: *ImageCache) void {
         var it = self.entries.valueIterator();
         while (it.next()) |e| if (e.job) |j| j.cancelled.store(true, .release);
         self.tasks.cancel(self.io);
+    }
+
+    pub fn deinit(self: *ImageCache) void {
+        self.stop();
         for (self.done.items) |j| j.destroy();
         self.done.deinit(self.allocator);
-        it = self.entries.valueIterator();
+        var it = self.entries.valueIterator();
         while (it.next()) |e| if (e.texture_id != 0) self.uploader.release(self.uploader.ctx, e.texture_id);
         self.entries.deinit(self.allocator);
         self.free_textures.deinit(self.allocator);

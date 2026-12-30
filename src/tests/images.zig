@@ -247,3 +247,37 @@ test "an icon with a texture id paints that texture" {
     }
     try std.testing.expect(found);
 }
+
+test "a window closes while its picture is still decoding" {
+    // Large enough that the worker is still at it when the window goes, and
+    // reports to the window's image cache while that is being taken down.
+    const png = try image_cache.testPng(std.testing.allocator, 1400, 1400);
+    defer std.testing.allocator.free(png);
+    for (0..3) |_| {
+        var h = try H.init(std.testing.allocator, std.testing.io, .init(200, 200));
+        defer h.deinit();
+        h.app().bytes = png;
+        h.app().show = true;
+        try rebuild(&h);
+    }
+}
+
+test "a photo is shown the right way up, as its EXIF note says" {
+    var h = try H.init(std.testing.allocator, std.testing.io, .init(300, 300));
+    defer h.deinit();
+    h.app().bytes = @embedFile("assets/turned.jpg");
+    h.app().show = true;
+    h.app().sized = false;
+    try rebuild(&h);
+    h.rt.awaitImages();
+    try h.frame();
+    try h.frame();
+    // Stored 32 wide and 16 high; it takes 16 by 32.
+    const r = try h.rectOf(.pic);
+    try expectRect(.init(r.origin.x, r.origin.y, 16, 32), r);
+    const e = h.rt.imageEntry(try h.find(.pic)).?;
+    const px = h.rt.owned_textures.get(e.texture_id).?.pixels;
+    // Red at the top, blue at the bottom.
+    try std.testing.expect(px[0] > 200 and px[2] < 60);
+    try std.testing.expect(px[px.len - 4] < 60 and px[px.len - 2] > 200);
+}

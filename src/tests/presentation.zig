@@ -299,6 +299,13 @@ test "the handle sets, replaces and removes pixels, and tells the time" {
     try ui_handle.setTexture(3, 2, 1, &.{ 255, 0, 0, 255, 0, 255, 0, 255 });
     try h.frame();
     try expectEqual(@as(u32, 2), h.rt.owned_textures.get(3).?.width);
+    // Shown as a picture file with the same pixels would be: on an sRGB target
+    // both are decoded by the sampler.
+    try expectEqual(.rgba8, h.rt.owned_textures.get(3).?.format);
+    h.rt.last_target_is_srgb = true;
+    try ui_handle.setTexture(3, 1, 1, &.{ 128, 128, 128, 255 });
+    try h.rt.pump(.fromNs(h.now_ns));
+    try expectEqual(.srgb8a8, h.rt.owned_textures.get(3).?.format);
     ui_handle.removeTexture(3);
     try h.frame();
     try expect(!h.rt.owned_textures.contains(3));
@@ -371,4 +378,44 @@ test "a long line ends in an ellipsis in the first frame, and is whole again whe
     try expect(title.label.measured_width <= 200);
     try h.resize(.init(900, 400));
     try expect(title.label.measured_width > 250);
+}
+
+const Named = struct {
+    pub const Action = union(enum) { none };
+    pub fn init(_: *reactive.Graph) !Named {
+        return .{};
+    }
+    pub fn view(_: *Named, v: *ui.View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8 });
+        try root.textField(.name, .{ .initial_text = "editable", .width = .{ .px = 280 } });
+        try root.canvasWith(.lines, .{ .width = .{ .px = 100 }, .height = .{ .px = 100 }, .paint_fn = paint });
+    }
+    fn paint(_: ?*anyopaque, list: *ui.PaintList) anyerror!void {
+        try list.line(.init(0, 10), .init(100, 10), .white, 2);
+        try list.line(.init(0, 100), .init(100, 0), .white, 2);
+    }
+    pub fn onAction(_: *Named, _: Action) !void {}
+};
+
+test "a field that fits its text shows all of it from the first frame" {
+    var h = try testing.Harness(Named).init(a, io, .init(320, 200));
+    defer h.deinit();
+    const field = h.rt.fields.entries.getPtr(try h.find(.name)).?;
+    try expect(field.caret_x > 20);
+    try expectEqual(0, field.scroll_x);
+}
+
+test "slanting canvas lines get smooth edges, level ones stay crisp" {
+    var h = try testing.Harness(Named).init(a, io, .init(320, 200));
+    defer h.deinit();
+    const canvas = try h.find(.lines);
+    var level: usize = 0;
+    var slanting: usize = 0;
+    for (h.rt.displayed_snap.?.paint.ops.items) |op| {
+        if (!op.mount.eql(canvas)) continue;
+        if (op.kind == .rect) level += 1;
+        if (op.kind == .rounded_rect) slanting += 1;
+    }
+    try expectEqual(1, level);
+    try expectEqual(1, slanting);
 }

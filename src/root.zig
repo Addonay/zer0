@@ -83,6 +83,9 @@ pub const os = @import("os/root.zig");
 
 // Custom hosts and fullscreen shaders
 pub const scene = @import("scene/root.zig");
+/// Reading and writing picture files. `View.image` does this by itself; this is
+/// for apps that want the pixels, or an animation's frames.
+pub const images = @import("wuffs");
 pub const renderer = @import("renderer/root.zig");
 pub const surface = @import("surface/root.zig");
 
