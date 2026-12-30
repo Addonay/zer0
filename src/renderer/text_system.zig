@@ -49,10 +49,31 @@ const AtlasPage = struct {
     }
 
     fn deinit(self: *AtlasPage, dev: *gpu.Device) void {
-        dev.destroy(self.view);
-        dev.destroy(self.staging);
-        dev.destroy(self.atlas.gpu_image);
+        self.releaseGpu(dev);
         self.atlas.deinit();
+    }
+
+    fn releaseGpu(self: *AtlasPage, dev: *gpu.Device) void {
+        if (self.view != .invalid) dev.destroy(self.view);
+        if (self.staging != .invalid) dev.destroy(self.staging);
+        if (self.atlas.gpu_image != .invalid) dev.destroy(self.atlas.gpu_image);
+        self.view = .invalid;
+        self.staging = .invalid;
+        self.atlas.gpu_image = .invalid;
+    }
+
+    fn adoptGpu(self: *AtlasPage, dev: *gpu.Device) !void {
+        self.atlas.gpu_image = try dev.createImage(.{
+            .width = self.atlas.width,
+            .height = self.atlas.height,
+            .format = if (self.atlas.bytes_per_pixel == 4) .rgba8 else .r8,
+            .usage = .{ .writes = .copy },
+        });
+        self.staging = try dev.createBuffer(.{
+            .size = self.atlas.pixels.len,
+            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
+        });
+        self.view = try dev.createView(.{ .texture = .{ .image = self.atlas.gpu_image } });
     }
 };
 
@@ -145,6 +166,60 @@ pub const TextEngine = struct {
         if (self.atlas_img != .invalid) self.dev.destroy(self.atlas_img);
         self.atlas.deinit();
         self.* = undefined;
+    }
+
+    /// The device was lost: destroy the atlas textures on it. The glyph
+    /// pixels stay in the CPU atlases, so nothing is rasterized again.
+    pub fn releaseGpu(self: *TextEngine) void {
+        for (self.pages.items) |*page| page.releaseGpu(self.dev);
+        if (self.atlas_sampler != .invalid) self.dev.destroy(self.atlas_sampler);
+        if (self.atlas_view != .invalid) self.dev.destroy(self.atlas_view);
+        if (self.atlas_staging != .invalid) self.dev.destroy(self.atlas_staging);
+        if (self.atlas_img != .invalid) self.dev.destroy(self.atlas_img);
+        self.atlas_sampler = .invalid;
+        self.atlas_view = .invalid;
+        self.atlas_staging = .invalid;
+        self.atlas_img = .invalid;
+        self.atlas.gpu_image = .invalid;
+    }
+
+    /// Create the atlas textures on a new device and mark every page wholly
+    /// dirty, so the next `syncAtlasToGpu` uploads all glyphs again. Cached
+    /// glyphs keep their places and texture ids.
+    pub fn adoptGpu(self: *TextEngine, dev: *gpu.Device) !void {
+        self.dev = dev;
+        self.atlas_img = try dev.createImage(.{
+            .width = self.atlas.width,
+            .height = self.atlas.height,
+            .format = .r8,
+            .usage = .{ .writes = .copy },
+            .label = "zer0_glyph_atlas_r8",
+        });
+        self.atlas.gpu_image = self.atlas_img;
+        self.atlas_staging = try dev.createBuffer(.{
+            .size = self.atlas.pixels.len,
+            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
+            .label = "zer0_glyph_atlas_staging",
+        });
+        self.atlas_view = try dev.createView(.{ .texture = .{ .image = self.atlas_img } });
+        self.atlas_sampler = try dev.createSampler(.{
+            .min_filter = .linear,
+            .mag_filter = .linear,
+            .mipmap_filter = .nearest,
+            .wrap_u = .clamp_to_edge,
+            .wrap_v = .clamp_to_edge,
+            .label = "zer0_glyph_atlas_smp",
+        });
+        try markWhole(&self.atlas);
+        for (self.pages.items) |*page| {
+            try page.adoptGpu(dev);
+            try markWhole(&page.atlas);
+        }
+    }
+
+    fn markWhole(atlas: *atlas_mod.TextureAtlas) !void {
+        atlas.dirty_regions.clearRetainingCapacity();
+        try atlas.dirty_regions.append(atlas.allocator, .{ .x = 0, .y = 0, .w = atlas.width, .h = atlas.height });
     }
 
     /// Re-bind `swash.raster` pointer after moving `TextEngine` into final storage.

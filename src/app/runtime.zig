@@ -60,6 +60,8 @@ pub const RuntimeStats = struct {
     displayed_promotions: u64 = 0,
     motions_pruned: u64 = 0,
     scopes_pruned: u64 = 0,
+    /// Times the GPU device was lost and everything was rebuilt on a new one.
+    device_resets: u64 = 0,
 };
 
 const PendingActionKey = struct {
@@ -75,10 +77,29 @@ const ActionKey = struct {
 pub const dark_theme = types.dark_theme;
 pub const light_theme = types.light_theme;
 
-const OwnedTexture = struct {
+pub const OwnedTexture = struct {
     image: gpu.Image,
     view: gpu.View,
     staging: gpu.Buffer,
+    /// A copy of what was uploaded, so a lost device's textures come back.
+    pixels: []u8,
+    width: u32,
+    height: u32,
+    format: gpu.PixelFormat,
+
+    pub fn releaseGpu(self: *OwnedTexture, dev: *gpu.Device) void {
+        if (self.view != .invalid) dev.destroy(self.view);
+        if (self.staging != .invalid) dev.destroy(self.staging);
+        if (self.image != .invalid) dev.destroy(self.image);
+        self.view = .invalid;
+        self.staging = .invalid;
+        self.image = .invalid;
+    }
+
+    fn deinit(self: *OwnedTexture, dev: *gpu.Device, allocator: std.mem.Allocator) void {
+        self.releaseGpu(dev);
+        allocator.free(self.pixels);
+    }
 };
 
 const PortalRecord = widgets_mod.PortalRecord;
@@ -386,11 +407,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         fn deinitOwnedTextures(self: *Self) void {
             var it = self.owned_textures.valueIterator();
-            while (it.next()) |ot| {
-                if (ot.view != .invalid) self.dev.destroy(ot.view);
-                if (ot.staging != .invalid) self.dev.destroy(ot.staging);
-                if (ot.image != .invalid) self.dev.destroy(ot.image);
-            }
+            while (it.next()) |ot| ot.deinit(self.dev, self.allocator);
             self.owned_textures.deinit(self.allocator);
         }
 
@@ -529,9 +546,8 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn unregisterTexture(self: *Self, id: u32) void {
             _ = self.user_textures.remove(id);
             if (self.owned_textures.fetchRemove(id)) |kv| {
-                if (kv.value.view != .invalid) self.dev.destroy(kv.value.view);
-                if (kv.value.staging != .invalid) self.dev.destroy(kv.value.staging);
-                if (kv.value.image != .invalid) self.dev.destroy(kv.value.image);
+                var ot = kv.value;
+                ot.deinit(self.dev, self.allocator);
             }
             self.needs_paint = true;
         }
@@ -560,7 +576,29 @@ pub fn UiRuntime(comptime App: type) type {
             if (width == 0 or height == 0) return error.InvalidExtent;
             const expected_len = try std.math.mul(usize, try std.math.mul(usize, width, height), 4);
             if (pixels_rgba.len < expected_len) return error.InvalidExtent;
+            const copy = try self.allocator.dupe(u8, pixels_rgba[0..expected_len]);
+            errdefer self.allocator.free(copy);
+            var tex: OwnedTexture = .{ .image = .invalid, .view = .invalid, .staging = .invalid, .pixels = copy, .width = width, .height = height, .format = format };
+            try self.uploadOwnedTexture(&tex);
+            errdefer tex.releaseGpu(self.dev);
+            try self.owned_textures.ensureUnusedCapacity(self.allocator, 1);
+            try self.user_textures.ensureUnusedCapacity(self.allocator, 1);
+            if (self.owned_textures.fetchRemove(id)) |old| {
+                var o = old.value;
+                o.deinit(self.dev, self.allocator);
+            }
+            self.owned_textures.putAssumeCapacity(id, tex);
+            self.user_textures.putAssumeCapacity(id, .{ .view = tex.view, .sampler = self.renderer.sampler_linear });
+            self.needs_paint = true;
+        }
 
+        /// Create `tex`'s GPU objects on the current device from its pixels.
+        pub fn uploadOwnedTexture(self: *Self, tex: *OwnedTexture) !void {
+            const width = tex.width;
+            const height = tex.height;
+            const format = tex.format;
+            const expected_len = tex.pixels.len;
+            const pixels_rgba = tex.pixels;
             const img = try self.dev.createImage(.{
                 .width = width,
                 .height = height,
@@ -576,11 +614,6 @@ pub fn UiRuntime(comptime App: type) type {
             });
             errdefer self.dev.destroy(staging);
             const view = try self.dev.createView(.{ .texture = .{ .image = img } });
-            errdefer self.dev.destroy(view);
-
-            try self.owned_textures.ensureUnusedCapacity(self.allocator, 1);
-            try self.user_textures.ensureUnusedCapacity(self.allocator, 1);
-
             self.dev.writeBuffer(staging, 0, pixels_rgba[0..expected_len]);
             self.dev.copyBufferToImage(.{
                 .src = staging,
@@ -588,15 +621,9 @@ pub fn UiRuntime(comptime App: type) type {
                 .region = .{ .width = width, .height = height },
                 .layout = .{ .bytes_per_row = width * 4 },
             });
-
-            if (self.owned_textures.fetchRemove(id)) |old| {
-                if (old.value.view != .invalid) self.dev.destroy(old.value.view);
-                if (old.value.staging != .invalid) self.dev.destroy(old.value.staging);
-                if (old.value.image != .invalid) self.dev.destroy(old.value.image);
-            }
-            self.owned_textures.putAssumeCapacity(id, .{ .image = img, .view = view, .staging = staging });
-            self.user_textures.putAssumeCapacity(id, .{ .view = view, .sampler = self.renderer.sampler_linear });
-            self.needs_paint = true;
+            tex.image = img;
+            tex.staging = staging;
+            tex.view = view;
         }
 
         fn combinedTextureResolver(self: *Self) renderer_mod.gpu_renderer.TextureResolver {

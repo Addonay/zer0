@@ -101,6 +101,12 @@ else
     fail "counter runs without a bus" "see $DIR/nobus.log"
 fi
 
+if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none timeout 30 ./zig-out/bin/zer0-counter --smoke --trace --lose-device >"$DIR/lose.log" 2>&1 && grep -q '^DEVICE recovered resets=1' "$DIR/lose.log" && grep -q '^presented 6 frames' "$DIR/lose.log"; then
+    pass "a lost GPU device is rebuilt and the counter keeps presenting"
+else
+    fail "a lost GPU device is rebuilt and the counter keeps presenting" "see $DIR/lose.log"
+fi
+
 echo "== private session bus and at-spi2-core"
 dbus-daemon --session --address="unix:path=$DIR/bus" --nofork --print-address >"$DIR/address" 2>"$DIR/daemon.log" &
 PIDS+=($!)
