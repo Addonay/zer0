@@ -1,0 +1,938 @@
+//! The runtime's side of the built-in widgets: placing floating surfaces,
+//! closing them, moving focus with the arrow keys, menus that follow the
+//! pointer, timers, tooltips, toasts, and the calls an app makes through
+//! `zer0.Ui`. Every function takes the `UiRuntime` it works for.
+const std = @import("std");
+const core = @import("../core/root.zig");
+const ui = @import("../ui/root.zig");
+const scene = @import("../scene/root.zig");
+const renderer_mod = @import("../renderer/root.zig");
+const scene_prep = @import("scene_prep.zig");
+const ui_handle = @import("ui_handle.zig");
+
+const MountId = ui.ids.MountId;
+const Rect = core.geometry.Rect;
+const Overlay = ui.widget.Overlay;
+const Intent = ui.widget.Intent;
+const HotNode = ui.hot_node.HotNode;
+const none_slot = ui.hot_node.none_slot;
+const ms = std.time.ns_per_ms;
+
+pub const PortalRecord = struct {
+    mount: MountId,
+    overlay_id: ui.ids.OverlayId,
+    opener_focus: MountId,
+    config: Overlay = .{},
+    /// Widget state that keeps it open, cleared when it goes away.
+    state: ?ui.widget.PathId = null,
+};
+
+pub fn Timer(comptime Action: type) type {
+    return struct {
+        id: u64,
+        delay_ns: u64,
+        /// Unset until the next `advance`: input handlers do not know the
+        /// time, only that the wait starts now.
+        deadline: ?i64 = null,
+        repeat: bool = false,
+        what: union(enum) { action: Action, tip, menu_hover, toast: u64, typeahead },
+    };
+}
+
+pub const Toast = struct {
+    id: u64,
+    data: ui_handle.ToastData,
+};
+
+/// Ids above every timer an app can start.
+const tip_timer: u64 = std.math.maxInt(u64);
+const hover_timer: u64 = tip_timer - 1;
+const typeahead_timer: u64 = tip_timer - 2;
+const toast_timers: u64 = 1 << 62;
+
+pub const Tip = struct {
+    mount: MountId = MountId.invalid(),
+    visible: bool = false,
+    /// Another tip was showing a moment ago, so the next needs no delay.
+    warm_until: i64 = 0,
+    label: ?renderer_mod.ShapedLabel = null,
+};
+
+// ---- timers ----
+
+pub fn startTimer(rt: anytype, timer: @TypeOf(rt.timers.items[0])) !void {
+    stopTimer(rt, timer.id);
+    try rt.timers.append(rt.allocator, timer);
+}
+
+pub fn stopTimer(rt: anytype, id: u64) void {
+    for (rt.timers.items, 0..) |t, i| if (t.id == id) {
+        _ = rt.timers.orderedRemove(i);
+        return;
+    };
+}
+
+/// Move the clock to `now` and fire what is due.
+pub fn advance(rt: anytype, now: core.time.Instant) !void {
+    rt.now = now;
+    for (rt.timers.items) |*t| {
+        if (t.deadline == null) t.deadline = now.ns +| @as(i64, @intCast(@min(t.delay_ns, std.math.maxInt(i63))));
+    }
+    // A callback may start or stop timers, so look again after each one. The
+    // bound keeps a timer that restarts itself from holding the frame.
+    var fired: usize = 0;
+    while (fired < 256) : (fired += 1) {
+        var due: ?usize = null;
+        for (rt.timers.items, 0..) |t, i| {
+            const d = t.deadline orelse continue;
+            if (d > now.ns) continue;
+            if (due == null or d < rt.timers.items[due.?].deadline.?) due = i;
+        }
+        const i = due orelse break;
+        const t = rt.timers.items[i];
+        if (t.repeat) {
+            // Skip beats missed while asleep instead of firing them in a burst.
+            const step: i64 = @intCast(t.delay_ns);
+            const late = @divFloor(now.ns - t.deadline.?, step);
+            rt.timers.items[i].deadline = t.deadline.? + (late + 1) * step;
+        } else _ = rt.timers.orderedRemove(i);
+        switch (t.what) {
+            .action => |a| {
+                try rt.app.onAction(a);
+                _ = try rt.graph.flushBindings();
+                if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+            },
+            .tip => showTip(rt),
+            .menu_hover => try settleMenuHover(rt),
+            .toast => |id| closeToast(rt, id),
+            .typeahead => rt.typeahead_len = 0,
+        }
+        rt.needs_paint = true;
+    }
+}
+
+/// Nanoseconds until something is due, or null when nothing is waiting.
+pub fn nextWake(rt: anytype, now_ns: i64) ?u64 {
+    var best: ?u64 = null;
+    for (rt.timers.items) |t| {
+        const left: u64 = if (t.deadline) |d| @intCast(@max(0, d - now_ns)) else 0;
+        best = @min(best orelse left, left);
+    }
+    return best;
+}
+
+// ---- geometry ----
+
+/// Where a widget is in the window, scrolling and offsets included.
+pub fn windowRect(rt: anytype, mount: MountId) ?Rect {
+    const tree = &rt.host.tree;
+    const leaf = tree.resolveConst(mount) orelse return null;
+    var x: f32 = 0;
+    var y: f32 = 0;
+    var cur = mount;
+    var guard: usize = 0;
+    while (guard < 1024) : (guard += 1) {
+        const hn = tree.resolveConst(cur) orelse return null;
+        x += hn.rect.origin.x;
+        y += rt.virtual_host.row_offsets.get(cur) orelse hn.rect.origin.y;
+        if (tree.propOf(cur, .translate_x)) |v| x += v.f32_val;
+        if (tree.propOf(cur, .translate_y)) |v| y += v.f32_val;
+        // A floating surface already stands in window coordinates.
+        if ((hn.flags & HotNode.flag_portal) != 0 or hn.parent == none_slot) break;
+        const pn = tree.hot.items[hn.parent];
+        cur = MountId.init(hn.parent, pn.generation);
+        if (pn.kindId() == .scroll) {
+            x -= rt.scroll.getOffsetX(cur);
+            y -= rt.scroll.getOffset(cur);
+        }
+    }
+    return Rect.init(x, y, leaf.rect.size.width, leaf.rect.size.height);
+}
+
+pub fn overlayConfig(tree: *const ui.MountTree, mount: MountId) Overlay {
+    return if (tree.propOf(mount, .overlay)) |v| v.overlay_val else .{};
+}
+
+fn anchorOf(tree: *const ui.MountTree, mount: MountId, kind: Overlay.Anchor) ?MountId {
+    const hn = tree.resolveConst(mount) orelse return null;
+    if (kind == .previous) {
+        var slot = hn.prev_sibling;
+        while (slot != none_slot) {
+            const n = tree.hot.items[slot];
+            if (n.isVisible() and (n.flags & HotNode.flag_portal) == 0) return MountId.init(slot, n.generation);
+            slot = n.prev_sibling;
+        }
+    }
+    if (hn.parent == none_slot) return null;
+    return MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+}
+
+fn anchorRect(rt: anytype, mount: MountId, cfg: Overlay) ?Rect {
+    return switch (cfg.anchor) {
+        .center, .window => null,
+        .point => Rect.init(cfg.x, cfg.y, 0, 0),
+        .previous, .parent => windowRect(rt, anchorOf(&rt.host.tree, mount, cfg.anchor) orelse return null),
+    };
+}
+
+const margin: f32 = 8;
+
+/// Tell the layout how much room each anchored surface has. True when a limit
+/// changed and the layout must run again.
+pub fn limitOverlays(rt: anytype) !bool {
+    var changed = false;
+    const vh = rt.host.viewport.height;
+    for (rt.portal_records.items) |rec| {
+        const a = anchorRect(rt, rec.mount, rec.config) orelse {
+            changed = try rt.host.layout.setFloatingLimits(&rt.host.tree, rec.mount, 0, @max(40, vh - margin * 2)) or changed;
+            continue;
+        };
+        const gap: f32 = @floatFromInt(rec.config.gap);
+        const room = switch (rec.config.side) {
+            .left, .right => vh - margin * 2,
+            .top, .bottom => @max(vh - margin - (a.bottom() + gap), a.origin.y - gap - margin),
+        };
+        changed = try rt.host.layout.setFloatingLimits(
+            &rt.host.tree,
+            rec.mount,
+            if (rec.config.flags.match_width) a.size.width else 0,
+            @max(40, @min(room, vh - margin * 2)),
+        ) or changed;
+    }
+    return changed;
+}
+
+/// Put every floating surface where it belongs. Anchors move with scrolling,
+/// so this runs every frame, not only after a layout.
+pub fn placeOverlays(rt: anytype) void {
+    const vp = Rect.init(0, 0, rt.host.viewport.width, rt.host.viewport.height);
+    // Records are in opening order, so the menu a submenu hangs from is first.
+    for (rt.portal_records.items) |rec| {
+        const a = anchorRect(rt, rec.mount, rec.config);
+        const hn = rt.host.tree.resolve(rec.mount) orelse continue;
+        const size = hn.rect.size;
+        const at: core.geometry.Point = if (a) |anchor|
+            ui.floating.solve(anchor, size, vp, .{
+                .side = rec.config.side,
+                .alignment = rec.config.alignment,
+                .gap = @floatFromInt(rec.config.gap),
+                .viewport_margin = margin,
+            }).rect.origin
+        else if (rec.config.anchor == .window)
+            windowEdge(rec.config, size, vp)
+        else
+            .init(@max(12, (vp.size.width - size.width) * 0.5), @max(12, (vp.size.height - size.height) * 0.5));
+        if (at.x != hn.rect.origin.x or at.y != hn.rect.origin.y) {
+            hn.rect.origin = at;
+            rt.host.tree.dirty_summary.insert(.semantics);
+        }
+    }
+}
+
+fn windowEdge(cfg: Overlay, size: core.geometry.Size, vp: Rect) core.geometry.Point {
+    const g: f32 = @floatFromInt(cfg.gap);
+    const along = struct {
+        fn f(alignment: ui.floating.Alignment, room: f32, len: f32, gap: f32) f32 {
+            return switch (alignment) {
+                .start => gap,
+                .center => (room - len) * 0.5,
+                .end => room - len - gap,
+            };
+        }
+    }.f;
+    return switch (cfg.side) {
+        .top => .init(along(cfg.alignment, vp.size.width, size.width, g), g),
+        .bottom => .init(along(cfg.alignment, vp.size.width, size.width, g), vp.size.height - size.height - g),
+        .left => .init(g, along(cfg.alignment, vp.size.height, size.height, g)),
+        .right => .init(vp.size.width - size.width - g, along(cfg.alignment, vp.size.height, size.height, g)),
+    };
+}
+
+// ---- opening and closing ----
+
+fn isShown(tree: *const ui.MountTree, mount: MountId) bool {
+    var slot = mount.slot;
+    if (!tree.isAlive(mount)) return false;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if (!n.isVisible()) return false;
+        slot = n.parent;
+    }
+    return true;
+}
+
+fn policyOf(cfg: Overlay) ui.overlay.DismissPolicy {
+    const f = cfg.flags;
+    return .{
+        .escape = f.escape and !f.passive,
+        .outside_click = f.outside_click and !f.passive,
+        .modal = f.modal and !f.passive,
+        .chain = f.menu,
+        .passive = f.passive,
+    };
+}
+
+/// The floating surface a widget is in.
+pub fn overlayOf(tree: *const ui.MountTree, mount: MountId) ?MountId {
+    var slot = mount.slot;
+    if (!tree.isAlive(mount)) return null;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if ((n.flags & HotNode.flag_portal) != 0) return MountId.init(slot, n.generation);
+        slot = n.parent;
+    }
+    return null;
+}
+
+fn recordOf(rt: anytype, mount: MountId) ?*PortalRecord {
+    for (rt.portal_records.items) |*r| if (r.mount.eql(mount)) return r;
+    return null;
+}
+
+/// After a build: forget surfaces that went away, giving focus back to what
+/// opened them, and take in new ones, moving focus into them.
+pub fn syncPortalRecords(rt: anytype) void {
+    const tree = &rt.host.tree;
+    var give_back = MountId.invalid();
+    var i = rt.portal_records.items.len;
+    while (i > 0) {
+        i -= 1;
+        const rec = rt.portal_records.items[i];
+        if (isShown(tree, rec.mount)) continue;
+        _ = rt.host.overlays.close(rec.overlay_id);
+        if (rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
+        if (rec.state) |path| if (rt.widgets.map.getPtr(path)) |s| {
+            s.open = false;
+        };
+        _ = rt.portal_records.orderedRemove(i);
+    }
+    if (give_back.isValid()) _ = rt.host.focus.setFocus(tree, give_back);
+
+    // Parents before the surfaces that hang from them.
+    var added = true;
+    while (added) {
+        added = false;
+        for (tree.hot.items, 0..) |hn, slot| {
+            if (!hn.isAlive() or (hn.flags & HotNode.flag_portal) == 0) continue;
+            const mount = MountId.init(@intCast(slot), hn.generation);
+            if (recordOf(rt, mount)) |rec| {
+                rec.config = overlayConfig(tree, mount);
+                rec.state = closingState(tree, mount);
+                continue;
+            }
+            if (!isShown(tree, mount)) continue;
+            if (hn.parent != none_slot) {
+                if (overlayOf(tree, MountId.init(hn.parent, tree.hot.items[hn.parent].generation))) |outer| {
+                    if (recordOf(rt, outer) == null) continue;
+                }
+            }
+            const cfg = overlayConfig(tree, mount);
+            const before = rt.host.focus.current();
+            const oid = rt.host.overlays.push(mount, hn.rect, policyOf(cfg), ui.ids.FocusId.invalid(), ui.ids.OverlayId.invalid()) catch continue;
+            rt.portal_records.append(rt.allocator, .{
+                .mount = mount,
+                .overlay_id = oid,
+                .opener_focus = if (cfg.flags.takes_focus and !rt.isDescendantOf(before, mount)) before else MountId.invalid(),
+                .config = cfg,
+                .state = closingState(tree, mount),
+            }) catch {
+                _ = rt.host.overlays.close(oid);
+                continue;
+            };
+            added = true;
+            // A submenu that opened under the pointer leaves focus on its item.
+            if (cfg.flags.takes_focus and !(cfg.flags.menu and rt.opened_by_hover)) {
+                if (firstFocus(rt, mount)) |f| {
+                    _ = rt.host.focus.setFocus(tree, f);
+                    if (!cfg.flags.menu or rt.last_input_key) rt.keyboard_focus_visible = true;
+                    rt.pending_reveal_focus = true;
+                }
+            }
+        }
+    }
+    rt.opened_by_hover = false;
+    confineFocus(rt);
+}
+
+fn closingState(tree: *const ui.MountTree, mount: MountId) ?ui.widget.PathId {
+    const v = tree.propOf(mount, .on_dismiss) orelse return null;
+    return if (v.intent.op == .close) v.intent.target else null;
+}
+
+fn confineFocus(rt: anytype) void {
+    rt.host.focus.confine_to = MountId.invalid();
+    var i = rt.portal_records.items.len;
+    while (i > 0) {
+        i -= 1;
+        const rec = rt.portal_records.items[i];
+        if (!rec.config.flags.takes_focus) continue;
+        rt.host.focus.confine_to = rec.mount;
+        return;
+    }
+}
+
+/// The selected control if there is one, else the first.
+fn firstFocus(rt: anytype, root: MountId) ?MountId {
+    const items = focusables(rt, root) catch return rt.findFirstFocusable(root);
+    for (items) |m| {
+        if ((rt.host.tree.resolveConst(m).?.flags & HotNode.flag_selected) != 0) return m;
+    }
+    return if (items.len > 0) items[0] else null;
+}
+
+/// A surface the app was asked to close but kept is still open: take presses
+/// and Escape for it again.
+pub fn restoreKept(rt: anytype) void {
+    for (rt.portal_records.items) |*rec| {
+        for (rt.host.overlays.entries.items) |e| {
+            if (e.id.eql(rec.overlay_id)) break;
+        } else {
+            const hn = rt.host.tree.resolveConst(rec.mount) orelse continue;
+            rec.overlay_id = rt.host.overlays.push(rec.mount, hn.rect, policyOf(rec.config), ui.ids.FocusId.invalid(), ui.ids.OverlayId.invalid()) catch continue;
+        }
+    }
+}
+
+/// Whether an open modal surface covers what the pointer is over.
+pub fn blockedByModal(rt: anytype, target: MountId) bool {
+    var i = rt.host.overlays.entries.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = rt.host.overlays.entries.items[i];
+        if (rt.isDescendantOf(target, e.mount)) return false;
+        if (e.policy.modal) return true;
+    }
+    return false;
+}
+
+/// Close every open menu, the deepest first.
+pub fn closeMenus(rt: anytype) !void {
+    var guard: usize = 0;
+    while (guard < 32) : (guard += 1) {
+        const top = rt.host.overlays.top() orelse return;
+        if (!top.policy.chain) return;
+        _ = rt.host.overlays.close(top.id);
+        _ = try rt.dispatchAction(top.mount, .dismiss);
+    }
+}
+
+pub fn intentTag(event: ui.descriptor.HandlerEvent) ?ui.props.PropTag {
+    return switch (event) {
+        .activate => .on_activate,
+        .secondary_activate => .on_secondary,
+        .dismiss => .on_dismiss,
+        .nav_up => .on_nav_up,
+        .nav_down => .on_nav_down,
+        .submit => .on_submit,
+        .text_change => .on_text_change,
+        else => null,
+    };
+}
+
+/// Carry out what a node reacts to `event` with. False when it does not.
+pub fn react(rt: anytype, mount: MountId, event: ui.descriptor.HandlerEvent) !bool {
+    const v = rt.host.tree.propOf(mount, intentTag(event) orelse return false) orelse return false;
+    try perform(rt, mount, v.intent);
+    return true;
+}
+
+pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
+    const w = &rt.widgets;
+    switch (in.op) {
+        .open => try w.setOpen(in.target, true),
+        .close => try w.setOpen(in.target, false),
+        .toggle => try w.setOpen(in.target, !w.get(in.target).open),
+        .open_here => {
+            const s = try w.ptr(in.target);
+            s.x = rt.pointer.x;
+            s.y = rt.pointer.y;
+            s.open = true;
+            w.changed = true;
+        },
+        .close_menus => try closeMenus(rt),
+        .set_value => try w.setValue(in.target, in.arg),
+        .add_value => try w.setValue(in.target, w.get(in.target).value +| in.arg),
+        .close_toast => closeToast(rt, @intCast(in.arg)),
+        .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
+        .clear_field => if (rt.host.tree.findPath(in.target)) |m| {
+            try rt.replaceFieldText(m, "");
+            try rt.dispatchTextChange(m);
+            _ = rt.host.focus.setFocus(&rt.host.tree, m);
+            rt.updateImeFocusFlag();
+        },
+    }
+    _ = mount;
+    if (w.changed) rt.needs_paint = true;
+}
+
+// ---- keys ----
+
+fn navContainer(tree: *const ui.MountTree, from: MountId) ?struct { mount: MountId, nav: ui.widget.Nav } {
+    var slot = from.slot;
+    if (!tree.isAlive(from)) return null;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        const m = MountId.init(slot, n.generation);
+        if (!m.eql(from)) {
+            if (tree.propOf(m, .nav)) |v| if (v.nav_val != .none) return .{ .mount = m, .nav = v.nav_val };
+        }
+        if ((n.flags & HotNode.flag_portal) != 0) return null;
+        slot = n.parent;
+    }
+    return null;
+}
+
+/// Focusable controls under `root` in order, without those inside floating
+/// surfaces hanging from it. Valid until the next call.
+fn focusables(rt: anytype, root: MountId) ![]const MountId {
+    rt.focus_scratch.clearRetainingCapacity();
+    try collect(rt, root, true);
+    return rt.focus_scratch.items;
+}
+
+fn collect(rt: anytype, mount: MountId, is_root: bool) !void {
+    const tree = &rt.host.tree;
+    const hn = tree.resolveConst(mount) orelse return;
+    if (!hn.isVisible() or (!is_root and (hn.flags & HotNode.flag_portal) != 0)) return;
+    if (ui.focus.canFocus(tree, mount)) try rt.focus_scratch.append(rt.allocator, mount);
+    var slot = hn.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        try collect(rt, MountId.init(slot, n.generation), false);
+        slot = n.next_sibling;
+    }
+}
+
+fn focusByKey(rt: anytype, m: MountId) void {
+    if (!rt.host.focus.setFocus(&rt.host.tree, m)) return;
+    rt.keyboard_focus_visible = true;
+    rt.pending_reveal_focus = true;
+    rt.updateImeFocusFlag();
+    rt.needs_paint = true;
+}
+
+/// Arrow keys, Home and End inside a menu, list, toolbar or radio group.
+pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !bool {
+    const tree = &rt.host.tree;
+    const box = navContainer(tree, focused) orelse return false;
+    const surface = overlayOf(tree, focused);
+    const in_menu = if (surface) |s| if (recordOf(rt, s)) |r| r.config.flags.menu else false else false;
+
+    if (in_menu) switch (code) {
+        .arrow_right => {
+            if (tree.propOf(focused, .on_hover)) |v| {
+                if (rt.widgets.get(v.intent.target).open) {
+                    // Already open under the pointer: step into it.
+                    const top = rt.host.overlays.top() orelse return true;
+                    if (firstFocus(rt, top.mount)) |f| focusByKey(rt, f);
+                } else try perform(rt, focused, v.intent);
+                return true;
+            }
+            return moveMenuBar(rt, 1);
+        },
+        .arrow_left => {
+            const rec = recordOf(rt, surface.?).?;
+            for (rt.portal_records.items) |r| {
+                if (r.mount.eql(rec.mount)) break;
+                // There is a menu under this one, so this is a submenu.
+                if (r.config.flags.menu) {
+                    _ = rt.host.overlays.close(rec.overlay_id);
+                    _ = try rt.dispatchAction(rec.mount, .dismiss);
+                    return true;
+                }
+            }
+            return moveMenuBar(rt, -1);
+        },
+        else => {},
+    };
+
+    const step: isize = switch (code) {
+        .arrow_up => if (box.nav == .horizontal) return false else -1,
+        .arrow_down => if (box.nav == .horizontal) return false else 1,
+        .arrow_left => if (box.nav == .vertical) return false else -1,
+        .arrow_right => if (box.nav == .vertical) return false else 1,
+        .home, .end => 0,
+        else => return false,
+    };
+    const items = try focusables(rt, box.mount);
+    if (items.len == 0) return false;
+    const at: isize = for (items, 0..) |m, i| {
+        if (m.eql(focused)) break @intCast(i);
+    } else 0;
+    // Up and down in a grid move by a row: to the nearest control that is
+    // level with the one a line away.
+    const target = if (code == .home)
+        items[0]
+    else if (code == .end)
+        items[items.len - 1]
+    else if (box.nav == .both and (code == .arrow_up or code == .arrow_down))
+        nearestInRow(rt, items, focused, step) orelse return true
+    else
+        items[@intCast(@mod(at + step, @as(isize, @intCast(items.len))))];
+    focusByKey(rt, target);
+    return true;
+}
+
+fn nearestInRow(rt: anytype, items: []const MountId, from: MountId, dir: isize) ?MountId {
+    const a = windowRect(rt, from) orelse return null;
+    const cx = a.origin.x + a.size.width * 0.5;
+    const cy = a.origin.y + a.size.height * 0.5;
+    var best: ?MountId = null;
+    var best_cost: f32 = std.math.inf(f32);
+    for (items) |m| {
+        const r = windowRect(rt, m) orelse continue;
+        const dy = (r.origin.y + r.size.height * 0.5 - cy) * @as(f32, @floatFromInt(dir));
+        if (dy < a.size.height * 0.5) continue;
+        const dx = @abs(r.origin.x + r.size.width * 0.5 - cx);
+        const cost = dy * 4 + dx;
+        if (cost < best_cost) {
+            best_cost = cost;
+            best = m;
+        }
+    }
+    return best;
+}
+
+/// From an open menu of a menu bar, open the one beside it.
+fn moveMenuBar(rt: anytype, dir: isize) !bool {
+    const tree = &rt.host.tree;
+    const first = for (rt.portal_records.items) |r| {
+        if (r.config.flags.menu) break r;
+    } else return true;
+    const title = anchorOf(tree, first.mount, first.config.anchor) orelse return true;
+    const bar = navContainer(tree, title) orelse return true;
+    if (bar.nav != .horizontal) return true;
+    const items = try focusables(rt, bar.mount);
+    const at: isize = for (items, 0..) |m, i| {
+        if (m.eql(title)) break @intCast(i);
+    } else return true;
+    const next = items[@intCast(@mod(at + dir, @as(isize, @intCast(items.len))))];
+    try closeMenus(rt);
+    focusByKey(rt, next);
+    if (tree.propOf(next, .on_hover)) |v| try perform(rt, next, v.intent);
+    return true;
+}
+
+/// Letters typed in a menu or list go to the next item that starts with them.
+pub fn typeahead(rt: anytype, focused: MountId, codepoint: u21) !bool {
+    const box = navContainer(&rt.host.tree, focused) orelse return false;
+    if (box.nav != .vertical or codepoint < 0x20) return false;
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(codepoint, &buf) catch return false;
+    if (rt.typeahead_len + n > rt.typeahead_buf.len) return true;
+    @memcpy(rt.typeahead_buf[rt.typeahead_len..][0..n], buf[0..n]);
+    rt.typeahead_len += n;
+    try startTimer(rt, .{ .id = typeahead_timer, .delay_ns = 800 * ms, .what = .typeahead });
+    const typed = rt.typeahead_buf[0..rt.typeahead_len];
+    const items = try focusables(rt, box.mount);
+    const at: usize = for (items, 0..) |m, i| {
+        if (m.eql(focused)) break i;
+    } else 0;
+    // The first letter moves on; more letters narrow down where it stands.
+    const skip: usize = if (typed.len == n) 1 else 0;
+    for (0..items.len) |i| {
+        const m = items[(at + skip + i) % items.len];
+        const text = accessibleText(&rt.host.tree, m);
+        if (std.ascii.startsWithIgnoreCase(text, typed)) {
+            focusByKey(rt, m);
+            return true;
+        }
+    }
+    return true;
+}
+
+fn accessibleText(tree: *const ui.MountTree, m: MountId) []const u8 {
+    const np = tree.getPropsConst(m) orelse return "";
+    const id = if (np.label_text.isValid()) np.label_text else np.accessible_name_text;
+    return if (id.isValid()) tree.texts.get(id) orelse "" else "";
+}
+
+// ---- pointer ----
+
+/// The pointer moved onto another widget.
+pub fn hoverChanged(rt: anytype, target: MountId) !void {
+    try hoverTip(rt, target);
+    const tree = &rt.host.tree;
+    var item = target;
+    while (item.isValid()) {
+        const hn = tree.resolveConst(item) orelse return;
+        if (ui.focus.canFocus(tree, item)) break;
+        if ((hn.flags & HotNode.flag_portal) != 0 or hn.parent == none_slot) {
+            // Between items of a menu nothing changes.
+            return;
+        }
+        item = MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+    }
+    if (!item.isValid()) return;
+    if (overlayOf(tree, item)) |surface| {
+        const rec = recordOf(rt, surface) orelse return;
+        if (navContainer(tree, item) == null or tree.resolveConst(item).?.kindId() == .input) return;
+        if (rt.host.focus.setFocus(tree, item)) rt.keyboard_focus_visible = false;
+        if (rec.config.flags.menu) try startTimer(rt, .{ .id = hover_timer, .delay_ns = 180 * ms, .what = .menu_hover });
+        return;
+    }
+    // Another title of the menu bar whose menu is open.
+    const v = tree.propOf(item, .on_hover) orelse return;
+    const first = for (rt.portal_records.items) |r| {
+        if (r.config.flags.menu) break r;
+    } else return;
+    const title = anchorOf(tree, first.mount, first.config.anchor) orelse return;
+    if (title.eql(item)) return;
+    const a = navContainer(tree, title) orelse return;
+    const b = navContainer(tree, item) orelse return;
+    if (!a.mount.eql(b.mount)) return;
+    try closeMenus(rt);
+    try perform(rt, item, v.intent);
+}
+
+/// The pointer rested on a menu item: open its submenu, close others.
+fn settleMenuHover(rt: anytype) !void {
+    const tree = &rt.host.tree;
+    var item = rt.host.input.hovered;
+    while (tree.resolveConst(item)) |hn| {
+        if (ui.focus.canFocus(tree, item) or hn.parent == none_slot) break;
+        item = MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+    }
+    const surface = overlayOf(tree, item) orelse return;
+    const opens: ?Intent = if (tree.propOf(item, .on_hover)) |v| v.intent else null;
+    if (opens) |o| if (rt.widgets.get(o.target).open) return;
+    var guard: usize = 0;
+    while (guard < 32) : (guard += 1) {
+        const top = rt.host.overlays.top() orelse break;
+        if (!top.policy.chain or top.mount.eql(surface)) break;
+        _ = rt.host.overlays.close(top.id);
+        _ = try rt.dispatchAction(top.mount, .dismiss);
+    }
+    if (opens) |o| {
+        rt.opened_by_hover = true;
+        try perform(rt, item, o);
+    }
+}
+
+// ---- tooltips ----
+
+fn tipTarget(tree: *const ui.MountTree, from: MountId) MountId {
+    var m = from;
+    while (tree.resolveConst(m)) |hn| {
+        if (tree.tipOf(m) != null) return m;
+        if (hn.parent == none_slot) break;
+        m = MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+    }
+    return MountId.invalid();
+}
+
+fn hoverTip(rt: anytype, target: MountId) !void {
+    const m = tipTarget(&rt.host.tree, target);
+    if (m.eql(rt.tip.mount)) return;
+    hideTip(rt);
+    if (!m.isValid()) return;
+    rt.tip.mount = m;
+    const warm = rt.now.ns < rt.tip.warm_until;
+    try startTimer(rt, .{ .id = tip_timer, .delay_ns = if (warm) 0 else 500 * ms, .what = .tip });
+}
+
+/// Keyboard users get the tip of what they land on.
+pub fn focusTip(rt: anytype) !void {
+    const m = rt.host.focus.current();
+    if (rt.host.tree.tipOf(m) == null) return hideTip(rt);
+    if (m.eql(rt.tip.mount)) return;
+    hideTip(rt);
+    rt.tip.mount = m;
+    try startTimer(rt, .{ .id = tip_timer, .delay_ns = 500 * ms, .what = .tip });
+}
+
+fn showTip(rt: anytype) void {
+    if (rt.host.tree.tipOf(rt.tip.mount) != null) rt.tip.visible = true;
+}
+
+pub fn hideTip(rt: anytype) void {
+    stopTimer(rt, tip_timer);
+    if (rt.tip.visible) {
+        rt.tip.warm_until = rt.now.ns + 400 * ms;
+        rt.needs_paint = true;
+    }
+    rt.tip.visible = false;
+    rt.tip.mount = MountId.invalid();
+}
+
+pub fn paintTip(rt: anytype, ec: *const scene_prep.EmitContext, snap: *scene.snapshot.SceneSnapshot) !void {
+    if (!rt.tip.visible) return;
+    const text = rt.host.tree.tipOf(rt.tip.mount) orelse return hideTip(rt);
+    const anchor = windowRect(rt, rt.tip.mount) orelse return;
+    if (rt.tip.label == null) rt.tip.label = try renderer_mod.ShapedLabel.init(rt.allocator, 13, 17);
+    const label = &rt.tip.label.?;
+    _ = try label.update(&rt.text, .{ .text = text, .font_size = 13, .line_height = 17, .max_width = 320, .wrap = .word, .family = rt.primary_family });
+    const pad_x: f32 = 9;
+    const pad_y: f32 = 6;
+    const vp = Rect.init(0, 0, rt.host.viewport.width, rt.host.viewport.height);
+    const at = ui.floating.solve(anchor, .init(@ceil(label.measured_width) + pad_x * 2, @ceil(label.measured_height) + pad_y * 2), vp, .{
+        .side = .top,
+        .alignment = .center,
+        .gap = 6,
+        .viewport_margin = 4,
+    }).rect;
+    const palette = scene_prep.paletteFor(ec, rt.tip.mount);
+    const t = try snap.transforms.add(snap.transforms.root_id, scene.geometry.Mat4.translation(at.origin.x, at.origin.y, 0));
+    const box = scene.geometry.Rect.init(0, 0, at.size.width, at.size.height);
+    const radii = scene.geometry.CornerRadii.uniform(6);
+    try snap.paint.emit(.{
+        .kind = .shadow,
+        .transform = t,
+        .clip = snap.clips.root_id,
+        .effect = snap.effects.root_id,
+        .local_bounds = box,
+        .ink_bounds = scene.geometry.InkBounds.fromRect(box).expand(scene.geometry.InkBounds.blurHaloPx(6, snap.scale_factor)),
+        .radii = radii,
+        .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.35 },
+        .blur_sigma = 6,
+        .mount = MountId.invalid(),
+    });
+    try snap.paint.emitRoundedRect(t, snap.clips.root_id, snap.effects.root_id, .{ .rect = box, .radii = radii }, scene_prep.encodeForTarget(palette.surface_raised, ec.target_is_srgb), MountId.invalid());
+    _ = try label.emitToSnapshot(ec.text, snap, t, snap.clips.root_id, snap.effects.root_id, pad_x, pad_y, scene_prep.encodeForTarget(palette.text_primary, ec.target_is_srgb), MountId.invalid(), ec.frame_num);
+}
+
+// ---- toasts ----
+
+fn addToast(rt: anytype, data: ui_handle.ToastData) !void {
+    // More than a few at once cover the window.
+    while (rt.toasts.items.len >= 4) closeToast(rt, rt.toasts.items[0].id);
+    const id = rt.next_toast;
+    rt.next_toast = if (id == std.math.maxInt(i32)) 1 else id + 1;
+    {
+        errdefer data.deinit(rt.allocator);
+        try rt.toasts.append(rt.allocator, .{ .id = id, .data = data });
+    }
+    rt.widgets.changed = true;
+    if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .what = .{ .toast = id } });
+}
+
+pub fn closeToast(rt: anytype, id: u64) void {
+    for (rt.toasts.items, 0..) |t, i| if (t.id == id) {
+        stopTimer(rt, toast_timers + id);
+        t.data.deinit(rt.allocator);
+        _ = rt.toasts.orderedRemove(i);
+        rt.widgets.changed = true;
+        rt.needs_paint = true;
+        return;
+    };
+}
+
+/// Add the open toasts to the end of the app's view.
+pub fn buildToasts(rt: anytype, v: anytype) !void {
+    if (rt.toasts.items.len == 0) return;
+    var stack = try v.floating("zer0:toasts", .{ .gap = 8 }, .{
+        .anchor = .window,
+        .side = .bottom,
+        .alignment = .end,
+        .gap = 16,
+        .flags = .{ .modal = false, .scrim = false, .escape = false, .outside_click = false, .takes_focus = false, .passive = true },
+    }, null);
+    stack.setRole(.group);
+    for (rt.toasts.items) |t| {
+        const d = t.data;
+        const accent: ui.ThemeColor = switch (d.kind) {
+            .info => .accent,
+            .success => .success,
+            .warning => .warning,
+            .failure => .danger,
+        };
+        var card = try stack.row(t.id, .{
+            .gap = 12,
+            .padding = .{ .top = 12, .bottom = 12, .left = 14, .right = 10 },
+            .align_items = .center,
+            .width = .{ .px = 340 },
+            .corner_radius = 10,
+            .border_width = 1,
+            .border_color = .theme(.border),
+            .background = .theme(.surface),
+            .shadow_radius = 14,
+        });
+        card.setRole(if (d.kind == .failure or d.kind == .warning) .alert else .status);
+        _ = try card.panel(.mark, .{ .width = .{ .px = 4 }, .align_self = .stretch, .corner_radius = 2, .background = .theme(accent) });
+        var texts = try card.column(.texts, .{ .gap = 2, .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 } });
+        try texts.label(.title, d.title, .{ .font_size = 14, .weight = 600, .wrap = .word, .color = .theme(.foreground) });
+        if (d.body.len > 0) try texts.label(.body, d.body, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
+        if (d.action) |bytes| {
+            try card.button(.act, .{ .label = d.label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = @TypeOf(rt.*).decodeAction(bytes) });
+            try card.reaction(.on_activate, .{ .op = .close_toast, .arg = @intCast(t.id) });
+        }
+        try card.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28 });
+        try card.reaction(.on_activate, .{ .op = .close_toast, .arg = @intCast(t.id) });
+    }
+}
+
+// ---- calls from the app ----
+
+/// Carry out what the app asked for through its `zer0.Ui`.
+pub fn runCommands(rt: anytype) !void {
+    rt.command_scratch.clearRetainingCapacity();
+    try rt.handle_core.take(&rt.command_scratch);
+    if (rt.command_scratch.items.len == 0) return;
+    var i: usize = 0;
+    defer {
+        for (rt.command_scratch.items[i..]) |c| c.deinit(rt.allocator);
+        rt.command_scratch.clearRetainingCapacity();
+    }
+    while (i < rt.command_scratch.items.len) {
+        const c = rt.command_scratch.items[i];
+        i += 1;
+        // A toast keeps its strings.
+        defer if (c != .toast) c.deinit(rt.allocator);
+        try runCommand(rt, c);
+    }
+}
+
+fn find(rt: anytype, key: ui.Key) ?MountId {
+    return rt.resolveMountByKey(key) catch null;
+}
+
+fn runCommand(rt: anytype, c: ui_handle.Command) !void {
+    const Rt = @TypeOf(rt.*);
+    const tree = &rt.host.tree;
+    rt.needs_paint = true;
+    switch (c) {
+        .action => |bytes| {
+            try rt.app.onAction(Rt.decodeAction(bytes));
+            _ = try rt.graph.flushBindings();
+            if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+        },
+        .focus => |k| if (find(rt, k)) |m| {
+            if (rt.findFirstFocusable(m)) |f| {
+                _ = rt.host.focus.setFocus(tree, f);
+                rt.pending_reveal_focus = true;
+                rt.updateImeFocusFlag();
+            }
+        },
+        .focus_next => |back| {
+            _ = try rt.host.focus.moveTab(tree, back);
+            rt.keyboard_focus_visible = true;
+            rt.pending_reveal_focus = true;
+            rt.updateImeFocusFlag();
+        },
+        .blur => {
+            rt.host.focus.clearFocus();
+            rt.updateImeFocusFlag();
+        },
+        .reveal => |k| if (find(rt, k)) |m| {
+            rt.pending_reveal = m;
+        },
+        .scroll => |s| if (find(rt, s.key)) |m| try rt.scrollMountTo(m, s.x, s.y),
+        .set_text => |s| if (find(rt, s.key)) |m| try rt.replaceFieldText(m, s.text),
+        .select => |s| if (find(rt, s.key)) |m| rt.selectFieldText(m, s.start, s.end),
+        .timer => |t| try startTimer(rt, .{
+            .id = @backingInt(t.id),
+            .delay_ns = t.delay_ns,
+            .repeat = t.repeat,
+            .what = .{ .action = Rt.decodeAction(t.action) },
+        }),
+        .cancel_timer => |id| stopTimer(rt, @backingInt(id)),
+        .toast => |t| try addToast(rt, t),
+        .close_toasts => while (rt.toasts.items.len > 0) closeToast(rt, rt.toasts.items[0].id),
+        .announce => |a| try rt.queueAnnouncement(a.text, a.urgent),
+        .open => |o| if (find(rt, o.key)) |m| {
+            if (tree.getPropsConst(m)) |np| try rt.widgets.setOpen(np.path, o.open);
+        },
+        .close_menus => try closeMenus(rt),
+        .repaint => {},
+    }
+}

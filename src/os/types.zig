@@ -618,6 +618,23 @@ pub const AccessRole = enum(u8) {
     progressbar,
     separator,
     badge,
+    menu,
+    menu_bar,
+    menu_item,
+    menu_item_check,
+    alert,
+    status,
+    link,
+    table,
+    table_row,
+    table_cell,
+    column_header,
+    tree,
+    tree_item,
+    spin_button,
+    toolbar,
+    list,
+    list_item,
 };
 
 pub const AccessStates = packed struct(u16) {

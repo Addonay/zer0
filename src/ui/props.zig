@@ -4,6 +4,7 @@
 const std = @import("std");
 const core = @import("../core/root.zig");
 const ids = @import("ids.zig");
+const widget = @import("widget.zig");
 
 pub const Dirty = core.flags.Dirty;
 pub const DirtySet = core.flags.DirtySet;
@@ -36,7 +37,8 @@ pub const Justify = enum(u8) { start, center, end, space_between, space_around, 
 pub const FlexWrap = enum(u8) { no_wrap, wrap, wrap_reverse };
 pub const PositionMode = enum(u8) { relative, absolute };
 pub const ClipMode = enum(u8) { none, bounds, rounded };
-pub const ButtonVariant = enum(u8) { primary, secondary, quiet, destructive };
+/// `bare` has no frame or fill until the pointer is over it.
+pub const ButtonVariant = enum(u8) { primary, secondary, quiet, destructive, bare };
 pub const BadgeVariant = enum(u8) { neutral, accent, success, warning, destructive };
 pub const ControlBehavior = enum(u8) { none, button, toggle, checkbox, radio, input, combobox, option, dialog, tab, slider, progress };
 pub const TextRole = enum(u8) { body, caption, title, heading1, heading2, heading3, mono, number };
@@ -203,6 +205,20 @@ pub const PropTag = enum(ids.PropId) {
     progress_value = 87,
     indeterminate = 88,
     track_color = 89,
+    /// Built-in reactions: click, secondary click, hover, dismissal.
+    on_activate = 90,
+    on_secondary = 91,
+    on_hover = 92,
+    on_dismiss = 93,
+    on_nav_up = 98,
+    on_nav_down = 99,
+    on_submit = 100,
+    on_text_change = 101,
+    overlay = 94,
+    nav = 95,
+    glyph = 96,
+    /// Whether what this control opens is open. Absent when it opens nothing.
+    expanded = 97,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -227,6 +243,7 @@ pub const PropTag = enum(ids.PropId) {
             .gradient_extra_b,
             .gradient_axis,
             .track_color,
+            .glyph,
             => {
                 mask.insert(.paint);
             },
@@ -290,9 +307,16 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.hit);
                 mask.insert(.semantics);
             },
-            .accessible_name, .checked, .indeterminate, .selected, .active, .busy, .control_behavior, .slider_value, .slider_min, .slider_max, .slider_step, .progress_value => {
+            .accessible_name, .expanded, .checked, .indeterminate, .selected, .active, .busy, .control_behavior, .slider_value, .slider_min, .slider_max, .slider_step, .progress_value => {
                 mask.insert(.semantics);
                 mask.insert(.paint);
+            },
+            .on_activate, .on_secondary, .on_hover, .on_dismiss, .on_nav_up, .on_nav_down, .on_submit, .on_text_change, .nav => {},
+            .overlay => {
+                mask.insert(.measure);
+                mask.insert(.layout);
+                mask.insert(.paint);
+                mask.insert(.semantics);
             },
             .enabled, .focusable, .pointer_transparent, .draggable, .cursor_shape => {
                 mask.insert(.hit);
@@ -351,6 +375,10 @@ pub const PropValue = union(enum) {
     image_fit_val: ImageFit,
     gradient_kind_val: GradientKind,
     cursor_val: CursorShape,
+    intent: widget.Intent,
+    overlay_val: widget.Overlay,
+    nav_val: widget.Nav,
+    glyph_val: widget.Glyph,
 
     fn f32Eql(a: f32, b: f32) bool {
         if (std.math.isNan(a) and std.math.isNan(b)) return true;
@@ -391,6 +419,10 @@ pub const PropValue = union(enum) {
             .image_fit_val => |v| v == b.image_fit_val,
             .gradient_kind_val => |v| v == b.gradient_kind_val,
             .cursor_val => |v| v == b.cursor_val,
+            .intent => |v| v.eql(b.intent),
+            .overlay_val => |v| v.eql(b.overlay_val),
+            .nav_val => |v| v == b.nav_val,
+            .glyph_val => |v| v == b.glyph_val,
         };
     }
 };
@@ -415,6 +447,11 @@ pub const PropEntry = struct {
         return a.tag == b.tag and a.value.eql(b.value);
     }
 };
+
+comptime {
+    // Every mounted node holds a list of these.
+    if (@sizeOf(PropEntry) > 32) @compileError("PropEntry grew past 32 bytes");
+}
 
 /// Compute the union dirty mask for differences between two sorted/unsorted prop slices.
 pub fn diffPropsDirty(old_props: []const PropEntry, new_props: []const PropEntry) DirtySet {

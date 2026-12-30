@@ -11,7 +11,11 @@ pub const DismissPolicy = packed struct(u8) {
     outside_click: bool = true,
     consume_outside_release: bool = true,
     modal: bool = true,
-    _pad: u4 = 0,
+    /// Part of a chain of menus: one press outside closes all of them.
+    chain: bool = false,
+    /// Never closed by a press; presses beside it reach what is below.
+    passive: bool = false,
+    _pad: u2 = 0,
 };
 
 pub const OverlayEntry = struct {
@@ -31,6 +35,9 @@ pub const OverlayStack = struct {
     /// When true, an outside press closed an overlay and the matching release
     /// must be swallowed rather than firing behind the closing dialog.
     swallow_next_release: bool = false,
+    /// Everything the last `handlePointerPress` closed, front to back.
+    closed: [16]OverlayEntry = undefined,
+    closed_len: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) OverlayStack {
         return .{ .allocator = allocator };
@@ -97,16 +104,26 @@ pub const OverlayStack = struct {
         return null;
     }
 
-    /// Handle pointer press at `pt`: if outside the top overlay and dismissal
-    /// is allowed, closes it once and marks `swallow_next_release`.
+    /// Handle a press at `pt`. Outside the top overlay it closes that one, or
+    /// the whole chain when it is a menu, and marks `swallow_next_release`.
     pub fn handlePointerPress(self: *OverlayStack, pt: core.geometry.Point) ?OverlayEntry {
-        const entry = self.top() orelse return null;
-        if (entry.bounds.contains(pt)) return null;
-        if (!entry.policy.outside_click) return null;
-        if (entry.policy.consume_outside_release) {
-            self.swallow_next_release = true;
+        self.closed_len = 0;
+        var idx = self.entries.items.len;
+        while (idx > 0 and self.closed_len < self.closed.len) {
+            idx -= 1;
+            const entry = self.entries.items[idx];
+            if (entry.policy.passive) {
+                if (entry.bounds.contains(pt)) break;
+                continue;
+            }
+            if (entry.bounds.contains(pt) or !entry.policy.outside_click) break;
+            if (self.closed_len > 0 and !entry.policy.chain) break;
+            if (entry.policy.consume_outside_release) self.swallow_next_release = true;
+            self.closed[self.closed_len] = self.entries.orderedRemove(idx);
+            self.closed_len += 1;
+            if (!entry.policy.chain) break;
         }
-        return self.entries.pop();
+        return if (self.closed_len > 0) self.closed[0] else null;
     }
 
     /// Query & clear whether the matching pointer release must be consumed.
@@ -147,4 +164,25 @@ test "overlay stack dismisses deepest eligible and swallows outside release" {
     const closed_sheet = stack.handleEscape().?;
     try std.testing.expect(closed_sheet.id.eql(sheet));
     try std.testing.expectEqual(@as(usize, 0), stack.depth());
+}
+
+test "a press outside closes a whole menu chain but nothing beneath it, and skips passive overlays" {
+    var stack = OverlayStack.init(std.testing.allocator);
+    defer stack.deinit();
+    const r = core.geometry.Rect.init;
+    const none = ids.FocusId.invalid();
+    const no = ids.OverlayId.invalid();
+    const dialog = try stack.push(ids.MountId.init(1, 1), r(0, 0, 400, 400), .{}, none, no);
+    _ = try stack.push(ids.MountId.init(2, 1), r(10, 10, 50, 100), .{ .chain = true }, none, no);
+    _ = try stack.push(ids.MountId.init(3, 1), r(60, 10, 50, 100), .{ .chain = true }, none, no);
+    _ = try stack.push(ids.MountId.init(4, 1), r(300, 300, 50, 50), .{ .passive = true, .escape = false }, none, no);
+
+    // On the toast: nothing closes. In the parent menu: only the submenu does.
+    try std.testing.expect(stack.handlePointerPress(.init(310, 310)) == null);
+    try std.testing.expect(stack.handlePointerPress(.init(20, 20)).?.mount.slot == 3);
+    try std.testing.expectEqual(@as(usize, 1), stack.closed_len);
+    _ = try stack.push(ids.MountId.init(3, 2), r(60, 10, 50, 100), .{ .chain = true }, none, no);
+    _ = stack.handlePointerPress(.init(200, 200));
+    try std.testing.expectEqual(@as(usize, 2), stack.closed_len);
+    try std.testing.expect(stack.entries.items[0].id.eql(dialog) and stack.depth() == 2);
 }

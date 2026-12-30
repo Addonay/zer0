@@ -22,6 +22,9 @@ pub const virtual_host = @import("app/virtual_host.zig");
 pub const scene_prep = @import("app/scene_prep.zig");
 pub const runtime = @import("app/runtime.zig");
 pub const platform = @import("app/platform.zig");
+pub const widget_host = @import("app/widget_host.zig");
+pub const ui_handle = @import("app/ui_handle.zig");
+pub const Ui = ui_handle.Ui;
 
 pub const MotionRequest = runtime.MotionRequest;
 pub const WindowOptions = runtime.WindowOptions;

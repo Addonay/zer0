@@ -585,6 +585,19 @@ fn hasTransformOrShadowProp(tree: *const ui.tree.MountTree, mount: ui.ids.MountI
     return false;
 }
 
+/// The colours in effect around `mount`: those of the nearest theme above it.
+pub fn paletteFor(ec: *const EmitContext, mount: ui.ids.MountId) ThemePalette {
+    var slot = mount.slot;
+    while (slot != ui.hot_node.none_slot and slot < ec.tree.hot.items.len) {
+        const n = ec.tree.hot.items[slot];
+        if (ec.tree.getPropsConst(ui.ids.MountId.init(slot, n.generation))) |np| {
+            if (np.theme_id.isValid()) if (ec.themes.get(np.theme_id)) |th| return ThemePalette.fromTheme(th);
+        }
+        slot = n.parent;
+    }
+    return if (ec.themes.get(ui.style_tokens.default_theme)) |t| .{ .theme = t } else ThemePalette.dark();
+}
+
 pub fn emitTree(
     ec: *const EmitContext,
     snap: *scene.snapshot.SceneSnapshot,
@@ -594,7 +607,36 @@ pub fn emitTree(
     parent_e: scene.ids.EffectId,
     in_portal_pass: bool,
 ) !void {
-    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, if (ec.themes.get(ui.style_tokens.default_theme)) |t| .{ .theme = t } else ThemePalette.dark());
+    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, paletteFor(ec, mount));
+}
+
+/// Draw a glyph as round-ended strokes.
+pub fn emitGlyph(
+    snap: *scene.snapshot.SceneSnapshot,
+    g: ui.widget.Glyph,
+    tx: scene.ids.TransformId,
+    clip: scene.ids.ClipId,
+    eff: scene.ids.EffectId,
+    box: scene.geometry.Rect,
+    col: LinearPremul,
+    mount: ui.ids.MountId,
+) !void {
+    const s = box.size.width;
+    if (s <= 0) return;
+    const dots = g == .more or g == .dot or g == .info or g == .warning;
+    const w = @max(1.25, s * @as(f32, if (dots) 0.14 else 0.1));
+    for (ui.widget.glyphStrokes(g)) |st| {
+        const x0 = box.origin.x + st.x0 * s;
+        const y0 = box.origin.y + st.y0 * s;
+        const dx = (st.x1 - st.x0) * s;
+        const dy = (st.y1 - st.y0) * s;
+        const len = @sqrt(dx * dx + dy * dy);
+        const t = try snap.transforms.add(tx, scene.geometry.Mat4.translation(x0, y0, 0).mul(scene.geometry.Mat4.rotationZ(std.math.atan2(@as(f64, dy), @as(f64, dx)))));
+        try snap.paint.emitRoundedRect(t, clip, eff, .{
+            .rect = scene.geometry.Rect.init(-w * 0.5, -w * 0.5, len + w, w),
+            .radii = scene.geometry.CornerRadii.uniform(w * 0.5),
+        }, col, mount);
+    }
 }
 
 fn emitTreeWithTheme(
@@ -670,6 +712,7 @@ fn emitTreeWithTheme(
     var progress_val: f32 = 0.0;
     var track_col_override: ?LinearPremul = null;
     var indeterminate = false;
+    var glyph: ?ui.widget.Glyph = null;
 
     if (ec.tree.getPropsConst(mount)) |np| {
         for (np.items.items) |prop| {
@@ -714,6 +757,7 @@ fn emitTreeWithTheme(
                 .slider_max => slider_max = prop.value.f32_val,
                 .progress_value => progress_val = prop.value.f32_val,
                 .indeterminate => indeterminate = prop.value.bool_val,
+                .glyph => glyph = prop.value.glyph_val,
                 else => {},
             }
         }
@@ -743,7 +787,9 @@ fn emitTreeWithTheme(
     const is_checked = (hn.flags & ui.hot_node.HotNode.flag_checked) != 0;
 
     if (kind == .button or kind == .option_row) {
-        if (!hn.isEnabled()) {
+        if (!hn.isEnabled() and variant == .bare) {
+            fg_col = palette.text_disabled;
+        } else if (!hn.isEnabled()) {
             bg_col = palette.disabled_bg;
             border_col = palette.disabled_border;
             border_w = 1.0;
@@ -772,6 +818,10 @@ fn emitTreeWithTheme(
                 .destructive => {
                     bg_col = if (is_pressed) palette.destructive_press else if (is_hovered) palette.destructive_hover else palette.destructive_bg;
                     fg_col = palette.on_accent;
+                },
+                .bare => {
+                    bg_col = if (is_pressed) palette.quiet_press else if (is_hovered) palette.quiet_hover else LinearPremul.transparent;
+                    fg_col = palette.text_primary;
                 },
             }
         }
@@ -1261,6 +1311,12 @@ fn emitTreeWithTheme(
         });
     }
 
+    if (glyph) |g| {
+        const side = if (kind == .button) @min(16.0, @min(hn.rect.size.width, hn.rect.size.height)) else @min(hn.rect.size.width, hn.rect.size.height);
+        const col = if (kind == .icon and !has_explicit_fg and !hn.isEnabled()) palette.text_disabled else fg_col;
+        try emitGlyph(snap, g, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
+    }
+
     if (kind == .input) {
         if (ec.fields.getConst(mount)) |entry| {
             const inner_rect = scene.geometry.Rect.init(
@@ -1371,7 +1427,7 @@ fn emitTreeWithTheme(
                     continue;
                 }
             }
-            try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, in_portal_pass, palette);
+            try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, false, palette);
             child = cn.next_sibling;
         }
     } else {
@@ -1400,7 +1456,7 @@ fn emitTreeWithTheme(
             items[j] = key_item;
         }
         for (items) |it| {
-            try emitTreeWithTheme(ec, snap, it.mount, child_tx, clip_id, eff_id, in_portal_pass, palette);
+            try emitTreeWithTheme(ec, snap, it.mount, child_tx, clip_id, eff_id, false, palette);
         }
     }
 

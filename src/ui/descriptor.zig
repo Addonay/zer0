@@ -7,6 +7,7 @@ const source_loc = @import("source_loc.zig");
 const props_mod = @import("props.zig");
 const semantics_mod = @import("semantics.zig");
 const custom_paint = @import("custom_paint.zig");
+const widget = @import("widget.zig");
 const reactive = @import("../reactive/root.zig");
 
 pub const none_index: u32 = std.math.maxInt(u32);
@@ -109,6 +110,7 @@ pub const StagedNode = struct {
 
     key: ids.Key = .none,
     kind: ids.ComponentKindId = .row,
+    path: widget.PathId = widget.root_path,
     loc: source_loc.SourceLoc = .none,
 
     props_start: u32 = 0,
@@ -121,6 +123,9 @@ pub const StagedNode = struct {
     label_slice: ?[]const u8 = null,
     accessible_name_slice: ?[]const u8 = null,
     font_family_slice: ?[]const u8 = null,
+    /// Tooltip, also the description assistive technology reads.
+    tip_slice: ?[]const u8 = null,
+    placeholder_slice: ?[]const u8 = null,
     role: semantics_mod.Role = .none,
     actionable: bool = false,
     visible: bool = true,
@@ -163,6 +168,12 @@ pub const StagedTree = struct {
     /// Whether this build called a live `read(...)` creating structural dependencies.
     structural_reads: usize = 0,
 
+    /// Widget state kept by the runtime. Null in bare tests, where every
+    /// widget is in its initial state.
+    widgets: ?*widget.Store = null,
+    /// Path of the node this build hangs under: the scope or list being rebuilt.
+    base_path: widget.PathId = widget.root_path,
+
     pub fn init(allocator: std.mem.Allocator) StagedTree {
         return .{
             .allocator = allocator,
@@ -204,8 +215,13 @@ pub const StagedTree = struct {
         try self.nodes.append(self.allocator, .{
             .kind = .root,
             .key = ids.Key.name("root"),
+            .path = self.base_path,
             .role = .group,
         });
+    }
+
+    pub fn widgetState(self: *const StagedTree, path: widget.PathId) widget.State {
+        return if (self.widgets) |w| w.get(path) else .{};
     }
 
     pub fn end(self: *StagedTree) void {
@@ -247,6 +263,7 @@ pub const StagedTree = struct {
             .parent_index = parent_index,
             .key = stored_key,
             .kind = kind,
+            .path = widget.childPath(self.nodes.items[parent_index].path, stored_key),
             .loc = loc,
             .props_start = @intCast(self.props.items.len),
             .handlers_start = @intCast(self.handlers.items.len),

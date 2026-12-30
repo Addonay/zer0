@@ -16,6 +16,7 @@ pub const custom_paint = @import("custom_paint.zig");
 pub const text = @import("text.zig");
 pub const window_icons = @import("window_icons.zig");
 pub const payload = @import("payload.zig");
+pub const widget = @import("widget.zig");
 pub const view = @import("view.zig");
 pub const tree = @import("tree.zig");
 pub const reconcile_keyed = @import("reconcile_keyed.zig");

@@ -30,6 +30,23 @@ pub const Role = enum(u8) {
     progressbar,
     separator,
     badge,
+    menu,
+    menu_bar,
+    menu_item,
+    menu_item_check,
+    alert,
+    status,
+    link,
+    table,
+    table_row,
+    table_cell,
+    column_header,
+    tree,
+    tree_item,
+    spin_button,
+    toolbar,
+    list,
+    list_item,
 };
 
 pub const SemanticFlags = packed struct(u16) {
@@ -44,7 +61,8 @@ pub const SemanticFlags = packed struct(u16) {
     expanded: bool = false,
     modal: bool = false,
     actionable: bool = false,
-    _pad: u5 = 0,
+    expandable: bool = false,
+    _pad: u4 = 0,
 };
 
 pub const SemanticNode = struct {

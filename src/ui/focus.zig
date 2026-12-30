@@ -19,6 +19,8 @@ pub const FocusManager = struct {
     active_descendant: ids.MountId = ids.MountId.invalid(),
     scopes: std.ArrayList(FocusScope) = .empty,
     next_gen: u32 = 1,
+    /// Tab stays inside this subtree while it is alive: the open overlay.
+    confine_to: ids.MountId = ids.MountId.invalid(),
     focus_changes: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) FocusManager {
@@ -120,6 +122,8 @@ pub const FocusManager = struct {
 
         const scope_root = if (self.scopes.items.len > 0 and self.scopes.items[self.scopes.items.len - 1].trap)
             self.scopes.items[self.scopes.items.len - 1].container
+        else if (tree.isAlive(self.confine_to))
+            self.confine_to
         else
             tree.root_id;
 

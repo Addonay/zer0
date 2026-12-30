@@ -1,0 +1,380 @@
+//! `zer0.Ui(Action)`: what an app uses to act on its window from outside
+//! `view`: move focus, scroll, start timers, run work in the background.
+//!
+//! Get it from the `onStart` hook and keep it; it is valid until `deinit`.
+//! Everything here may be called from any thread. Calls are queued and carried
+//! out on the UI thread after the next build, so a key may name a widget that
+//! only the coming build creates.
+//!
+//! ```zig
+//! pub fn onStart(self: *App, handle: zer0.Ui(Action)) !void {
+//!     self.ui = handle;
+//!     self.ui.focus(.search);
+//!     _ = self.ui.every(1000, .tick);
+//! }
+//! ```
+const std = @import("std");
+const ui = @import("../ui/root.zig");
+const payload = @import("../ui/payload.zig");
+
+pub const TimerId = enum(u64) { none = 0, _ };
+
+pub const ToastKind = enum(u8) { info, success, warning, failure };
+
+pub const Command = union(enum) {
+    action: []u8,
+    focus: ui.Key,
+    focus_next: bool,
+    blur,
+    reveal: ui.Key,
+    scroll: struct { key: ui.Key, x: ?f32, y: ?f32 },
+    set_text: struct { key: ui.Key, text: []u8 },
+    select: struct { key: ui.Key, start: usize, end: usize },
+    timer: struct { id: TimerId, delay_ns: u64, repeat: bool, action: []u8 },
+    cancel_timer: TimerId,
+    toast: ToastData,
+    close_toasts,
+    announce: struct { text: []u8, urgent: bool },
+    open: struct { key: ui.Key, open: bool },
+    close_menus,
+    repaint,
+
+    pub fn deinit(self: Command, a: std.mem.Allocator) void {
+        switch (self) {
+            .action => |b| a.free(b),
+            .focus, .reveal => |k| freeKey(a, k),
+            .scroll => |c| freeKey(a, c.key),
+            .set_text => |c| {
+                freeKey(a, c.key);
+                a.free(c.text);
+            },
+            .select => |c| freeKey(a, c.key),
+            .timer => |c| a.free(c.action),
+            .toast => |t| t.deinit(a),
+            .announce => |c| a.free(c.text),
+            .open => |c| freeKey(a, c.key),
+            else => {},
+        }
+    }
+};
+
+pub const ToastData = struct {
+    kind: ToastKind,
+    title: []u8,
+    body: []u8,
+    label: []u8,
+    action: ?[]u8,
+    duration_ns: u64,
+
+    pub fn deinit(self: ToastData, a: std.mem.Allocator) void {
+        a.free(self.title);
+        a.free(self.body);
+        a.free(self.label);
+        if (self.action) |b| a.free(b);
+    }
+};
+
+fn freeKey(a: std.mem.Allocator, k: ui.Key) void {
+    if (k == .text) a.free(k.text.bytes);
+}
+
+fn ownKey(a: std.mem.Allocator, key: anytype) !ui.Key {
+    const k = ui.ids.normalizeKey(key);
+    return if (k == .text) ui.Key.name(try a.dupe(u8, k.text.bytes)) else k;
+}
+
+/// The queue behind every `Ui(Action)`. Actions are kept as bytes so that a
+/// hot-reloaded guest and its host can share one.
+pub const Core = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    queue: std.ArrayList(Command) = .empty,
+    next_timer: u64 = 1,
+    tasks: std.Io.Group = .init,
+    /// Interrupts the event loop's wait. Set by the window host.
+    wake_ctx: ?*anyopaque = null,
+    wake_fn: ?*const fn (*anyopaque) void = null,
+    /// A command was lost because memory ran out.
+    dropped: bool = false,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io) Core {
+        return .{ .allocator = allocator, .io = io };
+    }
+
+    /// Stops background work first: it may still be about to report back.
+    pub fn deinit(self: *Core) void {
+        self.stopTasks();
+        for (self.queue.items) |c| c.deinit(self.allocator);
+        self.queue.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    pub fn stopTasks(self: *Core) void {
+        self.tasks.cancel(self.io);
+    }
+
+    pub fn push(self: *Core, cmd: anyerror!Command) void {
+        const c = cmd catch return self.lost();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.queue.append(self.allocator, c) catch {
+                c.deinit(self.allocator);
+                self.dropped = true;
+                return;
+            };
+        }
+        self.wake();
+    }
+
+    fn lost(self: *Core) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.dropped = true;
+    }
+
+    pub fn wake(self: *Core) void {
+        if (self.wake_fn) |f| f(self.wake_ctx.?);
+    }
+
+    /// Move everything queued so far into `out`.
+    pub fn take(self: *Core, out: *std.ArrayList(Command)) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try out.appendSlice(self.allocator, self.queue.items);
+        self.queue.clearRetainingCapacity();
+    }
+
+    pub fn pending(self: *Core) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.queue.items.len > 0;
+    }
+
+    fn newTimer(self: *Core) TimerId {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        defer self.next_timer += 1;
+        return @enumFromInt(self.next_timer);
+    }
+};
+
+pub fn Ui(comptime Action: type) type {
+    return struct {
+        core: *Core,
+
+        const Self = @This();
+
+        pub const Toast = struct {
+            title: []const u8,
+            body: []const u8 = "",
+            kind: ToastKind = .info,
+            /// A button in the toast, such as "Undo".
+            button: ?struct { label: []const u8, action: Action } = null,
+            /// 0 keeps it until it is closed.
+            duration_ms: u32 = 5000,
+        };
+
+        /// Run `action` through `onAction` on the UI thread.
+        pub fn send(self: Self, action: Action) void {
+            const a = self.core.allocator;
+            self.core.push(if (bytesOf(a, action)) |b| .{ .action = b } else |e| e);
+        }
+
+        pub fn focus(self: Self, key: anytype) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .focus = k } else |e| e);
+        }
+
+        pub fn focusNext(self: Self) void {
+            self.core.push(.{ .focus_next = false });
+        }
+
+        pub fn focusPrevious(self: Self) void {
+            self.core.push(.{ .focus_next = true });
+        }
+
+        /// Leave no widget focused.
+        pub fn blur(self: Self) void {
+            self.core.push(.blur);
+        }
+
+        /// Scroll whatever contains the widget until it is visible.
+        pub fn reveal(self: Self, key: anytype) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .reveal = k } else |e| e);
+        }
+
+        /// Scroll a container to an offset from its start, clamped to its content.
+        pub fn scrollTo(self: Self, key: anytype, to: struct { x: ?f32 = null, y: ?f32 = null }) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .scroll = .{ .key = k, .x = to.x, .y = to.y } } else |e| e);
+        }
+
+        /// Replace the text in a field. The user can undo it. The field's
+        /// `change` action does not fire.
+        pub fn setText(self: Self, key: anytype, text: []const u8) void {
+            self.core.push(self.setTextCommand(key, text));
+        }
+
+        fn setTextCommand(self: Self, key: anytype, text: []const u8) !Command {
+            const a = self.core.allocator;
+            const k = try ownKey(a, key);
+            errdefer freeKey(a, k);
+            return .{ .set_text = .{ .key = k, .text = try a.dupe(u8, text) } };
+        }
+
+        /// Select bytes `start..end` of a field; both are clamped to its text.
+        pub fn selectText(self: Self, key: anytype, start: usize, end: usize) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .select = .{ .key = k, .start = start, .end = end } } else |e| e);
+        }
+
+        /// Send `action` once, `ms` from now.
+        pub fn after(self: Self, ms: u64, action: Action) TimerId {
+            return self.startTimer(ms, false, action);
+        }
+
+        /// Send `action` every `ms` until cancelled.
+        pub fn every(self: Self, ms: u64, action: Action) TimerId {
+            return self.startTimer(@max(ms, 1), true, action);
+        }
+
+        fn startTimer(self: Self, ms: u64, repeat: bool, action: Action) TimerId {
+            const id = self.core.newTimer();
+            self.core.push(if (bytesOf(self.core.allocator, action)) |b|
+                .{ .timer = .{ .id = id, .delay_ns = ms *| std.time.ns_per_ms, .repeat = repeat, .action = b } }
+            else |e|
+                e);
+            return id;
+        }
+
+        /// Stop a timer. Harmless if it already fired.
+        pub fn cancel(self: Self, id: TimerId) void {
+            if (id != .none) self.core.push(.{ .cancel_timer = id });
+        }
+
+        /// Show a short message in the corner of the window.
+        pub fn toast(self: Self, t: Toast) void {
+            self.core.push(self.toastCommand(t));
+        }
+
+        fn toastCommand(self: Self, t: Toast) !Command {
+            const a = self.core.allocator;
+            const title = try a.dupe(u8, t.title);
+            errdefer a.free(title);
+            const body = try a.dupe(u8, t.body);
+            errdefer a.free(body);
+            const label = try a.dupe(u8, if (t.button) |b| b.label else "");
+            errdefer a.free(label);
+            return .{ .toast = .{
+                .kind = t.kind,
+                .title = title,
+                .body = body,
+                .label = label,
+                .action = if (t.button) |b| try bytesOf(a, b.action) else null,
+                .duration_ns = @as(u64, t.duration_ms) * std.time.ns_per_ms,
+            } };
+        }
+
+        pub fn closeToasts(self: Self) void {
+            self.core.push(.close_toasts);
+        }
+
+        /// Have a screen reader say `text`. `urgent` interrupts what it is saying.
+        pub fn announce(self: Self, text: []const u8, urgent: bool) void {
+            self.core.push(if (self.core.allocator.dupe(u8, text)) |t| .{ .announce = .{ .text = t, .urgent = urgent } } else |e| e);
+        }
+
+        /// Open or close a menu, select, combobox, date field or expander by its key.
+        pub fn setOpen(self: Self, key: anytype, open: bool) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .open = .{ .key = k, .open = open } } else |e| e);
+        }
+
+        pub fn closeMenus(self: Self) void {
+            self.core.push(.close_menus);
+        }
+
+        pub fn repaint(self: Self) void {
+            self.core.push(.repaint);
+        }
+
+        /// Run `work` on another thread and send its result as an action:
+        ///
+        /// ```zig
+        /// try self.ui.run(readConfig, .{path}, .to(.config_read));
+        /// ```
+        ///
+        /// The result is what `work` returns; an error can be carried in a
+        /// result type of your own. Work still running when the window closes
+        /// is cancelled and waited for, so it must return soon after a
+        /// cancelled I/O call.
+        pub fn run(
+            self: Self,
+            comptime work: anytype,
+            args: std.meta.ArgsTuple(@TypeOf(work)),
+            done: payload.Handler(Action, @typeInfo(@TypeOf(work)).@"fn".return_type.?),
+        ) !void {
+            const Args = @TypeOf(args);
+            const Task = struct {
+                fn call(handle: Self, a: Args, act: Action) void {
+                    const result = @call(.auto, work, a);
+                    handle.send(payload.withPayload(Action, act, result) orelse unreachable);
+                }
+            };
+            try self.core.tasks.concurrent(self.core.io, Task.call, .{ self, args, done.action });
+        }
+
+        fn bytesOf(a: std.mem.Allocator, action: Action) ![]u8 {
+            return a.dupe(u8, if (@sizeOf(Action) > 0) std.mem.asBytes(&action) else &.{});
+        }
+    };
+}
+
+test "calls are queued in order with their own copies" {
+    const Action = union(enum) { tick, picked: u32 };
+    var core = Core.init(std.testing.allocator, std.testing.io);
+    defer core.deinit();
+    const h: Ui(Action) = .{ .core = &core };
+    var name = "note".*;
+    h.setText(@as([]const u8, &name), "hello");
+    name[0] = 'X';
+    h.send(.{ .picked = 7 });
+    const t = h.after(5, .tick);
+    try std.testing.expect(t != .none and h.every(5, .tick) != t);
+    h.toast(.{ .title = "Saved", .button = .{ .label = "Undo", .action = .tick } });
+
+    var out: std.ArrayList(Command) = .empty;
+    defer {
+        for (out.items) |c| c.deinit(std.testing.allocator);
+        out.deinit(std.testing.allocator);
+    }
+    try core.take(&out);
+    try std.testing.expectEqual(@as(usize, 5), out.items.len);
+    try std.testing.expect(out.items[0].set_text.key.eql(ui.Key.name("note")));
+    try std.testing.expectEqualStrings("hello", out.items[0].set_text.text);
+    try std.testing.expectEqualStrings("Undo", out.items[4].toast.label);
+    try std.testing.expect(!core.pending() and !core.dropped);
+}
+
+test "background work reports back" {
+    const Action = union(enum) { done: u64 };
+    var core = Core.init(std.testing.allocator, std.testing.io);
+    defer core.deinit();
+    const h: Ui(Action) = .{ .core = &core };
+    const W = struct {
+        fn sum(n: u64) u64 {
+            var t: u64 = 0;
+            for (0..n + 1) |i| t += i;
+            return t;
+        }
+    };
+    try h.run(W.sum, .{100}, .to(.done));
+    try core.tasks.await(std.testing.io);
+    var out: std.ArrayList(Command) = .empty;
+    defer {
+        for (out.items) |c| c.deinit(std.testing.allocator);
+        out.deinit(std.testing.allocator);
+    }
+    try core.take(&out);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    const act = std.mem.bytesToValue(Action, out.items[0].action);
+    try std.testing.expectEqual(@as(u64, 5050), act.done);
+}

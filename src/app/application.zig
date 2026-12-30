@@ -589,6 +589,9 @@ pub fn WindowHost(comptime App: type) type {
                 try runtime.app.onHostTick(runtime, window, &self.ctx);
             }
 
+            const turn: core.time.Instant = .fromNs(@intCast(@max(0, now.nanoseconds - self.start.nanoseconds)));
+            try runtime.pump(turn);
+
             const logical = window.logicalSize();
             const drawable = window.isVisible() and logical.width > 0 and logical.height > 0 and self.physical.width > 0 and self.physical.height > 0;
             const active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame();
@@ -674,6 +677,7 @@ pub fn WindowHost(comptime App: type) type {
                 100 * std.time.ns_per_ms
             else
                 0;
+            if (runtime.nextWake(turn)) |due| wait_ns = @min(wait_ns orelse due, due);
             if (@hasDecl(App, "nextHostWaitNs")) {
                 const tick_now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
                 if (runtime.app.nextHostWaitNs(tick_now)) |hw| wait_ns = @min(wait_ns orelse hw, hw);

@@ -19,6 +19,8 @@ const input_mod = @import("input.zig");
 const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
 const default_fonts = @import("default_fonts.zig");
+const widgets_mod = @import("widget_host.zig");
+const ui_handle = @import("ui_handle.zig");
 
 const types = @import("types.zig");
 pub const MotionRequest = types.MotionRequest;
@@ -74,16 +76,14 @@ const OwnedTexture = struct {
     staging: gpu.Buffer,
 };
 
-const PortalRecord = struct {
-    mount: ui.ids.MountId,
-    overlay_id: ui.ids.OverlayId,
-    opener_focus: ui.ids.MountId,
-};
+const PortalRecord = widgets_mod.PortalRecord;
 
 pub fn UiRuntime(comptime App: type) type {
     return struct {
         const Self = @This();
         pub const Action = App.Action;
+
+        pub const Announcement = struct { text: []u8, urgent: bool };
 
         comptime {
             for ([_][]const u8{ "onTextChange", "onValueChange" }) |name| {
@@ -119,6 +119,23 @@ pub fn UiRuntime(comptime App: type) type {
         virtual_host: virtual_host_mod.VirtualHost,
         portal_records: std.ArrayList(PortalRecord) = .empty,
         portal_scratch: std.ArrayList(ui.ids.MountId) = .empty,
+        widgets: ui.widget.Store,
+        handle_core: ui_handle.Core,
+        command_scratch: std.ArrayList(ui_handle.Command) = .empty,
+        focus_scratch: std.ArrayList(ui.ids.MountId) = .empty,
+        timers: std.ArrayList(widgets_mod.Timer(Action)) = .empty,
+        /// Time of the last `advance` or frame, from the host's own start.
+        now: core.time.Instant = .fromNs(0),
+        toasts: std.ArrayList(widgets_mod.Toast) = .empty,
+        next_toast: u64 = 1,
+        tip: widgets_mod.Tip = .{},
+        typeahead_buf: [64]u8 = undefined,
+        typeahead_len: usize = 0,
+        pointer: core.geometry.Point = .zero,
+        last_input_key: bool = false,
+        opened_by_hover: bool = false,
+        pending_reveal: ui.ids.MountId = ui.ids.MountId.invalid(),
+        announcements: std.ArrayList(Announcement) = .empty,
         staged_to_mount: std.AutoHashMapUnmanaged(u32, ui.ids.MountId) = .empty,
         reusable_to_remove: std.ArrayList(ActionKey) = .empty,
         reusable_sreads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
@@ -221,6 +238,27 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.portal_records.deinit(self.allocator);
             self.portal_scratch = .empty;
             errdefer self.portal_scratch.deinit(self.allocator);
+            self.widgets = ui.widget.Store.init(allocator);
+            errdefer self.widgets.deinit();
+            self.host.staged.widgets = &self.widgets;
+            self.handle_core = ui_handle.Core.init(allocator, io);
+            errdefer self.handle_core.deinit();
+            self.command_scratch = .empty;
+            errdefer self.command_scratch.deinit(self.allocator);
+            self.focus_scratch = .empty;
+            errdefer self.focus_scratch.deinit(self.allocator);
+            self.timers = .empty;
+            errdefer self.timers.deinit(self.allocator);
+            self.now = .fromNs(0);
+            self.toasts = .empty;
+            self.next_toast = 1;
+            self.tip = .{};
+            self.typeahead_len = 0;
+            self.pointer = .zero;
+            self.last_input_key = false;
+            self.opened_by_hover = false;
+            self.pending_reveal = ui.ids.MountId.invalid();
+            self.announcements = .empty;
             self.staged_to_mount = .empty;
             errdefer self.staged_to_mount.deinit(self.allocator);
             self.reusable_to_remove = .empty;
@@ -260,12 +298,17 @@ pub fn UiRuntime(comptime App: type) type {
             else
                 try App.init(&self.graph);
             errdefer if (@hasDecl(App, "deinit")) self.app.deinit();
+            // Work started below may still be running when a later step fails.
+            errdefer self.handle_core.stopTasks();
+            if (@hasDecl(App, "onStart")) try self.app.onStart(self.handle());
             _ = try self.scheduler.ensureScope(&self.graph, self.host.tree.root_id, true, null, null);
             try self.rebuildAndCommit();
             return self;
         }
 
         pub fn destroy(self: *Self) void {
+            // Background work may use the app, so it ends first.
+            self.handle_core.stopTasks();
             if (@hasDecl(App, "onBeforeDestroy")) self.app.onBeforeDestroy(self);
             if (@hasDecl(App, "deinit")) self.app.deinit();
             if (self.recycle_snap) |*s| s.deinit();
@@ -276,6 +319,16 @@ pub fn UiRuntime(comptime App: type) type {
             self.reusable_sreads.deinit(self.allocator);
             self.reusable_to_remove.deinit(self.allocator);
             self.staged_to_mount.deinit(self.allocator);
+            for (self.announcements.items) |an| self.allocator.free(an.text);
+            self.announcements.deinit(self.allocator);
+            if (self.tip.label) |*l| l.deinit();
+            for (self.toasts.items) |t| t.data.deinit(self.allocator);
+            self.toasts.deinit(self.allocator);
+            self.timers.deinit(self.allocator);
+            self.focus_scratch.deinit(self.allocator);
+            self.command_scratch.deinit(self.allocator);
+            self.handle_core.deinit();
+            self.widgets.deinit();
             self.portal_scratch.deinit(self.allocator);
             self.portal_records.deinit(self.allocator);
             self.virtual_host.deinit();
@@ -309,6 +362,90 @@ pub fn UiRuntime(comptime App: type) type {
                 if (ot.image != .invalid) self.dev.destroy(ot.image);
             }
             self.owned_textures.deinit(self.allocator);
+        }
+
+        /// What an app uses to act on its window. Same as `onStart` hands out.
+        pub fn handle(self: *Self) ui_handle.Ui(Action) {
+            return .{ .core = &self.handle_core };
+        }
+
+        pub fn decodeAction(bytes: []const u8) Action {
+            if (comptime (@typeInfo(Action) == .@"struct" and @hasDecl(Action, "fromRawBytes"))) return Action.fromRawBytes(bytes);
+            var act: Action = undefined;
+            if (@sizeOf(Action) > 0) @memcpy(std.mem.asBytes(&act), bytes[0..@sizeOf(Action)]);
+            return act;
+        }
+
+        /// Fire due timers, rebuild what changed and carry out the calls queued
+        /// through `zer0.Ui`. The window host does this on every turn of its
+        /// loop, also for a window that is not being drawn.
+        pub fn pump(self: *Self, now: core.time.Instant) !void {
+            try widgets_mod.advance(self, now);
+            try self.flushDirtyScopes();
+            try widgets_mod.runCommands(self);
+            try self.flushDirtyScopes();
+        }
+
+        /// Nanoseconds until `pump` has something to do, null when it does not.
+        pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
+            if (self.handle_core.pending()) return 0;
+            return widgets_mod.nextWake(self, now.ns);
+        }
+
+        /// Replace a field's text as one edit the user can undo.
+        pub fn replaceFieldText(self: *Self, mount: ui.ids.MountId, text: []const u8) !void {
+            const hn = self.host.tree.resolveConst(mount) orelse return;
+            if (hn.kindId() != .input) return;
+            const entry = try self.fields.ensureField(&self.host.tree, mount);
+            const was_read_only = entry.field.read_only;
+            entry.field.read_only = false;
+            defer entry.field.read_only = was_read_only;
+            entry.field.cancelPreedit();
+            entry.field.selectAll();
+            if (text.len > 0) try entry.field.insert(text) else if (entry.field.hasSelection()) try entry.field.deleteSelection();
+            _ = try self.host.tree.setLabel(mount, entry.field.text());
+            self.ime_area_dirty = true;
+            self.needs_paint = true;
+        }
+
+        pub fn selectFieldText(self: *Self, mount: ui.ids.MountId, start: usize, end: usize) void {
+            const entry = self.fields.get(mount) orelse return;
+            const len = entry.field.text().len;
+            entry.field.anchor = @min(start, len);
+            entry.field.caret = @min(end, len);
+            self.needs_paint = true;
+        }
+
+        pub fn scrollMountTo(self: *Self, mount: ui.ids.MountId, x: ?f32, y: ?f32) !void {
+            if (y) |v| _ = try self.scroll.setOffsetClamped(&self.host.tree, &self.motions, mount, v);
+            if (x) |v| _ = try self.scroll.setOffsetXClamped(&self.host.tree, &self.motions, mount, v);
+            self.needs_paint = true;
+        }
+
+        pub fn queueAnnouncement(self: *Self, text: []const u8, urgent: bool) !void {
+            const copy = try self.allocator.dupe(u8, text);
+            errdefer self.allocator.free(copy);
+            try self.announcements.append(self.allocator, .{ .text = copy, .urgent = urgent });
+        }
+
+        /// Move the number in a field by whole steps, within its limits.
+        pub fn stepField(self: *Self, mount: ui.ids.MountId, steps: i32) !void {
+            const tree = &self.host.tree;
+            const hn = tree.resolveConst(mount) orelse return;
+            if (hn.kindId() != .input or !hn.isEnabled()) return;
+            const cfg = self.readSliderConfig(mount);
+            const entry = try self.fields.ensureField(tree, mount);
+            const now_value = std.fmt.parseFloat(f64, std.mem.trim(u8, entry.field.text(), " ")) catch 0;
+            const step: f64 = if (cfg.step > 0) cfg.step else 1;
+            var next = now_value + step * @as(f64, @floatFromInt(steps));
+            // Land on the step grid, so 0.1 steps do not drift to 0.30000000000000004.
+            next = @round(next / step) * step;
+            next = std.math.clamp(next, @as(f64, cfg.min), @as(f64, cfg.max));
+            var buf: [64]u8 = undefined;
+            const text = ui.widget.formatNumber(&buf, next, cfg.step);
+            if (std.mem.eql(u8, text, entry.field.text())) return;
+            try self.replaceFieldText(mount, text);
+            try self.dispatchTextChange(mount);
         }
 
         pub fn darkTheme(self: *const Self) ui.ids.ThemeId {
@@ -608,7 +745,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
+        pub fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
             var cur = node;
             var guard: usize = 0;
             while (cur.isValid() and guard < 128) : (guard += 1) {
@@ -659,54 +796,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         fn syncPortalRecords(self: *Self) void {
-            // 1. Remove records whose portal mount died and restore opener focus.
-            var i: usize = 0;
-            while (i < self.portal_records.items.len) {
-                const rec = self.portal_records.items[i];
-                if (!self.host.tree.isAlive(rec.mount)) {
-                    _ = self.host.overlays.close(rec.overlay_id);
-                    if (rec.opener_focus.isValid() and self.host.tree.isAlive(rec.opener_focus)) {
-                        _ = self.host.focus.setFocus(&self.host.tree, rec.opener_focus);
-                    }
-                    _ = self.portal_records.orderedRemove(i);
-                    continue;
-                }
-                i += 1;
-            }
-            // 2. Discover newly mounted portal nodes and push onto OverlayStack.
-            for (self.host.tree.hot.items, 0..) |hn, slot| {
-                if (!hn.isAlive() or (hn.flags & ui.hot_node.HotNode.flag_portal) == 0) continue;
-                const mid = ui.ids.MountId.init(@intCast(slot), hn.generation);
-                var found = false;
-                for (self.portal_records.items) |*rec| {
-                    if (rec.mount.eql(mid)) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    const prev_focus = self.host.focus.current();
-                    const oid = self.host.overlays.push(
-                        mid,
-                        hn.rect,
-                        .{ .escape = true, .outside_click = true, .consume_outside_release = true, .modal = true },
-                        ui.ids.FocusId.invalid(),
-                        ui.ids.OverlayId.invalid(),
-                    ) catch continue;
-                    self.portal_records.append(self.allocator, .{
-                        .mount = mid,
-                        .overlay_id = oid,
-                        .opener_focus = if (!self.isDescendantOf(prev_focus, mid)) prev_focus else ui.ids.MountId.invalid(),
-                    }) catch {
-                        _ = self.host.overlays.close(oid);
-                    };
-                    // Move focus to first focusable control inside the newly opened portal.
-                    if (self.findFirstFocusable(mid)) |first_f| {
-                        _ = self.host.focus.setFocus(&self.host.tree, first_f);
-                        self.keyboard_focus_visible = true;
-                    }
-                }
-            }
+            widgets_mod.syncPortalRecords(self);
         }
 
         fn updatePortalOverlayBoundsFromDisplayed(self: *Self) void {
@@ -731,7 +821,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        fn findFirstFocusable(self: *const Self, root: ui.ids.MountId) ?ui.ids.MountId {
+        pub fn findFirstFocusable(self: *const Self, root: ui.ids.MountId) ?ui.ids.MountId {
             const hn = self.host.tree.resolveConst(root) orelse return null;
             if (hn.isVisible() and hn.isEnabled() and hn.isFocusable()) return root;
             var child = hn.first_child;
@@ -758,6 +848,8 @@ pub fn UiRuntime(comptime App: type) type {
             defer rctx.pending.deinit(self.allocator);
 
             var diag: ui.errors.Diagnostic = .{};
+            self.host.staged.base_path = ui.widget.root_path;
+            self.widgets.changed = false;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
             errdefer self.host.staged.end();
 
@@ -771,6 +863,7 @@ pub fn UiRuntime(comptime App: type) type {
                 if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
                 return err;
             };
+            try widgets_mod.buildToasts(self, &v);
             self.host.staged.end();
 
             var next_actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty;
@@ -943,6 +1036,7 @@ pub fn UiRuntime(comptime App: type) type {
             defer rctx.pending.deinit(self.allocator);
             var diag: ui.errors.Diagnostic = .{};
 
+            self.host.staged.base_path = if (self.host.tree.getPropsConst(anchor)) |np| np.path else ui.widget.root_path;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
             errdefer self.host.staged.end();
 
@@ -995,6 +1089,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (@hasDecl(App, "consumeNeedsRebuild") and self.app.consumeNeedsRebuild()) {
                 self.needs_rebuild = true;
             }
+            if (self.widgets.changed) self.needs_rebuild = true;
             if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
                 try self.rebuildAndCommit();
                 return;
@@ -1099,6 +1194,7 @@ pub fn UiRuntime(comptime App: type) type {
                     defer self.reusable_vlist_pending = rctx.pending;
                     var diag: ui.errors.Diagnostic = .{};
 
+                    self.host.staged.base_path = if (self.host.tree.getPropsConst(vl.mount)) |np| np.path else ui.widget.root_path;
                     try self.host.staged.begin(self.host.reconciler.nextEpoch());
                     errdefer self.host.staged.end();
                     for (range.start..range.end) |row_idx| {
@@ -1399,8 +1495,11 @@ pub fn UiRuntime(comptime App: type) type {
             return entry.scroll_x;
         }
 
-        fn dispatchAction(self: *Self, mount: ui.ids.MountId, event: ui.descriptor.HandlerEvent) !bool {
-            const act = self.actions.get(.{ .mount = mount, .event = event }) orelse return false;
+        pub fn dispatchAction(self: *Self, mount: ui.ids.MountId, event: ui.descriptor.HandlerEvent) !bool {
+            // Read before reacting: closing a menu may rebuild what holds it.
+            const found = self.actions.get(.{ .mount = mount, .event = event });
+            const reacted = try widgets_mod.react(self, mount, event);
+            const act = found orelse return reacted;
             self.stats.actions_dispatched += 1;
             try self.app.onAction(act);
             _ = try self.graph.flushBindings();
@@ -1416,7 +1515,8 @@ pub fn UiRuntime(comptime App: type) type {
             try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
 
-        fn dispatchTextChange(self: *Self, mount: ui.ids.MountId) !void {
+        pub fn dispatchTextChange(self: *Self, mount: ui.ids.MountId) !void {
+            _ = try widgets_mod.react(self, mount, .text_change);
             const act = self.actions.get(.{ .mount = mount, .event = .text_change }) orelse return;
             const entry = self.fields.getConst(mount) orelse return;
             try self.dispatchPayload(act, @as([]const u8, entry.field.text()));
@@ -1585,7 +1685,7 @@ pub fn UiRuntime(comptime App: type) type {
             };
         }
 
-        fn updateImeFocusFlag(self: *Self) void {
+        pub fn updateImeFocusFlag(self: *Self) void {
             const cur = self.host.focus.current();
             if (!cur.eql(self.last_focus_for_ime)) {
                 self.fields.cancelAllPreeditExcept(cur);
@@ -1596,6 +1696,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handlePointerLeave(self: *Self) void {
             const prev = self.host.input.hovered;
+            widgets_mod.hideTip(self);
             if (self.host.input.onPointerLeave()) {
                 if (prev.isValid()) _ = self.dispatchAction(prev, .pointer_leave) catch {};
                 self.needs_paint = true;
@@ -1609,7 +1710,13 @@ pub fn UiRuntime(comptime App: type) type {
                 try self.dispatchTextChange(focused);
                 self.ime_area_dirty = true;
                 self.needs_paint = true;
+            } else if (!self.isInputFocused() and codepoint != ' ') {
+                _ = try widgets_mod.typeahead(self, focused, codepoint);
             }
+        }
+
+        fn isNumberField(self: *const Self, mount: ui.ids.MountId) bool {
+            return self.host.tree.propOf(mount, .slider_step) != null;
         }
 
         pub fn handlePreeditReset(self: *Self) void {
@@ -1762,13 +1869,19 @@ pub fn UiRuntime(comptime App: type) type {
             const prev_cap = self.host.input.captured;
             const prev_focus = self.host.focus.current();
             if (ev.kind == .down) self.keyboard_focus_visible = false;
+            self.last_input_key = false;
+            self.pointer = ev.position;
+            if (ev.kind == .down or ev.kind == .wheel) widgets_mod.hideTip(self);
             if (self.displayed_snap == null) return;
             if (ev.kind == .cancel) try self.cancelActiveDrag();
 
-            const resolved: ?ui.hit_test.HitResult = if (!ev.in_window and ev.kind == .up)
+            var resolved: ?ui.hit_test.HitResult = if (!ev.in_window and ev.kind == .up)
                 null
             else
                 self.resolveDisplayedHit(ev.position);
+            if (resolved) |hit| if (widgets_mod.blockedByModal(self, hit.mount.id)) {
+                resolved = null;
+            };
             const cap_local: ?core.geometry.Point = if (self.host.input.captured.isValid()) blk: {
                 const pt = scene.picking.screenToMountLocal(&self.displayed_snap.?, self.host.input.captured, ev.position.x, ev.position.y) orelse break :blk null;
                 break :blk core.geometry.Point.init(pt.x, pt.y);
@@ -1791,9 +1904,11 @@ pub fn UiRuntime(comptime App: type) type {
             self.updateImeFocusFlag();
 
             if (out.overlay_dismissed.isValid()) {
-                for (self.portal_records.items) |rec| {
-                    if (rec.overlay_id.eql(out.overlay_dismissed)) {
-                        _ = try self.dispatchAction(rec.mount, .dismiss);
+                const closed = self.host.overlays.closed[0..self.host.overlays.closed_len];
+                for (closed) |entry| {
+                    _ = try self.dispatchAction(entry.mount, .dismiss);
+                    for (self.portal_records.items) |rec| {
+                        if (!rec.mount.eql(entry.mount)) continue;
                         if (rec.opener_focus.isValid() and self.host.tree.isAlive(rec.opener_focus)) {
                             _ = self.host.focus.setFocus(&self.host.tree, rec.opener_focus);
                         }
@@ -1845,6 +1960,9 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                     if (out.hover_entered.isValid()) {
                         _ = try self.dispatchAction(out.hover_entered, .pointer_enter);
+                    }
+                    if (out.hover_left.isValid() or out.hover_entered.isValid()) {
+                        try widgets_mod.hoverChanged(self, self.host.input.hovered);
                     }
                     if (self.active_slider.isValid() and self.host.input.captured.eql(self.active_slider)) {
                         try self.updateSliderFromLocalX(self.active_slider, out.local_point.x);
@@ -1907,7 +2025,13 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                     self.active_slider = ui.ids.MountId.invalid();
                     if (out.secondary_activated.isValid()) {
-                        _ = try self.dispatchAction(out.secondary_activated, .secondary_activate);
+                        // A right click on a label is one on the row around it.
+                        var on = out.secondary_activated;
+                        while (!try self.dispatchAction(on, .secondary_activate)) {
+                            const hn = self.host.tree.resolveConst(on) orelse break;
+                            if (hn.parent == ui.hot_node.none_slot or (hn.flags & ui.hot_node.HotNode.flag_portal) != 0) break;
+                            on = ui.ids.MountId.init(hn.parent, self.host.tree.hot.items[hn.parent].generation);
+                        }
                         return;
                     }
                     if (out.middle_activated.isValid()) {
@@ -1980,6 +2104,13 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
+            if (ev.down) {
+                self.last_input_key = true;
+                if (self.tip.visible) {
+                    widgets_mod.hideTip(self);
+                    if (ev.code == .escape) return;
+                }
+            }
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
                     if (try self.app.onKeyEvent(ev)) {
@@ -2032,12 +2163,11 @@ pub fn UiRuntime(comptime App: type) type {
                         }
                         return;
                     },
-                    .nav_up => {
-                        _ = try self.dispatchAction(cur_focus, .nav_up);
-                        return;
-                    },
-                    .nav_down => {
-                        _ = try self.dispatchAction(cur_focus, .nav_down);
+                    .nav_up, .nav_down => {
+                        const up = outcome == .nav_up;
+                        if (!try self.dispatchAction(cur_focus, if (up) .nav_up else .nav_down) and self.isNumberField(cur_focus)) {
+                            try self.stepField(cur_focus, if (up) 1 else -1);
+                        }
                         return;
                     },
                     .ignored => {},
@@ -2077,6 +2207,7 @@ pub fn UiRuntime(comptime App: type) type {
                     self.pending_reveal_focus = false;
                 }
                 self.updateImeFocusFlag();
+                try widgets_mod.focusTip(self);
                 self.needs_paint = true;
             }
             if (out.activated.isValid()) {
@@ -2106,6 +2237,10 @@ pub fn UiRuntime(comptime App: type) type {
                 } else if (fhn.isEnabled() and fhn.kindId() == .tab) {
                     if (self.moveTabBarFocus(focused, ev.code)) return;
                 }
+            }
+            if (try widgets_mod.navKey(self, focused, ev.code)) {
+                try widgets_mod.focusTip(self);
+                return;
             }
             if (self.isDraggableMount(focused) and @hasDecl(App, "onDragEvent")) {
                 const step: f32 = 12.0;
@@ -2166,7 +2301,7 @@ pub fn UiRuntime(comptime App: type) type {
                         .checked = sn.flags.checked,
                         .indeterminate = sn.flags.indeterminate,
                         .expanded = sn.flags.expanded,
-                        .expandable = sn.role == .combobox,
+                        .expandable = sn.flags.expandable,
                         .modal = sn.flags.modal,
                         .busy = sn.flags.busy,
                         .actionable = sn.flags.actionable,
@@ -2341,7 +2476,8 @@ pub fn UiRuntime(comptime App: type) type {
                 self.last_target_is_srgb = target_is_srgb_pre;
                 if (self.hasOpenOverlay()) self.needs_rebuild = true;
             }
-            try self.flushDirtyScopes();
+            try self.pump(now);
+            widgets_mod.restoreKept(self);
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);
             }
@@ -2359,6 +2495,13 @@ pub fn UiRuntime(comptime App: type) type {
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
                 self.scroll.invalidateExtents();
             }
+            if (self.portal_records.items.len > 0) {
+                if (try widgets_mod.limitOverlays(self)) {
+                    try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+                    self.scroll.invalidateExtents();
+                }
+                widgets_mod.placeOverlays(self);
+            }
             _ = self.host.exits.retireFinished(now);
             const needs_a11y = !self.host.a11y.has_published or
                 needs_layout or
@@ -2374,6 +2517,10 @@ pub fn UiRuntime(comptime App: type) type {
             self.host.frame_number += 1;
             self.stats.layout_runs = self.host.layout.stats.layout_runs;
 
+            if (self.pending_reveal.isValid()) {
+                _ = try self.revealMount(self.pending_reveal);
+                self.pending_reveal = ui.ids.MountId.invalid();
+            }
             if (self.pending_reveal_focus) {
                 self.pending_reveal_focus = false;
                 if (self.host.focus.current().isValid()) {
@@ -2426,14 +2573,12 @@ pub fn UiRuntime(comptime App: type) type {
             };
             try scene_prep.emitTree(&ec, &snap, self.host.tree.root_id, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, false);
 
-            // Emit deferred portals in a separate frontmost unclipped root pass,
-            // centered inside the viewport so popovers always escape parent clips!
-            for (self.portal_scratch.items) |pm| {
-                const phn = self.host.tree.resolveConst(pm) orelse continue;
-                const px = @max(12.0, (self.host.viewport.width - phn.rect.size.width) * 0.5);
-                const py = @max(12.0, (self.host.viewport.height - phn.rect.size.height) * 0.5);
-                // Scrim backdrop behind active portal overlay.
-                try snap.paint.emitSolidRect(
+            // Floating surfaces come last, each in front of the one before.
+            // Surfaces inside them are found on the way and join the end.
+            var pi: usize = 0;
+            while (pi < self.portal_scratch.items.len) : (pi += 1) {
+                const pm = self.portal_scratch.items[pi];
+                if (widgets_mod.overlayConfig(&self.host.tree, pm).flags.scrim) try snap.paint.emitSolidRect(
                     snap.transforms.root_id,
                     snap.clips.root_id,
                     snap.effects.root_id,
@@ -2441,12 +2586,9 @@ pub fn UiRuntime(comptime App: type) type {
                     scene_prep.encodeForTarget(scene.color_space.LinearPremul.fromSrgbHex(0x000000, 0.45), target_is_srgb),
                     ui.ids.MountId.invalid(),
                 );
-                const pt = try snap.transforms.add(
-                    snap.transforms.root_id,
-                    scene.geometry.Mat4.translation(px - phn.rect.origin.x, py - phn.rect.origin.y, 0),
-                );
-                try scene_prep.emitTree(&ec, &snap, pm, pt, snap.clips.root_id, snap.effects.root_id, true);
+                try scene_prep.emitTree(&ec, &snap, pm, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, true);
             }
+            try widgets_mod.paintTip(self, &ec, &snap);
 
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);

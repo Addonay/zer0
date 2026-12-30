@@ -390,6 +390,7 @@ pub const Reconciler = struct {
         np.heading_level = sn.heading_level;
         np.actionable = sn.actionable;
         np.theme_id = sn.theme_id;
+        np.path = sn.path;
         np.commit_rev = self.tree.version;
 
         if (prev_flags != flags or !prev_theme.eql(sn.theme_id)) {
@@ -414,6 +415,12 @@ pub const Reconciler = struct {
             if (try self.tree.setAccessibleName(mount, an)) {
                 try self.patches.record(.{ .kind = .update_semantics, .mount = mount, .dirty = props_mod.DirtySet.initOne(.semantics) });
             }
+        }
+        if (try self.tree.setPlaceholder(mount, sn.placeholder_slice)) {
+            invalidation.markDirty(self.tree, mount, props_mod.PropTag.placeholder.dirtyMask());
+        }
+        if (try self.tree.setTip(mount, sn.tip_slice)) {
+            invalidation.markDirty(self.tree, mount, props_mod.DirtySet.initOne(.semantics));
         }
         if (try self.tree.setFontFamily(mount, sn.font_family_slice)) {
             invalidation.markDirty(self.tree, mount, props_mod.PropTag.font_size.dirtyMask());

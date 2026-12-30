@@ -232,8 +232,10 @@ pub const FieldRegistry = struct {
                     else => {},
                 }
             }
-            if (np.accessible_name_text.isValid()) {
-                if (tree.texts.get(np.accessible_name_text)) |ph| {
+            entry.placeholder_len = 0;
+            const ph_id = if (np.placeholder_text.isValid()) np.placeholder_text else np.accessible_name_text;
+            if (ph_id.isValid()) {
+                if (tree.texts.get(ph_id)) |ph| {
                     const n = @min(ph.len, entry.placeholder_buf.len);
                     @memcpy(entry.placeholder_buf[0..n], ph[0..n]);
                     entry.placeholder_len = n;

@@ -18,6 +18,9 @@ pub const ZafiEntry = struct {
     child_hash: u64 = 0,
     child_count: u32 = 0,
     has_synced_children: bool = false,
+    /// Limits from where a floating surface was placed, on top of its style.
+    min_width: f32 = 0,
+    max_height: f32 = 0,
 };
 
 pub const LayoutStats = struct {
@@ -46,7 +49,10 @@ pub const ZafiBridge = struct {
     stack: std.ArrayList(ids.MountId) = .empty,
     child_ids: std.ArrayList(ids.MountId) = .empty,
     z_children: std.ArrayList(zafi.NodeId) = .empty,
+    floating: std.ArrayList(ids.MountId) = .empty,
     last_viewport: ?core.geometry.Size = null,
+    /// A style was changed outside `sync`.
+    forced: bool = false,
     measure_ctx: ?*anyopaque = null,
     measure_fn: ?MeasureFn = null,
     stats: LayoutStats = .{},
@@ -63,6 +69,7 @@ pub const ZafiBridge = struct {
         self.stack.deinit(self.allocator);
         self.child_ids.deinit(self.allocator);
         self.z_children.deinit(self.allocator);
+        self.floating.deinit(self.allocator);
         self.zafi_to_mount.deinit(self.allocator);
         self.map.deinit();
         self.ztree.deinit();
@@ -249,6 +256,26 @@ pub const ZafiBridge = struct {
         return style;
     }
 
+    /// Limit a floating surface to the room beside its anchor. Returns whether
+    /// that changed its style, so the layout must run again.
+    pub fn setFloatingLimits(self: *ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId, min_width: f32, max_height: f32) !bool {
+        const entry = self.map.get(mount) orelse return false;
+        if (entry.min_width == min_width and entry.max_height == max_height) return false;
+        entry.min_width = min_width;
+        entry.max_height = max_height;
+        var style = buildStyle(tree, mount);
+        applyLimits(entry, &style);
+        try self.ztree.set_style(entry.node, style);
+        self.stats.styles_updated += 1;
+        self.forced = true;
+        return true;
+    }
+
+    fn applyLimits(entry: *const ZafiEntry, style: *zafi.Style) void {
+        if (entry.min_width > 0 and style.min_size.width.is_auto() and style.size.width.is_auto()) style.min_size.width = zafi.LengthPercentageAuto.length(entry.min_width);
+        if (entry.max_height > 0 and style.max_size.height.is_auto()) style.max_size.height = zafi.LengthPercentageAuto.length(entry.max_height);
+    }
+
     fn leafNeedsDynamicMeasure(tree: *const tree_mod.MountTree, mount: ids.MountId, style: *const zafi.Style) bool {
         const hn = tree.resolveConst(mount) orelse return false;
         if (hn.first_child != hot_node.none_slot) return false;
@@ -364,6 +391,7 @@ pub const ZafiBridge = struct {
         // Reuse scratch buffers across frames (zero steady-state allocations).
         self.stack.clearRetainingCapacity();
         try self.stack.append(self.allocator, tree.root_id);
+        self.floating.clearRetainingCapacity();
 
         while (self.stack.pop()) |mid| {
             const hn = tree.resolveConst(mid) orelse continue;
@@ -384,6 +412,7 @@ pub const ZafiBridge = struct {
                         }
                         self.applyMeasureFallback(tree, mid, &style);
                     }
+                    applyLimits(entry, &style);
                     try self.ztree.set_style(entry.node, style);
                     self.stats.styles_updated += 1;
                     changed = true;
@@ -391,6 +420,25 @@ pub const ZafiBridge = struct {
             }
 
             try tree.childrenOf(mid, &self.child_ids);
+            // Floating surfaces are laid out against the window, not the
+            // container they were written in, so they hang under the root.
+            var kept: usize = 0;
+            for (self.child_ids.items) |cid| {
+                const cn = tree.resolveConst(cid) orelse continue;
+                if ((cn.flags & hot_node.HotNode.flag_portal) != 0) {
+                    try self.floating.append(self.allocator, cid);
+                    try self.stack.append(self.allocator, cid);
+                } else {
+                    self.child_ids.items[kept] = cid;
+                    kept += 1;
+                }
+            }
+            self.child_ids.shrinkRetainingCapacity(kept);
+            if (mid.eql(tree.root_id)) {
+                // Finished below, once every floating surface has been found.
+                for (self.child_ids.items) |cid| try self.stack.append(self.allocator, cid);
+                continue;
+            }
             const h = hashChildren(self.child_ids.items);
             const child_len: u32 = @intCast(self.child_ids.items.len);
             if (entry.has_synced_children and entry.child_count == child_len and entry.child_hash == h) {
@@ -417,7 +465,36 @@ pub const ZafiBridge = struct {
             self.stats.children_synced += 1;
             changed = true;
         }
-        return .{ .root = self.nodeOf(tree.root_id).?, .changed = changed };
+        try tree.childrenOf(tree.root_id, &self.child_ids);
+        var kept: usize = 0;
+        for (self.child_ids.items) |cid| {
+            const cn = tree.resolveConst(cid) orelse continue;
+            if ((cn.flags & hot_node.HotNode.flag_portal) != 0) continue;
+            self.child_ids.items[kept] = cid;
+            kept += 1;
+        }
+        self.child_ids.shrinkRetainingCapacity(kept);
+        try self.child_ids.appendSlice(self.allocator, self.floating.items);
+        const root_hash = hashChildren(self.child_ids.items);
+        const root_len: u32 = @intCast(self.child_ids.items.len);
+        const root_entry = self.map.get(tree.root_id).?;
+        if (root_entry.has_synced_children and root_entry.child_count == root_len and root_entry.child_hash == root_hash) {
+            self.stats.children_skipped += 1;
+        } else {
+            self.z_children.clearRetainingCapacity();
+            for (self.child_ids.items) |cid| try self.z_children.append(self.allocator, self.nodeOf(cid).?);
+            try self.ztree.set_children(root_entry.node, self.z_children.items);
+            root_entry.child_hash = root_hash;
+            root_entry.child_count = root_len;
+            root_entry.has_synced_children = true;
+            self.stats.children_synced += 1;
+            changed = true;
+        }
+        if (self.forced) {
+            self.forced = false;
+            changed = true;
+        }
+        return .{ .root = root_entry.node, .changed = changed };
     }
 
     /// Sync with `MountTree`, run Zafi layout for `viewport` only when topology,

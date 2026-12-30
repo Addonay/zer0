@@ -19,6 +19,9 @@ pub const NodeProps = struct {
     label_text: ids.TextId = ids.TextId.invalid(),
     accessible_name_text: ids.TextId = ids.TextId.invalid(),
     font_family_text: ids.TextId = ids.TextId.invalid(),
+    tip_text: ids.TextId = ids.TextId.invalid(),
+    placeholder_text: ids.TextId = ids.TextId.invalid(),
+    path: u64 = 0,
     role: semantics_mod.Role = .none,
     heading_level: u8 = 0,
     actionable: bool = false,
@@ -152,10 +155,14 @@ pub const MountTree = struct {
         if (np.label_text.isValid()) self.texts.release(np.label_text);
         if (np.accessible_name_text.isValid()) self.texts.release(np.accessible_name_text);
         if (np.font_family_text.isValid()) self.texts.release(np.font_family_text);
+        if (np.tip_text.isValid()) self.texts.release(np.tip_text);
+        if (np.placeholder_text.isValid()) self.texts.release(np.placeholder_text);
         if (np.scope_id.isValid()) self.scopes.disposeScope(np.scope_id);
         np.label_text = ids.TextId.invalid();
         np.accessible_name_text = ids.TextId.invalid();
         np.font_family_text = ids.TextId.invalid();
+        np.tip_text = ids.TextId.invalid();
+        np.placeholder_text = ids.TextId.invalid();
         np.scope_id = ids.ScopeId.invalid();
     }
 
@@ -259,6 +266,47 @@ pub const MountTree = struct {
         node.mergeDirty(mask);
         self.dirty_summary = self.dirty_summary.unionWith(mask);
         return true;
+    }
+
+    /// Set or clear the tooltip. Returns whether it changed.
+    pub fn setTip(self: *MountTree, id: ids.MountId, tip: ?[]const u8) !bool {
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const next = if (tip) |t| try self.texts.retain(t) else ids.TextId.invalid();
+        const old = np.tip_text;
+        np.tip_text = next;
+        if (old.isValid()) self.texts.release(old);
+        return !old.eql(next);
+    }
+
+    pub fn setPlaceholder(self: *MountTree, id: ids.MountId, text: ?[]const u8) !bool {
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const next = if (text) |t| try self.texts.retain(t) else ids.TextId.invalid();
+        const old = np.placeholder_text;
+        np.placeholder_text = next;
+        if (old.isValid()) self.texts.release(old);
+        return !old.eql(next);
+    }
+
+    pub fn tipOf(self: *const MountTree, id: ids.MountId) ?[]const u8 {
+        const np = self.props_store.getConst(id) orelse return null;
+        return if (np.tip_text.isValid()) self.texts.get(np.tip_text) else null;
+    }
+
+    pub fn propOf(self: *const MountTree, id: ids.MountId, tag: props_mod.PropTag) ?props_mod.PropValue {
+        const np = self.props_store.getConst(id) orelse return null;
+        for (np.items.items) |p| if (p.tag == tag) return p.value;
+        return null;
+    }
+
+    /// The live node built at `path`, if any.
+    pub fn findPath(self: *const MountTree, path: u64) ?ids.MountId {
+        for (self.hot.items, 0..) |hn, slot| {
+            if (!hn.isAlive()) continue;
+            const id = ids.MountId.init(@intCast(slot), hn.generation);
+            const np = self.props_store.getConst(id) orelse continue;
+            if (np.path == path) return id;
+        }
+        return null;
     }
 
     /// Ensure this mount has a dedicated reactive `Scope` for `remember` state.
@@ -386,6 +434,14 @@ pub const MountTree = struct {
             if (pe.value.font_family_text.isValid()) {
                 self.texts.release(pe.value.font_family_text);
                 pe.value.font_family_text = ids.TextId.invalid();
+            }
+            if (pe.value.tip_text.isValid()) {
+                self.texts.release(pe.value.tip_text);
+                pe.value.tip_text = ids.TextId.invalid();
+            }
+            if (pe.value.placeholder_text.isValid()) {
+                self.texts.release(pe.value.placeholder_text);
+                pe.value.placeholder_text = ids.TextId.invalid();
             }
             pe.generation = next_gen;
         }

@@ -13,6 +13,7 @@ const semantics_mod = @import("semantics.zig");
 const descriptor = @import("descriptor.zig");
 const payload = @import("payload.zig");
 const style_tokens = @import("style_tokens.zig");
+const widget = @import("widget.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -414,6 +415,30 @@ pub const IconOptions = struct {
     flex_grow: f32 = 0,
 };
 
+pub const GlyphOptions = struct {
+    size: f32 = 16,
+    color: ?Input(core.color.Rgba) = null,
+    accessible_name: ?[]const u8 = null,
+    margin: ?core.geometry.Insets = null,
+    align_self: ?props_mod.Align = null,
+};
+
+pub fn IconButtonOptions(comptime Action: type) type {
+    return struct {
+        glyph: widget.Glyph,
+        accessible_name: []const u8,
+        variant: props_mod.ButtonVariant = .bare,
+        enabled: Input(bool) = .val(true),
+        selected: Input(bool) = .val(false),
+        /// Width and height.
+        size: f32 = 32,
+        corner_radius: f32 = 6,
+        activate: ?Action = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+    };
+}
+
 pub fn DialogOptions(comptime Action: type) type {
     return struct {
         title: []const u8,
@@ -639,6 +664,109 @@ pub fn View(comptime Action: type) type {
             const portal_view = try self.emitContainer(.portal, key, opts, .none);
             self.staged.nodes.items[portal_view.parent_index].portal = true;
             return portal_view;
+        }
+
+        /// A button showing a small drawing instead of text. `accessible_name`
+        /// is what screen readers say, and required.
+        pub fn iconButton(self: *Self, key: anytype, opts: IconButtonOptions(Action)) !void {
+            try self.button(key, .{
+                .label = "",
+                .accessible_name = opts.accessible_name,
+                .variant = opts.variant,
+                .enabled = opts.enabled,
+                .selected = opts.selected,
+                .width = .{ .px = opts.size },
+                .height = .{ .px = opts.size },
+                .corner_radius = opts.corner_radius,
+                .activate = opts.activate,
+                .margin = opts.margin,
+                .align_self = opts.align_self,
+            });
+            try self.addLateProp(self.lastIndex().?, .{ .tag = .glyph, .value = .{ .glyph_val = opts.glyph } });
+        }
+
+        /// One of the drawings the library has built in, such as `.check`.
+        pub fn glyph(self: *Self, key: anytype, which: widget.Glyph, opts: GlyphOptions) !void {
+            try self.icon(key, 0, .{
+                .name = opts.accessible_name,
+                .decorative = opts.accessible_name == null,
+                .tint = opts.color,
+                .width = .{ .px = opts.size },
+                .height = .{ .px = opts.size },
+                .margin = opts.margin,
+                .align_self = opts.align_self,
+            });
+            const idx = self.lastIndex().?;
+            try self.addLateProp(idx, .{ .tag = .glyph, .value = .{ .glyph_val = which } });
+            try self.addLateProp(idx, .{ .tag = .flex_shrink, .value = .{ .f32_val = 0 } });
+            try self.addLateProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+        }
+
+        /// A floating surface above everything else, placed by `how`. `dismiss`
+        /// fires when Escape or a press outside asks for it to close.
+        pub fn floating(self: *Self, key: anytype, opts: ContainerOptions, how: widget.Overlay, dismiss: ?Action) !Self {
+            const w = try self.portal(key, opts);
+            const idx = w.parent_index;
+            self.staged.nodes.items[idx].role = .dialog;
+            try self.staged.addProp(idx, .{ .tag = .overlay, .value = .{ .overlay_val = how } });
+            if (dismiss) |act| try self.recordAction(idx, .dismiss, act);
+            return w;
+        }
+
+        /// The widget added last to this container. Null when it is empty.
+        pub fn lastIndex(self: *const Self) ?u32 {
+            const i = self.staged.nodes.items[self.parent_index].last_child;
+            return if (i == descriptor.none_index) null else i;
+        }
+
+        /// What assistive technology calls this container.
+        pub fn setRole(self: *Self, role: semantics_mod.Role) void {
+            self.staged.nodes.items[self.parent_index].role = role;
+        }
+
+        pub fn setName(self: *Self, name: []const u8) !void {
+            try self.ensureEpoch();
+            self.staged.nodes.items[self.parent_index].accessible_name_slice = try self.staged.copyString(name);
+        }
+
+        /// Move focus between the controls in this container with the arrow keys.
+        pub fn arrowKeys(self: *Self, nav: widget.Nav) !void {
+            try self.ensureEpoch();
+            try self.addLateProp(self.parent_index, .{ .tag = .nav, .value = .{ .nav_val = nav } });
+        }
+
+        /// Give the widget added last a tooltip, shown when the pointer rests on
+        /// it or the keyboard reaches it. Screen readers read it as a description.
+        ///
+        /// ```zig
+        /// try bar.iconButton(.save, .{ .glyph = .check, .accessible_name = "Save" });
+        /// try bar.tip("Save the file (Ctrl+S)");
+        /// ```
+        pub fn tip(self: *Self, text: []const u8) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            self.staged.nodes.items[idx].tip_slice = if (text.len > 0) try self.staged.copyString(text) else null;
+        }
+
+        /// Give the widget added last a built-in reaction.
+        pub fn reaction(self: *Self, on: props_mod.PropTag, intent: widget.Intent) !void {
+            const idx = self.lastIndex() orelse return;
+            try self.addLateProp(idx, .{ .tag = on, .value = .{ .intent = intent } });
+        }
+
+        /// Add a property to a node that already has children or later siblings.
+        /// Properties of one node are stored together, so they move to the end.
+        fn addLateProp(self: *Self, idx: u32, prop: props_mod.PropEntry) !void {
+            const st = self.staged;
+            const node = st.nodes.items[idx];
+            const end: usize = node.props_start + node.props_count;
+            if (node.props_count > 0 and end != st.props.items.len) {
+                const start = st.props.items.len;
+                try st.props.ensureUnusedCapacity(st.allocator, @as(usize, node.props_count) + 1);
+                st.props.appendSliceAssumeCapacity(st.props.items[node.props_start..end]);
+                st.nodes.items[idx].props_start = @intCast(start);
+            }
+            try st.addProp(idx, prop);
         }
 
         /// Unclipped frontmost portal overlay with optional typed `dismiss` action
@@ -1052,6 +1180,7 @@ pub fn View(comptime Action: type) type {
             node.focusable = is_enabled;
             if (opts.placeholder.len > 0) {
                 const ph = try self.staged.copyString(opts.placeholder);
+                node.placeholder_slice = ph;
                 node.accessible_name_slice = if (opts.accessible_name) |an| try self.staged.copyString(an) else ph;
                 try self.staged.addProp(idx, .{ .tag = .placeholder, .value = .{ .u32_val = 0 } });
                 // Store placeholder text in `label_slice` only as initial value when provided;

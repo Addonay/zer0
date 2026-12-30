@@ -130,7 +130,9 @@ pub const AccessibilityBridge = struct {
         if (!hn.isVisible() or hn.isExiting()) return;
         const np = tree.getPropsConst(mount);
         // Mount rects are relative to the parent mount; snapshots use window space.
-        const origin = core.geometry.Point.init(parent_origin.x + hn.rect.origin.x, parent_origin.y + hn.rect.origin.y);
+        const floats = (hn.flags & hot_node.HotNode.flag_portal) != 0;
+        const from = if (floats) core.geometry.Point.zero else parent_origin;
+        const origin = core.geometry.Point.init(from.x + hn.rect.origin.x, from.y + hn.rect.origin.y);
         var child_parent = parent;
 
         const role: semantics.Role = if (np) |p| p.role else .none;
@@ -142,6 +144,9 @@ pub const AccessibilityBridge = struct {
             var num_min: f32 = 0.0;
             var num_max: f32 = 1.0;
             var is_indeterminate = false;
+            var expandable = false;
+            var expanded = false;
+            var modal = false;
             if (np) |p| {
                 for (p.items.items) |prop| {
                     switch (prop.tag) {
@@ -162,6 +167,11 @@ pub const AccessibilityBridge = struct {
                         .indeterminate => if (prop.value == .bool_val) {
                             is_indeterminate = prop.value.bool_val;
                         },
+                        .expanded => {
+                            expandable = true;
+                            expanded = prop.value.bool_val;
+                        },
+                        .overlay => modal = prop.value.overlay_val.flags.modal,
                         else => {},
                     }
                 }
@@ -173,6 +183,7 @@ pub const AccessibilityBridge = struct {
                     (if (p.accessible_name_text.isValid()) p.accessible_name_text else p.label_text)
                 else
                     ids.TextId.invalid(),
+                .description = if (np) |p| p.tip_text else ids.TextId.invalid(),
                 .value_text = if (role == .text_input and np != null)
                     np.?.label_text
                 else
@@ -190,6 +201,9 @@ pub const AccessibilityBridge = struct {
                     .selected = (hn.flags & hot_node.HotNode.flag_selected) != 0,
                     .checked = (hn.flags & hot_node.HotNode.flag_checked) != 0,
                     .indeterminate = is_indeterminate,
+                    .expanded = expanded,
+                    .expandable = expandable,
+                    .modal = modal,
                     .actionable = if (np) |p| p.actionable else false,
                 },
                 .bounds = core.geometry.Rect.init(origin.x, origin.y, hn.rect.size.width, hn.rect.size.height),
