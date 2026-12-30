@@ -330,7 +330,7 @@ pub fn Form(comptime Values: type) type {
         attempted: cell_mod.Cell(bool),
 
         fn index(comptime name: Name) comptime_int {
-            return @intFromEnum(name);
+            return @backingInt(name);
         }
 
         fn TypeOf(comptime name: Name) type {

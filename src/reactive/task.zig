@@ -103,7 +103,7 @@ pub const Registry = struct {
         self.lock();
         defer self.unlock();
         defer self.next_id += 1;
-        return @enumFromInt(self.next_id);
+        return @fromBackingInt(@intCast(self.next_id));
     }
 
     /// Track `state`, cancelling any live task with the same nonzero key.
@@ -127,7 +127,7 @@ pub const Registry = struct {
     }
 
     pub fn cancel(self: *Registry, id: TaskId) void {
-        self.cancelWhere(.id, @intFromEnum(id));
+        self.cancelWhere(.id, @backingInt(id));
     }
 
     pub fn cancelKey(self: *Registry, key: u64) void {
@@ -143,7 +143,7 @@ pub const Registry = struct {
         defer self.unlock();
         for (self.live.items) |s| {
             const v: u64 = switch (field) {
-                .id => @intFromEnum(s.id),
+                .id => @backingInt(s.id),
                 .key => s.key,
                 .owner => s.owner,
             };

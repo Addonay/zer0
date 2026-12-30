@@ -86,6 +86,7 @@ pub const Registry = struct {
     query: std.ArrayList(u8) = .empty,
     /// The palette's widget-state path, 0 without a palette.
     palette_path: widget.PathId = 0,
+    /// Shortcuts shared by two commands, as of the last commit.
     conflicts: u32 = 0,
     /// The last shortcut two commands shared, for tests and diagnostics.
     last_conflict: [96]u8 = undefined,
@@ -173,10 +174,15 @@ pub const Registry = struct {
         try self.rebind();
     }
 
-    /// Bind every command's shortcut again, reporting shared ones.
+    /// Bind every command's shortcut again, reporting shared ones (once,
+    /// not on every rebuild).
     fn rebind(self: *Registry) !void {
         self.map.bindings.clearRetainingCapacity();
         self.map.resetPending();
+        self.conflicts = 0;
+        var seen: [96]u8 = undefined;
+        const before = seen[0..self.last_conflict_len];
+        @memcpy(before, self.last_conflict[0..self.last_conflict_len]);
         for (self.entries.items, 0..) |e, i| {
             const chord = e.chord orelse continue;
             // Later declarations win: a higher priority for each.
@@ -191,7 +197,7 @@ pub const Registry = struct {
                 const first = self.entries.items[c.existing_command].name;
                 const text = std.fmt.bufPrint(&self.last_conflict, "{s}: \"{s}\" and \"{s}\"", .{ e.shortcut, first, e.name }) catch "";
                 self.last_conflict_len = text.len;
-                log.warn("two commands share the shortcut {s}", .{text});
+                if (!std.mem.eql(u8, text, before)) log.warn("two commands share the shortcut {s}", .{text});
             }
         }
     }
@@ -308,8 +314,9 @@ pub const PaletteOptions = struct {
 /// The `View` methods, instantiated for one `View(Action)`.
 pub fn Methods(comptime Self: type, comptime Action: type) type {
     return struct {
-        /// Declare a command: a hidden node holding `opts.action`, run by its
-        /// shortcut, a `commandItem` or the palette.
+        /// Declare a command: a hidden node keyed `key` in this container,
+        /// holding `opts.action`, run by its shortcut, a `commandItem` or
+        /// the palette. Its key shares the container with its siblings'.
         pub fn command(self: *Self, key: anytype, opts: CommandOptions(Action)) !void {
             try self.ensureEpoch();
             const k = ids.normalizeKey(key);
