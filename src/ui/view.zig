@@ -15,6 +15,7 @@ const payload = @import("payload.zig");
 const style_tokens = @import("style_tokens.zig");
 const widget = @import("widget.zig");
 const owner_mod = @import("owner.zig");
+const commands_mod = @import("commands.zig");
 const widgets = @import("widgets.zig");
 const rich_text = @import("rich_text.zig");
 
@@ -669,6 +670,10 @@ pub fn View(comptime Action: type) type {
         }
 
         const W = widgets.Widgets(Self, Action);
+        const Cmd = commands_mod.Methods(Self, Action);
+        pub const command = Cmd.command;
+        pub const commandItem = Cmd.commandItem;
+        pub const commandPalette = Cmd.commandPalette;
         pub const popover = W.popover;
         pub const menu = W.menu;
         pub const contextMenu = W.contextMenu;

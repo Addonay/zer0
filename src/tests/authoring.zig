@@ -602,3 +602,85 @@ test "zer0.debug.rebuilds says which scope rebuilt and why" {
     try h.frame();
     try std.testing.expect(std.mem.startsWith(u8, h.rt.lastRebuildReason(), "rebuild root: cell"));
 }
+
+// ---- commands, shortcuts and the palette ----
+
+const Editor = struct {
+    pub const Action = union(enum) { save, undo, open_file, typed: []const u8 };
+    dirty: reactive.Cell(bool),
+    saves: u32 = 0,
+    undos: u32 = 0,
+    opens: u32 = 0,
+
+    pub fn init(graph: *reactive.Graph) !Editor {
+        return .{ .dirty = try .create(graph, false) };
+    }
+    pub fn view(self: *Editor, v: *ui.View(Action)) !void {
+        var col = try v.column(.root, .{ .gap = 8, .padding = .all(8) });
+        try col.command(.save, .{ .name = "Save", .shortcut = "Ctrl+S", .enabled = try v.read(self.dirty), .action = .save });
+        try col.command(.undo, .{ .name = "Undo", .shortcut = "Ctrl+Z", .action = .undo });
+        try col.command(.open_file, .{ .name = "Open File", .shortcut = "Ctrl+K Ctrl+O", .action = .open_file });
+        try col.button(.file, .{ .label = "File" });
+        if (try col.popover(.file_menu, .{})) |menu| {
+            var m = menu;
+            try m.commandItem(.save_item, .save);
+            try m.commandItem(.undo_item, .undo);
+        }
+        try col.textField(.body, .{ .change = .to(.typed) });
+        try col.commandPalette(.palette, .{});
+    }
+    pub fn onAction(self: *Editor, act: Action) !void {
+        switch (act) {
+            .save => {
+                self.saves += 1;
+                try self.dirty.set(false);
+            },
+            .undo => self.undos += 1,
+            .open_file => self.opens += 1,
+            .typed => try self.dirty.set(true),
+        }
+    }
+};
+
+test "a command runs from its shortcut only while enabled, and sequences wait for their second key" {
+    var h = try Harness(Editor).init(std.testing.allocator, std.testing.io, .init(400, 300));
+    defer h.deinit();
+    try h.key(.key_s, .{ .ctrl = true });
+    try std.testing.expectEqual(@as(u32, 0), h.app().saves);
+    try h.click(.body);
+    try h.typeText("hi");
+    // Ctrl+S works from inside the text field and does not type.
+    try h.key(.key_s, .{ .ctrl = true });
+    try h.frame();
+    try std.testing.expectEqual(@as(u32, 1), h.app().saves);
+    try std.testing.expectEqualStrings("hi", (try h.rt.fieldTextOf(.body)).?);
+    // A plain key in a text field is not a shortcut, even one bound alone.
+    try h.key(.key_s, .{});
+    try std.testing.expectEqual(@as(u32, 1), h.app().saves);
+    try h.key(.key_k, .{ .ctrl = true });
+    try std.testing.expectEqual(@as(u32, 0), h.app().opens);
+    try h.key(.key_o, .{ .ctrl = true });
+    try std.testing.expectEqual(@as(u32, 1), h.app().opens);
+}
+
+test "menus show a command's shortcut and state, and the palette finds and runs commands" {
+    var h = try Harness(Editor).init(std.testing.allocator, std.testing.io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.file);
+    try std.testing.expectEqualStrings("Ctrl+S", try h.textOf(.{ .save_item, .detail }));
+    try std.testing.expect((try h.accessOf(.save_item)).states.disabled);
+    try h.click(.undo_item);
+    try std.testing.expectEqual(@as(u32, 1), h.app().undos);
+
+    try h.key(.key_p, .{ .ctrl = true, .shift = true });
+    try h.expectShown(.{ .palette, .query });
+    try h.expectFocused(.{ .palette, .query });
+    try h.typeText("open");
+    try h.frame();
+    try h.expectShown(.{ .palette, .items });
+    try std.testing.expectEqualStrings("Open File", try h.textOf(.{ .palette, .items, .name }));
+    try h.key(.enter, .{});
+    try h.frame();
+    try std.testing.expectEqual(@as(u32, 1), h.app().opens);
+    try h.expectHidden(.{ .palette, .query });
+}

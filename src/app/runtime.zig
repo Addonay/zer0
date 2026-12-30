@@ -119,6 +119,8 @@ pub fn UiRuntime(comptime App: type) type {
         scopes: reactive.ScopeTree,
         /// Owners of `View.scope`s: remembered state and mount hooks.
         owners: ui.owner.Store,
+        /// Commands declared with `View.command`, and their shortcuts.
+        commands: ui.commands.Registry,
         scheduler: structural_mod.StructuralScheduler,
         host: ui.WindowHost,
         motions: motion.engine.MotionEngine,
@@ -267,6 +269,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.owners.on_error_ctx = self;
             self.owners.on_error = onOwnerError;
             self.host.staged.owners = &self.owners;
+            self.commands = ui.commands.Registry.init(allocator);
+            errdefer self.commands.deinit();
+            self.host.staged.commands = &self.commands;
             self.host.setViewport(viewport);
             self.motions = motion.engine.MotionEngine.init(allocator);
             errdefer self.motions.deinit();
@@ -405,6 +410,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (@hasDecl(App, "onBeforeDestroy")) self.app.onBeforeDestroy(self);
             // Unmount hooks may use the app, so owners go before it.
             self.owners.deinit();
+            self.commands.deinit();
             if (@hasDecl(App, "deinit")) self.app.deinit();
             // On a shared graph, what this window's app made goes with it.
             if (!self.owns_graph) _ = self.graph.disposeByScope(self.window_scope);
@@ -1009,6 +1015,8 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.host.staged.end();
             self.owners.beginBuild();
             errdefer self.owners.abortBuild();
+            self.commands.beginBuild();
+            errdefer self.commands.abortBuild();
 
             var v = ui.View(Action).root(&self.host.staged, self.graph, diag, .{
                 .ctx = &rctx,
@@ -1120,6 +1128,7 @@ pub fn UiRuntime(comptime App: type) type {
             try self.sanitizeAfterTopologyChange();
             self.syncPortalRecords();
             self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
+            try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
             self.stats.commits += 1;
             self.needs_rebuild = false;
             self.needs_paint = true;
@@ -1220,6 +1229,8 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.host.staged.end();
             self.owners.beginBuild();
             errdefer self.owners.abortBuild();
+            self.commands.beginBuild();
+            errdefer self.commands.abortBuild();
 
             self.stats.scope_builder_runs += 1;
             {
@@ -1267,6 +1278,7 @@ pub fn UiRuntime(comptime App: type) type {
             try self.sanitizeAfterTopologyChange();
             self.syncPortalRecords();
             self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = anchor });
+            try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = anchor });
             self.stats.commits += 1;
             self.needs_paint = true;
             self.diagnostic_len = 0;
@@ -2409,7 +2421,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
-                    if (try self.app.onKeyEvent(ev)) {
+                    if (try self.runHook(bool, App.onKeyEvent, .{ &self.app, ev })) {
                         _ = try self.graph.flushBindings();
                         if (self.scheduler.hasDirty()) self.needs_rebuild = false;
                         self.needs_paint = true;
@@ -2422,7 +2434,7 @@ pub fn UiRuntime(comptime App: type) type {
                 return;
             }
             if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
-                if (try self.app.onKeyEvent(ev)) {
+                if (try self.runHook(bool, App.onKeyEvent, .{ &self.app, ev })) {
                     _ = try self.graph.flushBindings();
                     if (self.scheduler.hasDirty()) self.needs_rebuild = false;
                     self.needs_paint = true;
@@ -2475,6 +2487,25 @@ pub fn UiRuntime(comptime App: type) type {
                     .ignored => {},
                 }
             }
+
+            // Commands' shortcuts, after a focused field had its turn.
+            if (!self.isComposing()) switch (self.commands.match(.{
+                .code = ev.code,
+                .ctrl = ev.ctrl,
+                .shift = ev.shift,
+                .alt = ev.alt,
+                .super = ev.super,
+                .repeat = ev.repeat,
+                .in_text_field = self.isInputFocused(),
+                .timestamp_ns = ev.timestamp_ns,
+            })) {
+                .none => {},
+                .pending => return,
+                .run => |e| {
+                    _ = try self.runCommand(e.mount);
+                    return;
+                },
+            };
 
             // Never let Space activate or scroll a focused text input; Wio `.char`
             // delivers `' '` exactly once when text input is enabled.
@@ -2989,6 +3020,25 @@ pub fn UiRuntime(comptime App: type) type {
             return result;
         }
 
+        /// Run the command declared at `mount`, unless it is disabled.
+        pub fn runCommand(self: *Self, mount: ui.ids.MountId) !bool {
+            const e = self.commands.byMount(mount) orelse return false;
+            if (!e.enabled) return false;
+            const m = e.mount;
+            // Its own reactions, such as opening the palette, then its action.
+            const reacted = try widgets_mod.react(self, m, .activate);
+            return try self.dispatchActionOnly(m) or reacted;
+        }
+
+        fn dispatchActionOnly(self: *Self, mount: ui.ids.MountId) !bool {
+            const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return false;
+            self.stats.actions_dispatched += 1;
+            try self.deliverAction(act);
+            if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+            self.needs_paint = true;
+            return true;
+        }
+
         /// Run `act` through `App.onAction` as one transaction.
         pub fn deliverAction(self: *Self, act: Action) !void {
             try self.runHook(void, App.onAction, .{ &self.app, act });
@@ -3069,6 +3119,14 @@ pub fn UiRuntime(comptime App: type) type {
 
             pub fn adopt(m: *const @This(), mount: ui.ids.MountId, scope: reactive.ids.ScopeId) bool {
                 return m.rt.host.tree.adoptScope(mount, scope);
+            }
+
+            pub fn alive(m: *const @This(), mount: ui.ids.MountId) bool {
+                return m.rt.host.tree.isAlive(mount);
+            }
+
+            pub fn pathOf(m: *const @This(), mount: ui.ids.MountId) ui.widget.PathId {
+                return if (m.rt.host.tree.getPropsConst(mount)) |np| np.path else 0;
             }
         };
 

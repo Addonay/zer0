@@ -49,6 +49,7 @@ pub const shortcuts = @import("shortcuts.zig");
 pub const press_guard = @import("press_guard.zig");
 pub const command_palette = @import("command_palette.zig");
 pub const owner = @import("owner.zig");
+pub const commands = @import("commands.zig");
 pub const Owner = owner.Owner;
 
 pub const Text = text.Text;

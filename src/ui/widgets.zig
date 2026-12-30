@@ -1406,6 +1406,13 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.label(.figures, "0123", .{ .selectable = true, .features = &.{.{ .tag = "tnum".* }}, .variations = &.{.{ .tag = "wght".*, .value = 450 }} });
     try v.textArea(.notes, .{ .placeholder = "Notes", .rows = 3, .tab_inserts = true, .value = "a\nb", .change = .to(.text), .submit = .go });
     try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back });
+    try v.command(.run_go, .{ .name = "Go", .shortcut = "Ctrl+G", .action = .go });
+    // Without a command registry (a bare build) there is nothing to look up.
+    v.commandItem(.go_item, .run_go) catch |err| switch (err) {
+        error.UnknownCommand => {},
+        else => return err,
+    };
+    try v.commandPalette(.palette, .{});
 }
 
 test "every widget builds, closed and open" {
@@ -1418,11 +1425,15 @@ test "every widget builds, closed and open" {
     defer staged.deinit();
     staged.widgets = &store;
     var diag: @import("errors.zig").Diagnostic = .{};
+    var cmds = @import("commands.zig").Registry.init(a);
+    defer cmds.deinit();
+    staged.commands = &cmds;
 
     var closed: usize = 0;
     // Opening what exists shows more to open: a menu, then its submenu.
     for (0..4) |round| {
         try staged.begin(round + 1);
+        cmds.beginBuild();
         var v = view.View(TestAction).root(&staged, &g, &diag, .{});
         try testBuild(&v);
         staged.end();

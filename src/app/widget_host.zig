@@ -477,6 +477,15 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
+        .run_command => if (rt.host.tree.findPath(in.target)) |m| {
+            if (rt.commands.palette_path != 0) try w.setOpen(rt.commands.palette_path, false);
+            _ = try rt.runCommand(m);
+        },
+        .palette_query => if (rt.fields.getConst(mount)) |entry| {
+            try rt.commands.setQuery(entry.field.text());
+            try w.setValue(in.target, 0);
+            w.changed = true;
+        },
         .clear_field => if (rt.host.tree.findPath(in.target)) |m| {
             try rt.replaceFieldText(m, "");
             try rt.dispatchTextChange(m);
