@@ -3,10 +3,10 @@
 //! stale-while-revalidate freshness, tag invalidation, deduplicated in-flight
 //! fetches, GC eviction, seeding/prefetch, and hard memory-budget enforcement.
 const std = @import("std");
-const core = @import("../../core/root.zig");
-const utils = @import("../../utils/root.zig");
-const ids = @import("../../reactive/ids.zig");
-const resource = @import("../../reactive/resource.zig");
+const core = @import("../core/root.zig");
+const utils = @import("../utils/root.zig");
+const ids = @import("ids.zig");
+const resource = @import("resource.zig");
 
 pub const CacheStatus = enum {
     empty,

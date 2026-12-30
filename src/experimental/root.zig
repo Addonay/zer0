@@ -22,25 +22,11 @@ pub const ui = struct {
 };
 
 pub const reactive = struct {
-    pub const computed_map = @import("reactive/computed_map.zig");
     pub const context = @import("reactive/context.zig");
-    pub const delivery = @import("reactive/delivery.zig");
-    pub const derived_slice = @import("reactive/derived_slice.zig");
-    pub const entity_store = @import("reactive/entity_store.zig");
     pub const event_bus = @import("reactive/event_bus.zig");
     pub const fsm = @import("reactive/fsm.zig");
-    pub const journal = @import("reactive/journal.zig");
-    pub const lens = @import("reactive/lens.zig");
-    pub const map_signal = @import("reactive/map_signal.zig");
-    pub const optimistic = @import("reactive/optimistic.zig");
     pub const persist = @import("reactive/persist.zig");
-    pub const query_cache = @import("reactive/query_cache.zig");
-    pub const scheduler = @import("reactive/scheduler.zig");
-    pub const selection = @import("reactive/selection.zig");
-    pub const signal_ops = @import("reactive/signal_ops.zig");
-    pub const store = @import("reactive/store.zig");
     pub const time_travel = @import("reactive/time_travel.zig");
-    pub const window_view = @import("reactive/window_view.zig");
 };
 
 pub const motion = struct {

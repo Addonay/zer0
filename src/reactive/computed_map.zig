@@ -1,10 +1,10 @@
 //! Dynamic keyed map of cached derived `Memo(V)` nodes with automatic disposal
 //! when keys leave the active set (useful for dynamic lists and inspectors).
 const std = @import("std");
-const ids = @import("../../reactive/ids.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const reads_mod = @import("../../reactive/reads.zig");
-const memo_mod = @import("../../reactive/memo.zig");
+const ids = @import("ids.zig");
+const graph_mod = @import("graph.zig");
+const reads_mod = @import("reads.zig");
+const memo_mod = @import("memo.zig");
 
 pub fn ComputedMap(comptime K: type, comptime V: type) type {
     return struct {
@@ -82,7 +82,7 @@ pub fn ComputedMap(comptime K: type, comptime V: type) type {
 }
 
 test "computed map caches per key and disposes removed entries" {
-    const cell_mod = @import("../../reactive/cell.zig");
+    const cell_mod = @import("cell.zig");
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
 

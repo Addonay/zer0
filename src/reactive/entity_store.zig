@@ -3,10 +3,10 @@
 //! 8), safe deleted-ID existence checks, batch upserts, and reactive count/rev
 //! signals plus secondary index support.
 const std = @import("std");
-const equality = @import("../../reactive/equality.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const cell_mod = @import("../../reactive/cell.zig");
-const tx_mod = @import("../../reactive/tx.zig");
+const equality = @import("equality.zig");
+const graph_mod = @import("graph.zig");
+const cell_mod = @import("cell.zig");
+const tx_mod = @import("tx.zig");
 
 pub fn EntityTable(comptime Id: type, comptime Record: type) type {
     return struct {
@@ -86,7 +86,7 @@ pub fn EntityTable(comptime Id: type, comptime Record: type) type {
             try tx.set(self.rev_cell, self.table_rev);
             try tx.set(self.count_cell, self.rows.count());
             if (self.watchers.get(id)) |w| try tx.set(w, record);
-            _ = try tx.commit();
+            try tx.apply();
             return true;
         }
 
@@ -110,7 +110,7 @@ pub fn EntityTable(comptime Id: type, comptime Record: type) type {
             if (self.table_rev == 0) self.table_rev = 1;
             try tx.set(self.rev_cell, self.table_rev);
             try tx.set(self.count_cell, self.rows.count());
-            _ = try tx.commit();
+            try tx.apply();
             return changed;
         }
 
@@ -125,7 +125,7 @@ pub fn EntityTable(comptime Id: type, comptime Record: type) type {
             try tx.set(self.rev_cell, self.table_rev);
             try tx.set(self.count_cell, self.rows.count());
             if (self.watchers.get(id)) |w| try tx.set(w, null);
-            _ = try tx.commit();
+            try tx.apply();
             return removed.value;
         }
 

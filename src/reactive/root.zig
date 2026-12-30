@@ -27,6 +27,26 @@ pub const snapshot = @import("snapshot.zig");
 pub const task = @import("task.zig");
 pub const form = @import("form.zig");
 pub const history = @import("history.zig");
+/// Combinators over cells and memos: map, combine, select, distinct, fold.
+pub const signal_ops = @import("signal_ops.zig");
+/// Keyed collections whose per-key watchers wake only for their key.
+pub const map_signal = @import("map_signal.zig");
+/// Normalised tables of records with per-record cells and secondary indexes.
+pub const entity_store = @import("entity_store.zig");
+/// Field lenses and `StructStore`, a struct with one cell per field.
+pub const lens = @import("lens.zig");
+/// Single, multiple and range selection over ordered ids.
+pub const selection = @import("selection.zig");
+/// Optimistic edits that a late error from an older operation cannot undo.
+pub const optimistic = @import("optimistic.zig");
+/// Snapshots of stores the app does not own, with stamps and retries.
+pub const store = @import("store.zig");
+/// A keyed cache of fetched data: stale-while-revalidate, tags, budgets.
+pub const query_cache = @import("query_cache.zig");
+/// Memos per key that go away when their key leaves the set.
+pub const computed_map = @import("computed_map.zig");
+/// A list mapped from a `ListCell` that remaps only the edited range.
+pub const derived_slice = @import("derived_slice.zig");
 
 pub const Graph = graph.Graph;
 pub const Reads = reads.Reads;
@@ -50,6 +70,14 @@ pub const BoundedPool = resource.BoundedPool;
 pub const Task = task.Task;
 pub const Form = form.Form;
 pub const History = history.History;
+pub const MapCell = map_signal.MapCell;
+pub const SetCell = map_signal.SetCell;
+pub const EntityTable = entity_store.EntityTable;
+pub const StructStore = lens.StructStore;
+pub const SelectionState = selection.SelectionState;
+pub const OptimisticState = optimistic.OptimisticState;
+pub const ExternalStore = store.ExternalStore;
+pub const QueryCache = query_cache.QueryCache;
 pub const TaskId = task.TaskId;
 pub const Key = ids.Key;
 pub const Error = errors.Error;

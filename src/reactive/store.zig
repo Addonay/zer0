@@ -2,12 +2,12 @@
 //! bounded retry when producer stamps change during preparation
 //! (spec/40-reactivity.md).
 const std = @import("std");
-const ids = @import("../../reactive/ids.zig");
-const equality = @import("../../reactive/equality.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const value_store = @import("../../reactive/value_store.zig");
-const reads_mod = @import("../../reactive/reads.zig");
-const cell_mod = @import("../../reactive/cell.zig");
+const ids = @import("ids.zig");
+const equality = @import("equality.zig");
+const graph_mod = @import("graph.zig");
+const value_store = @import("value_store.zig");
+const reads_mod = @import("reads.zig");
+const cell_mod = @import("cell.zig");
 
 pub fn Snapshot(comptime T: type) type {
     return struct {
@@ -204,5 +204,5 @@ test "external store retries boundedly under continuous churn" {
     const settled = try prepareWithRetry(&g, &churn, Churn.run);
     try std.testing.expect(!settled);
     try std.testing.expectEqual(@as(u64, 4), g.stats.retries);
-    try std.testing.expectEqual(@import("../../reactive/errors.zig").DiagnosticKind.retry_limit_exceeded, g.diagnostic.kind);
+    try std.testing.expectEqual(@import("errors.zig").DiagnosticKind.retry_limit_exceeded, g.diagnostic.kind);
 }

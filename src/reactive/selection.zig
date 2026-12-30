@@ -2,9 +2,9 @@
 //! and range modes, anchor/cursor tracking, Shift-extend across ordered item
 //! lists, Ctrl-toggle, and safe pruning of deleted IDs without teleporting.
 const std = @import("std");
-const graph_mod = @import("../../reactive/graph.zig");
-const cell_mod = @import("../../reactive/cell.zig");
-const tx_mod = @import("../../reactive/tx.zig");
+const graph_mod = @import("graph.zig");
+const cell_mod = @import("cell.zig");
+const tx_mod = @import("tx.zig");
 
 pub const Mode = enum {
     single,
@@ -198,7 +198,7 @@ pub fn SelectionState(comptime Id: type) type {
             try tx.set(self.version_cell, self.sel_rev);
             try tx.set(self.count_cell, self.selected.count());
             try tx.set(self.primary_cell, self.cursor);
-            _ = try tx.commit();
+            try tx.apply();
         }
     };
 }
