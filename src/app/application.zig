@@ -313,6 +313,9 @@ pub fn WindowHost(comptime App: type) type {
             self.runtime = runtime;
             errdefer runtime.destroy();
             for (application.materials.items, 0..) |desc, i| try runtime.registerMaterialAt(@fromBackingInt(@as(u16, @intCast(i))), desc);
+            // Pictures decoded before the first frame are uploaded for the
+            // swapchain's colour space, which is known now.
+            runtime.last_target_is_srgb = @import("scene_prep.zig").isSrgbFormat(self.surface.color_format);
             if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
             runtime.fields.set_clip_ctx = &self.clip_bridge;
             runtime.fields.set_clip_fn = ClipboardBridge.setText;
