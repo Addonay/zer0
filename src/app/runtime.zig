@@ -3416,6 +3416,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
             try text_select.refresh(self);
             if (try self.fields.reflowMultiline(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
+            try self.labels.fitLines(&self.text, &self.host.tree, self.primary_family, self.host.layout.stats.layout_runs);
 
             const scene_t = profile_mod.mark(self.profile);
             var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {

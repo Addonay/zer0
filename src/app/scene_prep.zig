@@ -223,6 +223,9 @@ pub const LabelCache = struct {
     allocator: std.mem.Allocator,
     entries: std.AutoHashMapUnmanaged(ui.ids.MountId, CachedLabel) = .empty,
     free_labels: std.ArrayList(renderer_mod.ShapedLabel) = .empty,
+    /// What `fitLines` saw last, to skip it when nothing moved.
+    fitted_layout: u64 = 0,
+    fitted_reshapes: u64 = 0,
     stack: std.ArrayList(ui.ids.MountId) = .empty,
     dead: std.ArrayList(ui.ids.MountId) = .empty,
     last_prune_version: u64 = 0,
@@ -558,6 +561,32 @@ pub const LabelCache = struct {
         }
         const n = entry.label.natural.?;
         return core.geometry.Size.init(@max(@ceil(n.width) + 2.0, 4.0), @max(@ceil(n.height), 16.0));
+    }
+
+    /// Shape one-line text that ends in "…" or is aligned for the width the
+    /// layout that just ran gave it: before that only a guess was known.
+    pub fn fitLines(self: *LabelCache, text_engine: *renderer_mod.TextEngine, tree: *const ui.tree.MountTree, default_family: ?[]const u8, layout_runs: u64) !void {
+        if (self.fitted_layout == layout_runs and self.fitted_reshapes == self.text_reshapes) return;
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            const mount = kv.key_ptr.*;
+            const hn = tree.resolveConst(mount) orelse continue;
+            if (!hn.isVisible() or hn.rect.size.width <= 0) continue;
+            if (hn.kindId() != .label and hn.kindId() != .heading) continue;
+            if (tree.propOf(mount, .text_wrap)) |w| if (w.text_wrap_val != .none) continue;
+            const cut = if (tree.propOf(mount, .text_overflow)) |o| o.text_overflow_val == .ellipsis else false;
+            const aligned = if (tree.propOf(mount, .text_align)) |al| al.text_align_val != .left else false;
+            if (!cut and !aligned) continue;
+            var tmp_buf: [64]u8 = undefined;
+            const txt = readMountText(tree, mount, &tmp_buf) orelse continue;
+            var cfg = labelConfigForMount(tree, mount, txt, default_family, hn.rect.size.width, null);
+            self.scaleText(&cfg);
+            try self.applyRich(tree, mount, &cfg);
+            if (cfg.spans.len > 0 and kv.value_ptr.label.max_width == cfg.max_width) continue;
+            if (try kv.value_ptr.label.update(text_engine, cfg)) self.text_reshapes += 1;
+        }
+        self.fitted_layout = layout_runs;
+        self.fitted_reshapes = self.text_reshapes;
     }
 
     /// Walk live visible mounts and shape any new/changed text, numbers,

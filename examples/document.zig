@@ -882,3 +882,15 @@ test "saving again to the same file" {
     defer std.testing.allocator.free(saved);
     try std.testing.expectEqualStrings(h.app().text.items, saved);
 }
+
+test "a long outline scrolls, and the status bar stays in the window" {
+    var h = try Harness.initWith(std.testing.allocator, std.testing.io, .init(1180, 800), Options{ .io = std.testing.io, .lines = 6000, .seed = 1 });
+    defer h.deinit();
+    const status = try h.rectOf(.status);
+    try std.testing.expect(status.origin.y + status.size.height <= 800);
+    const first = try h.rectOf(.{ .sections, 0 });
+    const side = try h.rectOf(.outline);
+    try std.testing.expect(first.origin.x + first.size.width <= side.origin.x + side.size.width);
+    const name = try h.rectOf(.{ .sections, 0, .text });
+    try std.testing.expect(name.origin.x + name.size.width <= side.origin.x + side.size.width);
+}

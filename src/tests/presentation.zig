@@ -321,6 +321,7 @@ const Fitting = struct {
         _ = try cards.panel(.left, .{ .width = .{ .px = 200 }, .flex_shrink = 0 });
         var right = try cards.panel(.right, .{});
         try right.label(.words, "Some words that go on for long enough to need several lines in a narrow window", .{ .wrap = .word });
+        try root.label(.title, "A title that does not fit in a narrow window", .{ .overflow = .ellipsis });
         try root.virtualList(.list, .{
             .container = .{ .flex_grow = 1, .flex_basis = .{ .px = 0 }, .min_height = .{ .px = 0 } },
             .rows = .{ .uniform = .{ .count = 50, .height = 100 } },
@@ -360,4 +361,14 @@ test "a list row as tall as its place in the list, not as the list" {
     try expectEqual(100, first.size.height);
     try expectEqual(100, second.origin.y - first.origin.y);
     try expectEqual(88, (try h.rectOf(.{ .list, 0, .card })).size.height);
+}
+
+test "a long line ends in an ellipsis in the first frame, and is whole again when there is room" {
+    var h = try testing.Harness(Fitting).init(a, io, .init(200, 400));
+    defer h.deinit();
+    const title = h.rt.labels.getPtr(try h.find(.title)).?;
+    try expect((try h.rectOf(.title)).size.width <= 200);
+    try expect(title.label.measured_width <= 200);
+    try h.resize(.init(900, 400));
+    try expect(title.label.measured_width > 250);
 }

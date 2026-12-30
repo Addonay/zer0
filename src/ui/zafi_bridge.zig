@@ -184,9 +184,15 @@ pub const ZafiBridge = struct {
                 style.flex_shrink = 0.0;
             }
         }
+        if (hn.kindId() == .theme) fillLikeChild(tree, hn, &style);
         const np = tree.getPropsConst(mount) orelse return style;
         for (np.items.items) |prop| {
             switch (prop.tag) {
+                // Text that ends in "…" is meant to be cut where room runs out.
+                .text_overflow => if (prop.value.text_overflow_val == .ellipsis) {
+                    if (style.min_size.width.is_auto()) style.min_size.width = zafi.LengthPercentageAuto.length(0);
+                    if (style.max_size.width.is_auto()) style.max_size.width = toZafiLP(.fill);
+                },
                 .gap => {
                     const g = zafi.LengthPercentage.length(prop.value.f32_val);
                     style.gap = .{ .width = g, .height = g };
@@ -285,6 +291,29 @@ pub const ZafiBridge = struct {
             }
         }
         return style;
+    }
+
+    /// A theme is only a wrapper: a child that fills its parent means the
+    /// theme's parent, so the theme fills it too.
+    fn fillLikeChild(tree: *const tree_mod.MountTree, hn: *const hot_node.HotNode, style: *zafi.Style) void {
+        if (hn.first_child == hot_node.none_slot) return;
+        const child = tree.hot.items[hn.first_child];
+        if (child.next_sibling != hot_node.none_slot) return;
+        const id = ids.MountId.init(hn.first_child, child.generation);
+        if (tree.propOf(id, .width)) |v| if (fills(v.length)) {
+            style.size.width = zafi.prelude.percent(1.0);
+        };
+        if (tree.propOf(id, .height)) |v| if (fills(v.length)) {
+            style.size.height = zafi.prelude.percent(1.0);
+        };
+    }
+
+    fn fills(len: props_mod.Length) bool {
+        return switch (len) {
+            .fill => true,
+            .percent => |p| p == 1,
+            else => false,
+        };
     }
 
     /// Whether rows and text run right to left at `mount`, as laid out last.
