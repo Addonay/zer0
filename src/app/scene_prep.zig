@@ -649,6 +649,7 @@ fn emitTextArea(
         try snap.paint.emitSolidRect(tx, text_clip, eff_id, .init(box.x, box.y, 1.5, box.height), encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
     }
 }
+const motion_host_mod = @import("motion_host.zig");
 
 pub const EmitContext = struct {
     tree: *const ui.tree.MountTree,
@@ -673,6 +674,8 @@ pub const EmitContext = struct {
     reduce_motion: bool = false,
     /// The selection in a selectable label, painted behind its text.
     label_selection: ?*const @import("text_select.zig").Selection = null,
+    /// Motion options and `Ui` animations; null draws every value as given.
+    motion: ?*motion_host_mod.MotionHost = null,
 };
 
 /// Colours on their way to a new interaction state, and nodes on their way in.
@@ -905,7 +908,9 @@ fn emitTreeWithTheme(
     var transition_ms: f32 = 0;
     var enter_from: ?[4]f32 = null;
     var enter_ms: f32 = 0;
+    var enter_delay_ms: f32 = 0;
     var own_border_w: ?f32 = null;
+    var has_motion = false;
 
     if (ec.tree.getPropsConst(mount)) |np| {
         for (np.items.items) |prop| {
@@ -964,7 +969,9 @@ fn emitTreeWithTheme(
                 .transition => transition_ms = prop.value.f32_val,
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
+                .enter_delay => enter_delay_ms = prop.value.f32_val,
                 else => {
+                    if (@backingInt(prop.tag) >= @backingInt(ui.props.PropTag.animate)) has_motion = true;
                     const first = @backingInt(ui.props.PropTag.hover_background);
                     const at = @backingInt(prop.tag);
                     if (at >= first and at < first + 15) {
@@ -978,7 +985,8 @@ fn emitTreeWithTheme(
 
     if (enter_from) |from| if (enter_ms > 0 and !ec.reduce_motion) {
         const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
-        const t = Looks.eased(l.look.shown_at, ec.now_ns, enter_ms);
+        const delay_ns: i64 = @intFromFloat(@max(enter_delay_ms, 0) * std.time.ns_per_ms);
+        const t = Looks.eased(l.look.shown_at + delay_ns, ec.now_ns, enter_ms);
         if (t < 1) {
             ec.looks.moving = true;
             // Something appearing takes input from its first frame. Picking
@@ -990,20 +998,27 @@ fn emitTreeWithTheme(
         }
     };
 
-    if (prop_tx != 0 or prop_ty != 0 or prop_scale != 1.0 or prop_rot != 0.0) {
-        local_x += prop_tx;
-        local_y += prop_ty;
+    var mo: motion_host_mod.NodeMotion = .{};
+    if (ec.motion) |mh| if (has_motion or mh.hasOverrides()) {
+        mo = try mh.nodeBegin(ec.tree, snap, mount, hn, parent_t, local_x, local_y, &opacity, &prop_tx, &prop_ty, &prop_scale, &prop_rot);
+    };
+
+    if (prop_tx != 0 or prop_ty != 0 or prop_scale != 1.0 or prop_rot != 0.0 or mo.moved()) {
+        local_x += prop_tx + mo.dx;
+        local_y += prop_ty + mo.dy;
+        // A layout glide or a flight scales from the top-left corner, the
+        // node's own scale and rotation from its centre.
+        var m = scene.geometry.Mat4.translation(local_x, local_y, 0);
+        if (mo.sx != 1 or mo.sy != 1) m = m.mul(scene.geometry.Mat4.scaling(mo.sx, mo.sy, 1.0));
         if (prop_scale != 1.0 or prop_rot != 0.0) {
             const pcx: f64 = @as(f64, hn.rect.size.width) * 0.5;
             const pcy: f64 = @as(f64, hn.rect.size.height) * 0.5;
-            var m = scene.geometry.Mat4.translation(@as(f64, local_x) + pcx, @as(f64, local_y) + pcy, 0);
+            m = m.mul(scene.geometry.Mat4.translation(pcx, pcy, 0));
             if (prop_rot != 0.0) m = m.mul(scene.geometry.Mat4.rotationZ(prop_rot));
             if (prop_scale != 1.0) m = m.mul(scene.geometry.Mat4.scaling(prop_scale, prop_scale, 1.0));
             m = m.mul(scene.geometry.Mat4.translation(-pcx, -pcy, 0));
-            try snap.transforms.setLocal(tx, m);
-        } else {
-            try snap.transforms.setLocal(tx, scene.geometry.Mat4.translation(local_x, local_y, 0));
         }
+        try snap.transforms.setLocal(tx, m);
     }
 
     const kind = hn.kindId();
@@ -1145,6 +1160,11 @@ fn emitTreeWithTheme(
         } else if (t < 1) ec.looks.moving = true;
         bg_col, fg_col, border_col = shown;
     }
+    if (ec.motion) |mh| if (has_motion or mh.hasOverrides()) {
+        var cols = [3]LinearPremul{ bg_col, fg_col, border_col };
+        try mh.nodeColors(mount, &mo, &cols);
+        bg_col, fg_col, border_col = cols;
+    };
 
     const radii = explicit_radii orelse scene.geometry.CornerRadii.uniform(radius);
     const local_rect = scene.geometry.Rect.init(0, 0, hn.rect.size.width, hn.rect.size.height);
@@ -1169,8 +1189,9 @@ fn emitTreeWithTheme(
         if (!is_virtual) {
             scroll_max_x = ec.scroll.maxScrollXFor(ec.tree, ec.motions, mount);
             scroll_x = std.math.clamp(ec.scroll.getOffsetX(mount), 0.0, scroll_max_x);
-            if (scroll_x != 0 or scroll_y != 0) {
-                child_tx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(-scroll_x, -scroll_y, 0));
+            const over = if (ec.motion) |mh| mh.overscroll(mount) else [2]f32{ 0, 0 };
+            if (scroll_x != 0 or scroll_y != 0 or over[0] != 0 or over[1] != 0) {
+                child_tx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(-scroll_x - over[0], -scroll_y - over[1], 0));
             }
         }
     }
@@ -1299,6 +1320,7 @@ fn emitTreeWithTheme(
             try snap.paint.emitSolidRect(tx, clip_id, eff_id, local_rect, out_bg, mount);
         }
     }
+    if (mo.props.particles) if (ec.motion) |mh| try mh.paintParticles(ec, snap, mount, tx, clip_id, eff_id, local_rect);
     if (kind == .image and image_id != 0) {
         try snap.paint.emit(.{
             .kind = .image,
@@ -1745,6 +1767,8 @@ fn emitTreeWithTheme(
         }
     }
 
+    if (ec.motion) |mh| try mh.paintLeavingUnder(snap, mount);
+
     if (is_scroll and scroll_max > 0 and hn.rect.size.height > 8) {
         const vh = hn.rect.size.height;
         const total_h = vh + scroll_max;
@@ -1792,6 +1816,7 @@ fn emitTreeWithTheme(
             .mount = mount,
         });
     }
+    if (ec.motion) |mh| mh.nodeEnd(mount, &mo, snap.paint.ops.items.len);
 }
 
 test "theme colours follow the theme in effect, including custom tokens" {

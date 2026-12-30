@@ -4,11 +4,11 @@
 //! supports interruption sampling, separate text-layer scale protection, and
 //! live-reflow / reduced-cadence / guide-only divider modes.
 const std = @import("std");
-const core = @import("../../core/root.zig");
-const errors = @import("../../motion/errors.zig");
-const tolerances = @import("../../motion/tolerances.zig");
-const spring_params = @import("../../motion/spring_params.zig");
-const spring_solver = @import("../../motion/spring_solver.zig");
+const core = @import("../core/root.zig");
+const errors = @import("errors.zig");
+const tolerances = @import("tolerances.zig");
+const spring_params = @import("spring_params.zig");
+const spring_solver = @import("spring_solver.zig");
 
 pub const ReflowMode = enum(u8) {
     /// Reflow siblings on every frame.

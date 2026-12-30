@@ -1230,5 +1230,6 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .close_menus => try closeMenus(rt),
         .repaint => {},
         .service => |call| try services.run(rt, call),
+        .animate, .play, .stop_timeline, .burst => try rt.motion_host.runCommand(rt, c),
     }
 }

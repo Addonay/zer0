@@ -25,6 +25,11 @@ pub const simulation = @import("simulation.zig");
 pub const shared_element = @import("shared_element.zig");
 pub const trace = @import("trace.zig");
 pub const engine = @import("engine.zig");
+pub const layout_transition = @import("layout_transition.zig");
+pub const stagger = @import("stagger.zig");
+pub const keyframe = @import("keyframe.zig");
+pub const gesture_spring = @import("gesture_spring.zig");
+pub const particles = @import("particles.zig");
 
 pub const TrackId = ids.TrackId;
 pub const TrackKey = ids.TrackKey;
@@ -50,6 +55,10 @@ pub const MotionTrace = trace.MotionTrace;
 pub const MotionEngine = engine.MotionEngine;
 pub const MotionPreferences = reduced_motion.MotionPreferences;
 pub const PhaseClock = clock.PhaseClock;
+pub const LayoutAnimator = layout_transition.LayoutAnimator;
+pub const KeyframeTrack = keyframe.KeyframeTrack;
+pub const GestureSpring = gesture_spring.GestureSpring;
+pub const ParticleEmitter = particles.ParticleEmitter;
 pub const Error = errors.Error;
 
 test {

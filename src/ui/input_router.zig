@@ -53,7 +53,12 @@ pub const PointerEvent = struct {
     alt: bool = false,
     super: bool = false,
     timestamp_ns: i64 = 0,
+    /// What made a wheel event. Touchpads end a scroll with `wheel_stop`.
+    wheel_source: WheelSource = .wheel,
+    wheel_stop: bool = false,
 };
+
+pub const WheelSource = enum(u8) { wheel, finger, continuous };
 
 /// The library-wide key vocabulary; `zer0.os` reports these values directly.
 pub const KeyCode = core.keys.Key;

@@ -18,8 +18,34 @@ const ui = @import("../ui/root.zig");
 const payload = @import("../ui/payload.zig");
 const os = @import("../os/root.zig");
 const services = @import("services.zig");
+const color = @import("../core/root.zig").color;
 
 pub const TimerId = enum(u64) { none = 0, _ };
+
+/// A running `Ui.play` timeline.
+pub const TimelineId = enum(u64) { none = 0, _ };
+
+const motion_spec = ui.view.motion_spec;
+pub const Channel = motion_spec.Channel;
+pub const Curve = motion_spec.Curve;
+pub const Keyframe = motion_spec.Keyframe;
+
+/// A timeline step as queued: its key and keyframes are owned.
+pub const StepData = struct {
+    key: ui.Key,
+    channel: Channel,
+    to: [4]f32,
+    from: ?f32,
+    curve: Curve,
+    at_ms: f32,
+    after_previous: bool,
+    keyframes: []Keyframe,
+
+    fn deinit(self: StepData, a: std.mem.Allocator) void {
+        freeKey(a, self.key);
+        a.free(self.keyframes);
+    }
+};
 
 pub const ToastKind = enum(u8) { info, success, warning, failure };
 
@@ -42,6 +68,10 @@ pub const Command = union(enum) {
     repaint,
     /// A file dialog, opening, a notification or inhibiting.
     service: *services.Call,
+    animate: struct { key: ui.Key, channel: Channel, to: [4]f32, curve: Curve, release: bool },
+    play: struct { id: TimelineId, steps: []StepData, done: ?[]u8, cancelled: ?[]u8 },
+    stop_timeline: TimelineId,
+    burst: struct { key: ui.Key, count: u16 },
 
     pub fn deinit(self: Command, a: std.mem.Allocator) void {
         switch (self) {
@@ -58,6 +88,14 @@ pub const Command = union(enum) {
             .announce => |c| a.free(c.text),
             .open => |c| freeKey(a, c.key),
             .service => |c| c.destroy(),
+            .animate => |c| freeKey(a, c.key),
+            .burst => |c| freeKey(a, c.key),
+            .play => |c| {
+                for (c.steps) |st| st.deinit(a);
+                a.free(c.steps);
+                if (c.done) |b| a.free(b);
+                if (c.cancelled) |b| a.free(b);
+            },
             else => {},
         }
     }
@@ -365,6 +403,107 @@ pub fn Ui(comptime Action: type) type {
             const bytes: ?[]u8 = if (done) |d| bytesOf(a, d) catch return self.core.push(error.OutOfMemory) else null;
             defer if (bytes) |b| a.free(b);
             self.core.push(if (services.Call.create(a, what, bytes)) |c| .{ .service = c } else |e| e);
+        }
+
+        /// Move a node's value to `to` along `curve`, from what it shows now,
+        /// keeping any velocity it has. It stays there, whatever the view
+        /// says, until `release`.
+        ///
+        /// ```zig
+        /// self.ui.animate(.card, .translate_x, 120, .bouncy);
+        /// ```
+        pub fn animate(self: Self, key: anytype, channel: Channel, to: f32, curve: Curve) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .animate = .{ .key = k, .channel = channel, .to = .{ to, 0, 0, 0 }, .curve = curve, .release = false } } else |e| e);
+        }
+
+        /// `animate` for `.background`, `.foreground` and `.border`.
+        pub fn animateColor(self: Self, key: anytype, channel: Channel, to: color.Rgba, curve: Curve) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .animate = .{ .key = k, .channel = channel, .to = .{ to.r, to.g, to.b, to.a }, .curve = curve, .release = false } } else |e| e);
+        }
+
+        /// Give `channel` back to the view, travelling to its value along `curve`.
+        pub fn release(self: Self, key: anytype, channel: Channel, curve: Curve) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .animate = .{ .key = k, .channel = channel, .to = @splat(0), .curve = curve, .release = true } } else |e| e);
+        }
+
+        /// One animation of a timeline.
+        pub const Step = struct {
+            target: ui.Key,
+            channel: Channel,
+            to: f32 = 0,
+            /// The target of a colour channel.
+            color: ?color.Rgba = null,
+            /// Start here instead of at what shows.
+            from: ?f32 = null,
+            curve: Curve = .default,
+            /// Play these instead of travelling to `to`. Times are from the
+            /// step's start.
+            keyframes: []const Keyframe = &.{},
+            /// When it starts: from the timeline's start, or with
+            /// `after_previous` from the end of the step before.
+            at_ms: f32 = 0,
+            after_previous: bool = false,
+        };
+
+        pub const PlayOptions = struct {
+            /// Sent when every step has finished.
+            done: ?Action = null,
+            /// Sent instead when a node it moves goes away, or on `stop`.
+            cancelled: ?Action = null,
+        };
+
+        /// Play steps in sequence or together. Steps keep their final value,
+        /// as `animate` does. Stagger them with `zer0.ui.view.motion_spec.stagger`.
+        ///
+        /// ```zig
+        /// _ = self.ui.play(&.{
+        ///     .{ .target = .name("title"), .channel = .opacity, .from = 0, .to = 1 },
+        ///     .{ .target = .name("card"), .channel = .translate_y, .from = 40, .to = 0, .after_previous = true },
+        /// }, .{ .done = .intro_done });
+        /// ```
+        pub fn play(self: Self, steps: []const Step, opts: PlayOptions) TimelineId {
+            const id: TimelineId = @enumFromInt(@backingInt(self.core.newTimer()));
+            self.core.push(self.playCommand(id, steps, opts));
+            return id;
+        }
+
+        fn playCommand(self: Self, id: TimelineId, steps: []const Step, opts: PlayOptions) !Command {
+            const a = self.core.allocator;
+            const owned = try a.alloc(StepData, steps.len);
+            var n: usize = 0;
+            errdefer {
+                for (owned[0..n]) |st| st.deinit(a);
+                a.free(owned);
+            }
+            for (steps) |st| {
+                const k = try ownKey(a, st.target);
+                errdefer freeKey(a, k);
+                owned[n] = .{
+                    .key = k,
+                    .channel = st.channel,
+                    .to = if (st.color) |c| .{ c.r, c.g, c.b, c.a } else .{ st.to, 0, 0, 0 },
+                    .from = st.from,
+                    .curve = st.curve,
+                    .at_ms = st.at_ms,
+                    .after_previous = st.after_previous,
+                    .keyframes = try a.dupe(Keyframe, st.keyframes),
+                };
+                n += 1;
+            }
+            const done = if (opts.done) |d| try bytesOf(a, d) else null;
+            errdefer if (done) |b| a.free(b);
+            const cancelled = if (opts.cancelled) |c| try bytesOf(a, c) else null;
+            return .{ .play = .{ .id = id, .steps = owned, .done = done, .cancelled = cancelled } };
+        }
+
+        /// Stop a timeline where it is. Its `cancelled` action is sent.
+        pub fn stop(self: Self, id: TimelineId) void {
+            if (id != .none) self.core.push(.{ .stop_timeline = id });
+        }
+
+        /// Emit `count` more dots from a `particles` node.
+        pub fn burst(self: Self, key: anytype, count: u16) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .burst = .{ .key = k, .count = count } } else |e| e);
         }
 
         /// Run `work` on another thread and send its result as an action:

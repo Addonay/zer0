@@ -20,6 +20,11 @@ pub const DragEvent = struct {
     total_dy: f32,
     dx: f32,
     dy: f32,
+    /// Pointer speed in points per second, from the last moments of the drag.
+    velocity_x: f32 = 0,
+    velocity_y: f32 = 0,
+    /// For a `drag` container let go: the stop it is heading for.
+    stop: ?u8 = null,
 };
 
 pub const MotionRequest = struct {

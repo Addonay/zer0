@@ -703,6 +703,7 @@ pub const HmrHostApp = struct {
         const status = switch (@TypeOf(value)) {
             f32 => (self.guest.vtable.on_value_change orelse return)(self.guest_app, s.ptr, s.len, value),
             f64 => (self.guest.vtable.on_number_change orelse return)(self.guest_app, s.ptr, s.len, value),
+            u32 => (self.guest.vtable.on_index_change orelse return)(self.guest_app, s.ptr, s.len, value),
             core.color.Rgba => (self.guest.vtable.on_color_change orelse return)(self.guest_app, s.ptr, s.len, &.{ value.r, value.g, value.b, value.a }),
             []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
             else => @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
@@ -721,6 +722,9 @@ pub const HmrHostApp = struct {
             .total_dy = ev.total_dy,
             .dx = ev.dx,
             .dy = ev.dy,
+            .velocity_x = ev.velocity_x,
+            .velocity_y = ev.velocity_y,
+            .stop = if (ev.stop) |st| st else -1,
         };
         if (cb(self.guest_app, s.ptr, s.len, &wire) != @backingInt(abi.StatusCode.ok)) {
             return error.GuestActionFailed;

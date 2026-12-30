@@ -2,9 +2,9 @@
 //! declares seed, max live count, lifetime, blend/clip metadata, records
 //! dropped emissions on saturation, and supports burst + continuous emission.
 const std = @import("std");
-const core = @import("../../core/root.zig");
-const utils = @import("../../utils/root.zig");
-const errors = @import("../../motion/errors.zig");
+const core = @import("../core/root.zig");
+const utils = @import("../utils/root.zig");
+const errors = @import("errors.zig");
 
 pub const BlendHint = enum(u8) {
     source_over,

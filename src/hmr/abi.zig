@@ -22,6 +22,10 @@ pub const HmrDragEvent = extern struct {
     total_dy: f32 = 0,
     dx: f32 = 0,
     dy: f32 = 0,
+    velocity_x: f32 = 0,
+    velocity_y: f32 = 0,
+    /// The stop a released `drag` container heads for, -1 for none.
+    stop: i16 = -1,
 };
 
 pub const HmrPenEvent = extern struct {
@@ -187,6 +191,14 @@ pub const GuestVTable = extern struct {
         action_ptr: [*]const u8,
         action_len: usize,
         value: *const [4]f32,
+    ) callconv(.c) i32,
+
+    /// Choices by index, such as the stop a `drag` container rests at.
+    on_index_change: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: u32,
     ) callconv(.c) i32,
 
     on_drag_event: ?*const fn (

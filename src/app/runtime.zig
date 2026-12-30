@@ -9,6 +9,7 @@ const core = @import("../core/root.zig");
 const reactive = @import("../reactive/root.zig");
 const ui = @import("../ui/root.zig");
 const motion = @import("../motion/root.zig");
+const motion_host_mod = @import("motion_host.zig");
 const scene = @import("../scene/root.zig");
 const gpu = @import("gpu");
 const os = @import("../os/root.zig");
@@ -102,6 +103,8 @@ pub fn UiRuntime(comptime App: type) type {
         scheduler: structural_mod.StructuralScheduler,
         host: ui.WindowHost,
         motions: motion.engine.MotionEngine,
+        /// `View`'s motion options and `Ui`'s animations.
+        motion_host: motion_host_mod.MotionHost,
         renderer: renderer_mod.GpuRenderer,
         text: renderer_mod.TextEngine,
         labels: scene_prep.LabelCache,
@@ -210,6 +213,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.host.setViewport(viewport);
             self.motions = motion.engine.MotionEngine.init(allocator);
             errdefer self.motions.deinit();
+            self.motion_host = motion_host_mod.MotionHost.init(allocator);
+            errdefer self.motion_host.deinit();
             self.renderer = try renderer_mod.GpuRenderer.init(allocator, dev, 65536);
             errdefer self.renderer.deinit();
             self.text = try renderer_mod.TextEngine.init(allocator, dev, 512, 512);
@@ -368,6 +373,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.labels.deinit();
             self.text.deinit();
             self.renderer.deinit();
+            self.motion_host.deinit();
             self.motions.deinit();
             self.scheduler.deinit(&self.graph);
             self.host.deinit();
@@ -2010,6 +2016,9 @@ pub fn UiRuntime(comptime App: type) type {
                     self.divider = .{};
                 } else if (ev.kind == .move) return widgets_mod.dragTo(self, ev.position);
             }
+            // A `drag` container that the pointer is moving owns it.
+            if (ev.kind == .move and try self.motion_host.pointerMove(self, ev)) return;
+            if ((ev.kind == .up or ev.kind == .cancel) and try self.motion_host.pointerUp(self, ev, ev.kind == .cancel)) return;
             const out = self.host.input.handlePointerResolved(
                 &self.host.tree,
                 &self.host.overlays,
@@ -2079,6 +2088,9 @@ pub fn UiRuntime(comptime App: type) type {
                         } else {
                             self.drag = .{};
                         }
+                        if (!self.drag.mount.isValid() and !self.active_slider.isValid() and !self.divider.mount.isValid() and cap_kind != .input) {
+                            self.motion_host.pointerDown(self, out.hit, ev);
+                        }
                     } else {
                         self.drag = .{};
                     }
@@ -2113,6 +2125,7 @@ pub fn UiRuntime(comptime App: type) type {
                                 if (@sqrt(ddx * ddx + ddy * ddy) >= input_mod.DragState.threshold_px) {
                                     self.drag.gesture_id = self.mintGestureId();
                                     self.drag.started = true;
+                                    self.motion_host.trackButtonDrag(true, self.drag.press_pos, ev.timestamp_ns);
                                     self.stats.drags_started += 1;
                                     try self.dispatchDragEvent(self.drag.mount, .{
                                         .phase = .begin,
@@ -2130,6 +2143,8 @@ pub fn UiRuntime(comptime App: type) type {
                                 const total_dx = ev.position.x - self.drag.press_pos.x;
                                 const total_dy = ev.position.y - self.drag.press_pos.y;
                                 self.drag.last_pos = ev.position;
+                                self.motion_host.trackButtonDrag(false, ev.position, ev.timestamp_ns);
+                                const vel = self.motion_host.buttonVelocity();
                                 if (dx != 0 or dy != 0) {
                                     try self.dispatchDragEvent(self.drag.mount, .{
                                         .phase = .update,
@@ -2138,6 +2153,8 @@ pub fn UiRuntime(comptime App: type) type {
                                         .total_dy = total_dy,
                                         .dx = dx,
                                         .dy = dy,
+                                        .velocity_x = vel[0],
+                                        .velocity_y = vel[1],
                                     });
                                 }
                             }
@@ -2195,6 +2212,7 @@ pub fn UiRuntime(comptime App: type) type {
                             suppress_click = true;
                             if (self.host.tree.isAlive(was_mount) and self.host.tree.keyOf(was_mount).eql(was_key)) {
                                 self.stats.drags_committed += 1;
+                                const vel = self.motion_host.buttonVelocity();
                                 try self.dispatchDragEvent(was_mount, .{
                                     .phase = .commit,
                                     .gesture_id = was_gid,
@@ -2202,6 +2220,8 @@ pub fn UiRuntime(comptime App: type) type {
                                     .total_dy = total_dy,
                                     .dx = 0,
                                     .dy = 0,
+                                    .velocity_x = vel[0],
+                                    .velocity_y = vel[1],
                                 });
                             }
                         }
@@ -2215,7 +2235,7 @@ pub fn UiRuntime(comptime App: type) type {
                 },
                 .wheel => {
                     // A text area under the pointer scrolls before the page.
-                    if (self.fields.scrollBy(out.hit, ev.wheel_dx * 40.0, ev.wheel_dy * 40.0)) {
+                    if (self.fields.scrollBy(out.hit, ev.wheel_dx * 40.0, ev.wheel_dy * 40.0) or try self.motion_host.wheel(self, out.hit, ev)) {
                         self.needs_paint = true;
                         return;
                     }
@@ -2249,6 +2269,8 @@ pub fn UiRuntime(comptime App: type) type {
                     widgets_mod.hideTip(self);
                     if (ev.code == .escape) return;
                 }
+                // Arrow keys move a focused `drag` node between its stops.
+                if (!self.isComposing() and try self.motion_host.handleKey(self, ev)) return;
             }
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
@@ -2636,6 +2658,7 @@ pub fn UiRuntime(comptime App: type) type {
             // the list builds, so this frame already shows it where it ends up.
             if (self.pending_reveal_focus and self.host.focus.current().isValid()) _ = try widgets_mod.revealInList(self, self.host.focus.current());
             if (self.pending_reveal.isValid()) _ = try widgets_mod.revealInList(self, self.pending_reveal);
+            try self.motion_host.beginFrame(self, now.ns, self.motions.prefs.reduce_motion);
             try self.syncVirtualLists();
             try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
             self.stats.text_reshapes = self.labels.text_reshapes;
@@ -2731,6 +2754,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .now_ns = now.ns,
                 .reduce_motion = self.motions.prefs.reduce_motion,
                 .label_selection = &self.label_selection,
+                .motion = &self.motion_host,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);
@@ -2756,6 +2780,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);
             }
+            try self.motion_host.endFrame(&self.host.tree, &snap, &self.looks);
 
             if (self.candidate_snap) |*old| {
                 old.deinit();
