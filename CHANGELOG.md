@@ -1,0 +1,49 @@
+# Changelog
+
+## 0.7.0
+
+### Added
+
+**Windows and the desktop**
+- `zer0.os`: zer0's own windowing layer for Wayland and X11, plus a headless backend.
+  `ZER0_BACKEND` overrides the choice. Several windows in one app.
+- Wayland: fractional scale, text input, frame pacing from the compositor, and a window frame drawn by
+  zer0 where the compositor draws none.
+- X11: XI2 input, XIM, large clipboard transfers, drag and drop, display changes while running.
+- File dialogs, notifications, opening links, keeping the screen awake, and the desktop's theme,
+  accent, contrast and reduced motion, over zer0's own D-Bus client.
+- Screen readers: an AT-SPI2 bridge with roles, relations, live regions, tables, selection and text editing.
+
+**Widgets and layout**
+- Menus, menu bars, context menus, dialogs, sheets, popovers, tooltips, toasts, select, autocomplete,
+  date and colour pickers, tables, trees, lists, split panes, and more: see `examples/widgets.zig`.
+- Text areas, rich text, selectable labels, OpenType features and variable fonts.
+- Grid layout, container queries, sticky headers, right to left, virtual lists with measured rows,
+  and a virtual grid.
+- Commands with shortcuts and a command palette, forms, settings that save themselves, undo history,
+  background work that can be cancelled, and drag and drop inside a window.
+
+**Drawing and motion**
+- Springs, exits, layout glides, shared elements, scroll links, timelines and particles.
+- Images decoded in the background, multi-stop and conic gradients, layered shadows, perspective,
+  custom shader materials, and a canvas with paths, text and hit shapes.
+
+**Working on an app**
+- `zer0.testing` drives a whole app in a test, with no window and a test clock.
+- An inspector overlay, `--profile`, readable build errors, and pixel goldens.
+- A guide in `docs/`, and new examples: widgets, gallery, document, drawing, desktop, windows, motion lab.
+
+### Changed
+- Frames are paced by the compositor instead of an 8 ms sleep.
+- Text areas open at their beginning.
+- Wrapping text shrinks with its box; one-line text with `.overflow = .ellipsis` never gets wider than
+  what holds it; a theme fills its parent when its only child does.
+
+### Removed
+- wio and the packages it needed.
+- The root `platform` facade: use `zer0.os`.
+- The widget models in `experimental/ui` that the built-in widgets replace.
+
+### Known limits
+- Linux only.
+- A text area shapes its whole text on every edit, so typing slows down past about 1,000 lines.
