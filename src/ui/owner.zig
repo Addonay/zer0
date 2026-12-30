@@ -63,6 +63,12 @@ pub const Store = struct {
     building: bool = false,
     /// Background work; work tied to an owner is cancelled when it goes.
     tasks: ?*reactive.task.Registry = null,
+    /// Resources declared with `Owner.resource`, by owner and key.
+    resources: std.AutoHashMapUnmanaged(EffectKey, ResourceEntry) = .empty,
+    /// Resources whose input the build in progress changed.
+    kicked: std.ArrayList(EffectKey) = .empty,
+    /// The runtime's clock, for debounce deadlines.
+    now_ns: i64 = 0,
     /// Hears hooks that failed; the runtime counts and logs them.
     on_error_ctx: ?*anyopaque = null,
     on_error: ?*const fn (?*anyopaque, anyerror) void = null,
@@ -79,6 +85,8 @@ pub const Store = struct {
         self.pending.deinit(self.allocator);
         self.effects.deinit(self.allocator);
         self.touched.deinit(self.allocator);
+        self.resources.deinit(self.allocator);
+        self.kicked.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -112,6 +120,8 @@ pub const Store = struct {
         self.fresh.clearRetainingCapacity();
         for (self.pending.items) |p| p.free(self.allocator, p.ctx);
         self.pending.clearRetainingCapacity();
+        for (self.kicked.items) |k| if (self.resources.get(k)) |e| e.vtable.abort(e.ptr);
+        self.kicked.clearRetainingCapacity();
         self.building = false;
     }
 
@@ -152,6 +162,8 @@ pub const Store = struct {
                 self.scopes.disposeScope(f.scope);
             }
         }
+        for (self.kicked.items) |k| if (self.resources.get(k)) |e| e.vtable.commit(e.ptr);
+        self.kicked.clearRetainingCapacity();
         // Effects first, so a mount hook's writes reach them.
         for (self.pending.items) |p| {
             if (p.kind != .effect or !self.scopes.isAlive(p.scope)) continue;
@@ -219,7 +231,261 @@ pub const Store = struct {
     pub fn count(self: *const Store) usize {
         return self.owners.count();
     }
+
+    /// Start debounced resource fetches that are due at `now_ns`.
+    pub fn pollResources(self: *Store, now_ns: i64) void {
+        self.now_ns = now_ns;
+        var it = self.resources.valueIterator();
+        while (it.next()) |e| e.vtable.poll(e.ptr, now_ns);
+    }
+
+    /// The earliest debounce deadline, in the runtime's clock.
+    pub fn nextDeadline(self: *Store) ?i64 {
+        var best: ?i64 = null;
+        var it = self.resources.valueIterator();
+        while (it.next()) |e| if (e.vtable.deadline(e.ptr)) |d| {
+            best = if (best) |b| @min(b, d) else d;
+        };
+        return best;
+    }
 };
+
+const ResourceEntry = struct {
+    ptr: *anyopaque,
+    vtable: *const ResourceVTable,
+};
+
+const ResourceVTable = struct {
+    /// The build that changed the input committed: ask for a fetch.
+    commit: *const fn (*anyopaque) void,
+    /// The build failed: forget the input it declared.
+    abort: *const fn (*anyopaque) void,
+    poll: *const fn (*anyopaque, i64) void,
+    deadline: *const fn (*anyopaque) ?i64,
+};
+
+/// How `Owner.resource` loads. `In` is what the fetch depends on: a new
+/// value (by `eql`, or by value, or by bytes for `[]const u8`) starts a new
+/// attempt. A `[]const u8` input is copied for each attempt; any other
+/// slice in it must outlive the attempt.
+pub fn ResourceOptions(comptime In: type, comptime T: type) type {
+    return struct {
+        input: In,
+        /// `.latest` cancels the running attempt when the input changes;
+        /// `.ignore_duplicate` keeps it and ignores new input until it ends.
+        policy: reactive.resource.Policy = .latest,
+        /// Wait this long after the last input change before fetching.
+        debounce_ms: u32 = 0,
+        /// Show the last value while a new one loads (`refreshing`), as
+        /// long as `domain` is the same.
+        keep_previous: bool = true,
+        /// What the data belongs to, such as an account: a value from
+        /// another domain is never kept while the next one loads.
+        domain: u64 = 0,
+        eql: ?*const fn (In, In) bool = null,
+        /// Frees a value that is replaced or dropped.
+        destroy: ?*const fn (T) void = null,
+    };
+}
+
+fn fnInfo(comptime start: anytype) std.lang.Type.Fn {
+    return @typeInfo(@TypeOf(start)).@"fn";
+}
+
+/// What a resource's `start` takes after its optional `zer0.Task`.
+pub fn InputOf(comptime start: anytype) type {
+    const params = fnInfo(start).param_types;
+    return params[params.len - 1].?;
+}
+
+/// What a resource's `start` produces, without its error set.
+pub fn ValueOf(comptime start: anytype) type {
+    const R = fnInfo(start).return_type.?;
+    return switch (@typeInfo(R)) {
+        .error_union => |eu| eu.payload,
+        else => R,
+    };
+}
+
+fn ownInput(comptime In: type, a: std.mem.Allocator, v: In) !In {
+    return if (In == []const u8) a.dupe(u8, v) else v;
+}
+
+fn freeInput(comptime In: type, a: std.mem.Allocator, v: In) void {
+    if (In == []const u8) a.free(v);
+}
+
+fn inputEql(comptime In: type, eql: ?*const fn (In, In) bool, x: In, y: In) bool {
+    if (eql) |f| return f(x, y);
+    if (In == []const u8) return std.mem.eql(u8, x, y);
+    return std.meta.eql(x, y);
+}
+
+fn ResourceRecord(comptime start: anytype) type {
+    const In = InputOf(start);
+    const T = ValueOf(start);
+    const R = fnInfo(start).return_type.?;
+    const Load = reactive.Load(T);
+    return struct {
+        const Self = @This();
+        store: *Store,
+        scope: ScopeId,
+        key: EffectKey,
+        ctrl: reactive.ResourceController(T),
+        cell: reactive.Cell(Load),
+        opts: ResourceOptions(In, T),
+        /// The input of the last commit, owned.
+        input: ?In = null,
+        /// The input the build in progress declared, owned, if it differs.
+        next: ?In = null,
+        rev: u64 = 0,
+
+        const vtable: ResourceVTable = .{ .commit = commit, .abort = abort, .poll = poll, .deadline = deadline };
+
+        fn create(store: *Store, sid: ScopeId, k: EffectKey, opts: ResourceOptions(In, T)) !*Self {
+            const a = store.allocator;
+            const s: reactive.Scope = .{ .tree = store.scopes, .id = sid };
+            try store.resources.ensureUnusedCapacity(a, 1);
+            const self = try a.create(Self);
+            errdefer a.destroy(self);
+            self.* = .{
+                .store = store,
+                .scope = sid,
+                .key = k,
+                .ctrl = .init(a, 0, 1, opts.policy, .fromMs(opts.debounce_ms), opts.keep_previous),
+                // Only changes are published, so no comparison is needed.
+                .cell = try s.cellWithPolicy(Load, .idle, reactive.equality.alwaysChangedPolicy()),
+                .opts = opts,
+            };
+            self.ctrl.destroy_ctx = self;
+            self.ctrl.destroy_with = destroyValue;
+            // The record goes with its owner.
+            try store.scopes.addCleanup(sid, self, release, null);
+            store.resources.putAssumeCapacity(k, .{ .ptr = self, .vtable = &vtable });
+            return self;
+        }
+
+        fn destroyValue(raw: ?*anyopaque, v: T) void {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            if (self.opts.destroy) |f| f(v);
+        }
+
+        /// The owner went away: cancel the attempt, free what is held.
+        fn release(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const a = self.store.allocator;
+            if (self.store.tasks) |t| t.cancelKey(self.taskKey());
+            _ = self.store.resources.remove(self.key);
+            self.ctrl.deinit();
+            if (self.input) |v| freeInput(In, a, v);
+            if (self.next) |v| freeInput(In, a, v);
+            a.destroy(self);
+        }
+
+        fn taskKey(self: *const Self) u64 {
+            return @intFromPtr(self) | 1;
+        }
+
+        /// During a build: note the declared input.
+        fn declare(self: *Self, input: In) !void {
+            const same_as = if (self.next) |n| n else self.input;
+            if (same_as) |cur| if (inputEql(In, self.opts.eql, cur, input)) return;
+            const owned = try ownInput(In, self.store.allocator, input);
+            if (self.next) |n| freeInput(In, self.store.allocator, n) else try self.store.kicked.append(self.store.allocator, self.key);
+            self.next = owned;
+        }
+
+        fn abort(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (self.next) |n| freeInput(In, self.store.allocator, n);
+            self.next = null;
+        }
+
+        fn commit(raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const n = self.next orelse return;
+            self.next = null;
+            if (self.input) |old| freeInput(In, self.store.allocator, old);
+            self.input = n;
+            self.rev += 1;
+            if (self.ctrl.request(.fromNs(self.store.now_ns), self.opts.domain, self.rev)) |adm| self.startAttempt(adm);
+            self.publish();
+        }
+
+        fn poll(raw: *anyopaque, now_ns: i64) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (self.ctrl.pending_debounce_until == null) return;
+            if (self.ctrl.pollDebounce(.fromNs(now_ns))) |adm| {
+                self.startAttempt(adm);
+                self.publish();
+            }
+        }
+
+        fn deadline(raw: *anyopaque) ?i64 {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const d = self.ctrl.pending_debounce_until orelse return null;
+            return d.ns;
+        }
+
+        fn publish(self: *Self) void {
+            self.cell.set(self.ctrl.state) catch |err| self.store.fail(err);
+        }
+
+        const Pay = struct {
+            rec: *Self,
+            request: reactive.ids.RequestId,
+            input: In,
+            allocator: std.mem.Allocator,
+            destroy: ?*const fn (T) void,
+        };
+
+        pub const Hooks = struct {
+            pub fn deliver(p: *Pay, result: R, _: *const reactive.task.Sink) anyerror!void {
+                freeInput(In, p.allocator, p.input);
+                p.rec.complete(p.request, result);
+            }
+            pub fn discard(p: *Pay, result: R) void {
+                freeInput(In, p.allocator, p.input);
+                const f = p.destroy orelse return;
+                if (@typeInfo(R) == .error_union) {
+                    if (result) |v| f(v) else |_| {}
+                } else f(result);
+            }
+        };
+
+        fn startAttempt(self: *Self, adm: reactive.resource.AdmittedRequest) void {
+            const tasks = self.store.tasks orelse return self.failWith(.unavailable, "no background work here");
+            const a = self.store.allocator;
+            const input = ownInput(In, a, self.input.?) catch return self.failWith(.out_of_memory, "OutOfMemory");
+            const pay: Pay = .{ .rec = self, .request = adm.request_id, .input = input, .allocator = a, .destroy = self.opts.destroy };
+            _ = tasks.spawn(start, .{input}, pay, Hooks, .{ .key = self.taskKey(), .owner = scopeBits(self.scope) }) catch |err| {
+                freeInput(In, a, input);
+                self.failWith(.unavailable, @errorName(err));
+            };
+        }
+
+        fn failWith(self: *Self, kind: reactive.resource.FailureKind, summary: []const u8) void {
+            const req = self.ctrl.active_request orelse return;
+            _ = self.ctrl.completeFailure(0, 1, req, .{ .kind = kind, .summary = summary });
+        }
+
+        fn complete(self: *Self, request: reactive.ids.RequestId, result: R) void {
+            if (@typeInfo(R) == .error_union) {
+                const v = result catch |err| {
+                    const kind: reactive.resource.FailureKind = if (err == error.Canceled) .cancelled else .io;
+                    if (self.ctrl.completeFailure(0, 1, request, .{ .kind = kind, .summary = @errorName(err) })) self.publish();
+                    return;
+                };
+                self.accept(request, v);
+            } else self.accept(request, result);
+        }
+
+        fn accept(self: *Self, request: reactive.ids.RequestId, v: T) void {
+            // A stale value is destroyed by the controller.
+            if (self.ctrl.completeSuccess(0, 1, request, v)) self.publish();
+        }
+    };
+}
 
 fn scopeBits(sid: ScopeId) u64 {
     return (@as(u64, sid.generation) << 32) | sid.slot;
@@ -280,6 +546,30 @@ pub const Owner = struct {
             }
         };
         try self.declare(.effect, ctx, Wrap.create, null, keyHash(key));
+    }
+
+    /// A value loaded in the background by `start(task, input)`, starting
+    /// after the commit that first declares it and again whenever `input`
+    /// changes, and cancelled when the owner goes. Read the result with
+    /// `v.read` (or use `View.resource`, which does). A new attempt for the
+    /// same input: change something in the input, such as a retry count.
+    pub fn resource(self: Owner, key: anytype, comptime start: anytype, opts: ResourceOptions(InputOf(start), ValueOf(start))) !reactive.Read(reactive.Load(ValueOf(start))) {
+        switch (opts.policy) {
+            .latest, .ignore_duplicate => {},
+            // Those order or share work across many keys: SerialQueue,
+            // JoinCoordinator and BoundedPool are for services.
+            else => return error.UnsupportedPolicy,
+        }
+        const Rec = ResourceRecord(start);
+        const k: EffectKey = .{ .scope = scopeBits(self.scope), .key = keyHash(key) };
+        const rec: *Rec = if (self.store.resources.get(k)) |e| blk: {
+            if (e.vtable != &Rec.vtable) return error.TypeMismatch;
+            break :blk @ptrCast(@alignCast(e.ptr));
+        } else try Rec.create(self.store, self.scope, k, opts);
+        rec.opts.eql = opts.eql;
+        rec.opts.destroy = opts.destroy;
+        try rec.declare(opts.input);
+        return rec.cell.readOnly();
     }
 
     /// Run `f(ctx)` once, after the first build of this owner commits.

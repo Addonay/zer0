@@ -307,6 +307,14 @@ pub const Scope = struct {
         return c;
     }
 
+    /// `cell` with an explicit equality policy.
+    pub fn cellWithPolicy(self: Scope, comptime T: type, initial: T, policy: equality.ErasedPolicy) !cell_mod.Cell(T) {
+        if (!self.isAlive()) return error.InvalidScope;
+        const c = try cell_mod.Cell(T).createWithPolicy(self.tree.graph, initial, policy);
+        try self.trackNode(c.nodeId());
+        return c;
+    }
+
     /// Allocate a derived `Memo(T)` owned by this scope.
     pub fn memo(
         self: Scope,

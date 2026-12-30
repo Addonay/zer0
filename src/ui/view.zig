@@ -1606,6 +1606,26 @@ pub fn View(comptime Action: type) type {
             return store.ownerAt(self.staged.nodes.items[idx].path, idx);
         }
 
+        /// Declare a background-loaded value owned by the nearest scope
+        /// (`Owner.resource`) and read it, so the scope rebuilds as it goes
+        /// from pending to ready or failed:
+        ///
+        /// ```zig
+        /// fn search(task: zer0.Task, q: []const u8) !Hits { ... }
+        /// switch (try v.resource(.hits, search, .{ .input = query, .debounce_ms = 90 })) {
+        ///     .ready => |hits| ..., .pending, .idle => ..., .refreshing => |r| ..., .failed => |f| ...,
+        /// }
+        /// ```
+        pub fn resource(
+            self: *Self,
+            key: anytype,
+            comptime start: anytype,
+            opts: owner_mod.ResourceOptions(owner_mod.InputOf(start), owner_mod.ValueOf(start)),
+        ) !reactive.Load(owner_mod.ValueOf(start)) {
+            const o = try self.owner();
+            return self.read(try o.resource(key, start, opts));
+        }
+
         /// A `scope` whose builder also gets its owner:
         ///
         /// ```zig

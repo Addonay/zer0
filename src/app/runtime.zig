@@ -310,6 +310,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.divider = .{};
             self.handle_core = ui_handle.Core.init(allocator, io);
             errdefer self.handle_core.deinit();
+            self.handle_core.bindTasks();
             self.owners.tasks = &self.handle_core.tasks;
             self.command_scratch = .empty;
             errdefer self.command_scratch.deinit(self.allocator);
@@ -464,6 +465,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// through `zer0.Ui`. The window host does this on every turn of its
         /// loop, also for a window that is not being drawn.
         pub fn pump(self: *Self, now: core.time.Instant) !void {
+            self.owners.pollResources(now.ns);
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
@@ -475,7 +477,11 @@ pub fn UiRuntime(comptime App: type) type {
         /// Nanoseconds until `pump` has something to do, null when it does not.
         pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
             if (self.handle_core.pending()) return 0;
-            const timers = widgets_mod.nextWake(self, now.ns);
+            var timers = widgets_mod.nextWake(self, now.ns);
+            if (self.owners.nextDeadline()) |d| {
+                const left: u64 = @intCast(@max(0, d - now.ns));
+                timers = if (timers) |t| @min(t, left) else left;
+            }
             const blink = self.caret_blink.nextWake(now.ns);
             if (timers == null) return blink;
             if (blink == null) return timers;

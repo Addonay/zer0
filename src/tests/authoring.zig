@@ -348,3 +348,127 @@ test "work still running when the window closes is cancelled and its result drop
     // Closing waits for the work, drops its result and frees it.
     h.deinit();
 }
+
+// ---- declarative resources ----
+
+/// Held shut so a test can look at the state while an attempt runs.
+var search_gate: std.atomic.Value(bool) = .init(true);
+
+fn searchWork(task: reactive.Task, q: []const u8) !u32 {
+    while (!search_gate.load(.acquire)) {
+        try task.checkpoint();
+        std.atomic.spinLoopHint();
+    }
+    if (std.mem.eql(u8, q, "x")) return error.NotFound;
+    return @intCast(q.len * 10);
+}
+
+fn holdWork(task: reactive.Task, q: []const u8) !u32 {
+    var spins: u64 = 0;
+    while (spins < 4_000_000_000) : (spins += 1) {
+        try task.checkpoint();
+        std.atomic.spinLoopHint();
+    }
+    return @intCast(q.len);
+}
+
+const Finder = struct {
+    pub const Action = union(enum) { hide };
+    query: std.ArrayList(u8) = .empty,
+    query_rev: reactive.Cell(u32),
+    shown: reactive.Cell(bool),
+    hold: bool = false,
+    allocator: std.mem.Allocator,
+    last: []const u8 = "",
+    text_buf: [64]u8 = undefined,
+
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, _: void) !Finder {
+        return .{ .query_rev = try .create(graph, 0), .shown = try .create(graph, true), .allocator = allocator };
+    }
+    pub fn deinit(self: *Finder) void {
+        self.query.deinit(self.allocator);
+    }
+    fn setQuery(self: *Finder, q: []const u8) !void {
+        self.query.clearRetainingCapacity();
+        try self.query.appendSlice(self.allocator, q);
+        try self.query_rev.set(try self.query_rev.get() + 1);
+    }
+
+    fn panel(app: *Finder, v: *ui.View(Action), _: ui.Owner) anyerror!void {
+        _ = try v.read(app.query_rev);
+        const load = if (app.hold)
+            try v.resource(.held, holdWork, .{ .input = app.query.items })
+        else
+            try v.resource(.hits, searchWork, .{ .input = app.query.items, .debounce_ms = 90 });
+        app.last = switch (load) {
+            .idle => "idle",
+            .pending => "pending",
+            .ready => |n| std.fmt.bufPrint(&app.text_buf, "ready {d}", .{n}) catch "",
+            .refreshing => |r| std.fmt.bufPrint(&app.text_buf, "refreshing {d}", .{r.old}) catch "",
+            .failed => |f| std.fmt.bufPrint(&app.text_buf, "failed {s} {?d}", .{ f.reason.summary, f.previous }) catch "",
+        };
+        try v.label(.state, app.last, .{});
+    }
+    pub fn view(self: *Finder, v: *ui.View(Action)) !void {
+        var col = try v.column(.root, .{});
+        if (try v.read(self.shown)) try col.component(.finder, .{}, self, panel);
+        try col.button(.hide, .{ .label = "Hide", .activate = .hide });
+    }
+    pub fn onAction(self: *Finder, act: Action) !void {
+        switch (act) {
+            .hide => try self.shown.set(false),
+        }
+    }
+};
+
+fn settle(h: anytype) !void {
+    search_gate.store(true, .release);
+    try h.rt.handle_core.tasks.group.await(std.testing.io);
+    try h.frame();
+    try h.frame();
+}
+
+test "a resource waits out its debounce, loads, keeps the old value while refreshing, and reports failure" {
+    var h = try Harness(Finder).initWith(std.testing.allocator, std.testing.io, .init(300, 200), {});
+    defer h.deinit();
+    try h.app().setQuery("abcd");
+    try h.frame();
+    try std.testing.expectEqualStrings("idle", try h.textOf(.{ .finder, .state }));
+    try h.advance(48);
+    try std.testing.expectEqualStrings("idle", try h.textOf(.{ .finder, .state }));
+    // Typing again restarts the wait.
+    try h.app().setQuery("abcde");
+    try h.advance(64);
+    try std.testing.expectEqualStrings("idle", try h.textOf(.{ .finder, .state }));
+    try h.advance(48);
+    try settle(&h);
+    try std.testing.expectEqualStrings("ready 50", try h.textOf(.{ .finder, .state }));
+
+    search_gate.store(false, .release);
+    try h.app().setQuery("ab");
+    try h.frame();
+    try h.advance(96);
+    try std.testing.expectEqualStrings("refreshing 50", try h.textOf(.{ .finder, .state }));
+    try settle(&h);
+    try std.testing.expectEqualStrings("ready 20", try h.textOf(.{ .finder, .state }));
+
+    try h.app().setQuery("x");
+    try h.frame();
+    try h.advance(96);
+    try settle(&h);
+    try std.testing.expectEqualStrings("failed NotFound 20", try h.textOf(.{ .finder, .state }));
+}
+
+test "a resource's attempt is cancelled and its result dropped when its owner unmounts" {
+    var h = try Harness(Finder).initWith(std.testing.allocator, std.testing.io, .init(300, 200), {});
+    defer h.deinit();
+    h.app().hold = true;
+    try h.app().setQuery("abc");
+    try h.frame();
+    try h.frame();
+    try std.testing.expectEqualStrings("pending", try h.textOf(.{ .finder, .state }));
+    try h.click(.hide);
+    try settle(&h);
+    try std.testing.expectEqual(@as(u64, 1), h.rt.handle_core.tasks.dropped);
+    try std.testing.expectEqual(@as(usize, 0), h.rt.owners.resources.count());
+}
