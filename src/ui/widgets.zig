@@ -1412,3 +1412,45 @@ test "every widget builds, closed and open" {
     // Properties of a node stay together, whatever was added late.
     for (staged.nodes.items) |n| try std.testing.expect(n.props_start + n.props_count <= staged.props.items.len);
 }
+
+fn buildOnce(allocator: std.mem.Allocator, store: *widget.Store) !void {
+    var g = @import("../reactive/root.zig").Graph.init(allocator);
+    defer g.deinit();
+    var staged = descriptor.StagedTree.init(allocator);
+    defer staged.deinit();
+    staged.widgets = store;
+    var diag: @import("errors.zig").Diagnostic = .{};
+    try staged.begin(1);
+    var v = view.View(TestAction).root(&staged, &g, &diag, .{});
+    try testBuild(&v);
+    staged.end();
+}
+
+test "every widget, open, builds without leaking when memory runs out at any allocation" {
+    const a = std.testing.allocator;
+    var store = widget.Store.init(a);
+    defer store.deinit();
+    // Open everything first, so the build below goes through every branch.
+    {
+        var g = @import("../reactive/root.zig").Graph.init(a);
+        defer g.deinit();
+        var staged = descriptor.StagedTree.init(a);
+        defer staged.deinit();
+        staged.widgets = &store;
+        var diag: @import("errors.zig").Diagnostic = .{};
+        for (0..4) |round| {
+            try staged.begin(round + 1);
+            var v = view.View(TestAction).root(&staged, &g, &diag, .{});
+            try testBuild(&v);
+            staged.end();
+            for (staged.nodes.items) |n| for (staged.props.items[n.props_start..][0..n.props_count]) |p| switch (p.tag) {
+                .on_activate, .on_secondary, .on_text_change => switch (p.value.intent.op) {
+                    .toggle, .open, .open_here, .restart => try store.setOpen(p.value.intent.target, true),
+                    else => {},
+                },
+                else => {},
+            };
+        }
+    }
+    try std.testing.checkAllAllocationFailures(a, buildOnce, .{&store});
+}

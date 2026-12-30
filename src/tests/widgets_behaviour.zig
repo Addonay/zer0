@@ -781,3 +781,517 @@ test "select opens with Down, marks the chosen option, and sends the choice" {
     try h.key(.enter, .{});
     try expectEqual(@as(?usize, 1), h.app().size);
 }
+
+// ---- placement and scrolling ----
+
+const Corners = struct {
+    pub const Action = union(enum) { go };
+
+    pub fn init(_: *reactive.Graph) !Corners {
+        return .{};
+    }
+
+    fn corner(v: *View(Action), key: anytype, inset: ui.props.OptionalInsets) !void {
+        var box = try v.row(key, .{ .position = .absolute, .inset = inset });
+        if (try box.menu(.button, .{ .label = "Menu", .min_width = 220 })) |m| {
+            var menu = m;
+            for (0..6) |i| try menu.menuItem(i, .{ .label = "An item with a long label", .activate = .go });
+        }
+    }
+
+    pub fn view(_: *Corners, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try corner(&root, .top_left, .{ .left = 4, .top = 4 });
+        try corner(&root, .top_right, .{ .right = 4, .top = 4 });
+        try corner(&root, .bottom_left, .{ .left = 4, .bottom = 4 });
+        try corner(&root, .bottom_right, .{ .right = 4, .bottom = 4 });
+    }
+
+    pub fn onAction(_: *Corners, _: Action) !void {}
+};
+
+test "E.2 a menu near each edge of the window flips or slides to stay inside" {
+    var h = try testing.Harness(Corners).init(a, io, .init(400, 260));
+    defer h.deinit();
+    inline for (.{ .top_left, .top_right, .bottom_left, .bottom_right }) |c| {
+        try h.click(.{ c, .button });
+        const button = try h.rectOf(.{ c, .button });
+        for (0..6) |i| {
+            const r = try h.rectOf(.{ c, i });
+            try expect(r.origin.x >= 0 and r.right() <= 400 and r.origin.y >= 0 and r.bottom() <= 260);
+        }
+        const first = try h.rectOf(.{ c, 0 });
+        const below = c == .top_left or c == .top_right;
+        // Below the button when there is room, above it otherwise.
+        if (below) try expect(first.origin.y > button.bottom()) else try expect(first.origin.y < button.origin.y);
+        try h.key(.escape, .{});
+    }
+}
+
+const Long = struct {
+    pub const Action = union(enum) { pick: usize };
+    picked: ?usize = null,
+
+    pub fn init(_: *reactive.Graph) !Long {
+        return .{};
+    }
+
+    pub fn view(_: *Long, v: *View(Action)) !void {
+        var root = try v.row(.root, .{ .gap = 8, .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var list = try root.scroll(.lines, .{ .width = .{ .px = 150 }, .height = .{ .percent = 1 } });
+        for (0..100) |i| try list.label(i, "a line", .{ .height = .{ .px = 20 } });
+        var side = try root.column(.side, .{ .gap = 8 });
+        if (try side.menu(.many, .{ .label = "Many" })) |m| {
+            var menu = m;
+            for (0..40) |i| try menu.menuItem(1000 + i, .{ .label = "Choice", .activate = .{ .pick = i } });
+        }
+    }
+
+    pub fn onAction(self: *Long, act: Action) !void {
+        self.picked = act.pick;
+    }
+};
+
+test "E.2 a list longer than the window scrolls, and so does a long menu" {
+    var h = try testing.Harness(Long).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.expectShown(99);
+    try expect(try h.rt.maxScrollOf(.lines) > 1000);
+    try h.scroll(.lines, 3);
+    try expect(try h.rt.scrollOffsetOf(.lines) > 0);
+    try h.scroll(.lines, 1000);
+    const last = try h.rectOf(99);
+    const box = try h.rectOf(.lines);
+    try expect(last.bottom() <= box.bottom() + 0.5 and last.origin.y >= box.origin.y);
+
+    // B.4 item 5: the menu gets the window's height at most and scrolls inside.
+    try h.click(.many);
+    const items = try h.rectOf(.{ .side, .items });
+    try expect(items.size.height > 100 and items.bottom() <= 300);
+    try h.key(.end, .{});
+    try h.expectFocused(1039);
+    const end = try h.rectOf(1039);
+    try expect(end.bottom() <= items.bottom() + 0.5 and end.origin.y >= items.origin.y - 0.5);
+    try h.key(.enter, .{});
+    try expectEqual(@as(?usize, 39), h.app().picked);
+}
+
+const Scrolled = struct {
+    pub const Action = union(enum) { go };
+
+    pub fn init(_: *reactive.Graph) !Scrolled {
+        return .{};
+    }
+
+    pub fn view(_: *Scrolled, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var page = try root.scroll(.page, .{ .height = .{ .px = 260 }, .width = .{ .px = 380 } });
+        try page.label(.intro, "Top", .{ .height = .{ .px = 60 } });
+        try page.button(.opener, .{ .label = "Options" });
+        if (try page.popover(.panel, .{ .takes_focus = false })) |p| {
+            var panel = p;
+            try panel.label(.inside, "Inside", .{});
+        }
+        for (0..30) |i| try page.label(i, "filler", .{ .height = .{ .px = 30 } });
+    }
+
+    pub fn onAction(_: *Scrolled, _: Action) !void {}
+};
+
+test "E.2 a popup inside a scrolled container follows it" {
+    var h = try testing.Harness(Scrolled).init(a, io, .init(420, 320));
+    defer h.deinit();
+    try h.click(.opener);
+    try h.expectShown(.inside);
+    const before = try h.rectOf(.inside);
+    const anchor_before = try h.rectOf(.opener);
+    try h.scroll(2, 1);
+    const moved = anchor_before.origin.y - (try h.rectOf(.opener)).origin.y;
+    try expect(moved > 10);
+    try h.expectShown(.inside);
+    const after = try h.rectOf(.inside);
+    try expect(@abs((before.origin.y - after.origin.y) - moved) < 0.5);
+}
+
+const Toggle = struct {
+    pub const Action = union(enum) { hide, show };
+    shown: reactive.Cell(bool),
+    ui: ?app_mod.Ui(Action) = null,
+
+    pub fn init(graph: *reactive.Graph) !Toggle {
+        return .{ .shown = try .create(graph, true) };
+    }
+
+    pub fn onStart(self: *Toggle, handle: app_mod.Ui(Action)) !void {
+        self.ui = handle;
+    }
+
+    pub fn view(self: *Toggle, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8 });
+        if (try v.read(self.shown)) {
+            if (try root.menu(.tools, .{ .label = "Tools" })) |m| {
+                var menu = m;
+                try menu.menuItem(.hammer, .{ .label = "Hammer" });
+            }
+        }
+        try root.button(.other, .{ .label = "Other" });
+    }
+
+    pub fn onAction(self: *Toggle, act: Action) !void {
+        try self.shown.set(act == .show);
+    }
+};
+
+test "E.2 a menu whose button disappears closes and forgets it was open" {
+    var h = try testing.Harness(Toggle).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.tools);
+    try h.expectShown(.hammer);
+    const path = h.rt.host.tree.getPropsConst(try h.find(.tools)).?.path;
+    // The app takes the button away while its menu is open.
+    h.app().ui.?.send(.hide);
+    try h.frame();
+    try h.expectHidden(.tools);
+    try h.expectHidden(.hammer);
+    try expectEqual(@as(usize, 0), h.openSurfaces());
+    try expect(!h.rt.widgets.get(path).open);
+    h.app().ui.?.send(.show);
+    try h.frame();
+    try h.expectShown(.tools);
+    try h.expectHidden(.hammer);
+    // Focus did not stay on what went away.
+    try h.key(.tab, .{});
+    try expect(h.focusedKey() != null);
+}
+
+// ---- timers and work ----
+
+const Clock = struct {
+    pub const Action = union(enum) { tick, again, done: u64, never };
+    ui: ?app_mod.Ui(Action) = null,
+    ticks: usize = 0,
+    agains: usize = 0,
+    dones: usize = 0,
+
+    pub fn init(_: *reactive.Graph) !Clock {
+        return .{};
+    }
+
+    pub fn onStart(self: *Clock, handle: app_mod.Ui(Action)) !void {
+        self.ui = handle;
+    }
+
+    pub fn view(_: *Clock, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8) });
+        try root.label(.text, "clock", .{});
+    }
+
+    pub fn onAction(self: *Clock, act: Action) !void {
+        switch (act) {
+            .tick => self.ticks += 1,
+            .again => {
+                self.agains += 1;
+                _ = self.ui.?.after(0, .again);
+            },
+            .done => self.dones += 1,
+            .never => {},
+        }
+    }
+};
+
+test "E.2 a timer that starts itself again does not hold up the frame" {
+    var h = try testing.Harness(Clock).init(a, io, .init(200, 100));
+    defer h.deinit();
+    _ = h.app().ui.?.after(0, .again);
+    try h.frame();
+    try h.frame();
+    try h.frame();
+    // Once per turn of the loop, not forever within one.
+    try expect(h.app().agains >= 1 and h.app().agains <= 4);
+    // A fast repeating timer skips the beats it missed rather than firing them all.
+    _ = h.app().ui.?.every(1, .tick);
+    try h.frame();
+    h.now_ns += 10 * std.time.ns_per_s;
+    try h.frame();
+    try expect(h.app().ticks <= 3);
+}
+
+test "E.2 a sleeping app wakes for a timer, and an idle one draws nothing" {
+    var h = try testing.Harness(Clock).init(a, io, .init(200, 100));
+    defer h.deinit();
+    try h.advance(100);
+    try expect(!h.rt.needs_paint);
+    try expect(!h.rt.scheduler.hasDirty());
+    try expectEqual(@as(?u64, null), h.rt.nextWake(.fromNs(h.now_ns)));
+    _ = h.app().ui.?.after(250, .tick);
+    // The call itself asks for a turn of the loop at once...
+    try expectEqual(@as(?u64, 0), h.rt.nextWake(.fromNs(h.now_ns)));
+    try h.frame();
+    // ...after which the loop may sleep until the timer is due.
+    try expectEqual(@as(?u64, 250 * std.time.ns_per_ms), h.rt.nextWake(.fromNs(h.now_ns)));
+    try h.advance(240);
+    try expectEqual(@as(usize, 0), h.app().ticks);
+    try h.advance(10);
+    try expectEqual(@as(usize, 1), h.app().ticks);
+    try expectEqual(@as(?u64, null), h.rt.nextWake(.fromNs(h.now_ns)));
+    const cancelled = h.app().ui.?.after(100, .never);
+    h.app().ui.?.cancel(cancelled);
+    try h.advance(200);
+    try expectEqual(@as(?u64, null), h.rt.nextWake(.fromNs(h.now_ns)));
+}
+
+fn slowWork(io_: std.Io, release: *std.atomic.Value(bool)) u64 {
+    // Ends when the window goes away (cancelled) or when told to.
+    while (!release.load(.acquire)) {
+        std.Io.sleep(io_, .fromMilliseconds(1), .awake) catch return 0;
+    }
+    return 42;
+}
+
+test "E.2 background work that ends after the window closed is dropped safely" {
+    var release: std.atomic.Value(bool) = .init(false);
+    {
+        var h = try testing.Harness(Clock).init(a, io, .init(200, 100));
+        defer h.deinit();
+        try h.app().ui.?.run(slowWork, .{ io, &release }, .to(.done));
+        try h.frame();
+        try expectEqual(@as(usize, 0), h.app().dones);
+    }
+    // The harness is gone; the work was cancelled and waited for, and what it
+    // sent was freed with the queue. The testing allocator checks for leaks.
+    release.store(true, .release);
+
+    // While the window is open, the result arrives as an action.
+    var h = try testing.Harness(Clock).init(a, io, .init(200, 100));
+    defer h.deinit();
+    try h.app().ui.?.run(slowWork, .{ io, &release }, .to(.done));
+    var turns: usize = 0;
+    while (h.app().dones == 0 and turns < 2000) : (turns += 1) {
+        std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
+        try h.frame();
+    }
+    try expectEqual(@as(usize, 1), h.app().dones);
+}
+
+
+// ---- structure ----
+
+const Structure = struct {
+    pub const Action = union(enum) { file: u8, range: usize, day: ui.widgets.Date, query: []const u8, colour: core.color.Rgba, link };
+    rev: reactive.Cell(u32),
+    file: ?u8 = null,
+    range: usize = 0,
+    day: ?ui.widgets.Date = null,
+    query: [32]u8 = undefined,
+    query_len: usize = 0,
+    colour: core.color.Rgba = .init(1, 0, 0, 1),
+    links: usize = 0,
+
+    pub fn init(graph: *reactive.Graph) !Structure {
+        return .{ .rev = try .create(graph, 0) };
+    }
+
+    pub fn view(self: *Structure, v: *View(Action)) !void {
+        _ = try v.read(self.rev);
+        var root = try v.row(.root, .{ .padding = .all(8), .gap = 12, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var left = try root.column(.left, .{ .gap = 6, .width = .{ .px = 300 } });
+        if (try left.disclosure(.general, .{ .title = "General", .initially_open = true })) |b| {
+            var body = b;
+            try body.label(.general_text, "General settings", .{});
+        }
+        if (try left.disclosure(.advanced, .{ .title = "Advanced" })) |b| {
+            var body = b;
+            try body.label(.advanced_text, "Advanced settings", .{});
+        }
+        var tree = try left.tree(.files, .{});
+        if (try tree.treeItem(.src, .{ .label = "src", .expandable = true })) |u| {
+            var under = u;
+            _ = try under.treeItem(.main, .{ .label = "main.zig", .selected = self.file == 1, .activate = .{ .file = 1 } });
+            _ = try under.treeItem(.lib, .{ .label = "lib.zig", .selected = self.file == 2, .activate = .{ .file = 2 } });
+        }
+        _ = try tree.treeItem(.readme, .{ .label = "README", .selected = self.file == 3, .activate = .{ .file = 3 } });
+        try left.segmented(.range, .{ .options = &.{ "Day", "Week", "Month" }, .selected = self.range, .change = .to(.range) });
+        try left.searchField(.search, .{ .value = self.query[0..self.query_len], .change = .to(.query) });
+        try left.link(.more, "Read more", .{ .activate = .link });
+        var holder = try left.row(.holder, .{ .width = .{ .px = 300 }, .height = .{ .px = 80 } });
+        var panes = try holder.split(.panes, .{ .initial = 120, .min_first = 60, .min_second = 60 });
+        try panes.first.label(.a, "first", .{});
+        try panes.second.label(.b, "second", .{});
+
+        var right = try root.column(.right, .{ .gap = 6 });
+        try right.calendar(.month, .{ .value = self.day, .today = .{ .year = 2026, .month = 12, .day = 30 }, .change = .to(.day) });
+        try right.datePicker(.date, .{ .calendar = .{ .value = self.day, .today = .{ .year = 2026, .month = 12, .day = 30 }, .change = .to(.day) } });
+        try right.colorPicker(.paint, .{ .value = self.colour, .swatches = &.{ .init(0, 0, 1, 1), .init(0, 1, 0, 1) }, .change = .to(.colour) });
+    }
+
+    pub fn onAction(self: *Structure, act: Action) !void {
+        switch (act) {
+            .file => |f| self.file = f,
+            .range => |r| self.range = r,
+            .day => |d| self.day = d,
+            .query => |t| {
+                self.query_len = @min(t.len, self.query.len);
+                @memcpy(self.query[0..self.query_len], t[0..self.query_len]);
+            },
+            .colour => |c| self.colour = c,
+            .link => self.links += 1,
+        }
+        try self.rev.set(try self.rev.get() +% 1);
+    }
+};
+
+fn structure() !testing.Harness(Structure) {
+    return testing.Harness(Structure).init(a, io, .init(900, 700));
+}
+
+test "disclosures open and close by click and by keys" {
+    var h = try structure();
+    defer h.deinit();
+    try h.expectShown(.general_text);
+    try h.expectHidden(.advanced_text);
+    try h.click(.advanced);
+    try h.expectShown(.advanced_text);
+    try expect((try h.accessOf(.advanced)).states.expanded);
+    try h.key(.enter, .{});
+    try h.expectHidden(.advanced_text);
+    try h.key(.arrow_right, .{});
+    try h.expectShown(.advanced_text);
+    try h.key(.arrow_left, .{});
+    try h.expectHidden(.advanced_text);
+    try h.click(.general);
+    try h.expectHidden(.general_text);
+}
+
+test "tree: Right opens, Down walks, Left goes up, Enter chooses" {
+    var h = try structure();
+    defer h.deinit();
+    try h.click(.src);
+    try h.expectShown(.main);
+    try h.click(.src);
+    try h.expectHidden(.main);
+    try h.key(.arrow_right, .{});
+    try h.expectShown(.main);
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(.main);
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(.lib);
+    try h.key(.enter, .{});
+    try expectEqual(@as(?u8, 2), h.app().file);
+    try expect((try h.accessOf(.lib)).states.selected);
+    try h.key(.arrow_left, .{});
+    try h.expectFocused(.src);
+    try h.key(.arrow_left, .{});
+    try h.expectHidden(.main);
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(.readme);
+}
+
+test "segmented: a click or the arrow keys choose" {
+    var h = try structure();
+    defer h.deinit();
+    try h.click(.{ .range, 2 });
+    try expectEqual(@as(usize, 2), h.app().range);
+    try expect((try h.accessOf(.{ .range, 2 })).states.checked);
+    try h.key(.arrow_left, .{});
+    try h.expectFocused(.{ .range, 1 });
+    try h.key(.space, .{});
+    try expectEqual(@as(usize, 1), h.app().range);
+}
+
+test "search field: typing sends the query and the clear button empties it" {
+    var h = try structure();
+    defer h.deinit();
+    try h.expectHidden(.clear);
+    try h.click(.query);
+    try h.typeText("zig");
+    try expectEqualStrings("zig", h.app().query[0..h.app().query_len]);
+    try h.expectShown(.clear);
+    try h.click(.clear);
+    try expectEqualStrings("", try h.textOf(.query));
+    try expectEqual(@as(usize, 0), h.app().query_len);
+    try h.expectFocused(.query);
+    try h.expectHidden(.clear);
+}
+
+test "link runs its action from a click and from Enter" {
+    var h = try structure();
+    defer h.deinit();
+    try h.click(.more);
+    try h.key(.enter, .{});
+    try expectEqual(@as(usize, 2), h.app().links);
+}
+
+test "split: dragging the divider and the arrow keys resize the first pane, within its limits" {
+    var h = try structure();
+    defer h.deinit();
+    const w0 = (try h.rectOf(.first)).size.width;
+    try expectEqual(@as(f32, 120), w0);
+    const d = try h.rectOf(.divider);
+    const from: core.geometry.Point = .init(d.origin.x + d.size.width / 2, d.origin.y + d.size.height / 2);
+    try h.drag(from, core.geometry.Point.init(from.x + 40, from.y));
+    try expectEqual(@as(f32, 160), (try h.rectOf(.first)).size.width);
+    try h.drag(core.geometry.Point.init(from.x + 40, from.y), core.geometry.Point.init(from.x + 400, from.y));
+    // 300 wide, a 7 wide divider and 60 kept for the second pane.
+    try expectEqual(@as(f32, 300 - 7 - 60), (try h.rectOf(.first)).size.width);
+    try h.click(.divider);
+    try h.key(.arrow_left, .{});
+    try expectEqual(@as(f32, 300 - 7 - 60 - 16), (try h.rectOf(.first)).size.width);
+    for (0..20) |_| try h.key(.arrow_left, .{});
+    try expectEqual(@as(f32, 60), (try h.rectOf(.first)).size.width);
+}
+
+test "calendar: days choose, arrows move by day and week, the month buttons page" {
+    var h = try structure();
+    defer h.deinit();
+    try expectEqualStrings("December 2026", try h.textOf(.{ .month, .title }));
+    // Week rows 0-5, days 0-6 from Monday: 1 December 2026 is a Tuesday.
+    try h.click(.{ .month, 0, 1 });
+    try expect(h.app().day.?.eql(.{ .year = 2026, .month = 12, .day = 1 }));
+    try h.key(.arrow_right, .{});
+    try h.expectFocused(.{ .month, 0, 2 });
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(.{ .month, 1, 2 });
+    try h.key(.enter, .{});
+    try expect(h.app().day.?.eql(.{ .year = 2026, .month = 12, .day = 9 }));
+    try h.click(.{ .month, .after });
+    try expectEqualStrings("January 2027", try h.textOf(.{ .month, .title }));
+    try h.click(.{ .month, .before });
+    try h.click(.{ .month, .before });
+    try expectEqualStrings("November 2026", try h.textOf(.{ .month, .title }));
+}
+
+test "date picker: opens a calendar on the chosen day and closes when a day is picked" {
+    var h = try structure();
+    defer h.deinit();
+    try h.click(.{ .month, 0, 1 });
+    try expectEqualStrings("2026-12-01", try h.textOf(.date));
+    try h.click(.date);
+    try expect((try h.accessOf(.date)).states.expanded);
+    try expectEqual(@as(usize, 1), h.openSurfaces());
+    // Focus is on the chosen day inside the popup: week 0, Tuesday.
+    try expectEqual(@as(u64, 1), h.focusedKey().?.index);
+    try h.key(.arrow_right, .{});
+    try h.key(.enter, .{});
+    try expect(h.app().day.?.eql(.{ .year = 2026, .month = 12, .day = 2 }));
+    try expectEqual(@as(usize, 0), h.openSurfaces());
+    try expectEqualStrings("2026-12-02", try h.textOf(.date));
+    try h.expectFocused(.date);
+}
+
+test "colour picker: a swatch and the code field set the colour" {
+    var h = try structure();
+    defer h.deinit();
+    try h.click(.{ .swatches, 1 });
+    try expect(h.app().colour.g > 0.99 and h.app().colour.r < 0.01);
+    try expectEqualStrings("#00ff00", try h.textOf(.hex));
+    try h.click(.hex);
+    try h.key(.key_a, .{ .ctrl = true });
+    try h.typeText("#0000ff");
+    try expect(h.app().colour.b > 0.99 and h.app().colour.g < 0.01);
+    // Brightness from the keyboard keeps the hue.
+    try h.click(.{ 2, .slider });
+    try h.key(.home, .{});
+    try h.key(.end, .{});
+    try expect(h.app().colour.b > 0.99);
+}
+
