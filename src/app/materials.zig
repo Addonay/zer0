@@ -33,6 +33,8 @@ pub const Entry = struct {
     shader: gpu.Shader,
     uniform_size: u32,
     texture_count: u8,
+    /// Kept to compile the shader again after the device was lost.
+    desc: MaterialDesc,
 };
 
 pub const MaterialTable = struct {
@@ -58,6 +60,19 @@ pub const MaterialTable = struct {
         if (desc.texture_count > max_textures) return error.TooManyMaterialTextures;
         if (desc.uniform_size > max_uniform_bytes or desc.uniform_size % 16 != 0) return error.InvalidMaterialUniforms;
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const shader = try compile(renderer, desc);
+        if (self.entries.fetchRemove(id)) |old| renderer.cache.evictShader(renderer.dev, old.value.shader);
+        self.entries.putAssumeCapacity(id, .{ .shader = shader, .uniform_size = desc.uniform_size, .texture_count = desc.texture_count, .desc = desc });
+    }
+
+    /// Compile every material again after the renderer moved to a new
+    /// device; the old shaders went with the old one.
+    pub fn adoptGpu(self: *MaterialTable, renderer: *renderer_mod.GpuRenderer) !void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| e.shader = try compile(renderer, e.desc);
+    }
+
+    fn compile(renderer: *renderer_mod.GpuRenderer, desc: MaterialDesc) !gpu.Shader {
         var ubos: [3]gpu.ShaderUniformBlock = .{
             .{ .slot = 0, .stage = .vertex, .size = @sizeOf(abi.FrameUniforms), .bindings = .{ .spirv = 0 } },
             .{ .slot = 1, .stage = .fragment, .size = @sizeOf(abi.ClipUniforms), .bindings = .{ .spirv = 1 } },
@@ -72,7 +87,7 @@ pub const MaterialTable = struct {
             pairs[i] = .{ .stage = .fragment, .view = @intCast(i), .sampler = @intCast(i) };
         }
         const n = desc.texture_count;
-        const shader = try renderer.cache.createSpirvShader(renderer.dev, renderer.vs_ui_quad, desc.fragment, .{
+        return renderer.cache.createSpirvShader(renderer.dev, renderer.vs_ui_quad, desc.fragment, .{
             .stages = .{ .render = .{
                 .vertex = .{ .code = .{ .bytecode = renderer.vs_ui_quad } },
                 .fragment = .{ .code = .{ .bytecode = desc.fragment } },
@@ -83,8 +98,6 @@ pub const MaterialTable = struct {
             .texture_sampler_pairs = pairs[0..n],
             .label = desc.label,
         });
-        if (self.entries.fetchRemove(id)) |old| renderer.cache.evictShader(renderer.dev, old.value.shader);
-        self.entries.putAssumeCapacity(id, .{ .shader = shader, .uniform_size = desc.uniform_size, .texture_count = desc.texture_count });
     }
 
     /// Compile `desc` under a fresh window-local id.

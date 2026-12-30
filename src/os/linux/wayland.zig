@@ -26,6 +26,9 @@ const ms = std.time.ns_per_ms;
 
 const clipboard_timeout_ns = 2 * std.time.ns_per_s;
 const write_timeout_ns = 5 * std.time.ns_per_s;
+/// How long a new window waits for the compositor to say its scale before
+/// its first size is reported at a guessed one.
+const scale_wait_ns = 60 * std.time.ns_per_ms;
 const clipboard_limit = 256 << 20;
 /// xdg_toplevel tiled_left..tiled_bottom.
 const tiled_states: u32 = 0b1_1110_0000;
@@ -1863,6 +1866,10 @@ pub const Window = struct {
     confined: ?*wl.zwp_confined_pointer_v1.Object = null,
 
     configured: bool = false,
+    /// The first configure's size waits for the compositor's scale (see
+    /// `show`), so the app lays out once, at the right scale.
+    holding: bool = false,
+    held_first: bool = false,
     pending: struct { width: i32 = 0, height: i32 = 0, states: u32 = 0, bounds: [2]i32 = .{ 0, 0 } } = .{},
     /// The size the application asked for, used when the compositor leaves it to us.
     wanted: types.LogicalSize,
@@ -2007,9 +2014,67 @@ pub const Window = struct {
             .fullscreen => self.request(.set_fullscreen, .{null}),
             .normal, .minimized => {},
         }
+        // A compositor that announces scales may do so just after the first
+        // configure; reporting that configure at a guessed scale would make
+        // the app lay out twice (and draw its first frame blurry).
+        self.holding = self.scaleComing();
+        self.held_first = false;
         wl.call(self.surface, .commit, .{});
         _ = wl.c.wl_display_roundtrip(self.plat.display);
+        if (self.holding) self.awaitScale(scale_wait_ns);
+        self.releaseHold();
         if (self.start_mode == .minimized) self.request(.set_minimized, .{});
+    }
+
+    /// The compositor can announce a scale for this surface, has not yet,
+    /// and the guess may be wrong: with one output it is that output's
+    /// scale, which is what the compositor would say (sway, for one, only
+    /// says once the window is mapped, so waiting would only delay it).
+    fn scaleComing(self: *const Window) bool {
+        if (self.fractional_120 != 0 or self.buffer_scale != 0) return false;
+        if (self.fractional == null and wl.version(self.surface) < 6) return false;
+        var outputs: usize = 0;
+        for (self.plat.outputs.items) |o| outputs += @intFromBool(o.announced);
+        return outputs > 1;
+    }
+
+    /// Dispatch the display's events until a preferred scale arrives or
+    /// `limit_ns` passes. Only this connection is read; everything else
+    /// waits for the next `pump`.
+    fn awaitScale(self: *Window, limit_ns: u64) void {
+        const d = self.plat.display;
+        const deadline = sys.nowNs() +| limit_ns;
+        while (self.fractional_120 == 0 and self.buffer_scale == 0) {
+            const now = sys.nowNs();
+            if (now >= deadline) return;
+            while (wl.c.wl_display_prepare_read(d) != 0) {
+                if (wl.c.wl_display_dispatch_pending(d) < 0) return;
+            }
+            if (self.fractional_120 != 0 or self.buffer_scale != 0) {
+                wl.c.wl_display_cancel_read(d);
+                return;
+            }
+            _ = wl.c.wl_display_flush(d);
+            var fds = [_]sys.pollfd{.{ .fd = wl.c.wl_display_get_fd(d), .events = sys.POLL.IN, .revents = 0 }};
+            _ = sys.pollFds(&fds, deadline - now);
+            if (fds[0].revents & (sys.POLL.IN | sys.POLL.HUP | sys.POLL.ERR) != 0) {
+                if (wl.c.wl_display_read_events(d) < 0) return;
+            } else wl.c.wl_display_cancel_read(d);
+            if (wl.c.wl_display_dispatch_pending(d) < 0) return;
+        }
+    }
+
+    /// Report what the held first configure set, at the scale known now.
+    fn releaseHold(self: *Window) void {
+        if (!self.holding) return;
+        self.holding = false;
+        if (!self.configured) return;
+        const resized = self.updateScale();
+        self.syncFrame(!resized);
+        if (self.held_first) {
+            self.held_first = false;
+            self.push(.frame);
+        }
     }
 
     /// Take the role away. The surface, and so the application's swapchain,
@@ -2137,7 +2202,7 @@ pub const Window = struct {
             if (self.pending.bounds[1] > 0) size.height = @max(1, @min(size.height, @as(f32, @floatFromInt(self.pending.bounds[1])) - fy));
             self.logical = size;
         }
-        const resized = self.updateScale();
+        const resized = if (self.holding) false else self.updateScale();
         self.reportDecorations();
         if (mode != st.mode) self.push(.{ .mode = mode });
         const visible = !self.has(9);
@@ -2145,10 +2210,10 @@ pub const Window = struct {
         if (activated != st.focused) self.push(.{ .focus = activated });
         // A new size reaches the screen with the application's next frame;
         // anything else the frame shows needs a commit of its own.
-        self.syncFrame(!resized);
+        if (!self.holding) self.syncFrame(!resized);
         if (first) {
             if (self.activate_on_map) self.useStartupToken();
-            self.push(.frame);
+            if (self.holding) self.held_first = true else self.push(.frame);
         }
     }
 
@@ -2165,17 +2230,35 @@ pub const Window = struct {
         return .{ .width = @max(1, @round(s.width)), .height = @max(1, @round(s.height)) };
     }
 
+    /// An output's scale worked out from its sizes (1.5005862 for 1.5) on
+    /// the 1/120 steps the fractional-scale protocol speaks in, so the
+    /// compositor's own value later is no change.
+    fn in120ths(x: f32) f32 {
+        return @max(1.0 / 120.0, @round(x * 120) / 120);
+    }
+
     /// Before the compositor says, assume the first output's scale so the
     /// first frame is already sharp on single-monitor systems.
     fn guessScale(self: *Window) void {
         for (self.plat.outputs.items) |o| if (o.announced) {
-            self.guess = if (self.fractional != null) o.info.scale else @floatFromInt(o.scale);
+            self.guess = if (self.fractional != null) in120ths(o.info.scale) else @floatFromInt(o.scale);
             return;
         };
     }
 
     fn scale(self: *const Window) f32 {
         if (self.fractional_120 != 0) return @as(f32, @floatFromInt(self.fractional_120)) / 120.0;
+        // Until the fractional scale comes, the outputs' own fractional
+        // scale is a better answer than the integer one rounded up from it:
+        // switching to 2 and back to 1.5 would lay the window out twice.
+        if (self.fractional != null) {
+            var best: f32 = 0;
+            for (self.entered.items) |name| if (self.plat.output(name)) |o| {
+                best = @max(best, in120ths(o.info.scale));
+            };
+            if (best > 0) return best;
+            if (self.guess > 0) return self.guess;
+        }
         if (self.buffer_scale != 0) return @floatFromInt(self.buffer_scale);
         if (self.entered.items.len > 0) {
             var best: i32 = 1;
@@ -2218,6 +2301,7 @@ pub const Window = struct {
 
     /// Size or scale changed outside a configure.
     fn rescale(self: *Window) void {
+        if (self.holding) return;
         if (self.updateScale()) self.syncFrame(false);
     }
 
@@ -2781,6 +2865,11 @@ pub const Window = struct {
     }
 
     /// `wayland:` and the xdg-foreign handle, once the compositor sent it.
+    /// Wayland never tells a client where its window is.
+    pub fn screenOrigin(_: *Window) ?types.LogicalPoint {
+        return null;
+    }
+
     pub fn exportHandle(self: *Window, buf: []u8) []const u8 {
         if (self.export_len == 0) return "";
         return std.fmt.bufPrint(buf, "wayland:{s}", .{self.export_handle[0..self.export_len]}) catch "";

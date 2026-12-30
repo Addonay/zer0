@@ -8,7 +8,6 @@ pub const ui = struct {
     pub const clipboard = @import("ui/clipboard.zig");
     pub const component = @import("ui/component.zig");
     pub const context = @import("ui/context.zig");
-    pub const inspector = @import("ui/inspector.zig");
 };
 
 pub const reactive = struct {

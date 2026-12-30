@@ -92,6 +92,11 @@ pub const WindowOptions = struct {
     icon: []const os.Image = &.{},
     frame_limit: ?usize = null,
     trace: bool = false,
+    /// Testing aid: report the GPU device lost once this many frames have
+    /// been presented, to exercise recovery (`--lose-device` in examples).
+    lose_device_after: ?usize = null,
+    /// Print where each presented frame's time went (`--profile`).
+    profile: bool = false,
     /// Reduce motion even when the desktop does not ask for it. When it does,
     /// zer0 follows.
     reduce_motion: bool = false,

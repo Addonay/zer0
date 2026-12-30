@@ -188,6 +188,10 @@ const Client = struct {
             var r = m.reader();
             const e = (try r.readArgs(struct { struct { i32, i32, i32, i32 } }))[0];
             try extra.print(c.arena, " extents={d},{d},{d},{d}", .{ e[0], e[1], e[2], e[3] });
+            m = try c.call(o, "org.a11y.atspi.Component", "GetExtents", .{@as(u32, 0)});
+            r = m.reader();
+            const sc = (try r.readArgs(struct { struct { i32, i32, i32, i32 } }))[0];
+            try extra.print(c.arena, " screen={d},{d}", .{ sc[0], sc[1] });
         }
         say("obj {d} {s} {s} \"{s}\" states=0x{x} ifaces={s}{s}", .{ depth, o.path, try c.roleName(o), name, try c.states(o), ifaces, extra.items });
         if (parent) |p| {
@@ -238,10 +242,9 @@ const Client = struct {
         const deadline = nowNs() + ms * std.time.ns_per_ms;
         var pending: std.ArrayList(struct { member: []const u8, detail: []const u8, d1: i32, src: Obj }) = .empty;
         while (true) {
-            const now = nowNs();
-            if (now >= deadline) break;
-            if (!try c.bus.wait(deadline - now)) break;
+            var got = false;
             while (try c.bus.dispatch()) |m| {
+                got = true;
                 if (m.kind != .signal) continue;
                 var r = m.reader();
                 const detail = r.string() catch continue;
@@ -261,6 +264,12 @@ const Client = struct {
                 say("event {s} {s} {d} {s} \"{s}\"", .{ e.member, if (e.detail.len == 0) "-" else e.detail, e.d1, role, name });
             }
             pending.clearRetainingCapacity();
+            // The lookups above queue whatever arrived meanwhile; read that
+            // before sleeping on the socket, or it waits for the deadline.
+            if (got) continue;
+            const now = nowNs();
+            if (now >= deadline) break;
+            if (!try c.bus.wait(deadline - now)) break;
         }
         say("ok watch", .{});
     }

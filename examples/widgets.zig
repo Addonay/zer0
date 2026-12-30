@@ -637,6 +637,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     var smoke = false;
     var trace = false;
+    var profile = false;
     var options: Options = .{};
     var width: u16 = 1180;
     var height: u16 = 820;
@@ -645,6 +646,8 @@ pub fn main(init: std.process.Init) !void {
             smoke = true;
         } else if (std.mem.eql(u8, arg, "--trace")) {
             trace = true;
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            profile = true;
         } else if (std.mem.eql(u8, arg, "--light")) {
             options.light = true;
         } else if (std.mem.startsWith(u8, arg, "--open=")) {
@@ -662,5 +665,6 @@ pub fn main(init: std.process.Init) !void {
         .height = height,
         .frame_limit = if (smoke) 3 else null,
         .trace = trace,
+        .profile = profile,
     });
 }

@@ -62,8 +62,17 @@ pub const SemanticFlags = packed struct(u16) {
     modal: bool = false,
     actionable: bool = false,
     expandable: bool = false,
-    _pad: u4 = 0,
+    /// Text that may span several lines (a text area).
+    multi_line: bool = false,
+    _pad: u3 = 0,
 };
+
+/// What a part of a related group is: a caption names the group's control,
+/// a description (help or an error) describes it. See `View.accessiblePart`.
+pub const Part = enum(u32) { none = 0, label = 1, description = 2, control = 3 };
+
+/// Whether a node is read out when it appears or changes, without focus.
+pub const Live = enum(u2) { off, polite, assertive };
 
 pub const SemanticNode = struct {
     mount: ids.MountId,
@@ -87,6 +96,11 @@ pub const SemanticNode = struct {
     pos_in_set: u32 = 0,
     set_size: u32 = 0,
     heading_level: u8 = 0,
+    /// The node naming this one and the node describing it (a form field's
+    /// caption and its help or error), invalid when none.
+    labelled_by: ids.MountId = ids.MountId.invalid(),
+    described_by: ids.MountId = ids.MountId.invalid(),
+    live: Live = .off,
 
     pub fn isActionableWithoutName(self: SemanticNode) bool {
         return self.flags.actionable and !self.flags.hidden and !self.name.isValid();
@@ -102,6 +116,7 @@ pub const DiffGroup = enum(u8) {
     bounds_changed,
     active_descendant_changed,
     position_changed,
+    relations_changed,
 };
 
 pub const SemanticPatch = struct {
@@ -152,6 +167,9 @@ pub fn diffSnapshotsReusable(
         }
         if (!old.active_descendant.eql(n.active_descendant)) {
             try patches.append(allocator, .{ .mount = n.mount, .group = .active_descendant_changed });
+        }
+        if (!old.labelled_by.eql(n.labelled_by) or !old.described_by.eql(n.described_by) or old.live != n.live) {
+            try patches.append(allocator, .{ .mount = n.mount, .group = .relations_changed });
         }
         if (old.pos_in_set != n.pos_in_set or old.set_size != n.set_size) {
             try patches.append(allocator, .{ .mount = n.mount, .group = .position_changed });

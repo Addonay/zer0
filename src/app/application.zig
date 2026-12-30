@@ -11,6 +11,9 @@ const renderer_mod = @import("../renderer/root.zig");
 const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
 const materials_mod = @import("materials.zig");
+const access_host = @import("access_host.zig");
+const device_host = @import("device_host.zig");
+const profile_mod = @import("profile.zig");
 const platform = @import("platform.zig");
 const services = @import("services.zig");
 const printTrace = platform.printTrace;
@@ -262,6 +265,9 @@ pub fn WindowHost(comptime App: type) type {
         services_bridge: services.OsBridge,
         a11y_arena: std.heap.ArenaAllocator,
         a11y_stamp: ?u64 = null,
+        /// `--profile`: the runtime adds its phases, the host events,
+        /// upload and submit, and prints a line per presented frame.
+        profile: ?profile_mod.Profile = null,
         physical: os.PixelSize,
         /// The compositor paces us with frame callbacks (Wayland), so frames
         /// are drawn on `.frame` and the swapchain may use mailbox.
@@ -383,28 +389,8 @@ pub fn WindowHost(comptime App: type) type {
                 .start = now,
                 .last = now,
             };
-            self.ctx = try vk.Context.init(switch (native) {
-                .x11 => .x11,
-                .wayland => .wayland,
-            }, .any);
-            errdefer self.ctx.deinit();
-            self.surface = try vk.WindowSwapchain.init(&self.ctx, native, self.physical.width, self.physical.height, .{
-                .transparent = options.transparent,
-                .linear_blending = options.linear_blending,
-                .externally_paced = self.paced,
-            });
-            errdefer self.surface.deinit();
-            var backend = self.ctx.device_options();
-            // Each draw takes up to two sets, and draws past the limit are skipped.
-            backend.vulkan.descriptor_set_capacity = 16 * 1024;
-            self.dev = try gpu.Device.init(allocator, .{
-                .backend = backend,
-                .defaults = .{ .color_format = self.surface.color_format, .depth_format = .depth },
-            });
-            errdefer {
-                self.ctx.wait_idle();
-                self.dev.deinit();
-            }
+            try self.initGpu(allocator, native);
+            errdefer self.deinitGpu();
 
             const logical = window.logicalSize();
             const runtime = try RuntimeT.createInGraph(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx, application.graph);
@@ -414,6 +400,10 @@ pub fn WindowHost(comptime App: type) type {
             // Pictures decoded before the first frame are uploaded for the
             // swapchain's colour space, which is known now.
             runtime.last_target_is_srgb = @import("scene_prep.zig").isSrgbFormat(self.surface.color_format);
+            if (options.profile) {
+                self.profile = profile_mod.Profile.init(io);
+                runtime.profile = &self.profile.?;
+            }
             if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
             runtime.fields.set_clip_ctx = &self.clip_bridge;
             runtime.fields.set_clip_fn = ClipboardBridge.setText;
@@ -435,6 +425,48 @@ pub fn WindowHost(comptime App: type) type {
             return self;
         }
 
+        /// The Vulkan instance and device, the window's swapchain, and the
+        /// `gpu.Device` on them. At window creation and after a device loss.
+        fn initGpu(self: *Self, allocator: std.mem.Allocator, native: anytype) !void {
+            self.ctx = try vk.Context.init(switch (native) {
+                .x11 => .x11,
+                .wayland => .wayland,
+            }, .any);
+            errdefer self.ctx.deinit();
+            self.surface = try vk.WindowSwapchain.init(&self.ctx, native, self.physical.width, self.physical.height, .{
+                .transparent = self.options.transparent,
+                .linear_blending = self.options.linear_blending,
+                .externally_paced = self.paced,
+            });
+            errdefer self.surface.deinit();
+            var backend = self.ctx.device_options();
+            // Each draw takes up to two sets, and draws past the limit are skipped.
+            backend.vulkan.descriptor_set_capacity = 16 * 1024;
+            self.dev = try gpu.Device.init(allocator, .{
+                .backend = backend,
+                .defaults = .{ .color_format = self.surface.color_format, .depth_format = .depth },
+            });
+        }
+
+        fn deinitGpu(self: *Self) void {
+            self.ctx.wait_idle();
+            self.dev.deinit();
+            self.surface.deinit();
+            self.ctx.deinit();
+        }
+
+        /// The GPU device was lost (a driver reset, the GPU removed, a hung
+        /// submission): rebuild the device and swapchain and everything the
+        /// runtime drew with. The app and its state carry on as they were.
+        fn recoverDevice(self: *Self) !void {
+            device_host.releaseGpu(self.runtime);
+            self.deinitGpu();
+            try self.initGpu(self.handle.application.allocator, try platform.nativeSurface(self.handle.window));
+            try device_host.adoptGpu(self.runtime, &self.dev);
+            self.frame_ready = true;
+            if (self.options.trace) std.debug.print("DEVICE recovered resets={d} on {s}\n", .{ self.runtime.stats.device_resets, self.ctx.device_label() });
+        }
+
         fn destroy(self: *Self) void {
             const allocator = self.handle.application.allocator;
             if (self.ime_enabled) self.handle.window.setTextInput(null);
@@ -442,10 +474,7 @@ pub fn WindowHost(comptime App: type) type {
             self.runtime.services.bridge = null;
             self.runtime.w9.window = null;
             self.runtime.destroy();
-            self.ctx.wait_idle();
-            self.dev.deinit();
-            self.surface.deinit();
-            self.ctx.deinit();
+            self.deinitGpu();
             self.a11y_arena.deinit();
             self.handle.window.destroy();
             allocator.destroy(self);
@@ -468,6 +497,8 @@ pub fn WindowHost(comptime App: type) type {
             const runtime = self.runtime;
             const window = handle.window;
             if (@hasDecl(App, "onNativeEvent")) try runtime.app.onNativeEvent(window, event);
+            const events_t = profile_mod.mark(runtime.profile);
+            defer profile_mod.add(runtime.profile, .events, events_t);
             try self.dispatch(event);
             if (handle.closing) return;
             if (runtime.ime_state_changed or (self.ime_enabled and runtime.ime_area_dirty)) {
@@ -737,6 +768,7 @@ pub fn WindowHost(comptime App: type) type {
 
             const turn: core.time.Instant = .fromNs(@intCast(@max(0, now.nanoseconds - self.start.nanoseconds)));
             try runtime.pump(turn);
+            if (device_host.isLost(runtime)) try self.recoverDevice();
 
             const logical = window.logicalSize();
             const drawable = window.isVisible() and logical.width > 0 and logical.height > 0 and self.physical.width > 0 and self.physical.height > 0;
@@ -753,7 +785,15 @@ pub fn WindowHost(comptime App: type) type {
                 const rel_ns: i64 = @intCast(@max(0, now.nanoseconds - self.start.nanoseconds));
                 var prep = try runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), dt, eff_scale, sig, self.physical.width, self.physical.height, self.options.clear_color);
                 if (self.paced) window.requestFrame();
-                if (try self.surface.acquire(self.physical.width, self.physical.height)) |sc| {
+                const acquired = self.surface.acquire(self.physical.width, self.physical.height) catch |err| switch (err) {
+                    error.DeviceLost => {
+                        runtime.discardCandidate();
+                        try self.recoverDevice();
+                        return 0;
+                    },
+                    else => return err,
+                };
+                if (acquired) |sc| {
                     // Verify the acquired extent matches the prepared candidate.
                     if (!runtime.candidateMatchesExtent(sc.width, sc.height)) {
                         runtime.stats.extent_mismatches += 1;
@@ -775,17 +815,29 @@ pub fn WindowHost(comptime App: type) type {
                             return 0;
                         }
                     }
+                    const upload_t = profile_mod.mark(runtime.profile);
                     runtime.text.syncAtlasToGpu();
+                    profile_mod.add(runtime.profile, .upload, upload_t);
+                    const submit_t = profile_mod.mark(runtime.profile);
                     const draws_before = runtime.renderer.stats.draws_emitted;
                     runtime.renderer.executePass(prep, .{ .swapchain = sc }, true);
                     self.surface.present() catch |err| {
                         runtime.discardCandidate();
-                        return err;
+                        if (err != error.DeviceLost) return err;
+                        try self.recoverDevice();
+                        return 0;
                     };
                     presented = true;
                     runtime.stats.draws_emitted += (runtime.renderer.stats.draws_emitted - draws_before);
                     runtime.stats.atlas_uploads = runtime.text.atlas_uploads;
                     runtime.stats.frames_presented += 1;
+                    if (self.profile) |*p| {
+                        p.add(.submit, submit_t);
+                        var buf: [512]u8 = undefined;
+                        var w = std.Io.File.stderr().writer(io, &buf);
+                        p.finish(&w.interface, runtime.stats.frames_presented, runtime.host.tree.memoryStats().live_nodes);
+                    }
+                    if (self.options.lose_device_after == runtime.stats.frames_presented) self.dev.notifyLost(-4);
                     // Promote candidate -> displayed_snap ONLY after a successful present.
                     runtime.promoteCandidate();
                     if (self.options.trace) printTrace(runtime);
@@ -814,6 +866,7 @@ pub fn WindowHost(comptime App: type) type {
                     bridge.update(window, window.title(), runtime.host.a11y.snapshot_version, nodes) catch {};
                 }
             } else runtime.host.a11y.platform_status = .in_process_only;
+            access_host.flushAnnouncements(runtime, plat.accessibility(), window.id);
 
             const still_active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or self.options.frame_limit != null;
             var wait_ns: ?u64 = if (!drawable or !still_active)

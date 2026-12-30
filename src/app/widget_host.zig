@@ -444,7 +444,6 @@ pub fn syncPortalRecords(rt: anytype) void {
     }
     rt.opened_by_hover = false;
     confineFocus(rt);
-    syncActiveDescendant(rt);
 }
 
 fn closingState(tree: *const ui.MountTree, mount: MountId) ?ui.widget.PathId {
@@ -614,40 +613,14 @@ fn highlighted(rt: anytype) ?MountId {
     return findHighlighted(&rt.host.tree, top.mount);
 }
 
-fn findHighlighted(tree: *const ui.MountTree, mount: MountId) ?MountId {
+/// The row under `mount` that an open list marks for Enter.
+pub fn findHighlighted(tree: *const ui.MountTree, mount: MountId) ?MountId {
     const hn = tree.resolveConst(mount) orelse return null;
     if (tree.propOf(mount, .highlighted)) |v| if (v.bool_val) return mount;
     var slot = hn.first_child;
     while (slot != none_slot) {
         const n = tree.hot.items[slot];
         if (findHighlighted(tree, MountId.init(slot, n.generation))) |m| return m;
-        slot = n.next_sibling;
-    }
-    return null;
-}
-
-/// A combobox keeps focus while its list is open; tell assistive technology
-/// which option is marked, as the active descendant of the field.
-pub fn syncActiveDescendant(rt: anytype) void {
-    const tree = &rt.host.tree;
-    const field = rt.host.focus.current();
-    const np = tree.getPropsConst(field) orelse return;
-    if (np.role != .combobox) return;
-    const open = if (tree.propOf(field, .expanded)) |v| v.bool_val else false;
-    const marked: MountId = if (open) highlighted(rt) orelse MountId.invalid() else MountId.invalid();
-    if (!marked.eql(rt.host.focus.activeDescendant())) {
-        rt.host.focus.setActiveDescendant(marked);
-        rt.needs_paint = true;
-    }
-}
-
-fn findSelected(tree: *const ui.MountTree, mount: MountId) ?MountId {
-    const hn = tree.resolveConst(mount) orelse return null;
-    if ((hn.flags & HotNode.flag_selected) != 0) return mount;
-    var slot = hn.first_child;
-    while (slot != none_slot) {
-        const n = tree.hot.items[slot];
-        if (findSelected(tree, MountId.init(slot, n.generation))) |m| return m;
         slot = n.next_sibling;
     }
     return null;

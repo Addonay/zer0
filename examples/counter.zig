@@ -124,11 +124,18 @@ pub fn main(init: std.process.Init) !void {
     _ = args.next();
     var smoke = false;
     var trace = false;
+    var lose_device = false;
+    var profile = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--smoke")) {
             smoke = true;
         } else if (std.mem.eql(u8, arg, "--trace")) {
             trace = true;
+        } else if (std.mem.eql(u8, arg, "--profile")) {
+            profile = true;
+        } else if (std.mem.eql(u8, arg, "--lose-device")) {
+            // Exercise GPU device-loss recovery after the second frame.
+            lose_device = true;
         } else {
             return error.UnknownOption;
         }
@@ -138,8 +145,10 @@ pub fn main(init: std.process.Init) !void {
         .app_id = "zer0-counter",
         .width = 480,
         .height = 360,
-        .frame_limit = if (smoke) 3 else null,
+        .frame_limit = if (smoke) (if (lose_device) 6 else 3) else null,
         .trace = trace,
+        .lose_device_after = if (lose_device) 2 else null,
+        .profile = profile,
     });
 }
 

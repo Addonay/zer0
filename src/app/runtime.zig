@@ -23,6 +23,9 @@ const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
 const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
+const access_host = @import("access_host.zig");
+const inspector_host = @import("inspector_host.zig");
+const profile_mod = @import("profile.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 const input_host_mod = @import("input_host.zig");
@@ -71,6 +74,8 @@ pub const RuntimeStats = struct {
     effect_failures: u64 = 0,
     /// App hooks whose writes were dropped because they returned an error.
     hooks_rolled_back: u64 = 0,
+    /// Times the GPU device was lost and everything was rebuilt on a new one.
+    device_resets: u64 = 0,
 };
 
 const PendingActionKey = struct {
@@ -86,10 +91,29 @@ const ActionKey = struct {
 pub const dark_theme = types.dark_theme;
 pub const light_theme = types.light_theme;
 
-const OwnedTexture = struct {
+pub const OwnedTexture = struct {
     image: gpu.Image,
     view: gpu.View,
     staging: gpu.Buffer,
+    /// A copy of what was uploaded, so a lost device's textures come back.
+    pixels: []u8,
+    width: u32,
+    height: u32,
+    format: gpu.PixelFormat,
+
+    pub fn releaseGpu(self: *OwnedTexture, dev: *gpu.Device) void {
+        if (self.view != .invalid) dev.destroy(self.view);
+        if (self.staging != .invalid) dev.destroy(self.staging);
+        if (self.image != .invalid) dev.destroy(self.image);
+        self.view = .invalid;
+        self.staging = .invalid;
+        self.image = .invalid;
+    }
+
+    fn deinit(self: *OwnedTexture, dev: *gpu.Device, allocator: std.mem.Allocator) void {
+        self.releaseGpu(dev);
+        allocator.free(self.pixels);
+    }
 };
 
 const PortalRecord = widgets_mod.PortalRecord;
@@ -183,6 +207,10 @@ pub fn UiRuntime(comptime App: type) type {
         opened_by_hover: bool = false,
         pending_reveal: ui.ids.MountId = ui.ids.MountId.invalid(),
         announcements: std.ArrayList(Announcement) = .empty,
+        /// The Ctrl+Shift+I overlay and the clock it can pause.
+        inspector: inspector_host.Inspector = .{},
+        /// Per-frame timings for `--profile`, owned by the window host.
+        profile: ?*profile_mod.Profile = null,
         staged_to_mount: std.AutoHashMapUnmanaged(u32, ui.ids.MountId) = .empty,
         reusable_to_remove: std.ArrayList(ActionKey) = .empty,
         reusable_sreads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
@@ -375,6 +403,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.opened_by_hover = false;
             self.pending_reveal = ui.ids.MountId.invalid();
             self.announcements = .empty;
+            self.inspector = .{};
+            self.profile = null;
             self.staged_to_mount = .empty;
             errdefer self.staged_to_mount.deinit(self.allocator);
             self.reusable_to_remove = .empty;
@@ -458,6 +488,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.reusable_to_remove.deinit(self.allocator);
             self.staged_to_mount.deinit(self.allocator);
             for (self.announcements.items) |an| self.allocator.free(an.text);
+            self.inspector.deinit(self.allocator);
             self.announcements.deinit(self.allocator);
             if (self.tip.label) |*l| l.deinit();
             for (self.toasts.items) |t| t.data.deinit(self.allocator);
@@ -508,11 +539,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         fn deinitOwnedTextures(self: *Self) void {
             var it = self.owned_textures.valueIterator();
-            while (it.next()) |ot| {
-                if (ot.view != .invalid) self.dev.destroy(ot.view);
-                if (ot.staging != .invalid) self.dev.destroy(ot.staging);
-                if (ot.image != .invalid) self.dev.destroy(ot.image);
-            }
+            while (it.next()) |ot| ot.deinit(self.dev, self.allocator);
             self.owned_textures.deinit(self.allocator);
         }
 
@@ -531,7 +558,14 @@ pub fn UiRuntime(comptime App: type) type {
         /// Fire due timers, rebuild what changed and carry out the calls queued
         /// through `zer0.Ui`. The window host does this on every turn of its
         /// loop, also for a window that is not being drawn.
-        pub fn pump(self: *Self, now: core.time.Instant) !void {
+        pub fn pump(self: *Self, real_now: core.time.Instant) !void {
+            return self.pumpAt(self.inspector.mapInstant(real_now));
+        }
+
+        /// `pump` on the app's clock, which the inspector may hold.
+        fn pumpAt(self: *Self, now: core.time.Instant) !void {
+            const t = profile_mod.mark(self.profile);
+            defer profile_mod.add(self.profile, .build, t);
             // Another window's commit on a shared graph may have changed
             // what this one shows; its bindings were applied there.
             if (self.graph.currentRevision() != self.seen_revision) {
@@ -550,8 +584,9 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
-        pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
+        pub fn nextWake(self: *Self, real_now: core.time.Instant) ?u64 {
             if (self.handle_core.pending() or self.images.pending()) return 0;
+            const now = self.inspector.mapInstant(real_now);
             var timers = widgets_mod.nextWake(self, now.ns);
             if (self.owners.nextDeadline()) |d| {
                 const left: u64 = @intCast(@max(0, d - now.ns));
@@ -691,9 +726,8 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn unregisterTexture(self: *Self, id: u32) void {
             _ = self.user_textures.remove(id);
             if (self.owned_textures.fetchRemove(id)) |kv| {
-                if (kv.value.view != .invalid) self.dev.destroy(kv.value.view);
-                if (kv.value.staging != .invalid) self.dev.destroy(kv.value.staging);
-                if (kv.value.image != .invalid) self.dev.destroy(kv.value.image);
+                var ot = kv.value;
+                ot.deinit(self.dev, self.allocator);
             }
             self.needs_paint = true;
         }
@@ -722,7 +756,29 @@ pub fn UiRuntime(comptime App: type) type {
             if (width == 0 or height == 0) return error.InvalidExtent;
             const expected_len = try std.math.mul(usize, try std.math.mul(usize, width, height), 4);
             if (pixels_rgba.len < expected_len) return error.InvalidExtent;
+            const copy = try self.allocator.dupe(u8, pixels_rgba[0..expected_len]);
+            errdefer self.allocator.free(copy);
+            var tex: OwnedTexture = .{ .image = .invalid, .view = .invalid, .staging = .invalid, .pixels = copy, .width = width, .height = height, .format = format };
+            try self.uploadOwnedTexture(&tex);
+            errdefer tex.releaseGpu(self.dev);
+            try self.owned_textures.ensureUnusedCapacity(self.allocator, 1);
+            try self.user_textures.ensureUnusedCapacity(self.allocator, 1);
+            if (self.owned_textures.fetchRemove(id)) |old| {
+                var o = old.value;
+                o.deinit(self.dev, self.allocator);
+            }
+            self.owned_textures.putAssumeCapacity(id, tex);
+            self.user_textures.putAssumeCapacity(id, .{ .view = tex.view, .sampler = self.renderer.sampler_linear });
+            self.needs_paint = true;
+        }
 
+        /// Create `tex`'s GPU objects on the current device from its pixels.
+        pub fn uploadOwnedTexture(self: *Self, tex: *OwnedTexture) !void {
+            const width = tex.width;
+            const height = tex.height;
+            const format = tex.format;
+            const expected_len = tex.pixels.len;
+            const pixels_rgba = tex.pixels;
             const img = try self.dev.createImage(.{
                 .width = width,
                 .height = height,
@@ -738,11 +794,6 @@ pub fn UiRuntime(comptime App: type) type {
             });
             errdefer self.dev.destroy(staging);
             const view = try self.dev.createView(.{ .texture = .{ .image = img } });
-            errdefer self.dev.destroy(view);
-
-            try self.owned_textures.ensureUnusedCapacity(self.allocator, 1);
-            try self.user_textures.ensureUnusedCapacity(self.allocator, 1);
-
             self.dev.writeBuffer(staging, 0, pixels_rgba[0..expected_len]);
             self.dev.copyBufferToImage(.{
                 .src = staging,
@@ -750,15 +801,9 @@ pub fn UiRuntime(comptime App: type) type {
                 .region = .{ .width = width, .height = height },
                 .layout = .{ .bytes_per_row = width * 4 },
             });
-
-            if (self.owned_textures.fetchRemove(id)) |old| {
-                if (old.value.view != .invalid) self.dev.destroy(old.value.view);
-                if (old.value.staging != .invalid) self.dev.destroy(old.value.staging);
-                if (old.value.image != .invalid) self.dev.destroy(old.value.image);
-            }
-            self.owned_textures.putAssumeCapacity(id, .{ .image = img, .view = view, .staging = staging });
-            self.user_textures.putAssumeCapacity(id, .{ .view = view, .sampler = self.renderer.sampler_linear });
-            self.needs_paint = true;
+            tex.image = img;
+            tex.staging = staging;
+            tex.view = view;
         }
 
         fn imageUploader(self: *Self) image_cache_mod.Uploader {
@@ -1591,6 +1636,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (@hasDecl(App, "consumeNeedsRebuild") and self.app.consumeNeedsRebuild()) {
                 self.needs_rebuild = true;
             }
+            const by_widgets = self.widgets.changed;
             if (self.widgets.changed) self.needs_rebuild = true;
             if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
                 if (debug.rebuilds) self.noteRebuild(null, if (self.widgets.changed)
@@ -1599,6 +1645,8 @@ pub fn UiRuntime(comptime App: type) type {
                     "a rebuild was asked for"
                 else
                     self.changedRead(self.scheduler.rootScopeMut().?.reads.items));
+                const reason: inspector_host.RebuildReason = if (by_widgets) .widget_state else if (self.needs_rebuild) .app_request else .root_read;
+                self.inspector.noteRebuild(reason, self.host.tree.root_id, self.host.frame_number);
                 try self.rebuildAndCommit();
                 return;
             }
@@ -1611,6 +1659,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
             for (self.reusable_dirty_anchors.items) |anchor| {
                 if (!self.host.tree.isAlive(anchor)) continue;
+                self.inspector.noteRebuild(.scope_read, anchor, self.host.frame_number);
                 try self.rebuildChildScope(anchor);
             }
         }
@@ -2790,6 +2839,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleKey(self: *Self, raw: ui.input_router.KeyEvent) !void {
+            if (inspector_host.handleKey(self, raw)) return;
             // Left and Right follow the way the focused widget runs; nodes'
             // own handlers and text get the keys as pressed.
             const ev = self.input_host.mirrorKey(self, raw);
@@ -3017,8 +3067,16 @@ pub fn UiRuntime(comptime App: type) type {
                         .modal = sn.flags.modal,
                         .busy = sn.flags.busy,
                         .actionable = sn.flags.actionable,
+                        .multi_line = sn.flags.multi_line,
                     },
-                    .bounds = .{ .x = sn.bounds.origin.x, .y = sn.bounds.origin.y, .width = sn.bounds.size.width, .height = sn.bounds.size.height },
+                    // Where it is on screen now: scrolled, and in a list that builds rows in sight.
+                    .bounds = blk: {
+                        const r = widgets_mod.windowRect(self, sn.mount) orelse sn.bounds;
+                        break :blk .{ .x = r.origin.x, .y = r.origin.y, .width = r.size.width, .height = r.size.height };
+                    },
+                    .labelled_by = if (sn.labelled_by.isValid()) accessId(sn.labelled_by) else 0,
+                    .described_by = if (sn.described_by.isValid()) accessId(sn.described_by) else 0,
+                    .live = @enumFromInt(@intFromEnum(sn.live)),
                     .level = sn.heading_level,
                     .pos_in_set = sn.pos_in_set,
                     .set_size = sn.set_size,
@@ -3055,13 +3113,21 @@ pub fn UiRuntime(comptime App: type) type {
                     else => {},
                 }
             }
+            // A control with no name of its own is named by its caption, and
+            // described by its help or error, as a browser computes them.
+            for (sem, out) |sn, *n| {
+                // A caption beats a placeholder standing in for a name, as in a browser.
+                const placeholder_name = n.role == .text_input and self.host.tree.propOf(sn.mount, .placeholder) != null;
+                if ((n.name.len == 0 or placeholder_name) and sn.labelled_by.isValid()) n.name = relatedText(sem, out, sn.labelled_by);
+                if (n.description.len == 0 and sn.described_by.isValid()) n.description = relatedText(sem, out, sn.described_by);
+            }
             return out;
         }
 
         /// Changes whenever `accessNodes` would return something new: a new
         /// snapshot, or an edit, caret or selection move in the focused field.
         pub fn accessStamp(self: *const Self) u64 {
-            var h = std.hash.Wyhash.init(self.host.a11y.snapshot_version);
+            var h = std.hash.Wyhash.init(self.host.a11y.snapshot_version +% access_host.scrollStamp(self));
             const cur = self.host.focus.current();
             if (self.fields.getConst(cur)) |entry| {
                 h.update(std.mem.asBytes(&.{ entry.field.revision, entry.field.caret, entry.field.anchor }));
@@ -3085,6 +3151,7 @@ pub fn UiRuntime(comptime App: type) type {
                         try self.setSliderValueAndDispatch(mount, quantizeSliderValue(@floatCast(v), cfg));
                     }
                 },
+                else => try access_host.handleRequest(self, mount, req.action),
             }
             return .accepted;
         }
@@ -3188,20 +3255,22 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn prepareFrame(
             self: *Self,
-            now: core.time.Instant,
-            dt_s: f64,
+            real_now: core.time.Instant,
+            real_dt_s: f64,
             scale_factor: f64,
             target_sig: renderer_mod.gpu_renderer.TargetSignature,
             viewport_w: u32,
             viewport_h: u32,
             clear_color: scene.color_space.LinearPremul,
         ) !renderer_mod.gpu_renderer.PreparedFrame {
+            const now = self.inspector.mapInstant(real_now);
+            const dt_s = self.inspector.mapDt(real_dt_s);
             const target_is_srgb_pre = scene_prep.isSrgbFormat(target_sig.color_format);
             if (self.last_target_is_srgb != target_is_srgb_pre) {
                 self.last_target_is_srgb = target_is_srgb_pre;
                 if (self.hasOpenOverlay()) self.needs_rebuild = true;
             }
-            try self.pump(now);
+            try self.pumpAt(now);
             widgets_mod.restoreKept(self);
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);
@@ -3223,6 +3292,8 @@ pub fn UiRuntime(comptime App: type) type {
 
             const root_dirty = if (self.host.tree.resolveConst(self.host.tree.root_id)) |r| r.dirtySet() else core.flags.DirtySet.empty;
             const needs_layout = root_dirty.contains(.measure) or root_dirty.contains(.layout) or self.host.layout.stats.layout_runs == 0;
+            const layout_t = profile_mod.mark(self.profile);
+            const layouts_before = self.host.layout.stats.layout_runs;
             if (needs_layout) {
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
                 self.scroll.invalidateExtents();
@@ -3253,7 +3324,10 @@ pub fn UiRuntime(comptime App: type) type {
                 }
                 widgets_mod.placeOverlays(self);
             }
+            profile_mod.add(self.profile, .layout, layout_t);
+            if (self.profile) |p| p.layouts += self.host.layout.stats.layout_runs - layouts_before;
             _ = self.host.exits.retireFinished(now);
+            access_host.syncActiveDescendant(self);
             const needs_a11y = !self.host.a11y.has_published or
                 needs_layout or
                 self.host.tree.version != self.host.a11y.last_tree_version or
@@ -3262,7 +3336,8 @@ pub fn UiRuntime(comptime App: type) type {
                 !self.host.focus.current().eql(self.host.a11y.last_focus) or
                 !self.host.focus.activeDescendant().eql(self.host.a11y.last_active_descendant);
             if (needs_a11y) {
-                _ = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+                const patches = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+                try access_host.queueLiveChanges(self, patches);
             }
             ui.invalidation.clearAll(&self.host.tree);
             self.host.frame_number += 1;
@@ -3281,6 +3356,7 @@ pub fn UiRuntime(comptime App: type) type {
             try text_select.refresh(self);
             if (try self.fields.reflowMultiline(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
 
+            const scene_t = profile_mod.mark(self.profile);
             var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {
                 self.recycle_snap = null;
                 var reused = rec;
@@ -3363,6 +3439,7 @@ pub fn UiRuntime(comptime App: type) type {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);
             }
             try self.motion_host.endFrame(&self.host.tree, &snap, &self.looks);
+            try inspector_host.paint(self, &ec, &snap);
 
             if (self.candidate_snap) |*old| {
                 old.deinit();
@@ -3374,8 +3451,10 @@ pub fn UiRuntime(comptime App: type) type {
             self.candidate_w = viewport_w;
             self.candidate_h = viewport_h;
             errdefer self.discardCandidate();
+            profile_mod.add(self.profile, .scene, scene_t);
 
-            return self.renderer.prepareSnapshot(
+            const upload_t = profile_mod.mark(self.profile);
+            const prepared = try self.renderer.prepareSnapshot(
                 &self.candidate_snap.?,
                 target_sig,
                 viewport_w,
@@ -3383,6 +3462,9 @@ pub fn UiRuntime(comptime App: type) type {
                 scene_prep.encodeForTarget(clear_color, target_is_srgb),
                 self.combinedTextureResolver(),
             );
+            profile_mod.add(self.profile, .upload, upload_t);
+            if (self.profile) |p| p.batches += prepared.packets.len;
+            return prepared;
         }
 
         pub fn renderOffscreen(
@@ -3582,6 +3664,12 @@ pub fn accessRole(role: ui.semantics.Role) os.AccessRole {
     };
 }
 
+/// The name a related node published, for naming or describing another.
+fn relatedText(sem: []const ui.semantics.SemanticNode, out: []const os.AccessNode, mount: ui.ids.MountId) []const u8 {
+    for (sem, out) |sn, n| if (sn.mount.eql(mount)) return n.name;
+    return "";
+}
+
 /// Password fields expose one bullet per character, as GTK does.
 fn maskText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     const n = std.unicode.utf8CountCodepoints(text) catch text.len;
@@ -3637,7 +3725,8 @@ test "accessibility nodes mirror the semantic tree and requests are validated" {
     }
     const b = button.?;
     try std.testing.expectEqualStrings("Increment", b.name);
-    try std.testing.expect(b.states.actionable and b.states.focusable and b.parent != 0);
+    // The unnamed card is a plain layout group and is left out of the tree.
+    try std.testing.expect(b.states.actionable and b.states.focusable and b.parent == 0);
     try std.testing.expect(b.bounds.x >= 10 and b.bounds.width == 60);
     try std.testing.expectEqual(b.id, accessId(mountOfAccessId(b.id)));
 

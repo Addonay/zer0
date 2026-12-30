@@ -12,7 +12,7 @@ const descriptor = @import("../descriptor.zig");
 const tree_mod = @import("../tree.zig");
 const reconciler_mod = @import("../reconciler.zig");
 const style_tokens = @import("../style_tokens.zig");
-const inspector = @import("../../experimental/ui/inspector.zig");
+const inspector = @import("../inspector.zig");
 
 test "reorder A/B/C to C/A/B preserves mount identity, scope state, and IME composition" {
     var g = reactive.Graph.init(std.testing.allocator);

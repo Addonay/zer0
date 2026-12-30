@@ -2,10 +2,10 @@
 //! debugging retained UI mounts, dirty flags, and subsystem budgets
 //! (spec/53-internals.md).
 const std = @import("std");
-const ids = @import("../../ui/ids.zig");
-const source_loc = @import("../../ui/source_loc.zig");
-const hot_node = @import("../../ui/hot_node.zig");
-const tree_mod = @import("../../ui/tree.zig");
+const ids = @import("ids.zig");
+const source_loc = @import("source_loc.zig");
+const hot_node = @import("hot_node.zig");
+const tree_mod = @import("tree.zig");
 
 pub const TreeReport = struct {
     live_nodes: usize,
@@ -76,7 +76,7 @@ pub fn writeDot(tree: *const tree_mod.MountTree, allocator: std.mem.Allocator) !
 }
 
 test "inspector reports live counts, memory bytes, depth, and DOT output" {
-    const reactive = @import("../../reactive/root.zig");
+    const reactive = @import("../reactive/root.zig");
     var g = reactive.Graph.init(std.testing.allocator);
     defer g.deinit();
     var scopes = reactive.ScopeTree.init(&g);

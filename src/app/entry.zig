@@ -9,7 +9,8 @@ const WindowOptions = @import("types.zig").WindowOptions;
 /// ```zig
 /// pub const main = zer0.entry(MyApp, .{ .title = "My App", .width = 800, .height = 600 });
 /// ```
-/// `--smoke` presents three frames and exits; `--trace` prints runtime stats.
+/// `--smoke` presents three frames and exits; `--trace` prints runtime stats;
+/// `--profile` prints where each frame's time goes.
 /// Other arguments are left alone. To act on your own flags, write `main`
 /// yourself and call `zer0.runWith`.
 pub fn entry(comptime App: type, comptime options: WindowOptions) fn (std.process.Init) anyerror!void {
@@ -25,6 +26,7 @@ pub fn entry(comptime App: type, comptime options: WindowOptions) fn (std.proces
             while (args.next()) |arg| {
                 if (std.mem.eql(u8, arg, "--smoke")) window.frame_limit = 3;
                 if (std.mem.eql(u8, arg, "--trace")) window.trace = true;
+                if (std.mem.eql(u8, arg, "--profile")) window.profile = true;
             }
             try platform.runWindow(App, init.gpa, init.io, window);
         }

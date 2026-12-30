@@ -94,6 +94,7 @@ pub const AccessRole = types.AccessRole;
 pub const AccessStates = types.AccessStates;
 pub const AccessValue = types.AccessValue;
 pub const AccessText = types.AccessText;
+pub const Politeness = types.Politeness;
 pub const AccessNode = types.AccessNode;
 pub const AccessRequest = types.AccessRequest;
 /// The screen-reader bridge (AT-SPI2). See `Platform.accessibility`.
@@ -1040,6 +1041,16 @@ pub const Window = struct {
         return switch (self.impl) {
             .headless => "",
             inline else => |w| w.exportHandle(buf),
+        };
+    }
+
+    /// Where the window's content starts on screen, in logical points, or
+    /// null where the system does not say (Wayland). Asked of the system
+    /// each time; `state.position` holds the last position reported.
+    pub fn screenOrigin(self: *Window) ?LogicalPoint {
+        return switch (self.impl) {
+            .headless => self.state.position,
+            inline else => |w| w.screenOrigin(),
         };
     }
 

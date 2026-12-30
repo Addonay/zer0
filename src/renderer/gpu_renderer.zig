@@ -417,6 +417,40 @@ pub const GpuRenderer = struct {
         self.* = undefined;
     }
 
+    /// The device was lost: destroy every GPU object on it, keeping the CPU
+    /// side (scratch lists, material resolvers) for `adoptGpu`.
+    pub fn releaseGpu(self: *GpuRenderer) void {
+        self.releaseGroupTargets();
+        self.group_width = 0;
+        self.group_height = 0;
+        if (self.sampler_linear != .invalid) self.dev.destroy(self.sampler_linear);
+        if (self.vbuf != .invalid) self.dev.destroy(self.vbuf);
+        self.sampler_linear = .invalid;
+        self.vbuf = .invalid;
+        self.cache.deinit(self.dev);
+        self.cache = pipeline_cache.PipelineCache.init(self.allocator);
+    }
+
+    /// Build the shaders, buffers and samplers again on a new device after
+    /// `releaseGpu`. Shaders come from the built-in bytecode: a slot changed
+    /// with `reloadUiShader` has to be reloaded again.
+    pub fn adoptGpu(self: *GpuRenderer, dev: *gpu.Device) !void {
+        var fresh = try init(self.allocator, dev, self.max_vertices);
+        self.cache.deinit(self.dev);
+        self.dev = dev;
+        self.cache = fresh.cache;
+        self.vbuf = fresh.vbuf;
+        self.sampler_linear = fresh.sampler_linear;
+        inline for (.{ "vs_ui_quad", "fs_ui_solid", "fs_ui_shape", "fs_ui_textured", "fs_ui_glyph", "fs_ui_foil", "fs_gradient", "fs_blur", "fs_downsample", "sh_gradient", "sh_solid", "sh_shape", "sh_blur", "sh_downsample", "sh_textured", "sh_glyph", "sh_foil" }) |name| {
+            @field(self, name) = @field(fresh, name);
+        }
+        // `fresh` owns no lists yet; its GPU objects now belong to `self`.
+        fresh.cache = pipeline_cache.PipelineCache.init(self.allocator);
+        fresh.vbuf = .invalid;
+        fresh.sampler_linear = .invalid;
+        fresh.deinit();
+    }
+
     /// Transactionally hot-reload one UI SPIR-V shader slot without recreating
     /// the window, swapchain, or unrelated pipelines. Caller must drain GPU
     /// queues (`ctx.wait_idle()`) before calling on an active Vulkan swapchain.

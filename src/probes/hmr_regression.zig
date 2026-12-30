@@ -93,6 +93,7 @@ pub fn main(init: std.process.Init) !void {
     const v2_path = args.next() orelse return error.MissingV2Path;
     const v3_path = args.next() orelse return error.MissingV3Path;
     const v4_path = args.next() orelse return error.MissingV4Path;
+    const v5_path = args.next() orelse return error.MissingV5Path;
 
     var dev = try gpu.Device.init(alloc, .{
         .backend = .dummy,
@@ -143,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
     const inc_m1 = (try rt.resolveMountByKey(.inc_btn)).?;
     try rt.scroll.offsets.put(alloc, scroller_m1, 64.0);
 
-    std.debug.print("PASS [1/4 v1_initial]: banner=v1-banner count=6 derived=12 field=\"seed + live\" scroll_y=64.0\n", .{});
+    std.debug.print("PASS [1/5 v1_initial]: banner=v1-banner count=6 derived=12 field=\"seed + live\" scroll_y=64.0\n", .{});
 
     // ---- Phase 2: LIVE HOT RELOAD v1 -> v2 (same schema, new UI + Memo + Action logic) ----
     const ok2 = try rt.app.reloadFromPath(rt, v2_path);
@@ -173,7 +174,7 @@ pub fn main(init: std.process.Init) !void {
     try expectEq(i64, 16, try readNumber(rt, .count_readout));
     try expectEq(i64, 48, try readNumber(rt, .derived_readout));
 
-    std.debug.print("PASS [2/4 v2_same_schema_swap]: swap={d}us fields={d} count=16 derived=48 scroll_y={d:.1}\n", .{
+    std.debug.print("PASS [2/5 v2_same_schema_swap]: swap={d}us fields={d} count=16 derived=48 scroll_y={d:.1}\n", .{
         rt.app.stats.last_swap_us,
         rt.app.stats.last_fields_restored,
         scroll_after_v2,
@@ -202,7 +203,7 @@ pub fn main(init: std.process.Init) !void {
     try expectEq(i64, 125, try readNumber(rt, .bonus_readout));
     try expectEq(i64, 285, try readNumber(rt, .derived_readout));
 
-    std.debug.print("PASS [3/4 v3_schema_migration]: swap={d}us fields={d} count=16 bonus=125 derived=285\n", .{
+    std.debug.print("PASS [3/5 v3_schema_migration]: swap={d}us fields={d} count=16 bonus=125 derived=285\n", .{
         rt.app.stats.last_swap_us,
         rt.app.stats.last_fields_restored,
     });
@@ -245,10 +246,28 @@ pub fn main(init: std.process.Init) !void {
     try expectEq(u64, 2, rt.app.stats.reloads_failed);
     try expectStr("v3-schema-migrated", try readLabel(rt, .banner));
 
-    std.debug.print("PASS [4/4 v4_rollback_and_overlay]: rollbacks={d} failed={d} sculpted_overlay_toggle=ok\n", .{
+    std.debug.print("PASS [4/5 v4_rollback_and_overlay]: rollbacks={d} failed={d} sculpted_overlay_toggle=ok\n", .{
         rt.app.stats.rollbacks,
         rt.app.stats.reloads_failed,
     });
+    // ---- Phase 5: app hooks in a hot-reloaded guest: onStart gets a working Ui, onOsEvent hears events ----
+    const ok5 = try rt.app.reloadFromPath(rt, v5_path);
+    try expectEq(bool, true, ok5);
+    try renderFrame(rt, 160_000_000);
+    try renderFrame(rt, 176_000_000);
+    try expectStr("v5-hooks", try readLabel(rt, .banner));
+    try expectEq(i64, 1, try readNumber(rt, .starts_readout));
+    // onStart's `send(.started)` went through the host's queue to the new guest (16 + 1000).
+    try expectEq(i64, 1016, try readNumber(rt, .count_readout));
+    // Its `after(30, .ticked)` timer fires once the clock passes it.
+    try renderFrame(rt, 240_000_000);
+    try renderFrame(rt, 256_000_000);
+    try expectEq(i64, 1, try readNumber(rt, .ticks_readout));
+    try rt.app.onOsEvent(.{ .data = .{ .moved = .{ .x = 42, .y = 7 } } });
+    try renderFrame(rt, 272_000_000);
+    try expectEq(i64, 42, try readNumber(rt, .moved_readout));
+    std.debug.print("PASS [5/5 v5_app_hooks]: starts=1 count=1016 ticks=1 moved_x=42\n", .{});
+
     std.debug.print("ALL HMR REGRESSION CHECKS PASSED (0 leaks)\n", .{});
 }
 

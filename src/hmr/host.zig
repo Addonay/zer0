@@ -22,6 +22,7 @@ const runtime_mod = @import("../app/runtime.zig");
 const abi = @import("abi.zig");
 const state = @import("state.zig");
 const loader = @import("loader.zig");
+const ui_handle = @import("../app/ui_handle.zig");
 const watcher_mod = @import("watcher.zig");
 pub const diagnostics = @import("diagnostics.zig");
 pub const error_overlay = @import("error_overlay.zig");
@@ -230,6 +231,8 @@ pub const HmrHostApp = struct {
     guest: loader.GuestModule,
     guest_app: *anyopaque,
     guest_destroyed: bool = false,
+    /// The runtime's `Ui` queue, from `onStart`; every guest instance gets it.
+    handle_core: ?*ui_handle.Core = null,
     state_bag: state.StateBag,
     stats: HmrStats = .{},
 
@@ -314,6 +317,7 @@ pub const HmrHostApp = struct {
     /// `Box.destroy_fn`), scope, canvas, and virtual-list callback is disposed
     /// BEFORE `dlclose(guest.handle)`!
     pub fn onBeforeDestroy(self: *HmrHostApp, runtime: *runtime_mod.UiRuntime(HmrHostApp)) void {
+        self.stopGuestWork();
         if (!self.guest_destroyed) {
             self.guest.vtable.destroy(&self.allocator, self.guest_app);
             self.guest_destroyed = true;
@@ -406,6 +410,7 @@ pub const HmrHostApp = struct {
         //    WHILE `old_mod` is still mapped!
         var old_mod = self.guest;
         const old_schema = old_mod.vtable.app_schema_hash;
+        self.stopGuestWork();
         old_mod.vtable.destroy(&self.allocator, self.guest_app);
         runtime.prepareForGuestSwap();
 
@@ -423,6 +428,15 @@ pub const HmrHostApp = struct {
 
         var fields_restored: usize = 0;
         _ = next_mod.vtable.restore_state(next_app.?, self.graph, &self.state_bag, &fields_restored);
+        const queued = self.queuedCount();
+        self.startGuest(next_mod, next_app.?) catch {
+            self.dropQueuedSince(queued);
+            next_mod.vtable.destroy(&self.allocator, next_app.?);
+            runtime.prepareForGuestSwap();
+            try self.rollbackToOld(runtime, old_mod, "guest onStart() failed during reload");
+            next_mod.unload();
+            return false;
+        };
 
         // 4. Install new guest and commit its `view()` against the preserved `MountTree`.
         self.guest = next_mod;
@@ -432,6 +446,9 @@ pub const HmrHostApp = struct {
         runtime.finishGuestSwap() catch |view_err| {
             const msg = std.fmt.bufPrint(&err_buf, "guest view() failed during reload: {s}", .{@errorName(view_err)}) catch "guest view() failed";
             // Tear down partial new guest BEFORE rolling back to old_mod.
+            // What its onStart queued was meant for it, not the old guest.
+            self.stopGuestWork();
+            self.dropQueuedSince(queued);
             next_mod.vtable.destroy(&self.allocator, next_app.?);
             runtime.prepareForGuestSwap();
             try self.rollbackToOld(runtime, old_mod, msg);
@@ -491,6 +508,7 @@ pub const HmrHostApp = struct {
         }
         var dummy: usize = 0;
         _ = old_mod.vtable.restore_state(restored_app.?, self.graph, &self.state_bag, &dummy);
+        try self.startGuest(old_mod, restored_app.?);
         self.guest = old_mod;
         self.guest_app = restored_app.?;
         try runtime.finishGuestSwap();
@@ -740,6 +758,48 @@ pub const HmrHostApp = struct {
         if (cb(self.guest_app, s.ptr, s.len, &wire) != @backingInt(abi.StatusCode.ok)) {
             return error.GuestActionFailed;
         }
+    }
+
+    /// Keep the runtime's handle and give it to the guest's `onStart`.
+    pub fn onStart(self: *HmrHostApp, handle: ui_handle.Ui(Action)) !void {
+        self.handle_core = handle.core;
+        try self.startGuest(self.guest, self.guest_app);
+    }
+
+    /// Run a new guest instance's `onStart`, as the runtime does for an app.
+    fn startGuest(self: *HmrHostApp, mod: loader.GuestModule, app: *anyopaque) !void {
+        const core_ptr = self.handle_core orelse return;
+        const cb = mod.vtable.on_start orelse return;
+        if (cb(app, core_ptr) != @backingInt(abi.StatusCode.ok)) return error.GuestStartFailed;
+    }
+
+    /// An event the runtime had no use for (`App.onOsEvent`).
+    pub fn onOsEvent(self: *HmrHostApp, event: os.Event) !void {
+        const cb = self.guest.vtable.on_os_event orelse return;
+        if (cb(self.guest_app, &event) != @backingInt(abi.StatusCode.ok)) return error.GuestActionFailed;
+    }
+
+    fn queuedCount(self: *HmrHostApp) usize {
+        const c = self.handle_core orelse return 0;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.queue.items.len;
+    }
+
+    /// Forget commands queued after `mark` (by a guest being rolled back).
+    fn dropQueuedSince(self: *HmrHostApp, mark: usize) void {
+        const c = self.handle_core orelse return;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        if (c.queue.items.len <= mark) return;
+        for (c.queue.items[mark..]) |cmd| cmd.deinit(c.allocator);
+        c.queue.shrinkRetainingCapacity(mark);
+    }
+
+    /// Background work runs guest code; it must be over before that code is
+    /// unmapped. Work the old guest started is cancelled, as on closing.
+    fn stopGuestWork(self: *HmrHostApp) void {
+        if (self.handle_core) |c| c.stopTasks();
     }
 
     pub fn onKeyEvent(self: *HmrHostApp, ev: ui.input_router.KeyEvent) !bool {

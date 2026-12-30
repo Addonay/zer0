@@ -411,6 +411,7 @@ pub fn build(b: *std.Build) !void {
     const hmr_fix_v2 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v2", "src/hmr/fixtures/guest_v2.zig");
     const hmr_fix_v3 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v3", "src/hmr/fixtures/guest_v3_migrated.zig");
     const hmr_fix_v4 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v4", "src/hmr/fixtures/guest_v4_failing.zig");
+    const hmr_fix_v5 = buildHmrGuestLib(b, target, optimize, guest_sdk, "hmr-fix-v5", "src/hmr/fixtures/guest_v5_hooks.zig");
     const hmr_probe_exe = b.addExecutable(.{
         .name = "hmr-regression",
         .root_module = b.createModule(.{
@@ -425,6 +426,7 @@ pub fn build(b: *std.Build) !void {
     run_hmr_probe.addFileArg(hmr_fix_v2.getEmittedBin());
     run_hmr_probe.addFileArg(hmr_fix_v3.getEmittedBin());
     run_hmr_probe.addFileArg(hmr_fix_v4.getEmittedBin());
+    run_hmr_probe.addFileArg(hmr_fix_v5.getEmittedBin());
     const test_hmr = b.step("test-hmr", "Run end-to-end live .so Hot Module Reload regression suite");
     test_hmr.dependOn(&run_hmr_probe.step);
     test_all.dependOn(test_hmr);
@@ -433,6 +435,7 @@ pub fn build(b: *std.Build) !void {
     check.dependOn(&hmr_fix_v2.step);
     check.dependOn(&hmr_fix_v3.step);
     check.dependOn(&hmr_fix_v4.step);
+    check.dependOn(&hmr_fix_v5.step);
 }
 
 const HmrAppSpec = struct {

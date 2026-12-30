@@ -129,6 +129,22 @@ if awk '/^event resized/ && / scale 1.50/ { split($3, l, "x"); split($5, p, "x")
         END { exit !(n > 0 && !bad) }' "$f"; then pass "pixel size = round(logical x 1.5)"; else fail "pixel size = round(logical x 1.5)"; fi
 check "fullscreen mode changes" "$f" '^event mode fullscreen' '^event mode normal' 'px 1280x800 scale 1.50'
 
+# 4b. A window opened on a 1.5 output starts at 1.5 and is laid out once
+# per size: no report at a guessed or rounded scale, none repeated.
+f=$work/scale-start.txt
+swaymsg output HEADLESS-1 scale 1.5 >/dev/null
+sleep 0.3
+run_probe "$f" 1200 --vulkan
+finish_probe "$f"
+swaymsg output HEADLESS-1 scale 1 >/dev/null
+sleep 0.3
+if awk '/^event resized/ { n++; if ($0 !~ / scale 1.50$/) bad = 1; if ($0 == last) bad = 1; last = $0 }
+        END { exit !(n > 0 && !bad) }' "$f"; then
+    pass "opened at 1.5: every size reported at 1.50, none twice"
+else
+    fail "opened at 1.5: every size reported at 1.50, none twice ($(grep -c '^event resized' "$f") resizes)"
+fi
+
 # 5. Clipboard and primary selection, both directions.
 printf 'copied by wl-copy ✓' | wl-copy 2>/dev/null
 printf 'primary from wl-copy' | wl-copy --primary 2>/dev/null

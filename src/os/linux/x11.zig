@@ -1076,6 +1076,8 @@ pub const Window = struct {
         if (focused == self.focused) return;
         self.focused = focused;
         p.held = .empty;
+        // Keys held across a focus change release elsewhere.
+        p.eat_escape = false;
         if (focused) {
             p.focus = self;
             if (self.ic) |ic| if (self.text_input) p.x.XSetICFocus(ic);
@@ -1114,10 +1116,13 @@ pub const Window = struct {
                 p.eat_escape = true;
                 return;
             }
-            if (p.eat_escape) {
-                p.eat_escape = down;
+            if (!down and p.eat_escape) {
+                p.eat_escape = false;
                 return;
             }
+            // A new press means the cancelling key's release went elsewhere
+            // (focus moved while it was held): this press is the app's.
+            if (down) p.eat_escape = false;
         }
         const physical = keymap.fromEvdev(e.detail -| 8);
         var mods = modsFromState(e.state);
@@ -1791,6 +1796,17 @@ pub const Window = struct {
     /// The portal's parent-window form: `x11:` and the id in hex.
     pub fn exportHandle(self: *Window, buf: []u8) []const u8 {
         return std.fmt.bufPrint(buf, "x11:{x}", .{self.xwin}) catch "";
+    }
+
+    /// Where the window's content starts on screen, asked of the server so
+    /// it is right under any window manager (a reparenting one reports
+    /// frame-relative positions otherwise).
+    pub fn screenOrigin(self: *Window) ?types.LogicalPoint {
+        const p = self.plat;
+        var pos: [2]c_int = .{ 0, 0 };
+        var child: XWindow = 0;
+        if (p.x.XTranslateCoordinates(p.dpy, self.xwin, p.root, 0, 0, &pos[0], &pos[1], &child) == 0) return null;
+        return .{ .x = @as(f32, @floatFromInt(pos[0])) / p.scale, .y = @as(f32, @floatFromInt(pos[1])) / p.scale };
     }
 
     /// Suspend the X screen saver (MIT-SCREEN-SAVER) while any window asks.

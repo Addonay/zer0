@@ -10,6 +10,16 @@ const types = @import("app/types.zig");
 // Same top-level names as `src/root.zig`; keep the two lists in step.
 pub const run = app.runWindow;
 pub const runWith = app.runWindowWith;
+pub const Application = app.Application;
+pub const AppWindow = app.AppWindow;
+/// The real handle: a guest's calls go onto the host runtime's queue, which
+/// the host hands to `onStart` (see `hmr.abi.GuestVTable.on_start`).
+pub const Ui = app.Ui;
+pub const TimerId = app.ui_handle.TimerId;
+pub const FileDialogResult = app.services.FileDialogResult;
+pub const OpenResult = app.services.OpenResult;
+pub const NotificationId = app.services.NotificationId;
+pub const NotificationResult = app.services.NotificationResult;
 pub const WindowOptions = types.WindowOptions;
 pub const DragEvent = types.DragEvent;
 pub const MotionRequest = types.MotionRequest;
@@ -87,7 +97,19 @@ pub const platform = struct {
     };
 };
 
+/// The window system's plain types (events, keys, displays) for `onOsEvent`
+/// and service options; windows themselves belong to the host.
+pub const os = @import("os/types.zig");
+
 pub const app = struct {
+    pub const ui_handle = @import("app/ui_handle.zig");
+    pub const services = @import("app/services.zig");
+    pub const Ui = ui_handle.Ui;
+    /// A hot-reloaded guest runs in the single-window development host,
+    /// which opens no windows of its own accord and calls no hook that
+    /// hands these out; they are named so a guest's declarations compile.
+    pub const Application = opaque {};
+    pub const AppWindow = opaque {};
     pub const dark_theme = types.dark_theme;
     pub const light_theme = types.light_theme;
     pub const DragPhase = types.DragPhase;

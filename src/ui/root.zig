@@ -56,6 +56,7 @@ pub const owner = @import("owner.zig");
 pub const commands = @import("commands.zig");
 pub const Owner = owner.Owner;
 pub const drag_drop = @import("drag_drop.zig");
+pub const inspector = @import("inspector.zig");
 
 pub const Text = text.Text;
 pub const PaintList = custom_paint.PaintList;

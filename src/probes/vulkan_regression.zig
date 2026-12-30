@@ -859,6 +859,12 @@ fn countRegionLit(buf: []const u8, w: u32, x0: u32, y0: u32, x1: u32, y1: u32) s
     return .{ .red = red, .blue = blue, .lit = lit };
 }
 
+/// A sans face where the text system looks for one, so the suite runs on
+/// any distribution, not only where Noto sits in Fedora's directory.
+fn sansFont(io: std.Io, buf: []u8) ![]const u8 {
+    return zer0.app.default_fonts.findSans(io, buf) orelse error.NoSansFont;
+}
+
 fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, renderer: *renderer_mod.GpuRenderer) !void {
     const ui = zer0.ui;
     const reactive = zer0.reactive;
@@ -867,13 +873,15 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     var te = try renderer_mod.TextEngine.init(allocator, dev, 512, 512);
     defer te.deinit();
     te.bindRaster();
-    _ = try te.loadFontFile(io, "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "Noto Sans", false);
-    _ = try te.loadFontFile(io, "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf", "Noto Sans Arabic", false);
+    var sans_buf: [256]u8 = undefined;
+    const sans = try sansFont(io, &sans_buf);
+    _ = try te.loadFontFile(io, sans, "Noto Sans", false);
+    _ = try te.loadFontFile(io, zer0.app.default_fonts.findArabic(io, sans) orelse return error.NoArabicFont, "Noto Sans Arabic", false);
 
     {
         var small = try renderer_mod.TextEngine.init(allocator, dev, 32, 32);
         defer small.deinit();
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", allocator, .limited(32 * 1024 * 1024));
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, sans, allocator, .limited(32 * 1024 * 1024));
         defer allocator.free(bytes);
         _ = try small.loadFontMemory(bytes, .{ .family = "Probe", .weight = 600 });
         var probe = try renderer_mod.ShapedLabel.init(allocator, 16, 22);
@@ -1131,7 +1139,8 @@ fn runMilestoneF(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     // Shape a companion label once to confirm pose-only motion never reshapes text.
     var te = try renderer_mod.TextEngine.init(allocator, dev, 128, 128);
     defer te.deinit();
-    _ = try te.loadFontFile(io, "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "Noto Sans", false);
+    var sans_buf: [256]u8 = undefined;
+    _ = try te.loadFontFile(io, try sansFont(io, &sans_buf), "Noto Sans", false);
     var lbl = try renderer_mod.ShapedLabel.init(allocator, 16, 20);
     defer lbl.deinit();
     _ = try lbl.update(&te, .{ .text = "Pose", .font_size = 16, .line_height = 20 });
@@ -1716,7 +1725,8 @@ fn runMilestoneJ(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
     // Render Window 1 (workspace + Cozmic composer label + clipped list + popup palette) on real Vulkan!
     var te = try renderer_mod.TextEngine.init(allocator, dev, 256, 256);
     defer te.deinit();
-    _ = try te.loadFontFile(io, "/usr/share/fonts/google-noto/NotoSans-Regular.ttf", "Noto Sans", false);
+    var sans_buf: [256]u8 = undefined;
+    _ = try te.loadFontFile(io, try sansFont(io, &sans_buf), "Noto Sans", false);
     var comp_lbl = try renderer_mod.ShapedLabel.init(allocator, 16, 22);
     defer comp_lbl.deinit();
     _ = try comp_lbl.update(&te, .{ .text = composer.text(), .font_size = 16, .line_height = 22 });

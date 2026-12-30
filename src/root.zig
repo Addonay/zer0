@@ -114,6 +114,9 @@ test {
     _ = @import("tests/w9_widgets.zig");
     _ = @import("tests/images.zig");
     _ = @import("tests/drawing.zig");
+    _ = @import("tests/accessibility.zig");
+    _ = @import("tests/tooling.zig");
+    _ = @import("tests/faults.zig");
     _ = os;
     _ = testing;
 }

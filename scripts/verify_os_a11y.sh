@@ -8,7 +8,7 @@
 set -u
 cd "$(dirname "$0")/.."
 
-DIR=/tmp/zer0-a11y-test
+DIR=${ZER0_A11Y_DIR:-/tmp/zer0-a11y-test}
 DISPLAY_NUM=${ZER0_A11Y_DISPLAY:-147}
 PROBE=./zig-out/bin/zer0-a11y-probe
 CLIENT=$DIR/client
@@ -79,7 +79,7 @@ if zig build test-lib >"$DIR/unit.log" 2>&1; then
 else
     fail "zig build test-lib" "see $DIR/unit.log"
 fi
-if zig build install >"$DIR/build.log" 2>&1 && [ -x "$PROBE" ]; then pass "build examples and a11y-probe"; else fail "build" "see $DIR/build.log"; exit 1; fi
+if zig build install examples >"$DIR/build.log" 2>&1 && [ -x "$PROBE" ]; then pass "build examples and a11y-probe"; else fail "build" "see $DIR/build.log"; exit 1; fi
 # The runtime library is enough; no -dev package needed.
 LIBATSPI=$(ls /usr/lib/x86_64-linux-gnu/libatspi.so.0 /usr/lib64/libatspi.so.0 /usr/lib/libatspi.so.0 2>/dev/null | head -1)
 if gcc -O1 -o "$CLIENT" scripts/verify_os_a11y_client.c "$LIBATSPI" -lglib-2.0 -lgobject-2.0 2>"$DIR/cc.log"; then
@@ -99,6 +99,12 @@ if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none timeout 20 ./zig-out/bin/zer0-co
     pass "counter runs without a bus ($(( ($(date +%s%N) - T0) / 1000000 )) ms for 3 frames)"
 else
     fail "counter runs without a bus" "see $DIR/nobus.log"
+fi
+
+if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none timeout 30 ./zig-out/bin/zer0-counter --smoke --trace --lose-device >"$DIR/lose.log" 2>&1 && grep -q '^DEVICE recovered resets=1' "$DIR/lose.log" && grep -q '^presented 6 frames' "$DIR/lose.log"; then
+    pass "a lost GPU device is rebuilt and the counter keeps presenting"
+else
+    fail "a lost GPU device is rebuilt and the counter keeps presenting" "see $DIR/lose.log"
 fi
 
 echo "== private session bus and at-spi2-core"
@@ -166,17 +172,29 @@ check "Tab moves focus: state-changed:focused" "$DIR/watch.log" '^event StateCha
 check "Tab moves focus: focus event" "$DIR/watch.log" '^event Focus - 0 push button "Decrement"'
 check_not "no caret events for labels" "$DIR/watch.log" 'TextCaretMoved .* label'
 
+echo "== counter: screen coordinates on X11"
+xdotool windowmove "$WIN" 120 90 2>/dev/null
+sleep 0.4
+"$PROBE" tree >"$DIR/tree-moved.log" 2>&1
+check "the frame's screen position is where X11 put the window" "$DIR/tree-moved.log" '^obj 1 .* frame .*extents=0,0,[0-9]+,[0-9]+ screen=120,90'
+if awk '/"Increment"/ { split($0, a, "extents="); split(a[2], e, ","); split($0, b, "screen="); split(b[2], s, ","); ok = (s[1] == e[1] + 120 && s[2] + 0 == e[2] + 90) } END { exit !ok }' "$DIR/tree-moved.log"; then
+    pass "a node's screen extents add the window's origin"
+else
+    fail "a node's screen extents add the window's origin" "see $DIR/tree-moved.log"
+fi
+
 echo "== counter: libatspi (the library Orca uses)"
 if [ -n "$CLIENT" ]; then
     timeout 20 "$CLIENT" do Decrement 1000 >"$DIR/libatspi.log" 2>&1
-    check "libatspi walks the tree" "$DIR/libatspi.log" '^ok tree 12'
-    check "libatspi sees roles and names" "$DIR/libatspi.log" '^node 5 (push )?button "Increment" enabled focusable action=click'
-    check "libatspi finds parents and indices consistent" "$DIR/libatspi.log" '^node 5 label "1"'
+    # Plain layout rows and columns are not published, so controls sit right under the frame.
+    check "libatspi walks the tree" "$DIR/libatspi.log" '^ok tree 8'
+    check "libatspi sees roles and names" "$DIR/libatspi.log" '^node 2 (push )?button "Increment" enabled focusable action=click'
+    check "libatspi finds parents and indices consistent" "$DIR/libatspi.log" '^node 2 label "1"'
     check_not "libatspi: no consistency failures" "$DIR/libatspi.log" 'check-fail|^fail|WARNING'
     check "libatspi DoAction" "$DIR/libatspi.log" '^ok do "Decrement" -> 1'
     check "libatspi gets the name-change event" "$DIR/libatspi.log" '^event object:property-change:accessible-name 0 label "0"'
-    check "libatspi cache follows events: label reads 0" "$DIR/libatspi.log" '^node 5 label "0" enabled text="0"'
-    check "libatspi cache follows events: reset disabled again" "$DIR/libatspi.log" '^node 5 (push )?button "Reset counter" action=click'
+    check "libatspi cache follows events: label reads 0" "$DIR/libatspi.log" '^node 2 label "0" enabled text="0"'
+    check "libatspi cache follows events: reset disabled again" "$DIR/libatspi.log" '^node 2 (push )?button "Reset counter" action=click'
     timeout 20 "$CLIENT" listen 2500 >"$DIR/libatspi-listen.log" 2>&1 &
     PIDS+=($!)
     wait_for "$DIR/libatspi-listen.log" '^listening' 5
@@ -253,6 +271,52 @@ wait_for "$DIR/cwatch.log" '^ok watch' 6
 check "setting CurrentValue moves the slider" "$DIR/ctree2.log" ' slider "Master Output Level" .* value=30'
 check "value change event" "$DIR/cwatch.log" '^event PropertyChange accessible-value 0 slider'
 check "DoAction toggles the checkbox" "$DIR/cwatch.log" '^event StateChanged checked 0 check box "Enable automatic snapshots"'
+stop_app
+
+echo "== windows: every window published, title changes"
+if start_app zer0-windows "$DIR/windows.log" --trace; then pass "windows registered"; else fail "windows registered" "see $DIR/windows.log"; fi
+"$PROBE" watch --ms 4000 >"$DIR/wwatch.log" 2>&1 &
+PIDS+=($!)
+wait_for "$DIR/wwatch.log" '^watching' 5
+"$PROBE" do "New document" >"$DIR/wdo.log" 2>&1
+check "DoAction opens a document window" "$DIR/wdo.log" 'ok do "New document" -> true'
+for ((i = 0; i < 40; i++)); do "$PROBE" tree 2>/dev/null | grep -q 'frame "Document 1"' && break; sleep 0.1; done
+"$PROBE" do Change >"$DIR/wdo2.log" 2>&1
+wait_for "$DIR/wwatch.log" '^ok watch' 6
+"$PROBE" tree >"$DIR/wtree.log" 2>&1
+check "the main window is published" "$DIR/wtree.log" '^obj 1 .* frame "zer0 windows"'
+check "the document window is published" "$DIR/wtree.log" '^obj 1 .* frame "\*Document 1"'
+check "the document's controls hang under its frame" "$DIR/wtree.log" '^obj 2 .* push button "Change"'
+check "a new window is announced" "$DIR/wwatch.log" '^event Create - 0 frame'
+check "a changed title is announced" "$DIR/wwatch.log" '^event PropertyChange accessible-name 0 frame "\*Document 1"'
+check "parents and indices agree across windows" "$DIR/wtree.log" '^check parents and indices consistent'
+stop_app
+
+echo "== widgets gallery: relations, editing, tables, selection, collection"
+if start_app zer0-widgets "$DIR/gallery.log" --trace --size=1400x1000; then pass "widgets registered"; else fail "widgets registered" "see $DIR/gallery.log"; fi
+"$PROBE" tree >"$DIR/gtree.log" 2>&1
+check "the form field's entry is named by its caption" "$DIR/gtree.log" ' entry "Display name" .*ifaces=Accessible,Component,Action,Text,EditableText'
+check "the table exposes Table and Selection" "$DIR/gtree.log" ' table "Files" .*ifaces=Accessible,Component,Selection,Table,Collection'
+check "table cells expose TableCell" "$DIR/gtree.log" ' table cell "" .*TableCell'
+check "the frame exposes Collection" "$DIR/gtree.log" '^obj 1 .* frame .*ifaces=Accessible,Component,Collection'
+check_not "no unnamed plain panels" "$DIR/gtree.log" ' panel "" states=0x[0-9a-f]* ifaces=Accessible,Component extents'
+check "parents and indices agree" "$DIR/gtree.log" '^check parents and indices consistent'
+if [ -n "$CLIENT" ]; then
+    timeout 30 "$CLIENT" gallery >"$DIR/gallery-client.log" 2>&1
+    check "libatspi: labelled by the caption" "$DIR/gallery-client.log" '^relation 2 label "Display name"'
+    check "libatspi: described by the problem" "$DIR/gallery-client.log" '^relation 18 alert "A name is needed\."'
+    check "libatspi: description is the problem" "$DIR/gallery-client.log" '^description "A name is needed\."'
+    check "libatspi: EditableText inserts" "$DIR/gallery-client.log" '^text after insert "Ada"'
+    check "libatspi: the problem is announced when it comes back" "$DIR/gallery-client.log" '^event object:announcement 2 .* says "A name is needed\."'
+    check "libatspi: rows not built count" "$DIR/gallery-client.log" '^table rows=401 columns=3 column0="Name"'
+    check "libatspi: a cell by row and column" "$DIR/gallery-client.log" '^table cell at 1,0 table cell'
+    check "libatspi: a cell knows its position" "$DIR/gallery-client.log" '^cell position 1,0'
+    check "libatspi: Selection reports the chosen tree item" "$DIR/gallery-client.log" '^selected child tree item "README.md"'
+    check "libatspi: a tree item knows its place among its siblings" "$DIR/gallery-client.log" '^selected child attributes posinset=2 setsize=2'
+    check "libatspi: Collection finds headings" "$DIR/gallery-client.log" '^collection headings [1-9]'
+    check "libatspi: gallery checks ran" "$DIR/gallery-client.log" '^ok gallery'
+    check_not "libatspi: no failures" "$DIR/gallery-client.log" '^fail|WARNING'
+fi
 stop_app
 
 echo "== counter on Wayland (headless sway)"

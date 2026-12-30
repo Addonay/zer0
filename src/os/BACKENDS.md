@@ -101,6 +101,7 @@ pub fn setParent(self: *Window, parent: ?*os.Window) void
 pub fn exportHandle(self: *Window, buf: []u8) []const u8          // portal parent handle
 pub fn setIdleInhibit(self: *Window, on: bool) types.IdleInhibit
 pub fn activateWith(self: *Window, token: []const u8) void
+pub fn screenOrigin(self: *Window) ?types.LogicalPoint            // content origin on screen
 ```
 
 `win.id` is the `WindowId` to put on events; `win.state` is the live state.
@@ -113,6 +114,14 @@ pub fn activateWith(self: *Window, token: []const u8) void
   with the title, limits, icon, parent and mode it had, then reports
   `.visible`, `.focus` and `.frame` as for a new window. Requests made while
   hidden are kept. The application must not wait for `.frame` while hidden.
+- `screenOrigin` asks the window system where the content area starts on
+  screen, for screen-reader coordinates: X11 translates (0, 0) to the root
+  window each time, which is right under any window manager; Wayland never
+  says and returns null.
+- On Wayland, `show` reports the first configure at the scale the
+  compositor prefers: with more than one output it waits up to 60 ms for
+  `preferred_scale`/`preferred_buffer_scale`; scales worked out from an
+  output's sizes are rounded to the protocol's 1/120 steps.
 
 ## Desktop services
 
