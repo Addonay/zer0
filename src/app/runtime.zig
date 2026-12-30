@@ -28,6 +28,7 @@ const ui_handle = @import("ui_handle.zig");
 
 const types = @import("types.zig");
 const log = std.log.scoped(.zer0);
+const debug = @import("debug.zig");
 pub const MotionRequest = types.MotionRequest;
 pub const OsDropEvent = types.OsDropEvent;
 pub const TouchEventKind = types.TouchEventKind;
@@ -192,6 +193,12 @@ pub fn UiRuntime(comptime App: type) type {
         last_rebuild_error: ?anyerror = null,
         /// The last error an effect returned.
         last_effect_error: ?anyerror = null,
+        /// The report of the last failed build or commit (`lastDiagnostic`).
+        diagnostic_buf: [1024]u8 = undefined,
+        diagnostic_len: usize = 0,
+        /// Why the last rebuild ran, kept while `zer0.debug.rebuilds` is on.
+        rebuild_reason_buf: [256]u8 = undefined,
+        rebuild_reason_len: usize = 0,
         /// The focused field's caret blink; the window's own focus gates it.
         caret_blink: caret_mod.Blink = .{},
         window_focused: bool = true,
@@ -366,6 +373,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.last_target_is_srgb = false;
             self.last_rebuild_error = null;
             self.last_effect_error = null;
+            self.diagnostic_len = 0;
+            self.rebuild_reason_len = 0;
             if (self.owns_graph) self.graph.setErrorHandler(self, onGraphError);
             self.caret_blink = .{};
             self.window_focused = true;
@@ -980,11 +989,20 @@ pub fn UiRuntime(comptime App: type) type {
         ///   edges remain completely intact.
         /// - Drag cancel action is captured before swapping `actions` and fired afterward.
         pub fn rebuildAndCommit(self: *Self) !void {
+            var diag: ui.errors.Diagnostic = .{};
+            self.rebuildAndCommitWith(&diag) catch |err| {
+                self.reportFailure(err, &diag);
+                return err;
+            };
+        }
+
+        fn rebuildAndCommitWith(self: *Self, diag: *ui.errors.Diagnostic) !void {
             if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
             var rctx: RecorderCtx = .{ .alloc = self.allocator };
             defer rctx.pending.deinit(self.allocator);
 
-            var diag: ui.errors.Diagnostic = .{};
+            self.host.reconciler.diagnostic.clear();
+            self.graph.diagnostic.clear();
             self.host.staged.base_path = ui.widget.root_path;
             self.widgets.changed = false;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
@@ -992,17 +1010,22 @@ pub fn UiRuntime(comptime App: type) type {
             self.owners.beginBuild();
             errdefer self.owners.abortBuild();
 
-            var v = ui.View(Action).root(&self.host.staged, self.graph, &diag, .{
+            var v = ui.View(Action).root(&self.host.staged, self.graph, diag, .{
                 .ctx = &rctx,
                 .record_fn = RecorderCtx.record,
             });
             self.stats.builder_runs += 1;
-            self.app.view(&v) catch |err| {
-                self.last_rebuild_error = err;
-                if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
-                return err;
-            };
-            try widgets_mod.buildToasts(self, &v);
+            {
+                // Writing a cell while building is a mistake the graph reports.
+                const build_phase = reactive.phase.Guard.enter(&self.graph.phase, .build);
+                defer build_phase.exit();
+                self.app.view(&v) catch |err| {
+                    self.last_rebuild_error = err;
+                    if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
+                    return err;
+                };
+                try widgets_mod.buildToasts(self, &v);
+            }
             self.host.staged.end();
 
             var next_actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty;
@@ -1101,6 +1124,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_rebuild = false;
             self.needs_paint = true;
             self.last_rebuild_error = null;
+            self.diagnostic_len = 0;
         }
 
         /// Flush every guest-owned reactive node, scope callback, canvas paint
@@ -1173,13 +1197,23 @@ pub fn UiRuntime(comptime App: type) type {
         /// Rebuild ONLY one dirty child `v.scope(...)` without rerunning root or
         /// unrelated sibling scopes. Pre-reserves all swap maps before commit.
         fn rebuildChildScope(self: *Self, anchor: ui.ids.MountId) !void {
+            var diag: ui.errors.Diagnostic = .{};
+            self.rebuildChildScopeWith(anchor, &diag) catch |err| {
+                self.reportFailure(err, &diag);
+                return err;
+            };
+        }
+
+        fn rebuildChildScopeWith(self: *Self, anchor: ui.ids.MountId, diag: *ui.errors.Diagnostic) !void {
             const sc_ptr = self.scheduler.findByAnchorMut(anchor) orelse return;
             const build_fn = sc_ptr.build_fn orelse return;
             const ctx = sc_ptr.ctx;
 
             var rctx: RecorderCtx = .{ .alloc = self.allocator };
             defer rctx.pending.deinit(self.allocator);
-            var diag: ui.errors.Diagnostic = .{};
+            self.host.reconciler.diagnostic.clear();
+            self.graph.diagnostic.clear();
+            if (debug.rebuilds) self.noteRebuild(anchor, self.changedRead(sc_ptr.reads.items));
 
             self.host.staged.base_path = if (self.host.tree.getPropsConst(anchor)) |np| np.path else ui.widget.root_path;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
@@ -1188,11 +1222,15 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.owners.abortBuild();
 
             self.stats.scope_builder_runs += 1;
-            build_fn(ctx, &self.host.staged, self.graph, @ptrCast(&diag), 0, &rctx, RecorderCtx.record) catch |err| {
-                sc_ptr.failed_commits += 1;
-                self.last_rebuild_error = err;
-                return err;
-            };
+            {
+                const build_phase = reactive.phase.Guard.enter(&self.graph.phase, .build);
+                defer build_phase.exit();
+                build_fn(ctx, &self.host.staged, self.graph, @ptrCast(diag), 0, &rctx, RecorderCtx.record) catch |err| {
+                    sc_ptr.failed_commits += 1;
+                    self.last_rebuild_error = err;
+                    return err;
+                };
+            }
             self.host.staged.end();
 
             try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(self.host.staged.nodes.items.len));
@@ -1231,6 +1269,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = anchor });
             self.stats.commits += 1;
             self.needs_paint = true;
+            self.diagnostic_len = 0;
         }
 
         fn flushDirtyScopes(self: *Self) !void {
@@ -1239,6 +1278,12 @@ pub fn UiRuntime(comptime App: type) type {
             }
             if (self.widgets.changed) self.needs_rebuild = true;
             if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
+                if (debug.rebuilds) self.noteRebuild(null, if (self.widgets.changed)
+                    "a widget's own state changed"
+                else if (self.needs_rebuild)
+                    "a rebuild was asked for"
+                else
+                    self.changedRead(self.scheduler.rootScopeMut().?.reads.items));
                 try self.rebuildAndCommit();
                 return;
             }
@@ -2956,6 +3001,59 @@ pub fn UiRuntime(comptime App: type) type {
             if (!self.graph.hasDirtyWork()) return;
             _ = self.graph.flushBindings() catch |err| self.reportGraphError(reactive.ids.NodeId.invalid(), err);
             self.stats.effect_runs += self.graph.flushEffectsGuarded();
+        }
+
+        // ---- diagnostics ----
+
+        /// The report of the last failed build or commit, empty when the
+        /// last build succeeded.
+        pub fn lastDiagnostic(self: *const Self) []const u8 {
+            return self.diagnostic_buf[0..self.diagnostic_len];
+        }
+
+        /// Why the last rebuild ran, while `zer0.debug.rebuilds` is on.
+        pub fn lastRebuildReason(self: *const Self) []const u8 {
+            return self.rebuild_reason_buf[0..self.rebuild_reason_len];
+        }
+
+        /// Turn a failed build or commit into a report for a person and log
+        /// it: the view's diagnostic, the reconciler's or the graph's,
+        /// whichever recorded something.
+        fn reportFailure(self: *Self, err: anyerror, view_diag: *const ui.errors.Diagnostic) void {
+            var path_buf: [256]u8 = undefined;
+            const text = blk: {
+                inline for (.{ view_diag, &self.host.reconciler.diagnostic }) |d| {
+                    if (d.kind != .none) {
+                        const path = if (d.parent.isValid()) self.host.tree.formatPath(d.parent, &path_buf) else "";
+                        break :blk ui.errors.render(d, err, path, &self.diagnostic_buf);
+                    }
+                }
+                if (self.graph.diagnostic.kind != .none) break :blk self.graph.diagnostic.render(err, &self.diagnostic_buf);
+                break :blk ui.errors.render(&.{}, err, "", &self.diagnostic_buf);
+            };
+            self.diagnostic_len = text.len;
+            log.warn("{s}", .{text});
+        }
+
+        /// The first value a scope read whose revision moved, as a reason.
+        fn changedRead(self: *Self, reads: []const reactive.ids.ReadEntry) []const u8 {
+            for (reads) |r| {
+                const rec = self.graph.resolveNodeConst(r.producer) orelse continue;
+                if (rec.value_rev == r.observed_rev) continue;
+                const name = self.graph.getDebugName(r.producer) orelse @tagName(rec.kind);
+                return std.fmt.bufPrint(&self.rebuild_reason_buf, "{s} #{d} changed (revision {d} -> {d})", .{ name, r.producer.slot, r.observed_rev, rec.value_rev }) catch "a value it read changed";
+            }
+            return "a value it read changed";
+        }
+
+        fn noteRebuild(self: *Self, anchor: ?ui.ids.MountId, why: []const u8) void {
+            var path_buf: [192]u8 = undefined;
+            const where = if (anchor) |a| self.host.tree.formatPath(a, &path_buf) else "root";
+            var tmp: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&tmp, "rebuild {s}: {s}", .{ where, why }) catch "rebuild";
+            @memcpy(self.rebuild_reason_buf[0..line.len], line);
+            self.rebuild_reason_len = line.len;
+            std.debug.print("zer0: {s}\n", .{line});
         }
 
         /// Where a committed build's new owners find their mounts.

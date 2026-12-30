@@ -125,6 +125,43 @@ pub const Diagnostic = struct {
         );
     }
 
+    /// How to fix it.
+    pub fn remedy(self: *const Diagnostic) []const u8 {
+        return switch (self.kind) {
+            .none => "",
+            .cycle_detected => "break the cycle: one of these values must not read the others",
+            .write_during_build => "send an action, or derive the value with a Memo",
+            .graph_access_in_equality => "an equality function may only compare its two values",
+            .reentrant_commit => "post an action from the effect (Ui.send) instead of writing",
+            .stale_handle => "the cell or memo was disposed with its owner; keep handles only as long as it lives",
+            .type_mismatch => "use one type per remembered key",
+            .duplicate_key => "give each one its own key",
+            .non_finite_value => "check the value before writing it",
+            .retry_limit_exceeded => "the external store keeps changing; snapshot it less often",
+        };
+    }
+
+    /// A report for a person: what, in which phase, and how to fix it.
+    pub fn render(self: *const Diagnostic, err: anyerror, buf: []u8) []const u8 {
+        var w = std.Io.Writer.fixed(buf);
+        self.renderTo(err, &w) catch {};
+        return w.buffered();
+    }
+
+    fn renderTo(self: *const Diagnostic, err: anyerror, w: *std.Io.Writer) !void {
+        try w.print("zer0: {s} ({s})\n", .{ @tagName(self.kind), @errorName(err) });
+        if (self.phase != .idle) try w.print("  phase:  {s}\n", .{@tagName(self.phase)});
+        if (self.node.isValid()) try w.print("  node:   #{d}\n", .{self.node.slot});
+        if (self.cycle_len > 0) {
+            try w.writeAll("  cycle: ");
+            for (self.cyclePath()) |n| try w.print(" #{d}", .{n.slot});
+            try w.writeAll("\n");
+        }
+        if (self.message_len > 0) try w.print("  detail: {s}\n", .{self.message()});
+        const fix = self.remedy();
+        if (fix.len > 0) try w.print("  fix:    {s}\n", .{fix});
+    }
+
     pub fn recordTypeMismatch(
         self: *Diagnostic,
         scope: ids.ScopeId,

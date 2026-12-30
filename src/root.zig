@@ -69,6 +69,8 @@ pub const surface = @import("surface/root.zig");
 
 /// Allocation counters for tests and benchmarks.
 pub const metrics = utils.metrics;
+/// Switches for watching the runtime: `zer0.debug.rebuilds = true`.
+pub const debug = @import("app/debug.zig");
 /// Drive an app in a test without a window: `zer0.testing.Harness(App)`.
 pub const testing = @import("testing.zig");
 

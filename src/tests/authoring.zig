@@ -537,3 +537,68 @@ test "one cell feeds two windows on a shared graph, and closing one frees only i
     try std.testing.expect(graph.live_nodes < nodes_before);
     try std.testing.expectEqual(@as(i64, 8), try doc.get());
 }
+
+// ---- diagnostics ----
+
+const Broken = struct {
+    pub const Action = union(enum) { dup, write };
+    dup: reactive.Cell(bool),
+    write_in_view: bool = false,
+    count: reactive.Cell(i64),
+
+    pub fn init(graph: *reactive.Graph) !Broken {
+        return .{ .dup = try .create(graph, false), .count = try .create(graph, 0) };
+    }
+    pub fn view(self: *Broken, v: *ui.View(Action)) !void {
+        var col = try v.column(.list, .{});
+        try col.label(.row, "one", .{});
+        if (try v.read(self.dup)) try col.label(.row, "two", .{});
+        if (self.write_in_view) try self.count.set(1);
+        try col.button(.go, .{ .label = "Go", .activate = .dup });
+    }
+    pub fn onAction(self: *Broken, act: Action) !void {
+        switch (act) {
+            .dup => try self.dup.set(true),
+            .write => {},
+        }
+    }
+};
+
+test "a failed build is reported with the parent path, the cause and a remedy" {
+    var h = try Harness(Broken).init(std.testing.allocator, std.testing.io, .init(200, 200));
+    defer h.deinit();
+    try std.testing.expectEqualStrings("", h.rt.lastDiagnostic());
+    try std.testing.expectError(error.DuplicateKey, h.click(.go));
+    const report = h.rt.lastDiagnostic();
+    try std.testing.expect(std.mem.indexOf(u8, report, "two siblings have the same key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, ".list") != null);
+    try std.testing.expect(std.mem.indexOf(u8, report, "Key.item") != null);
+    // The previous tree is still shown.
+    try h.expectShown(.go);
+
+    try h.app().dup.set(false);
+    h.app().write_in_view = true;
+    try std.testing.expectError(error.WriteDuringBuild, h.frame());
+    try std.testing.expect(std.mem.indexOf(u8, h.rt.lastDiagnostic(), "send an action") != null);
+    h.app().write_in_view = false;
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    try std.testing.expectEqualStrings("", h.rt.lastDiagnostic());
+}
+
+test "zer0.debug.rebuilds says which scope rebuilt and why" {
+    const debug = @import("../app/debug.zig");
+    var h = try Harness(Panels).initWith(std.testing.allocator, std.testing.io, .init(300, 300), {});
+    defer h.deinit();
+    debug.rebuilds = true;
+    defer debug.rebuilds = false;
+    try h.click(.{ .a, .toggle });
+    try h.frame();
+    const why = h.rt.lastRebuildReason();
+    try std.testing.expect(std.mem.indexOf(u8, why, "rebuild ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, ".a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, "cell") != null);
+    try h.click(.hide);
+    try h.frame();
+    try std.testing.expect(std.mem.startsWith(u8, h.rt.lastRebuildReason(), "rebuild root: cell"));
+}
