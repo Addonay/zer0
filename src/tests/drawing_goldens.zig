@@ -299,3 +299,31 @@ test "golden: a custom shader material (the two-texture foil) drawn through View
     try h.frame();
     try goldens.expectGolden(&h, "material_foil");
 }
+
+const Glass = struct {
+    pub const Action = union(enum) { none };
+
+    pub fn init(_: *zer0.Graph) !Glass {
+        return .{};
+    }
+
+    pub fn view(_: *Glass, v: *zer0.View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var stripes = try root.row(.stripes, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        for (0..10) |i| _ = try stripes.column(i, .{ .flex_grow = 1, .background = .val(if (i % 2 == 0) .rgbHex(0xff006e, 1) else .rgbHex(0x3a86ff, 1)) });
+        _ = try root.column(.pane, .{ .position = .absolute, .inset = .{ .left = 30, .top = 30 }, .width = .{ .px = 180 }, .height = .{ .px = 90 }, .corner_radius = 20, .continuous_corners = true, .backdrop_blur = 10, .glass_tint = .val(.rgbHex(0xffffff, 0.2)), .border_width = 1, .border_color = .val(.rgbHex(0xffffff, 0.5)) });
+        _ = try root.column(.soft, .{ .position = .absolute, .inset = .{ .left = 240, .top = 40 }, .width = .{ .px = 90 }, .height = .{ .px = 70 }, .corner_radius = 12, .content_blur = 4, .background = .val(.rgbHex(0xffffff, 1)) });
+    }
+
+    pub fn onAction(_: *Glass, _: Action) !void {}
+};
+
+test "golden: backdrop blur, glass tint and content blur on plain containers" {
+    const a = std.testing.allocator;
+    var g = try goldens.Gpu.init(a);
+    defer g.deinit(a);
+    var h = try zer0.testing.Harness(Glass).initOn(a, std.testing.io, g.dev, .init(360, 150), {});
+    defer h.deinit();
+    try h.frame();
+    try goldens.expectGolden(&h, "glass");
+}
