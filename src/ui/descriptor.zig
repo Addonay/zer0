@@ -7,6 +7,7 @@ const source_loc = @import("source_loc.zig");
 const props_mod = @import("props.zig");
 const semantics_mod = @import("semantics.zig");
 const custom_paint = @import("custom_paint.zig");
+const image_source = @import("image_source.zig");
 const widget = @import("widget.zig");
 const owner_mod = @import("owner.zig");
 const commands_mod = @import("commands.zig");
@@ -82,10 +83,34 @@ pub const VirtualRowBuildFn = *const fn (ctx: ?*anyopaque, staged: *StagedTree, 
 /// Opaque custom canvas paint callback recorded on `StagedTree` when an app uses `v.canvasWith(...)`.
 pub const CanvasPaintFn = *const fn (ctx: ?*anyopaque, paint: *custom_paint.PaintList) anyerror!void;
 
+/// Whether a point in canvas coordinates is on the canvas for the pointer.
+pub const CanvasHitFn = *const fn (ctx: ?*anyopaque, local: @import("../core/root.zig").geometry.Point) bool;
+
 pub const StagedCanvas = struct {
     node_index: u32,
     ctx: ?*anyopaque = null,
     paint_fn: CanvasPaintFn,
+    /// Presses count only on what the canvas painted.
+    hit_painted: bool = false,
+    /// Decides presses instead, with the same `ctx`.
+    hit_fn: ?CanvasHitFn = null,
+};
+
+/// An image node's source, recorded by `v.image(...)`. Paths and copied bytes
+/// live in `StagedTree.text_arena` until the runtime hands them to its cache.
+pub const StagedImage = struct {
+    node_index: u32,
+    source: image_source.Source,
+    key: u64,
+};
+
+/// A node drawn through a custom material, recorded by `v.material(...)`.
+/// Uniform bytes and texture sources live in `StagedTree.text_arena`.
+pub const StagedMaterial = struct {
+    node_index: u32,
+    id: u16,
+    uniforms: []const u8,
+    textures: []const image_source.Source,
 };
 
 /// The stable id of the item at a list index, so the list can find an item
@@ -212,6 +237,10 @@ pub const StagedTree = struct {
     canvases: std.ArrayList(StagedCanvas) = .empty,
     /// Virtual grids registered during this build epoch.
     virtual_grids: std.ArrayList(StagedVirtualGrid) = .empty,
+    /// Image sources registered during this build epoch.
+    images: std.ArrayList(StagedImage) = .empty,
+    /// Material nodes registered during this build epoch.
+    materials: std.ArrayList(StagedMaterial) = .empty,
     /// Active read-collection target (0 = root `reads`, >0 = index+1 into `scopes`).
     active_scope_target: usize = 0,
     /// Whether this build called a live `read(...)` creating structural dependencies.
@@ -249,6 +278,8 @@ pub const StagedTree = struct {
         self.virtual_lists.deinit(self.allocator);
         self.canvases.deinit(self.allocator);
         self.virtual_grids.deinit(self.allocator);
+        self.images.deinit(self.allocator);
+        self.materials.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -266,6 +297,8 @@ pub const StagedTree = struct {
         self.virtual_lists.clearRetainingCapacity();
         self.canvases.clearRetainingCapacity();
         self.virtual_grids.clearRetainingCapacity();
+        self.images.clearRetainingCapacity();
+        self.materials.clearRetainingCapacity();
         self.active_scope_target = 0;
         self.structural_reads = 0;
 

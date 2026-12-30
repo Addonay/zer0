@@ -177,6 +177,32 @@ pub const Mat4 = struct {
         return out;
     }
 
+    /// Rotation about the x axis: positive turns the top edge away from
+    /// the viewer once a `perspective` is applied.
+    pub fn rotationX(rad: f64) Mat4 {
+        const c = @cos(rad);
+        const s = @sin(rad);
+        var out = identity;
+        out.m[5] = c;
+        out.m[6] = s;
+        out.m[9] = -s;
+        out.m[10] = c;
+        return out;
+    }
+
+    /// Rotation about the y axis: positive turns the right edge away from
+    /// the viewer once a `perspective` is applied.
+    pub fn rotationY(rad: f64) Mat4 {
+        const c = @cos(rad);
+        const s = @sin(rad);
+        var out = identity;
+        out.m[0] = c;
+        out.m[2] = -s;
+        out.m[8] = s;
+        out.m[10] = c;
+        return out;
+    }
+
     pub fn perspective(depth_d: f64) Mat4 {
         var out = identity;
         if (depth_d > 1e-4) out.m[11] = -1.0 / depth_d;
@@ -291,6 +317,20 @@ test "radii normalize proportionally, blur halo uses ceil(3*sigma*scale), and Ma
     const back = unprojectWithHomography(inv, proj.x, proj.y).?;
     try std.testing.expectApproxEqAbs(@as(f64, 15), back.x, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 25), back.y, 1e-9);
+
+    // Tilted with perspective: the far edge shrinks, and the inverse
+    // homography still finds the local point a screen point came from.
+    const tilt = Mat4.translation(100, 100, 0).mul(Mat4.perspective(400)).mul(Mat4.rotationY(0.6));
+    const near = tilt.projectPoint2D(-50, 40).?;
+    const far = tilt.projectPoint2D(50, 40).?;
+    try std.testing.expect(near.w < 1 and far.w > 1);
+    try std.testing.expect(@abs(far.y - 100) < @abs(near.y - 100));
+    const tinv = tilt.inverseHomography2D().?;
+    const tback = unprojectWithHomography(tinv, far.x, far.y).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 50), tback.x, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 40), tback.y, 1e-9);
+    const top = Mat4.perspective(400).mul(Mat4.rotationX(0.6)).projectPoint2D(0, -50).?;
+    try std.testing.expect(top.w > 1);
 
     // Singular matrix rejects inverse.
     try std.testing.expect(Mat4.scaling(0, 1, 1).inverseHomography2D() == null);

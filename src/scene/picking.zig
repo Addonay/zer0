@@ -32,6 +32,7 @@ pub fn hitTestSnapshotDetailed(snap: *snapshot_mod.SceneSnapshot, sx: f64, sy: f
         if (layer.transform_id.isValid()) {
             const local = snap.transforms.screenToLocal(layer.transform_id, sx, sy) orelse continue;
             if (local.x >= 0 and local.y >= 0 and local.x < layer.width and local.y < layer.height) {
+                if (layer.hit_fn) |f| if (!f(layer.hit_ctx, @floatCast(local.x), @floatCast(local.y))) continue;
                 return .{
                     .mount = layer.mount,
                     .local_point = geometry.Point.init(@floatCast(local.x), @floatCast(local.y)),
@@ -39,6 +40,7 @@ pub fn hitTestSnapshotDetailed(snap: *snapshot_mod.SceneSnapshot, sx: f64, sy: f
                 };
             }
         } else if (sx >= layer.x and sy >= layer.y and sx < layer.x + layer.width and sy < layer.y + layer.height) {
+            if (layer.hit_fn) |f| if (!f(layer.hit_ctx, @floatCast(sx - layer.x), @floatCast(sy - layer.y))) continue;
             return .{
                 .mount = layer.mount,
                 .local_point = geometry.Point.init(@floatCast(sx - layer.x), @floatCast(sy - layer.y)),

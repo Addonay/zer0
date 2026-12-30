@@ -22,6 +22,8 @@ pub const ui_glyph_frag align(4) = @embedFile("spv_ui_glyph_frag").*;
 pub const ui_blur_frag align(4) = @embedFile("spv_ui_blur_frag").*;
 pub const ui_downsample_frag align(4) = @embedFile("spv_ui_downsample_frag").*;
 pub const ui_foil_frag align(4) = @embedFile("spv_ui_foil_frag").*;
+/// The two-texture foil as a `View.material` shader, for tests and as an example.
+pub const ui_material_foil_frag align(4) = @embedFile("spv_ui_material_foil_frag").*;
 
 pub const fullscreen_vert align(4) = @embedFile("spv_fullscreen_vert").*;
 pub const card_frag align(4) = @embedFile("spv_card_frag").*;
@@ -96,6 +98,7 @@ test "all native Zig SPIR-V shaders pass structural validator, reflection, and H
         .{ .name = "ui_blur_frag", .bytes = &ui_blur_frag, .model = .fragment, .entry = "main" },
         .{ .name = "ui_downsample_frag", .bytes = &ui_downsample_frag, .model = .fragment, .entry = "main" },
         .{ .name = "ui_foil_frag", .bytes = &ui_foil_frag, .model = .fragment, .entry = "main" },
+        .{ .name = "ui_material_foil_frag", .bytes = &ui_material_foil_frag, .model = .fragment, .entry = "main" },
         .{ .name = "fullscreen_vert", .bytes = &fullscreen_vert, .model = .vertex, .entry = "main" },
         .{ .name = "card_frag", .bytes = &card_frag, .model = .fragment, .entry = "main" },
         .{ .name = "solid_color_frag", .bytes = &solid_color_frag, .model = .fragment, .entry = "main" },
@@ -134,6 +137,13 @@ test "all native Zig SPIR-V shaders pass structural validator, reflection, and H
         defer info.deinit();
         try spirv.checkModuleUniformAbi(abi.ClipUniforms, &info, 0, 1);
         try spirv.checkModuleUniformAbi(abi.FoilParams, &info, 0, 2);
+    }
+    {
+        var info = try reflect.reflect(alloc, std.mem.bytesAsSlice(u32, &ui_material_foil_frag));
+        defer info.deinit();
+        try spirv.checkModuleUniformAbi(abi.ClipUniforms, &info, 0, 1);
+        try spirv.checkModuleUniformAbi(abi.FoilParams, &info, 0, 2);
+        for (0..4) |b| try std.testing.expect(info.findBinding(1, @intCast(b)) != null);
     }
     {
         var info = try reflect.reflect(alloc, std.mem.bytesAsSlice(u32, &rounded_rect_frag));

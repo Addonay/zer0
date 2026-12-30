@@ -60,6 +60,7 @@ pub fn build(b: *std.Build) !void {
         .{ .import_name = "spv_ui_blur_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_blur_frag" },
         .{ .import_name = "spv_ui_downsample_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_downsample_frag" },
         .{ .import_name = "spv_ui_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_foil_frag" },
+        .{ .import_name = "spv_ui_material_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_material_foil_frag" },
         .{ .import_name = "spv_fullscreen_vert", .file = "src/renderer/shaders/standalone.zig", .stage = "fullscreen_vert" },
         .{ .import_name = "spv_card_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "card_frag" },
         .{ .import_name = "spv_solid_color_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "solid_color_frag" },
@@ -97,6 +98,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "gallery", .shader = false },
         .{ .name = "desktop", .shader = false },
         .{ .name = "motion-lab", .shader = false },
+        .{ .name = "drawing", .shader = false },
     }) |spec| {
         // Every example is one self-contained file. Shader examples compile it
         // twice: once for the window and once for each SPIR-V fragment stage.

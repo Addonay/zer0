@@ -1734,6 +1734,7 @@ pub const MotionHost = struct {
             if (op.gradient) |g| copy.gradient = switch (g) {
                 .linear => |l| .{ .linear = .{ .start = l.start, .end = l.end, .stops = try a.dupe(scene.gradient.Stop, l.stops) } },
                 .radial => |l| .{ .radial = .{ .center = l.center, .radius = l.radius, .stops = try a.dupe(scene.gradient.Stop, l.stops) } },
+                .conic => |l| .{ .conic = .{ .center = l.center, .start_angle = l.start_angle, .stops = try a.dupe(scene.gradient.Stop, l.stops) } },
                 .mesh => g,
             };
             if (op.particles.len > 0) copy.particles = try a.dupe(scene.paint_record.Particle, op.particles);

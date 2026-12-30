@@ -93,9 +93,11 @@ pub const FrameUniforms = extern struct {
 };
 
 /// Fragment-stage nested rounded-clip uniform block (`set=0, binding=1`).
-/// Each clip stores local bounds, corner radii, and two inverse affine rows.
+/// Each clip stores local bounds, corner radii (negative for continuous
+/// corners), and the three rows of its inverse homography.
 pub const ClipUniforms = extern struct {
-    slots: [6][4][4]f32 = @splat(@splat(@splat(0))),
+    /// Per slot: rect, radii, inverse rows x, y and w.
+    slots: [6][5][4]f32 = @splat(@splat(@splat(0))),
 
     pub fn eql(a: ClipUniforms, b: ClipUniforms) bool {
         return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
@@ -110,7 +112,12 @@ pub const UiVertex = extern struct {
     color: [4]f32, // loc 2: linear premultiplied RGBA
     params: [4]f32, // loc 3: TL, TR, BR, BL radii for shape and image shaders
     rect_local: [4]f32, // loc 4: (center_x, center_y, half_w, half_h) in physical px
-    clip_rrect: [4]f32 = .{ 0, 0, 0, 0 }, // unused reserved for future rounded clip
+    /// loc 5: `(local_x, local_y, w, use_local)`. When `use_local` is 1 the
+    /// shape shaders measure their SDF in this local frame instead of in
+    /// window pixels, so a rotated or tilted quad keeps its own corners;
+    /// `w` is the homogeneous divisor that makes the GPU interpolate the
+    /// local point correctly under perspective.
+    local: [4]f32 = .{ 0, 0, 1, 0 },
 };
 
 pub const VertexPosUvColor = extern struct {
@@ -137,13 +144,13 @@ comptime {
     spirv.types.assertStd140(BlurKernelUniforms, 48);
     spirv.types.assertStd140(GradientUniforms, 64);
     spirv.types.assertStd140(FrameUniforms, 16);
-    spirv.types.assertStd140(ClipUniforms, 384);
+    spirv.types.assertStd140(ClipUniforms, 480);
     if (@sizeOf(UiVertex) != 80) @compileError("UiVertex ABI size");
     if (@offsetOf(UiVertex, "uv") != 8) @compileError("UiVertex uv offset");
     if (@offsetOf(UiVertex, "color") != 16) @compileError("UiVertex color offset");
     if (@offsetOf(UiVertex, "params") != 32) @compileError("UiVertex params offset");
     if (@offsetOf(UiVertex, "rect_local") != 48) @compileError("UiVertex rect_local offset");
-    if (@offsetOf(UiVertex, "clip_rrect") != 64) @compileError("UiVertex clip_rrect offset");
+    if (@offsetOf(UiVertex, "local") != 64) @compileError("UiVertex local offset");
     if (@sizeOf(VertexPosUvColor) != 32) @compileError("vertex ABI size");
     if (@sizeOf(InstanceQuad) != 80) @compileError("instance quad ABI size");
 }

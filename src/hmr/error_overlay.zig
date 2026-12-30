@@ -952,8 +952,7 @@ fn emitIcon(
     ready: bool,
 ) !void {
     if (!ready) return;
-    try v.image(key, .{
-        .texture_id = asset.texId(),
+    try v.image(key, .{ .texture = asset.texId() }, .{
         .width = .{ .px = size },
         .height = .{ .px = size },
         .fit = .contain,
@@ -1026,22 +1025,19 @@ pub fn emitOverlay(
                 },
                 .pointer_transparent = true,
             });
-            try bg_col.image(.hmr_bg_top, .{
-                .texture_id = tex_id_top,
+            try bg_col.image(.hmr_bg_top, .{ .texture = tex_id_top }, .{
                 .width = .fill,
                 .height = .{ .px = m.shadow_pad_top + m.top_body_h },
                 .fit = .fill,
                 .pointer_transparent = true,
             });
-            try bg_col.image(.hmr_bg_mid, .{
-                .texture_id = tex_id_mid,
+            try bg_col.image(.hmr_bg_mid, .{ .texture = tex_id_mid }, .{
                 .width = .fill,
                 .flex_grow = 1.0,
                 .fit = .fill,
                 .pointer_transparent = true,
             });
-            try bg_col.image(.hmr_bg_bot, .{
-                .texture_id = tex_id_bot,
+            try bg_col.image(.hmr_bg_bot, .{ .texture = tex_id_bot }, .{
                 .width = .fill,
                 .height = .{ .px = m.bot_body_h + m.shadow_pad_bot },
                 .fit = .fill,

@@ -481,8 +481,8 @@ pub const AvatarOptions = struct {
     /// screen readers say it.
     name: []const u8,
     size: f32 = 32,
-    /// A picture to show instead of initials, from `registerTexture`.
-    texture_id: ?u32 = null,
+    /// A picture to show instead of initials: a file, encoded bytes or a texture.
+    picture: ?view.ImageSource = null,
     /// Picked from the name when null, so the same name keeps its colour.
     color: ?Input(Rgba) = null,
     margin: ?Insets = null,
@@ -1941,8 +1941,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             });
             circle.setRole(.image);
             try circle.setName(opts.name);
-            if (opts.texture_id) |t| {
-                try circle.image(.picture, .{ .texture_id = t, .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .fit = .cover, .pointer_transparent = true });
+            if (opts.picture) |p| {
+                try circle.image(.picture, p, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .fit = .cover, .pointer_transparent = true });
                 return;
             }
             var buf: [8]u8 = undefined;
@@ -2534,7 +2534,7 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.radioGroup(.size_group, .{ .options = &.{ "S", "M", "L" }, .selected = 1, .axis = .horizontal, .change = .to(.pick) });
     try v.banner(.offline, .{ .tone = .warning, .title = "Offline", .body = "Changes are kept here.", .action_label = "Retry", .action = .go, .dismiss = .back });
     try v.avatar(.who, .{ .name = "Ada Lovelace" });
-    try v.avatar(.pic, .{ .name = "Grace", .texture_id = 7 });
+    try v.avatar(.pic, .{ .name = "Grace", .picture = .{ .texture = 7 } });
     var c = try v.card(.card, .{ .title = "Title", .subtitle = "Sub", .activate = .go });
     try c.label(.body, "Body", .{});
     _ = try v.card(.plain_card, .{ .title = "Plain" });

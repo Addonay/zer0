@@ -27,6 +27,9 @@ const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 const input_host_mod = @import("input_host.zig");
 const adaptive_mod = @import("adaptive.zig");
+const image_cache_mod = @import("image_cache.zig");
+const canvas_host_mod = @import("canvas_host.zig");
+const materials_mod = @import("materials.zig");
 
 const types = @import("types.zig");
 const log = std.log.scoped(.zer0);
@@ -140,7 +143,16 @@ pub fn UiRuntime(comptime App: type) type {
         owned_textures: std.AutoHashMapUnmanaged(u32, OwnedTexture) = .empty,
         external_textures: ?renderer_mod.gpu_renderer.TextureResolver = null,
         canvases: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.descriptor.StagedCanvas) = .empty,
-        canvas_paint_scratch: ui.custom_paint.PaintList,
+        /// What each canvas painted last, its text runs and pictures.
+        canvas_host: canvas_host_mod.CanvasHost,
+        /// Decoded `View.image` sources shared by the window's image nodes.
+        images: image_cache_mod.ImageCache,
+        /// Which cached image each live image node shows.
+        image_bindings: std.AutoHashMapUnmanaged(ui.ids.MountId, u64) = .empty,
+        /// Custom shader materials compiled for this window's device.
+        materials: materials_mod.MaterialTable,
+        /// What each live material node draws with.
+        material_bindings: std.AutoHashMapUnmanaged(ui.ids.MountId, materials_mod.Binding) = .empty,
         frame_arena: std.heap.ArenaAllocator,
         active_slider: ui.ids.MountId = ui.ids.MountId.invalid(),
         actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty,
@@ -308,8 +320,18 @@ pub fn UiRuntime(comptime App: type) type {
             self.external_textures = null;
             self.canvases = .empty;
             errdefer self.canvases.deinit(self.allocator);
-            self.canvas_paint_scratch = ui.custom_paint.PaintList.init(allocator, core.geometry.Rect.zero, 1.0);
-            errdefer self.canvas_paint_scratch.deinit();
+            self.canvas_host = canvas_host_mod.CanvasHost.init(allocator);
+            errdefer self.canvas_host.deinit();
+            self.images = image_cache_mod.ImageCache.init(allocator, io, self.imageUploader());
+            self.images.waker = .{ .ctx = &self.handle_core, .wake = wakeHandleCore };
+            errdefer self.images.deinit();
+            self.image_bindings = .empty;
+            errdefer self.image_bindings.deinit(self.allocator);
+            self.materials = materials_mod.MaterialTable.init(allocator);
+            errdefer self.materials.deinit();
+            self.material_bindings = .empty;
+            errdefer self.deinitMaterialBindings();
+            self.renderer.custom_materials = .{ .ctx = self, .resolve = resolveMaterial };
             self.frame_arena = std.heap.ArenaAllocator.init(allocator);
             errdefer self.frame_arena.deinit();
             self.active_slider = ui.ids.MountId.invalid();
@@ -455,8 +477,13 @@ pub fn UiRuntime(comptime App: type) type {
             self.actions.deinit(self.allocator);
             self.scroll.deinit();
             self.frame_arena.deinit();
-            self.canvas_paint_scratch.deinit();
+            self.canvas_host.deinit();
             self.canvases.deinit(self.allocator);
+            // Before the textures: the cache releases its own through them.
+            self.images.deinit();
+            self.image_bindings.deinit(self.allocator);
+            self.deinitMaterialBindings();
+            self.materials.deinit();
             self.deinitOwnedTextures();
             self.user_textures.deinit(self.allocator);
             self.themes.deinit();
@@ -513,6 +540,7 @@ pub fn UiRuntime(comptime App: type) type {
                 self.needs_paint = true;
             }
             self.owners.pollResources(now.ns);
+            self.harvestImages();
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
@@ -523,7 +551,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
         pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
-            if (self.handle_core.pending()) return 0;
+            if (self.handle_core.pending() or self.images.pending()) return 0;
             var timers = widgets_mod.nextWake(self, now.ns);
             if (self.owners.nextDeadline()) |d| {
                 const left: u64 = @intCast(@max(0, d - now.ns));
@@ -733,6 +761,151 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_paint = true;
         }
 
+        fn imageUploader(self: *Self) image_cache_mod.Uploader {
+            const Fn = struct {
+                fn upload(raw: *anyopaque, id: u32, w: u32, h: u32, px: []const u8) anyerror!void {
+                    const rt: *Self = @ptrCast(@alignCast(raw));
+                    // Pictures are sRGB. On an sRGB target the sampler decodes
+                    // them to linear light, as the target expects.
+                    try rt.createTextureWithFormat(id, w, h, if (rt.last_target_is_srgb) .srgb8a8 else .rgba8, px);
+                }
+                fn release(raw: *anyopaque, id: u32) void {
+                    const rt: *Self = @ptrCast(@alignCast(raw));
+                    rt.unregisterTexture(id);
+                }
+            };
+            return .{ .ctx = self, .upload = Fn.upload, .release = Fn.release };
+        }
+
+        fn wakeHandleCore(raw: *anyopaque) void {
+            const core_ptr: *ui_handle.Core = @ptrCast(@alignCast(raw));
+            core_ptr.wake();
+        }
+
+        /// Upload finished image decodes and repaint and re-measure the nodes
+        /// that show them.
+        fn harvestImages(self: *Self) void {
+            const Fn = struct {
+                fn changed(rt: *Self, key: u64) void {
+                    var it = rt.image_bindings.iterator();
+                    while (it.next()) |kv| {
+                        if (kv.value_ptr.* != key) continue;
+                        ui.invalidation.markDirty(&rt.host.tree, kv.key_ptr.*, core.flags.DirtySet.initMany(&.{ .measure, .layout, .paint }));
+                    }
+                    rt.needs_paint = true;
+                }
+            };
+            _ = self.images.harvest(self, Fn.changed);
+        }
+
+        /// Cancel decodes and release textures no live node shows any more.
+        fn sweepImages(self: *Self) void {
+            var dead_m: ?ui.ids.MountId = null;
+            while (true) {
+                dead_m = null;
+                var mit = self.material_bindings.keyIterator();
+                while (mit.next()) |m| if (!self.host.tree.isAlive(m.*)) {
+                    dead_m = m.*;
+                    break;
+                };
+                const m = dead_m orelse break;
+                self.allocator.free(self.material_bindings.fetchRemove(m).?.value.uniforms);
+            }
+            var dead: ?ui.ids.MountId = null;
+            while (true) : (_ = self.image_bindings.remove(dead.?)) {
+                dead = null;
+                var it = self.image_bindings.keyIterator();
+                while (it.next()) |m| if (!self.host.tree.isAlive(m.*)) {
+                    dead = m.*;
+                    break;
+                };
+                if (dead == null) break;
+            }
+            const Fn = struct {
+                fn shown(rt: *Self, key: u64) bool {
+                    if (rt.canvas_host.isShown(key, rt.host.frame_number)) return true;
+                    var mit = rt.material_bindings.valueIterator();
+                    while (mit.next()) |b| for (b.textures) |t| if (t == .cached and t.cached == key) return true;
+                    var it = rt.image_bindings.valueIterator();
+                    while (it.next()) |k| if (k.* == key) return true;
+                    return false;
+                }
+            };
+            self.images.sweep(self, Fn.shown);
+        }
+
+        fn deinitMaterialBindings(self: *Self) void {
+            var it = self.material_bindings.valueIterator();
+            while (it.next()) |b| self.allocator.free(b.uniforms);
+            self.material_bindings.deinit(self.allocator);
+        }
+
+        /// Compile a custom shader material for this window. Nodes use it
+        /// through `View.material` with the id returned.
+        pub fn registerMaterial(self: *Self, desc: materials_mod.MaterialDesc) !materials_mod.MaterialId {
+            return self.materials.add(&self.renderer, desc);
+        }
+
+        /// Compile `desc` under an id chosen elsewhere (`Application`'s).
+        pub fn registerMaterialAt(self: *Self, id: materials_mod.MaterialId, desc: materials_mod.MaterialDesc) !void {
+            try self.materials.put(&self.renderer, @backingInt(id), desc);
+            self.needs_paint = true;
+        }
+
+        pub fn unregisterMaterial(self: *Self, id: materials_mod.MaterialId) void {
+            self.materials.remove(&self.renderer, @backingInt(id));
+            self.needs_paint = true;
+        }
+
+        /// The renderer's hook for `material` ops: this node's material,
+        /// uniform bytes and textures, or null to skip it this frame (an
+        /// unknown material, wrong uniform size, or a texture not loaded).
+        fn resolveMaterial(raw: ?*anyopaque, op: scene.paint_record.PaintOp, sig: renderer_mod.gpu_renderer.TargetSignature) anyerror!?renderer_mod.gpu_renderer.CustomMaterial {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            const b = self.material_bindings.get(op.mount) orelse return null;
+            const e = self.materials.get(b.id) orelse return null;
+            if (b.uniforms.len != e.uniform_size) return null;
+            const a = self.frame_arena.allocator();
+            const views = try a.alloc(gpu.View, e.texture_count);
+            const samplers = try a.alloc(gpu.Sampler, e.texture_count);
+            const res = self.combinedTextureResolver();
+            for (0..e.texture_count) |i| {
+                const tex_id: u32 = switch (b.textures[i]) {
+                    .none => return null,
+                    .texture => |id| id,
+                    .cached => |key| blk: {
+                        const ce = self.images.get(key) orelse return null;
+                        if (ce.state != .ready) return null;
+                        break :blk ce.texture_id;
+                    },
+                };
+                const bind = res.resolve_fn(res.ctx, tex_id) orelse return null;
+                views[i] = bind.view;
+                samplers[i] = bind.sampler;
+            }
+            const uniforms = try a.alloc([]const u8, if (e.uniform_size > 0) 1 else 0);
+            if (e.uniform_size > 0) uniforms[0] = b.uniforms;
+            return .{
+                .pipeline = try self.renderer.cache.getOrCreatePipeline(self.dev, e.shader, sig, op.blend_mode, .ui_quad),
+                .views = views,
+                .samplers = samplers,
+                .uniforms = uniforms,
+            };
+        }
+
+        /// The cached image a node shows, if it shows one through the cache.
+        pub fn imageEntry(self: *const Self, mount: ui.ids.MountId) ?*const image_cache_mod.Entry {
+            const key = self.image_bindings.get(mount) orelse return null;
+            return self.images.get(key);
+        }
+
+        /// Wait for every image decode started so far and upload the results,
+        /// as the next frame would. For tests.
+        pub fn awaitImages(self: *Self) void {
+            self.images.waitIdle();
+            self.harvestImages();
+        }
+
         fn combinedTextureResolver(self: *Self) renderer_mod.gpu_renderer.TextureResolver {
             const Fn = struct {
                 fn resolve(raw: ?*anyopaque, tex_id: u32) ?renderer_mod.gpu_renderer.TextureBinding {
@@ -858,6 +1031,38 @@ pub fn UiRuntime(comptime App: type) type {
             if (staged.canvases.items.len > 0) {
                 try self.canvases.ensureUnusedCapacity(self.allocator, @intCast(staged.canvases.items.len));
             }
+            if (staged.images.items.len > 0) {
+                try self.image_bindings.ensureUnusedCapacity(self.allocator, @intCast(staged.images.items.len));
+            }
+            // Material bindings are built (allocated) before anything changes,
+            // and swapped in at the infallible point below.
+            var pending_materials: std.ArrayList(struct { mount: ui.ids.MountId, binding: materials_mod.Binding }) = .empty;
+            var materials_committed = false;
+            defer {
+                if (!materials_committed) for (pending_materials.items) |pm| self.allocator.free(pm.binding.uniforms);
+                pending_materials.deinit(self.allocator);
+            }
+            for (staged.materials.items) |sm| {
+                const mm = self.staged_to_mount.get(sm.node_index) orelse continue;
+                try pending_materials.ensureUnusedCapacity(self.allocator, 1);
+                var binding: materials_mod.Binding = .{ .id = sm.id, .uniforms = try self.allocator.dupe(u8, sm.uniforms) };
+                pending_materials.appendAssumeCapacity(.{ .mount = mm, .binding = binding });
+                for (sm.textures, 0..) |t, i| {
+                    binding.textures[i] = switch (t) {
+                        .texture => |id| .{ .texture = id },
+                        else => .{ .cached = ui.image_source.keyOf(t) },
+                    };
+                    if (t != .texture) try self.images.request(ui.image_source.keyOf(t), t);
+                }
+                pending_materials.items[pending_materials.items.len - 1].binding = binding;
+            }
+            try self.material_bindings.ensureUnusedCapacity(self.allocator, @intCast(pending_materials.items.len));
+            // Starting a decode early is harmless if the commit fails: the
+            // next sweep cancels what no node shows.
+            for (staged.images.items) |si| {
+                if (self.staged_to_mount.get(si.node_index) == null) continue;
+                try self.images.request(si.key, si.source);
+            }
 
             // Build replacement list preserving runtime range/selection state for
             // surviving virtual-list mounts so overlapping rows stay cached!
@@ -954,6 +1159,39 @@ pub fn UiRuntime(comptime App: type) type {
                 const cm = self.staged_to_mount.get(sc.node_index) orelse continue;
                 self.canvases.putAssumeCapacity(cm, sc);
             }
+            // A rebuilt node that no longer shows a cached image loses its binding.
+            if (owner_scope_mount) |owner| {
+                var stale: ?ui.ids.MountId = null;
+                while (true) : (_ = self.image_bindings.remove(stale.?)) {
+                    stale = null;
+                    var it = self.image_bindings.keyIterator();
+                    while (it.next()) |m| if (self.isDescendantOf(m.*, owner)) {
+                        stale = m.*;
+                        break;
+                    };
+                    if (stale == null) break;
+                }
+            } else self.image_bindings.clearRetainingCapacity();
+            for (staged.images.items) |si| {
+                const im = self.staged_to_mount.get(si.node_index) orelse continue;
+                self.image_bindings.putAssumeCapacity(im, si.key);
+            }
+            // Rebuilt nodes lose their old material bindings, then get the new ones.
+            {
+                var stale: ?ui.ids.MountId = null;
+                while (true) {
+                    stale = null;
+                    var it = self.material_bindings.keyIterator();
+                    while (it.next()) |m| if (owner_scope_mount == null or self.isDescendantOf(m.*, owner_scope_mount.?)) {
+                        stale = m.*;
+                        break;
+                    };
+                    const m = stale orelse break;
+                    self.allocator.free(self.material_bindings.fetchRemove(m).?.value.uniforms);
+                }
+            }
+            for (pending_materials.items) |pm| self.material_bindings.putAssumeCapacity(pm.mount, pm.binding);
+            materials_committed = true;
         }
 
         pub fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
@@ -996,6 +1234,8 @@ pub fn UiRuntime(comptime App: type) type {
                     _ = self.canvases.remove(dm);
                 } else break;
             }
+            self.canvas_host.pruneDead(&self.host.tree);
+            self.sweepImages();
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
             self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, self.graph);
@@ -1210,6 +1450,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.actions.clearRetainingCapacity();
             self.action_owner.clearRetainingCapacity();
             self.canvases.clearRetainingCapacity();
+            // Bytes embedded in the old guest go away with it.
+            self.images.forgetStatic();
+            self.canvas_host.forgetGuest();
             self.virtual_host.resetForHmr();
             self.host.tree.detachReactiveAndHandlers();
             self.scheduler.resetForHmr(self.graph);
@@ -1218,7 +1461,6 @@ pub fn UiRuntime(comptime App: type) type {
             self.drag = .{};
             self.active_slider = ui.ids.MountId.invalid();
             self.external_textures = null;
-            self.renderer.custom_materials = null;
         }
 
         /// Re-attach root structural scope and reconcile the newly loaded guest's
@@ -1633,6 +1875,9 @@ pub fn UiRuntime(comptime App: type) type {
             }
             self.displayed_snap = cand;
             self.candidate_snap = null;
+            // Retired canvases' states could only be reached from the scene
+            // shown until now.
+            self.canvas_host.releaseGraveyard();
             self.candidate_w = 0;
             self.candidate_h = 0;
             self.displayed_frame_seq += 1;
@@ -2921,6 +3166,13 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                     return core.geometry.Size.init(28.0, 22.0);
                 },
+                .image => {
+                    // One picture pixel per logical unit, the aspect kept.
+                    const e = self.imageEntry(mount) orelse return core.geometry.Size.zero;
+                    if (e.state != .ready) return core.geometry.Size.zero;
+                    const px = core.geometry.Size.init(@floatFromInt(e.width), @floatFromInt(e.height));
+                    return ui.image_source.naturalSize(px, known_w, null);
+                },
                 else => {},
             }
             if (self.labels.get(mount)) |entry| {
@@ -3064,7 +3316,6 @@ pub fn UiRuntime(comptime App: type) type {
                 .text = &self.text,
                 .themes = &self.themes,
                 .canvases = &self.canvases,
-                .canvas_paint = &self.canvas_paint_scratch,
                 .frame_arena = self.frame_arena.allocator(),
                 .portal_mounts = &self.portal_scratch,
                 .keyboard_focus_visible = self.keyboard_focus_visible,
@@ -3078,6 +3329,9 @@ pub fn UiRuntime(comptime App: type) type {
                 .label_selection = &self.label_selection,
                 .motion = &self.motion_host,
                 .bars = &self.input_host,
+                .images = &self.images,
+                .image_bindings = &self.image_bindings,
+                .canvas_host = &self.canvas_host,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);
@@ -3102,6 +3356,8 @@ pub fn UiRuntime(comptime App: type) type {
             try widgets_mod.paintTip(self, &ec, &snap);
             // A fading bar, a wheel glide or held paging draws the next frame too.
             if (self.input_host.animating) self.looks.moving = true;
+            try self.canvas_host.flushImages(&self.images);
+            self.canvas_host.endFrame(self.host.frame_number);
 
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);

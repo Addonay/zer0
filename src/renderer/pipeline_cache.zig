@@ -222,6 +222,7 @@ pub const PipelineCache = struct {
             .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "color") },
             .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "params") },
             .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "rect_local") },
+            .{ .format = .float4, .buffer = 0, .offset = @offsetOf(abi.UiVertex, "local") },
         };
 
         const desc: gpu.PipelineDesc = switch (layout) {

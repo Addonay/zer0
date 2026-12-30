@@ -5,13 +5,16 @@
 //! Stages:
 //! - `ui_quad_vert`: physical px -> Vulkan flipped-viewport NDC vertex shader
 //! - `ui_solid_frag`: linear premultiplied solid fill + 6 nested rounded clips
-//! - `ui_gradient_frag`: linear/radial/4-corner mesh 8-stop gradient + corner SDF + clips
+//! - `ui_gradient_frag`: linear/radial/conic/4-corner mesh 8-stop gradient + corner SDF + clips
 //! - `ui_shape_frag`: analytic SDF rounded-rect fill, border, & outer shadow + clips
 //! - `ui_textured_frag`: separate Image2D+Sampler textured quad + corner SDF + clips
 //! - `ui_glyph_frag`: R8 alpha-mask glyph + perceptual sRGB luminance compensation + clips
 //! - `ui_blur_frag`: 17-tap (9 bilinear fetch) 1D Gaussian blur + corner SDF + clips
 //! - `ui_downsample_frag`: 5-tap Dual-Kawase 2x prefilter downsample + clips
 //! - `ui_foil_frag`: procedural holographic foil card + glare/iridescence/rim + clips
+//! - `ui_material_foil_frag`: the spec/44 two-texture foil written as a
+//!   `View.material` shader (art and mask textures, `FoilParams` at binding 2);
+//!   the reference for writing custom materials
 const std = @import("std");
 const stage_opts = @import("shader_stage");
 
@@ -40,6 +43,8 @@ const ClipSlot = extern struct {
     radii: Vec4 align(16),
     inv_x: Vec4 align(16),
     inv_y: Vec4 align(16),
+    /// Third row of the inverse homography, `(0, 0, 1)` for flat clips.
+    inv_w: Vec4 align(16),
 };
 
 const ClipUbo = extern struct {
@@ -79,6 +84,29 @@ inline fn length2(v: Vec2) f32 {
     return @sqrt(v[0] * v[0] + v[1] * v[1]);
 }
 
+/// atan2 from arithmetic alone (about 1e-5 rad), since the shader target has
+/// no inverse-trigonometry builtin.
+inline fn atan2Approx(y: f32, x: f32) f32 {
+    const ax = @abs(x);
+    const ay = @abs(y);
+    const a = @min(ax, ay) / @max(@max(ax, ay), @as(f32, 1e-20));
+    const sq = a * a;
+    var r = ((-0.0464964749 * sq + 0.15931422) * sq - 0.327622764) * sq * a + a;
+    if (ay > ax) r = 1.57079637 - r;
+    if (x < 0.0) r = 3.14159274 - r;
+    if (y < 0.0) r = -r;
+    return r;
+}
+
+/// erf from exp and sqrt (Abramowitz and Stegun 7.1.26-style, error about
+/// 1e-4), for shadows whose edge is a blurred step as in CSS.
+inline fn erfApprox(x: f32) f32 {
+    const x2 = x * x;
+    const a: f32 = 0.147;
+    const t = @sqrt(1.0 - @exp(-x2 * (1.2732395 + a * x2) / (1.0 + a * x2)));
+    return if (x < 0.0) -t else t;
+}
+
 inline fn cornerRadius(xy: Vec2, rect: Vec4, radii: Vec4) f32 {
     const pos_x = xy[0] > rect[0];
     const pos_y = xy[1] > rect[1];
@@ -87,15 +115,32 @@ inline fn cornerRadius(xy: Vec2, rect: Vec4, radii: Vec4) f32 {
     return if (pos_y) bottom else top;
 }
 
-inline fn roundedRectSdf(xy: Vec2, rect: Vec4, radius: f32) f32 {
+/// Signed distance to a rounded rectangle. A negative `signed_radius` asks
+/// for a continuous (squircle) corner of that size; carrying the flag in the
+/// sign keeps the vertex format and the clip block unchanged.
+inline fn roundedRectSdf(xy: Vec2, rect: Vec4, signed_radius: f32) f32 {
     const center = Vec2{ rect[0], rect[1] };
     const half_sz = Vec2{ rect[2], rect[3] };
     const p = @abs(xy - center);
+    const continuous = signed_radius < 0.0;
+    // A squircle's curve starts further from the corner than a circle of
+    // the same nominal radius, as in Apple's continuous corners.
+    const radius = if (continuous) @min(-signed_radius * 1.528, @min(half_sz[0], half_sz[1])) else signed_radius;
     const q = p - half_sz + @as(Vec2, @splat(radius));
     const q_pos = @max(q, Vec2{ 0.0, 0.0 });
-    const out_d = length2(q_pos);
+    const out_d = if (continuous) superNorm5(q_pos) else length2(q_pos);
     const in_d = @min(@max(q[0], q[1]), @as(f32, 0.0));
     return (out_d + in_d) - radius;
+}
+
+/// `(x^5 + y^5)^(1/5)` for non-negative x, y: the superellipse whose
+/// quarter is a continuous corner.
+inline fn superNorm5(v: Vec2) f32 {
+    const m = @max(@max(v[0], v[1]), @as(f32, 1e-20));
+    const a = v[0] / m;
+    const b = v[1] / m;
+    const sum = a * a * a * a * a + b * b * b * b * b;
+    return m * @exp(@log(sum) * 0.2);
 }
 
 inline fn roundedRectCov(xy: Vec2, rect: Vec4, radius: f32) f32 {
@@ -112,7 +157,9 @@ inline fn applyNestedClips(clip_ubo: *addrspace(.uniform) const ClipUbo, col: Ve
         if (enabled > 0.5) {
             const lx = slot.inv_x[0] * fxy[0] + slot.inv_x[1] * fxy[1] + slot.inv_x[2];
             const ly = slot.inv_y[0] * fxy[0] + slot.inv_y[1] * fxy[1] + slot.inv_y[2];
-            const local = Vec2{ lx, ly };
+            const lw = slot.inv_w[0] * fxy[0] + slot.inv_w[1] * fxy[1] + slot.inv_w[2];
+            const inv_lw = 1.0 / (if (@abs(lw) > 1e-6) lw else @as(f32, 1e-6));
+            const local = Vec2{ lx * inv_lw, ly * inv_lw };
             const r = cornerRadius(local, slot.rect, slot.radii);
             clip_cov *= roundedRectCov(local, slot.rect, r);
         }
@@ -151,11 +198,13 @@ const ui_quad_vert_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 2 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 3 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 4 } });
+    const in_local = @extern(*addrspace(.input) const Vec4, .{ .name = "inLocal", .decoration = .{ .location = 5 } });
 
     const out_uv = @extern(*addrspace(.output) Vec2, .{ .name = "outUv", .decoration = .{ .location = 0 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 1 } });
     const out_params = @extern(*addrspace(.output) Vec4, .{ .name = "outParams", .decoration = .{ .location = 2 } });
     const out_rect = @extern(*addrspace(.output) Vec4, .{ .name = "outRect", .decoration = .{ .location = 3 } });
+    const out_local = @extern(*addrspace(.output) Vec2, .{ .name = "outLocal", .decoration = .{ .location = 4 } });
 
     fn main() callconv(.spirv_vertex) void {
         const pos = in_pos.*;
@@ -165,7 +214,13 @@ const ui_quad_vert_stage = struct {
         const nx = ux * 2.0 - 1.0;
         // Vulkan backend flips viewport height negative, so NDC y=+1 is top edge.
         const ny = 1.0 - uy * 2.0;
-        std.spirv.position_out.* = .{ nx, ny, 0.0, 1.0 };
+        // Multiplying through by w leaves the position where it was but makes
+        // every varying interpolate in the quad's own plane, which is what a
+        // tilted card needs for its corners and texture.
+        const loc = in_local.*;
+        const w = if (loc[2] > 0.0) loc[2] else 1.0;
+        std.spirv.position_out.* = .{ nx * w, ny * w, 0.0, w };
+        out_local.* = if (loc[3] > 0.5) Vec2{ loc[0], loc[1] } else pos;
         out_uv.* = in_uv.*;
         out_col.* = in_col.*;
         out_params.* = in_params.*;
@@ -205,13 +260,16 @@ const ui_gradient_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
-        _ = in_col;
         const uv = in_uv.*;
         const mode = grad_ubo.data[10][0];
-        const t = if (mode > 0.5) length2(uv) else uv[0];
+        // Conic: the turn from the start angle, clockwise on screen (y down).
+        const turn = (atan2Approx(uv[1], uv[0]) - grad_ubo.data[10][1]) * 0.159154943;
+        const conic_t = turn - @floor(turn);
+        const t = if (mode > 2.5) conic_t else if (mode > 0.5) length2(uv) else uv[0];
 
         var result = grad_ubo.data[0];
         var prev = grad_ubo.data[8][0];
@@ -226,14 +284,14 @@ const ui_gradient_frag_stage = struct {
         const top = mix4(grad_ubo.data[0], grad_ubo.data[1], uv[0]);
         const bottom = mix4(grad_ubo.data[3], grad_ubo.data[2], uv[0]);
         const mesh = mix4(top, bottom, uv[1]);
-        const grad_col = if (mode > 1.5) mesh else result;
+        const grad_col = if (mode > 1.5 and mode < 2.5) mesh else result;
 
-        const fc = std.spirv.frag_coord;
-        const xy = Vec2{ fc[0], fc[1] };
+        const xy = in_local.*;
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
-        out_col.* = applyNestedClips(clip_ubo, grad_col * @as(Vec4, @splat(cov)));
+        // The vertex alpha scales the whole gradient: path coverage, or 1.
+        out_col.* = applyNestedClips(clip_ubo, grad_col * @as(Vec4, @splat(cov * in_col.*[3])));
     }
 };
 
@@ -246,11 +304,11 @@ const ui_shape_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
-        const fc = std.spirv.frag_coord;
-        const fxy = Vec2{ fc[0], fc[1] };
+        const fxy = in_local.*;
         const rloc = in_rect.*;
         const radius = cornerRadius(fxy, rloc, in_params.*);
         const style = in_uv.*;
@@ -260,7 +318,14 @@ const ui_shape_frag_stage = struct {
         const sdf = roundedRectSdf(fxy, rloc, radius);
         const cov_fill = 1.0 - smoothstep(-0.5, 0.5, sdf);
 
-        const cov: f32 = if (mode > 2.5) blk: {
+        const cov: f32 = if (mode > 3.5) blk: {
+            // A blurred step across the shape's edge: half at the edge, as a
+            // CSS box shadow. Mode 4 is inset (dark outside the moved, shrunk
+            // shape, trimmed by the box's own clip), mode 5 outside.
+            const sigma = @max(border_or_sigma, @as(f32, 0.001));
+            const step = 0.5 + 0.5 * erfApprox(sdf * (0.70710678 / sigma));
+            break :blk if (mode > 4.5) 1.0 - step else step;
+        } else if (mode > 2.5) blk: {
             const sigma = @max(border_or_sigma, @as(f32, 0.001));
             const d_pos = @max(sdf, @as(f32, 0.0));
             break :blk @exp(-(d_pos * d_pos) / (2.0 * sigma * sigma));
@@ -290,12 +355,12 @@ const ui_textured_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
         const texel = sampleSeparate2D(tex, smp, in_uv.*);
-        const fc = std.spirv.frag_coord;
-        const xy = Vec2{ fc[0], fc[1] };
+        const xy = in_local.*;
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
@@ -361,6 +426,7 @@ const ui_blur_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
@@ -378,8 +444,7 @@ const ui_blur_frag_stage = struct {
             sum += (s_pos + s_neg) * @as(Vec4, @splat(weights[i]));
         }
         const tinted = sum * in_col.*;
-        const fc = std.spirv.frag_coord;
-        const xy = Vec2{ fc[0], fc[1] };
+        const xy = in_local.*;
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
@@ -433,11 +498,11 @@ const ui_foil_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
-        const fc = std.spirv.frag_coord;
-        const fxy = Vec2{ fc[0], fc[1] };
+        const fxy = in_local.*;
         const uv = in_uv.*;
         const col = in_col.*;
         const radius = in_params.*[0];
@@ -471,6 +536,63 @@ const ui_foil_frag_stage = struct {
     }
 };
 
+inline fn fwidth(x: f32) f32 {
+    return asm volatile (
+        \\%ret = OpFwidth %F32 %x
+        : [ret] "" (-> f32),
+        : [F32] "t" (f32),
+          [x] "" (x),
+    );
+}
+
+/// A custom material, as `View.material` runs it. Inputs are the UI quad's:
+/// uv over the node (location 0), premultiplied tint (1), corner radii (2),
+/// the SDF box (3) and the local point (4). Uniform blocks: frame at set 0
+/// binding 0, clips at binding 1, the material's own at binding 2. Texture
+/// `i` is at set 1, image binding `2i` and sampler binding `2i + 1`.
+const ui_material_foil_frag_stage = struct {
+    const clip_ubo = @extern(*addrspace(.uniform) const ClipUbo, .{
+        .name = "clipUbo",
+        .decoration = .{ .descriptor = .{ .set = 0, .binding = 1 } },
+    });
+    const foil_ubo = @extern(*addrspace(.uniform) const FoilUbo, .{
+        .name = "foilUbo",
+        .decoration = .{ .descriptor = .{ .set = 0, .binding = 2 } },
+    });
+    const art_tex = @extern(*addrspace(.constant) const Image2D, .{ .name = "artTex", .decoration = .{ .descriptor = .{ .set = 1, .binding = 0 } } });
+    const art_smp = @extern(*addrspace(.constant) const Sampler, .{ .name = "artSmp", .decoration = .{ .descriptor = .{ .set = 1, .binding = 1 } } });
+    const mask_tex = @extern(*addrspace(.constant) const Image2D, .{ .name = "maskTex", .decoration = .{ .descriptor = .{ .set = 1, .binding = 2 } } });
+    const mask_smp = @extern(*addrspace(.constant) const Sampler, .{ .name = "maskSmp", .decoration = .{ .descriptor = .{ .set = 1, .binding = 3 } } });
+    const in_uv = @extern(*addrspace(.input) const Vec2, .{ .name = "inUv", .decoration = .{ .location = 0 } });
+    const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
+    const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
+    const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
+    const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
+
+    fn main() callconv(.{ .spirv_fragment = .{} }) void {
+        const uv = in_uv.*;
+        const base = sampleSeparate2D(art_tex, art_smp, uv);
+        const mask_r = sampleSeparate2D(mask_tex, mask_smp, uv)[0];
+        const pt_tilt = foil_ubo.pointer_tilt;
+        const sz_str = foil_ubo.size_strength_phase;
+        const tint_op = foil_ubo.tint_opacity;
+        // A bright band across the card, moved by the pointer and tilt.
+        const delta = uv - Vec2{ pt_tilt[0], pt_tilt[1] };
+        const stripe = delta[0] * 0.8 + delta[1] * 0.6 + pt_tilt[3] * 0.2;
+        const width = @max(fwidth(stripe), @as(f32, 0.001));
+        const glow = 1.0 - smoothstep(0.0, 0.12 + width, @abs(stripe));
+        const amount = clamp01(mask_r * glow * sz_str[2]);
+        const base_a = base[3];
+        const premul_tint = Vec4{ tint_op[0] * base_a, tint_op[1] * base_a, tint_op[2] * base_a, base_a };
+        const lit = mix4(base, premul_tint, amount) * @as(Vec4, @splat(clamp01(tint_op[3])));
+        const xy = in_local.*;
+        const rect = in_rect.*;
+        const cov = roundedRectCov(xy, rect, cornerRadius(xy, rect, in_params.*));
+        out_col.* = applyNestedClips(clip_ubo, lit * in_col.* * @as(Vec4, @splat(cov)));
+    }
+};
+
 comptime {
     if (std.mem.eql(u8, stage_opts.stage, "ui_quad_vert")) {
         @export(&ui_quad_vert_stage.main, .{ .name = "main" });
@@ -490,6 +612,8 @@ comptime {
         @export(&ui_downsample_frag_stage.main, .{ .name = "main" });
     } else if (std.mem.eql(u8, stage_opts.stage, "ui_foil_frag")) {
         @export(&ui_foil_frag_stage.main, .{ .name = "main" });
+    } else if (std.mem.eql(u8, stage_opts.stage, "ui_material_foil_frag")) {
+        @export(&ui_material_foil_frag_stage.main, .{ .name = "main" });
     } else {
         @compileError("unknown zer0 ui shader stage: " ++ stage_opts.stage);
     }
