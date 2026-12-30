@@ -80,6 +80,10 @@ pub const Command = union(enum) {
     burst: struct { key: ui.Key, count: u16 },
     /// Background work that returned; delivered unless it was cancelled.
     task_done: *task_mod.State,
+    /// Density, text scale, solid surfaces or the app's own tokens.
+    theme: ThemeCall,
+    /// Minimise, maximise, close or retitle the window.
+    window: WindowCall,
 
     pub fn deinit(self: Command, a: std.mem.Allocator) void {
         switch (self) {
@@ -100,6 +104,11 @@ pub const Command = union(enum) {
             .animate => |c| freeKey(a, c.key),
             .burst => |c| freeKey(a, c.key),
             .task_done => |st| st.registry.drop(st),
+            .window => |c| if (c == .title) a.free(c.title),
+            .theme => |c| if (c == .tokens) {
+                a.free(c.tokens.dark);
+                a.free(c.tokens.light);
+            },
             .play => |c| {
                 for (c.steps) |st| st.deinit(a);
                 a.free(c.steps);
@@ -111,12 +120,27 @@ pub const Command = union(enum) {
     }
 };
 
+pub const WindowCall = union(enum) {
+    chrome: ui.widget.Chrome,
+    title: []u8,
+};
+
+pub const ThemeCall = union(enum) {
+    density: ui.style_tokens.Density,
+    text_scale: ?f32,
+    solid: ?bool,
+    tokens: struct { dark: []ui.style_tokens.TokenDef, light: []ui.style_tokens.TokenDef },
+};
+
 pub const ToastData = struct {
     kind: ToastKind,
     title: []u8,
     body: []u8,
     label: []u8,
     action: ?[]u8,
+    /// A second button, such as "View" beside "Undo".
+    label2: []u8 = &.{},
+    action2: ?[]u8 = null,
     duration_ns: u64,
 
     pub fn deinit(self: ToastData, a: std.mem.Allocator) void {
@@ -124,6 +148,8 @@ pub const ToastData = struct {
         a.free(self.body);
         a.free(self.label);
         if (self.action) |b| a.free(b);
+        a.free(self.label2);
+        if (self.action2) |b| a.free(b);
     }
 };
 
@@ -266,7 +292,10 @@ pub fn Ui(comptime Action: type) type {
             kind: ToastKind = .info,
             /// A button in the toast, such as "Undo".
             button: ?struct { label: []const u8, action: Action } = null,
-            /// 0 keeps it until it is closed.
+            /// Another button after it.
+            second: ?struct { label: []const u8, action: Action } = null,
+            /// 0 keeps it until it is closed. The time stops while the pointer
+            /// or keyboard focus is on a toast.
             duration_ms: u32 = 5000,
         };
 
@@ -371,18 +400,71 @@ pub fn Ui(comptime Action: type) type {
             errdefer a.free(body);
             const label = try a.dupe(u8, if (t.button) |b| b.label else "");
             errdefer a.free(label);
+            const label2 = try a.dupe(u8, if (t.second) |b| b.label else "");
+            errdefer a.free(label2);
+            const action = if (t.button) |b| try bytesOf(a, b.action) else null;
+            errdefer if (action) |b| a.free(b);
             return .{ .toast = .{
                 .kind = t.kind,
                 .title = title,
                 .body = body,
                 .label = label,
-                .action = if (t.button) |b| try bytesOf(a, b.action) else null,
+                .action = action,
+                .label2 = label2,
+                .action2 = if (t.second) |b| try bytesOf(a, b.action) else null,
                 .duration_ns = @as(u64, t.duration_ms) * std.time.ns_per_ms,
             } };
         }
 
         pub fn closeToasts(self: Self) void {
             self.core.push(.close_toasts);
+        }
+
+        /// Minimise the window the view is in.
+        pub fn minimizeWindow(self: Self) void {
+            self.core.push(.{ .window = .{ .chrome = .minimize } });
+        }
+
+        /// Maximise the window, or restore it when it is maximised.
+        pub fn toggleMaximize(self: Self) void {
+            self.core.push(.{ .window = .{ .chrome = .maximize } });
+        }
+
+        /// Ask the window to close, as its close button would: the app's
+        /// `onCloseRequested` still decides.
+        pub fn closeWindow(self: Self) void {
+            self.core.push(.{ .window = .{ .chrome = .close } });
+        }
+
+        pub fn setWindowTitle(self: Self, title: []const u8) void {
+            self.core.push(if (self.core.allocator.dupe(u8, title)) |t| .{ .window = .{ .title = t } } else |e| e);
+        }
+
+        /// How tightly the built-in widgets pack: row heights and paddings.
+        pub fn setDensity(self: Self, density: ui.style_tokens.Density) void {
+            self.core.push(.{ .theme = .{ .density = density } });
+        }
+
+        /// Draw text this much larger, icons as they are; null follows the desktop.
+        pub fn setTextScale(self: Self, scale: ?f32) void {
+            self.core.push(.{ .theme = .{ .text_scale = scale } });
+        }
+
+        /// Draw glass as solid surfaces; null follows the desktop.
+        pub fn setReduceTransparency(self: Self, solid: ?bool) void {
+            self.core.push(.{ .theme = .{ .solid = solid } });
+        }
+
+        /// The app's own tokens, beside the built-in ones of the dark and
+        /// light themes. They are copied.
+        pub fn defineTokens(self: Self, dark: []const ui.style_tokens.TokenDef, light: []const ui.style_tokens.TokenDef) void {
+            const a = self.core.allocator;
+            const d = a.dupe(ui.style_tokens.TokenDef, dark) catch |e| return self.core.push(e);
+            const l = a.dupe(ui.style_tokens.TokenDef, light) catch |e| {
+                a.free(d);
+                return self.core.push(e);
+            };
+            self.core.push(.{ .theme = .{ .tokens = .{ .dark = d, .light = l } } });
         }
 
         /// Have a screen reader say `text`. `urgent` interrupts what it is saying.

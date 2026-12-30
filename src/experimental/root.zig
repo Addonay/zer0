@@ -8,16 +8,7 @@ pub const ui = struct {
     pub const clipboard = @import("ui/clipboard.zig");
     pub const component = @import("ui/component.zig");
     pub const context = @import("ui/context.zig");
-    pub const control_state = @import("ui/control_state.zig");
-    pub const dialog_host = @import("ui/dialog_host.zig");
-    pub const drag_drop = @import("ui/drag_drop.zig");
     pub const inspector = @import("ui/inspector.zig");
-    pub const menu = @import("ui/menu.zig");
-    pub const table_model = @import("ui/table_model.zig");
-    pub const tabs = @import("ui/tabs.zig");
-    pub const toast = @import("ui/toast.zig");
-    pub const tooltip = @import("ui/tooltip.zig");
-    pub const tree_view = @import("ui/tree_view.zig");
 };
 
 pub const reactive = struct {

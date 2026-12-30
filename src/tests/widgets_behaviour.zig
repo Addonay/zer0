@@ -682,9 +682,11 @@ test "autocomplete offers, marks with Up and Down, and Enter chooses" {
     // The list opens with the first option marked, focus staying in the field.
     try expect((try h.accessOf(.city)).states.expanded);
     try h.expectFocused(.city);
-    try expect((try h.accessOf(.{ .root, 0 })).states.selected);
+    // The marked option is the field's active descendant, not chosen.
+    try expectEqual((try h.accessOf(.{ .root, 0 })).id, (try h.accessOf(.city)).active_descendant);
+    try expect(!(try h.accessOf(.{ .root, 0 })).states.selected);
     try h.key(.arrow_down, .{});
-    try expect((try h.accessOf(.{ .root, 1 })).states.selected);
+    try expectEqual((try h.accessOf(.{ .root, 1 })).id, (try h.accessOf(.city)).active_descendant);
     try h.key(.enter, .{});
     try expectEqualStrings("Osaka", h.app().chosen.?);
     try expectEqualStrings("Osaka", try h.textOf(.city));

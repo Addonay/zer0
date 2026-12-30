@@ -232,6 +232,8 @@ pub const LabelCache = struct {
     rich_spans: std.ArrayList(renderer_mod.text_system.RichSpan) = .empty,
     rich_features: std.ArrayList(renderer_mod.text_system.Feature) = .empty,
     rich_variations: std.ArrayList(renderer_mod.text_system.Variation) = .empty,
+    /// How much larger than asked for text is drawn (the theme's text scale).
+    text_scale: f32 = 1,
 
     pub fn init(allocator: std.mem.Allocator) LabelCache {
         return .{ .allocator = allocator };
@@ -480,6 +482,12 @@ pub const LabelCache = struct {
 
     /// Dynamic parent-constrained measurement for wrapping labels invoked from
     /// `ZafiBridge`'s `compute_layout_with_measure` callback.
+    fn scaleText(self: *const LabelCache, cfg: *renderer_mod.text_system.LabelConfig) void {
+        if (self.text_scale == 1) return;
+        cfg.font_size *= self.text_scale;
+        cfg.line_height *= self.text_scale;
+    }
+
     pub fn measureLabel(
         self: *LabelCache,
         text_engine: *renderer_mod.TextEngine,
@@ -492,6 +500,7 @@ pub const LabelCache = struct {
         const txt = readMountText(tree, mount, &tmp_buf) orelse return core.geometry.Size.zero;
         const constrained_w: ?f32 = if (known_w) |w| (if (w > 0 and std.math.isFinite(w)) w else null) else null;
         var cfg = labelConfigForMount(tree, mount, txt, default_family, constrained_w, null);
+        self.scaleText(&cfg);
         self.applyRich(tree, mount, &cfg) catch return core.geometry.Size.zero;
         const gop = self.entries.getOrPut(self.allocator, mount) catch return core.geometry.Size.zero;
         if (!gop.found_existing) {
@@ -575,6 +584,7 @@ pub const LabelCache = struct {
                 if (readMountText(tree, mid, &tmp_buf)) |txt| {
                     const existing_dyn = if (self.entries.get(mid)) |cl| cl.dynamic_max_width else null;
                     var cfg = labelConfigForMount(tree, mid, txt, family, null, existing_dyn);
+                    self.scaleText(&cfg);
                     try self.applyRich(tree, mid, &cfg);
                     const gop = try self.entries.getOrPut(self.allocator, mid);
                     if (!gop.found_existing) {
@@ -677,6 +687,8 @@ pub const EmitContext = struct {
     looks: *Looks,
     now_ns: i64 = 0,
     reduce_motion: bool = false,
+    /// Draw glass as a solid surface.
+    reduce_transparency: bool = false,
     /// The selection in a selectable label, painted behind its text.
     label_selection: ?*const @import("text_select.zig").Selection = null,
     /// Motion options and `Ui` animations; null draws every value as given.
@@ -852,6 +864,40 @@ pub fn emitGlyph(
     }
 }
 
+/// Draw a progress ring as dots along a circle: a faint full ring, and the
+/// part done from the top clockwise. A `value` below 0 draws a quarter arc
+/// that `turn` (0 to 1) carries round.
+pub fn emitRing(
+    snap: *scene.snapshot.SceneSnapshot,
+    value: f32,
+    turn: f32,
+    tx: scene.ids.TransformId,
+    clip: scene.ids.ClipId,
+    eff: scene.ids.EffectId,
+    box: scene.geometry.Rect,
+    col: LinearPremul,
+    mount: ui.ids.MountId,
+) !void {
+    const s = box.size.width;
+    if (s <= 0) return;
+    const w = @max(2, s * 0.11);
+    const r = (s - w) * 0.5;
+    const cx = box.origin.x + s * 0.5;
+    const cy = box.origin.y + s * 0.5;
+    const round = scene.geometry.CornerRadii.uniform(w * 0.5);
+    // Close enough that the dots read as one smooth stroke.
+    const steps: usize = @max(24, @as(usize, @intFromFloat(@ceil(2 * std.math.pi * r / (w * 0.3)))));
+    const from: f32 = if (value < 0) turn else 0;
+    const to: f32 = if (value < 0) turn + 0.25 else value;
+    for (0..steps) |i| {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+        const lit = (t >= from and t <= to) or (t + 1 >= from and t + 1 <= to);
+        const a = (t - 0.25) * 2 * std.math.pi;
+        const dot = scene.geometry.Rect.init(cx + @cos(a) * r - w * 0.5, cy + @sin(a) * r - w * 0.5, w, w);
+        try snap.paint.emitRoundedRect(tx, clip, eff, .{ .rect = dot, .radii = round }, if (lit) col else col.scaleAlpha(0.18), mount);
+    }
+}
+
 fn emitTreeWithTheme(
     ec: *const EmitContext,
     snap: *scene.snapshot.SceneSnapshot,
@@ -926,6 +972,7 @@ fn emitTreeWithTheme(
     var track_col_override: ?LinearPremul = null;
     var indeterminate = false;
     var glyph: ?ui.widget.Glyph = null;
+    var ring: ?f32 = null;
     // Background, foreground and border the app asked for, per state.
     var own: [3]?LinearPremul = @splat(null);
     var by_state: [5][3]?LinearPremul = @splat(@splat(null));
@@ -991,6 +1038,9 @@ fn emitTreeWithTheme(
                 .progress_value => progress_val = prop.value.f32_val,
                 .indeterminate => indeterminate = prop.value.bool_val,
                 .glyph => glyph = prop.value.glyph_val,
+                .ring_value => ring = prop.value.f32_val,
+                // Read by the runtime, not painted.
+                .roving, .initial_focus, .highlighted, .drop_zone, .window_chrome, .multi_select => {},
                 .transition => transition_ms = prop.value.f32_val,
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
@@ -1273,6 +1323,12 @@ fn emitTreeWithTheme(
             .blur_sigma = shadow_sigma,
             .mount = mount,
         });
+    }
+    // Solid surfaces were asked for: what glass stands on, opaque.
+    if (ec.reduce_transparency and backdrop_blur > 0) {
+        backdrop_blur = 0;
+        const st = (if (bg_col.a > 0.01) bg_col else if (glass_tint) |gt| gt else palette.surface).toStraight();
+        bg_col = LinearPremul.fromLinearStraight(st[0], st[1], st[2], 1);
     }
     if (backdrop_blur > 0) {
         const blur_eff = if (glass_tint) |gt|
@@ -1648,6 +1704,14 @@ fn emitTreeWithTheme(
         // Pointing glyphs point the other way where things run right to left.
         const shown = if (isDirectional(g) and ec.tree.isRtlAt(mount)) mirrored(g) else g;
         try emitGlyph(snap, shown, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
+    }
+
+    if (ring) |value| {
+        const side = @min(hn.rect.size.width, hn.rect.size.height);
+        const spin = value < 0 and !ec.reduce_motion;
+        if (spin) ec.looks.moving = true;
+        const turn: f32 = if (spin) @as(f32, @floatFromInt(@mod(ec.now_ns, 1200 * std.time.ns_per_ms))) / (1200 * std.time.ns_per_ms) else 0;
+        try emitRing(snap, value, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(fg_col, ec.target_is_srgb), mount);
     }
 
     if (kind == .input and ec.fields.getConst(mount) != null and ec.fields.getConst(mount).?.isMultiline()) {

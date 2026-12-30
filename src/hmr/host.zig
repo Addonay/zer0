@@ -697,6 +697,11 @@ pub const HmrHostApp = struct {
     }
 
     /// Called by `UiRuntime` in place of filling the payload itself.
+    fn isStructPayload(comptime T: type) bool {
+        inline for (ui.widgets.struct_payloads) |P| if (P == T) return true;
+        return false;
+    }
+
     pub fn forwardPayload(self: *HmrHostApp, act: Action, value: anytype) !void {
         if (act.len == error_overlay.host_action_sentinel) return;
         const s = act.slice();
@@ -709,7 +714,10 @@ pub const HmrHostApp = struct {
             ui.virtual_list.ListRange => (self.guest.vtable.on_list_range orelse return)(self.guest_app, s.ptr, s.len, &value),
             core.color.Rgba => (self.guest.vtable.on_color_change orelse return)(self.guest_app, s.ptr, s.len, &.{ value.r, value.g, value.b, value.a }),
             []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
-            else => @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
+            else => if (comptime isStructPayload(@TypeOf(value)))
+                (self.guest.vtable.on_struct_change orelse return)(self.guest_app, s.ptr, s.len, abi.payloadKind(@TypeOf(value)), std.mem.asBytes(&value), @sizeOf(@TypeOf(value)))
+            else
+                @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
         };
         if (status != @backingInt(abi.StatusCode.ok)) return error.GuestActionFailed;
     }
@@ -776,6 +784,8 @@ pub const HmrHostApp = struct {
             .high_contrast = a.high_contrast,
             .reduce_motion = a.reduce_motion,
             .accent = a.accent orelse @splat(0),
+            .reduce_transparency = a.reduce_transparency,
+            .text_scale = a.text_scale,
         };
         _ = cb(self.guest_app, &wire);
     }

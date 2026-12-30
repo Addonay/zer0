@@ -151,6 +151,8 @@ pub fn UiRuntime(comptime App: type) type {
         widgets: ui.widget.Store,
         looks: scene_prep.Looks,
         divider: widgets_mod.Drag = .{},
+        /// State of the widgets stream W9 (submenu aim, held toasts, drags).
+        w9: widgets_mod.Extra = .{},
         handle_core: ui_handle.Core,
         command_scratch: std.ArrayList(ui_handle.Command) = .empty,
         /// File dialogs, notifications and the like waiting for an answer.
@@ -298,6 +300,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.light_theme_id = try self.themes.publishLight();
             std.debug.assert(self.dark_theme_id.eql(dark_theme));
             std.debug.assert(self.light_theme_id.eql(light_theme));
+            self.host.staged.themes = &self.themes;
             self.user_textures = .empty;
             errdefer self.user_textures.deinit(self.allocator);
             self.owned_textures = .empty;
@@ -327,6 +330,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.looks = .{ .allocator = allocator };
             errdefer self.looks.deinit();
             self.divider = .{};
+            self.w9 = .{};
             self.handle_core = ui_handle.Core.init(allocator, io);
             errdefer self.handle_core.deinit();
             self.handle_core.bindTasks();
@@ -436,6 +440,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.tip.label) |*l| l.deinit();
             for (self.toasts.items) |t| t.data.deinit(self.allocator);
             self.toasts.deinit(self.allocator);
+            self.w9.deinit(self.allocator);
             self.timers.deinit(self.allocator);
             self.focus_scratch.deinit(self.allocator);
             self.command_scratch.deinit(self.allocator);
@@ -622,6 +627,32 @@ pub fn UiRuntime(comptime App: type) type {
             defs: []const ui.style_tokens.TokenDef,
         ) !ui.ids.ThemeId {
             return self.themes.publish(parent, defs);
+        }
+
+        /// Add the app's own tokens to the built-in dark and light themes,
+        /// beside the built-in ones (which they may also override), such as
+        /// `TokenDef.color("brand", ...)`. Read with `.theme(.named("brand"))`.
+        pub fn defineTokens(self: *Self, dark: []const ui.style_tokens.TokenDef, light: []const ui.style_tokens.TokenDef) !void {
+            try self.w9.theme.setAppTokens(self.allocator, dark, light);
+            try widgets_mod.applyTheme(self);
+        }
+
+        /// How tightly the built-in widgets pack: row heights and paddings.
+        pub fn setDensity(self: *Self, density: ui.style_tokens.Density) !void {
+            self.w9.theme.density = density;
+            try widgets_mod.applyTheme(self);
+        }
+
+        /// Draw text this much larger, icons as they are. Null follows the desktop.
+        pub fn setTextScale(self: *Self, scale: ?f32) !void {
+            self.w9.theme.app_text_scale = scale;
+            try widgets_mod.applyTheme(self);
+        }
+
+        /// Draw glass as solid surfaces. Null follows the desktop.
+        pub fn setReduceTransparency(self: *Self, solid: ?bool) !void {
+            self.w9.theme.app_solid = solid;
+            try widgets_mod.applyTheme(self);
         }
 
         pub fn registerTexture(self: *Self, id: u32, binding: renderer_mod.gpu_renderer.TextureBinding) !void {
@@ -1633,6 +1664,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// Resolve the desired native mouse cursor shape for the current hover/capture/drag state.
         pub fn cursorShape(self: *Self) ui.props.CursorShape {
             if (self.hasActiveDrag()) return .grabbing;
+            if (widgets_mod.edgeCursor(self)) |c| return c;
             const target = if (self.host.input.captured.isValid())
                 self.host.input.captured
             else
@@ -1942,6 +1974,10 @@ pub fn UiRuntime(comptime App: type) type {
             _ = self.host.focus.setFocus(&self.host.tree, siblings[next_idx]);
             self.keyboard_focus_visible = true;
             self.needs_paint = true;
+            // A tab bar that shows a tab as soon as it is reached (`tabBar`).
+            if (self.host.tree.propOf(ui.ids.MountId.init(hn.parent, pn.generation), .roving)) |r| {
+                if (ui.widget.Roving.fromInt(r.u32_val).choose) _ = self.dispatchAction(siblings[next_idx], .activate) catch {};
+            }
             return true;
         }
 
@@ -2161,6 +2197,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// changed. Motion follows the desktop unless `always_reduce` is set.
         pub fn handleAppearanceChanged(self: *Self, appearance: os.Appearance, always_reduce: bool) !void {
             self.setReduceMotion(always_reduce or appearance.reduce_motion);
+            if (self.w9.theme.takeAppearance(appearance)) try widgets_mod.applyTheme(self);
             if (@hasDecl(App, "onAppearanceChanged")) {
                 try self.runHook(void, App.onAppearanceChanged, .{ &self.app, appearance });
                 _ = try self.graph.flushBindings();
@@ -2224,6 +2261,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (ev.kind == .down) self.keyboard_focus_visible = false;
             // A pick made because content moved is not the person using the mouse.
             if (!self.input_host.synthetic) self.last_input_key = false;
+            widgets_mod.pointerEvent(self, ev);
             self.pointer = ev.position;
             if (ev.kind == .down or ev.kind == .wheel) widgets_mod.hideTip(self);
             if (self.displayed_snap == null) return;
@@ -2245,6 +2283,10 @@ pub fn UiRuntime(comptime App: type) type {
                 break :blk core.geometry.Point.init(pt.x, pt.y);
             } else null;
 
+            // An item of a drop zone being dragged owns the pointer.
+            if (ev.kind == .move and try widgets_mod.dragMove(self, ev.position)) return;
+            if (ev.kind == .up and try widgets_mod.dragRelease(self)) return;
+            if (ev.kind == .cancel) _ = try widgets_mod.dragCancel(self);
             if (self.divider.mount.isValid()) {
                 if (ev.kind == .up or ev.kind == .cancel or !self.host.tree.isAlive(self.divider.mount)) {
                     self.divider = .{};
@@ -2295,13 +2337,16 @@ pub fn UiRuntime(comptime App: type) type {
                         return;
                     }
                     self.active_slider = ui.ids.MountId.invalid();
+                    // The window's frame drawn by the view: edges, drag regions.
+                    if (try widgets_mod.chromePress(self, out.hit, ev)) return;
                     // A press selects in a selectable label, or clears its selection.
                     if (try text_select.pointerDown(self, if (out.captured) out.captured_target else out.hit, out.local_point, out.clicks, ev.shift)) {
                         self.drag = .{};
                     }
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
+                        widgets_mod.dragPress(self, out.captured_target, ev.position);
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
-                        if (widgets_mod.dragStart(self, out.captured_target, ev.position)) {
+                        if (try widgets_mod.dragStart(self, out.captured_target, ev.position)) {
                             self.drag = .{};
                         } else if (cap_kind == .input) {
                             _ = try self.fields.handlePointerDownAt(&self.host.tree, out.captured_target, out.local_point.x, out.local_point.y, ev.shift, out.clicks);
@@ -2504,6 +2549,7 @@ pub fn UiRuntime(comptime App: type) type {
             // own handlers and text get the keys as pressed.
             const ev = self.input_host.mirrorKey(self, raw);
             if (ev.down) {
+                widgets_mod.keyEvent(self, ev);
                 self.last_input_key = true;
                 if (self.tip.visible) {
                     widgets_mod.hideTip(self);
@@ -2528,6 +2574,7 @@ pub fn UiRuntime(comptime App: type) type {
                 try self.cancelActiveDrag();
                 return;
             }
+            if (ev.code == .escape and try widgets_mod.dragCancel(self)) return;
             if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
                 if (try self.runHook(bool, App.onKeyEvent, .{ &self.app, ev })) {
                     _ = try self.graph.flushBindings();
@@ -2673,7 +2720,7 @@ pub fn UiRuntime(comptime App: type) type {
                     if (self.moveTabBarFocus(focused, ev.code)) return;
                 }
             }
-            if (try widgets_mod.navKey(self, focused, ev.code)) {
+            if (try widgets_mod.navKeyWith(self, focused, ev)) {
                 try widgets_mod.focusTip(self);
                 return;
             }
@@ -2827,7 +2874,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .input => {
                     // A text area is as tall as its rows of text.
                     const rows = self.host.tree.propOf(mount, .visible_lines) orelse return core.geometry.Size.init(220.0, 38.0);
-                    const fs = if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
+                    const fs = self.labels.text_scale * if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
                     return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * fs * 1.25 + 16.0);
                 },
                 .slider => return core.geometry.Size.init(180.0, 28.0),
@@ -3027,6 +3074,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .looks = &self.looks,
                 .now_ns = now.ns,
                 .reduce_motion = self.motions.prefs.reduce_motion,
+                .reduce_transparency = self.w9.theme.reduceTransparency(),
                 .label_selection = &self.label_selection,
                 .motion = &self.motion_host,
                 .bars = &self.input_host,
@@ -3050,6 +3098,7 @@ pub fn UiRuntime(comptime App: type) type {
                 );
                 try scene_prep.emitTree(&ec, &snap, pm, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, true);
             }
+            try widgets_mod.paintDrop(self, &ec, &snap);
             try widgets_mod.paintTip(self, &ec, &snap);
             // A fading bar, a wheel glide or held paging draws the next frame too.
             if (self.input_host.animating) self.looks.moving = true;

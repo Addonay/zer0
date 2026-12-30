@@ -22,9 +22,13 @@ const Setting = enum {
     accent_color,
     contrast,
     enable_animations,
+    text_scaling_factor,
 
     fn namespace(s: Setting) []const u8 {
-        return if (s == .enable_animations) "org.gnome.desktop.interface" else "org.freedesktop.appearance";
+        return switch (s) {
+            .enable_animations, .text_scaling_factor => "org.gnome.desktop.interface",
+            else => "org.freedesktop.appearance",
+        };
     }
 
     fn key(s: Setting) []const u8 {
@@ -33,6 +37,7 @@ const Setting = enum {
             .accent_color => "accent-color",
             .contrast => "contrast",
             .enable_animations => "enable-animations",
+            .text_scaling_factor => "text-scaling-factor",
         };
     }
 
@@ -67,6 +72,7 @@ pub const System = struct {
     accent: ?[3]f32 = null,
     high_contrast: bool = false,
     reduce_motion: bool = false,
+    text_scale: f32 = 1,
     listener: ?Listener = null,
 
     pub fn init(allocator: std.mem.Allocator) System {
@@ -155,6 +161,7 @@ pub const System = struct {
             .contrast => self.high_contrast = (readUint(&v) orelse 0) == 1,
             .enable_animations => self.reduce_motion = !(v.boolean() catch true),
             .accent_color => self.accent = readAccent(&v),
+            .text_scaling_factor => self.text_scale = readScale(&v),
         }
     }
 
@@ -196,6 +203,8 @@ pub const System = struct {
             .accent = self.accent,
             .high_contrast = self.high_contrast,
             .reduce_motion = self.reduce_motion,
+            .reduce_transparency = self.high_contrast,
+            .text_scale = self.text_scale,
         };
     }
 
@@ -203,6 +212,13 @@ pub const System = struct {
         return self.cached_theme;
     }
 };
+
+/// A double in a sane range for a text scale; 1 for anything else.
+fn readScale(r: *dbus.Reader) f32 {
+    if (r.peek() != 'd') return 1;
+    const d = r.double() catch return 1;
+    return if (std.math.isFinite(d) and d >= 0.5 and d <= 4) @floatCast(d) else 1;
+}
 
 fn readUint(r: *dbus.Reader) ?u32 {
     return switch (r.peek() orelse return null) {
@@ -380,4 +396,11 @@ test "portal values map to theme, accent, contrast and motion" {
     try std.testing.expectEqual(@as(u32, 0), s.color_scheme);
     try std.testing.expectEqual(Setting.contrast, Setting.find("org.freedesktop.appearance", "contrast").?);
     try std.testing.expect(Setting.find("org.freedesktop.appearance", "nope") == null);
+    // High contrast asks for solid surfaces too.
+    try std.testing.expect(s.appearance().reduce_transparency);
+    try applyBody(&s, .text_scaling_factor, V(f64){ .value = 1.5 });
+    try std.testing.expectEqual(@as(f32, 1.5), s.appearance().text_scale);
+    try applyBody(&s, .text_scaling_factor, V(f64){ .value = 40 });
+    try std.testing.expectEqual(@as(f32, 1), s.appearance().text_scale);
+    try std.testing.expectEqual(Setting.text_scaling_factor, Setting.find("org.gnome.desktop.interface", "text-scaling-factor").?);
 }

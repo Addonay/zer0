@@ -53,6 +53,8 @@ pub const HmrAppearance = extern struct {
     high_contrast: bool = false,
     reduce_motion: bool = false,
     accent: [3]f32 = @splat(0),
+    reduce_transparency: bool = false,
+    text_scale: f32 = 1,
 };
 
 pub const ABI_VERSION: u32 = 2;
@@ -111,6 +113,12 @@ pub const GuestWindowHints = extern struct {
 };
 
 pub const ActionRecordFn = *const fn (?*anyopaque, u32, ui_descriptor.HandlerEvent, []const u8) anyerror!void;
+
+/// Tells the payload structs `on_struct_change` carries apart. Host and guest
+/// are built from the same source, so the names agree.
+pub fn payloadKind(comptime T: type) u64 {
+    return comptime std.hash.Wyhash.hash(0, @typeName(T));
+}
 
 pub const GuestVTable = extern struct {
     abi_version: u32,
@@ -232,6 +240,18 @@ pub const GuestVTable = extern struct {
         action_ptr: [*]const u8,
         action_len: usize,
         ev: *const HmrDragEvent,
+    ) callconv(.c) i32,
+
+    /// The small value structs of the built-in widgets (`widgets.struct_payloads`),
+    /// such as both ends of a range slider: their bytes, and `payloadKind` of
+    /// their type so the guest knows which it is.
+    on_struct_change: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        kind: u64,
+        bytes: [*]const u8,
+        bytes_len: usize,
     ) callconv(.c) i32,
 
     on_key_event: ?*const fn (

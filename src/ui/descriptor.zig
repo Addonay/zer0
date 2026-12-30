@@ -226,6 +226,9 @@ pub const StagedTree = struct {
     commands: ?*commands_mod.Registry = null,
     /// Path of the node this build hangs under: the scope or list being rebuilt.
     base_path: widget.PathId = widget.root_path,
+    /// The runtime's themes, so widgets can read density and other metrics
+    /// of the theme they are in while the view is built.
+    themes: ?*const @import("style_tokens.zig").ThemeRegistry = null,
 
     pub fn init(allocator: std.mem.Allocator) StagedTree {
         return .{

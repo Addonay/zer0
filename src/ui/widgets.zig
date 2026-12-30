@@ -120,7 +120,27 @@ pub const MenuOptions = struct {
 pub const ListOptions = struct {
     container: view.ContainerOptions = .{ .gap = 2 },
     accessible_name: []const u8 = "",
+    /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
+    multi_select: bool = false,
 };
+
+pub fn ListItemOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8,
+        /// Smaller text after the label, such as a size or a date.
+        detail: []const u8 = "",
+        glyph: ?widget.Glyph = null,
+        /// Its place in the list, which `select` sends.
+        index: usize = 0,
+        selected: bool = false,
+        enabled: bool = true,
+        /// The row was chosen. Ctrl and Shift say how, see `Selection`.
+        select: ?Handler(Action, SelectEvent) = null,
+        /// Enter, or a click.
+        activate: ?Action = null,
+        secondary_activate: ?Action = null,
+    };
+}
 
 pub fn MenuItemOptions(comptime Action: type) type {
     return struct {
@@ -160,6 +180,9 @@ pub fn AutocompleteOptions(comptime Action: type) type {
         /// each edit through `change`.
         options: []const []const u8,
         value: ?[]const u8 = null,
+        /// The option chosen last, ticked in the list. Up and Down mark
+        /// another for Enter without choosing it.
+        selected: ?usize = null,
         placeholder: []const u8 = "",
         accessible_name: ?[]const u8 = null,
         enabled: Input(bool) = .val(true),
@@ -257,6 +280,10 @@ pub fn ConfirmOptions(comptime Action: type) type {
         confirm: Action,
         cancel: Action,
         width: f32 = 380,
+        /// Which button has focus when it opens. Null puts it on the first.
+        initial_focus: ?enum { confirm, cancel } = null,
+        /// Give focus back to what had it when the question goes away.
+        restore_focus: bool = true,
     };
 }
 
@@ -271,15 +298,24 @@ pub fn TreeItemOptions(comptime Action: type) type {
         enabled: bool = true,
         /// Clicked, or Enter pressed. Without one a click opens and closes it.
         activate: ?Action = null,
+        /// Its place among the items shown, which `select` sends.
+        index: usize = 0,
+        /// The item was chosen. Ctrl and Shift say how, see `Selection`.
+        select: ?Handler(Action, SelectEvent) = null,
     };
 }
 
 pub const Column = struct {
     title: []const u8,
-    /// Logical pixels, or a share of what the fixed ones leave.
+    /// Logical pixels, or a share of what the fixed ones leave. A column the
+    /// user resized keeps the width they gave it.
     width: union(enum) { px: f32, share: f32 } = .{ .share = 1 },
     alignment: enum { start, center, end } = .start,
     sortable: bool = false,
+    /// Its right edge can be dragged.
+    resizable: bool = true,
+    min_width: f32 = 40,
+    max_width: f32 = 2000,
 };
 
 pub const Sort = struct { column: usize, descending: bool = false };
@@ -292,6 +328,14 @@ pub fn TableOptions(comptime Action: type) type {
         sort: ?Sort = null,
         /// A sortable header was pressed. Sends the column.
         sort_change: ?Handler(Action, usize) = null,
+        /// A column's edge was dragged. The table keeps the width itself;
+        /// this is for apps that save it.
+        column_resize: ?Handler(Action, ColumnWidth) = null,
+        /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
+        multi_select: bool = false,
+        /// Headers can be dragged, or moved with Alt+Left and Alt+Right, to
+        /// reorder the columns. The app reorders its columns and cells.
+        column_move: ?Handler(Action, DropMove) = null,
         accessible_name: []const u8 = "",
         container: view.ContainerOptions = .{ .flex_grow = 1 },
     };
@@ -308,6 +352,8 @@ pub fn TableRowOptions(comptime Action: type) type {
         accessible_name: []const u8 = "",
         activate: ?Action = null,
         secondary_activate: ?Action = null,
+        /// The row was chosen. Ctrl and Shift say how, see `Selection`.
+        select: ?Handler(Action, SelectEvent) = null,
     };
 }
 
@@ -371,6 +417,420 @@ pub const FormFieldOptions = struct {
     container: view.ContainerOptions = .{ .gap = 6 },
 };
 
+/// How a message reads: the colour of its mark and what screen readers make
+/// of it.
+pub const Tone = enum(u8) { info, success, warning, failure };
+
+fn toneColor(t: Tone) view.ThemeColor {
+    return switch (t) {
+        .info => .accent,
+        .success => .success,
+        .warning => .warning,
+        .failure => .danger,
+    };
+}
+
+pub fn ToggleButtonOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8 = "",
+        /// Shown before the label, or alone.
+        glyph: ?widget.Glyph = null,
+        /// Needed when there is no label.
+        accessible_name: ?[]const u8 = null,
+        pressed: bool = false,
+        enabled: Input(bool) = .val(true),
+        height: f32 = 34,
+        width: ?props.Length = null,
+        margin: ?Insets = null,
+        /// Pressed, whichever way it now is. The app flips its own state.
+        activate: ?Action = null,
+    };
+}
+
+pub fn RadioGroupOptions(comptime Action: type) type {
+    return struct {
+        options: []const []const u8,
+        selected: ?usize = null,
+        /// How the options line up, and so which arrow keys move between them.
+        axis: enum { vertical, horizontal } = .vertical,
+        accessible_name: []const u8 = "",
+        enabled: bool = true,
+        gap: f32 = 6,
+        /// Sends the position of the option chosen, by a click or the arrow keys.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn BannerOptions(comptime Action: type) type {
+    return struct {
+        tone: Tone = .info,
+        title: []const u8,
+        body: []const u8 = "",
+        /// A button on the banner. Empty leaves it out.
+        action_label: []const u8 = "",
+        action: ?Action = null,
+        /// With one, the banner has a close button that sends it. The app
+        /// stops showing the banner.
+        dismiss: ?Action = null,
+        margin: ?Insets = null,
+    };
+}
+
+pub const AvatarOptions = struct {
+    /// The person or thing it stands for. Its initials are shown, and
+    /// screen readers say it.
+    name: []const u8,
+    size: f32 = 32,
+    /// A picture to show instead of initials, from `registerTexture`.
+    texture_id: ?u32 = null,
+    /// Picked from the name when null, so the same name keeps its colour.
+    color: ?Input(Rgba) = null,
+    margin: ?Insets = null,
+};
+
+pub fn CardOptions(comptime Action: type) type {
+    return struct {
+        title: []const u8 = "",
+        subtitle: []const u8 = "",
+        /// Makes the whole card a control.
+        activate: ?Action = null,
+        selected: bool = false,
+        accessible_name: ?[]const u8 = null,
+        container: view.ContainerOptions = .{ .padding = .all(16), .gap = 8 },
+    };
+}
+
+pub fn EmptyStateOptions(comptime Action: type) type {
+    return struct {
+        title: []const u8,
+        body: []const u8 = "",
+        glyph: ?widget.Glyph = .info,
+        action_label: []const u8 = "",
+        action: ?Action = null,
+        container: view.ContainerOptions = .{ .padding = .all(32), .gap = 8, .align_items = .center, .justify_content = .center, .flex_grow = 1 },
+    };
+}
+
+pub fn BreadcrumbOptions(comptime Action: type) type {
+    return struct {
+        /// From the top down. The last is where the user is.
+        items: []const []const u8,
+        accessible_name: []const u8 = "Breadcrumb",
+        /// One above the last was chosen. Sends its position.
+        navigate: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn PaginationOptions(comptime Action: type) type {
+    return struct {
+        /// Counting from 0.
+        page: usize,
+        count: usize,
+        /// Pages shown on each side of the current one before a gap.
+        around: usize = 1,
+        accessible_name: []const u8 = "Pages",
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn StepperOptions(comptime Action: type) type {
+    return struct {
+        steps: []const []const u8,
+        /// The step being done. Those before it are complete.
+        current: usize = 0,
+        axis: enum { horizontal, vertical } = .horizontal,
+        accessible_name: []const u8 = "Progress",
+        /// A step was chosen. Only complete steps and the current one can be.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+/// Two ends of a range, as a range slider sends them.
+pub const Range = extern struct { low: f32, high: f32 };
+
+/// How a click or key changes which rows are chosen.
+pub const SelectMode = enum(u8) {
+    /// Only this row: a plain click, or the arrow keys.
+    replace,
+    /// This row in or out, the others kept: Ctrl and a click, or Ctrl+Space.
+    toggle,
+    /// Every row from the last one chosen plainly to this one: Shift.
+    extend,
+    /// Every row: Ctrl+A.
+    all,
+};
+
+/// A row of a list, tree or table was chosen, as `select` sends it.
+pub const SelectEvent = extern struct {
+    index: u32,
+    mode: SelectMode,
+};
+
+/// A table column's new width, as `column_resize` sends it.
+pub const ColumnWidth = extern struct { column: u32, width: f32 };
+
+/// An item dragged to a new place, by the pointer or Alt and the arrow keys,
+/// as a drop zone's `move` sends it. The app moves the item: it is taken out
+/// of place `from` of list `from_list` and put at place `to` of `to_list`,
+/// `to` counting after it was taken out. Lists are the zones' `id`s.
+pub const DropMove = extern struct {
+    from_list: u32,
+    from: u32,
+    to_list: u32,
+    to: u32,
+
+    /// Carry out the move on the app's lists, `lists[id]` being the zone
+    /// with that `id`. Lists that hold their items in place need room for
+    /// one more.
+    pub fn apply(m: DropMove, comptime T: type, allocator: std.mem.Allocator, lists: []const *std.ArrayList(T)) !void {
+        if (m.from_list >= lists.len or m.to_list >= lists.len) return error.NoSuchList;
+        const src = lists[m.from_list];
+        if (m.from >= src.items.len) return error.NoSuchItem;
+        const dst = lists[m.to_list];
+        // Make room first, so nothing is lost when that fails.
+        if (src != dst) try dst.ensureUnusedCapacity(allocator, 1);
+        const item = src.orderedRemove(m.from);
+        dst.insertAssumeCapacity(@min(m.to, dst.items.len), item);
+    }
+};
+
+/// The value structs widgets send inside actions. Hot reload carries them
+/// across as bytes, so they hold no pointers.
+pub const struct_payloads = .{ Range, SelectEvent, ColumnWidth, DropMove };
+
+/// What `drop_zone` holds: a zone's id, group and axis, in one number.
+pub const ZoneSpec = struct {
+    id: u32,
+    group: u16,
+    axis: @import("drag_drop.zig").Axis,
+
+    pub fn pack(z: ZoneSpec) i64 {
+        return @bitCast(@as(u64, z.id) | @as(u64, z.group) << 32 | @as(u64, @backingInt(z.axis)) << 48);
+    }
+
+    pub fn unpack(v: i64) ZoneSpec {
+        const u: u64 = @bitCast(v);
+        return .{ .id = @truncate(u), .group = @truncate(u >> 32), .axis = @fromBackingInt(@as(u8, @truncate(u >> 48))) };
+    }
+};
+
+pub fn DropZoneOptions(comptime Action: type) type {
+    return struct {
+        /// Which list this is, in the `DropMove`s it sends.
+        id: u32 = 0,
+        /// Items move between zones of the same group, and stay out of others.
+        group: u16 = 0,
+        axis: @import("drag_drop.zig").Axis = .vertical,
+        accessible_name: []const u8 = "",
+        /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
+        multi_select: bool = false,
+        container: view.ContainerOptions = .{ .gap = 2 },
+        /// An item was dropped here, or moved with Alt and the arrow keys.
+        move: ?Handler(Action, DropMove) = null,
+    };
+}
+
+/// Which rows of a list, tree or table are chosen, kept by the app and fed
+/// the `SelectEvent`s its rows send. Rows are counted from 0.
+pub const Selection = struct {
+    rows: std.DynamicBitSetUnmanaged = .{},
+    /// Where Shift ranges start from: the row chosen last without Shift.
+    anchor: ?usize = null,
+
+    pub fn deinit(self: *Selection, allocator: std.mem.Allocator) void {
+        self.rows.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn contains(self: *const Selection, row: usize) bool {
+        return row < self.rows.bit_length and self.rows.isSet(row);
+    }
+
+    pub fn count(self: *const Selection) usize {
+        return self.rows.count();
+    }
+
+    /// The chosen rows in order.
+    pub fn iterator(self: *const Selection) std.DynamicBitSetUnmanaged.Iterator(.{}) {
+        return self.rows.iterator(.{});
+    }
+
+    pub fn clear(self: *Selection) void {
+        self.rows.unsetAll();
+        self.anchor = null;
+    }
+
+    /// Apply what a row sent. `total` is how many rows there are now.
+    pub fn apply(self: *Selection, allocator: std.mem.Allocator, ev: SelectEvent, total: usize) !void {
+        if (self.rows.bit_length != total) try self.rows.resize(allocator, total, false);
+        if (total == 0) return self.clear();
+        const at = @min(@as(usize, ev.index), total - 1);
+        switch (ev.mode) {
+            .replace => {
+                self.rows.unsetAll();
+                self.rows.set(at);
+                self.anchor = at;
+            },
+            .toggle => {
+                self.rows.toggle(at);
+                self.anchor = at;
+            },
+            .extend => {
+                const from = @min(self.anchor orelse at, total - 1);
+                self.rows.unsetAll();
+                self.rows.setRangeValue(.{ .start = @min(from, at), .end = @max(from, at) + 1 }, true);
+            },
+            .all => self.rows.setRangeValue(.{ .start = 0, .end = total }, true),
+        }
+    }
+};
+
+pub fn RangeSliderOptions(comptime Action: type) type {
+    return struct {
+        low: f32,
+        high: f32,
+        min: f32 = 0,
+        max: f32 = 1,
+        step: f32 = 0.01,
+        /// Least distance the two thumbs keep.
+        min_gap: f32 = 0,
+        accessible_name: []const u8 = "Range",
+        low_name: []const u8 = "Minimum",
+        high_name: []const u8 = "Maximum",
+        enabled: bool = true,
+        width: ?props.Length = .{ .px = 240 },
+        flex_grow: f32 = 0,
+        margin: ?Insets = null,
+        /// Sends both ends whenever either thumb moves.
+        change: ?Handler(Action, Range) = null,
+    };
+}
+
+/// Size of a range slider's thumbs, which the runtime needs to turn a
+/// pointer position into a value.
+pub const thumb_size: f32 = 18;
+
+pub fn TabBarOptions(comptime Action: type) type {
+    return struct {
+        tabs: []const []const u8,
+        selected: usize = 0,
+        accessible_name: []const u8 = "",
+        /// Show a tab as soon as the arrow keys reach it. Off, Enter or Space
+        /// shows it, for tabs that are slow to fill.
+        follow_focus: bool = true,
+        container: view.ContainerOptions = .{ .gap = 4 },
+        /// Sends the position of the tab to show.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub const WindowControlsOptions = struct {
+    /// Show restore instead of maximise.
+    maximized: bool = false,
+    minimize: bool = true,
+    maximize: bool = true,
+    /// Width of each button; the height is the bar's.
+    width: f32 = 46,
+    height: f32 = 32,
+};
+
+pub const TitleBarOptions = struct {
+    title: []const u8 = "",
+    maximized: bool = false,
+    height: f32 = 40,
+    controls: bool = true,
+    container: view.ContainerOptions = .{ .padding = .{ .left = 12 }, .gap = 8 },
+};
+
+pub const ProgressRingOptions = struct {
+    /// 0 to 1. Null for work whose length is not known: the ring turns.
+    value: ?f32 = null,
+    size: f32 = 32,
+    accessible_name: []const u8 = "Progress",
+    color: ?Input(Rgba) = null,
+    margin: ?Insets = null,
+};
+
+pub fn SheetOptions(comptime Action: type) type {
+    return struct {
+        /// The window edge it slides in from.
+        side: @import("floating.zig").Side = .right,
+        /// Width of a sheet at the left or right, height of one at the top or bottom.
+        size: f32 = 360,
+        /// Nothing behind it can be used, and a press there closes it.
+        modal: bool = true,
+        accessible_name: []const u8 = "",
+        /// Escape, or a press beside a modal sheet. Without one only the app
+        /// closes it, by no longer calling `sheet`.
+        dismiss: ?Action = null,
+        /// The control that gets focus when it opens, by the name of its key
+        /// anywhere under the sheet: "done" for `.done`. The first one, else.
+        initial_focus: ?[]const u8 = null,
+        /// Give focus back to what had it when the sheet closes.
+        restore_focus: bool = true,
+        container: view.ContainerOptions = .{ .padding = .all(20), .gap = 12 },
+    };
+}
+
+/// Initials of a name: the first letter of its first and last words.
+pub fn initials(buf: *[8]u8, name: []const u8) []const u8 {
+    var len: usize = 0;
+    var words = std.mem.tokenizeAny(u8, name, " \t-_.");
+    var first: ?[]const u8 = null;
+    var last: ?[]const u8 = null;
+    while (words.next()) |w| {
+        if (first == null) first = w else last = w;
+    }
+    for ([_]?[]const u8{ first, last }) |maybe| {
+        const w = maybe orelse continue;
+        const n = std.unicode.utf8ByteSequenceLength(w[0]) catch 1;
+        if (n > w.len or len + n > buf.len) continue;
+        const cp = std.unicode.utf8Decode(w[0..n]) catch {
+            buf[len] = w[0];
+            len += 1;
+            continue;
+        };
+        // ASCII letters are shown upper case; other scripts as written.
+        if (cp < 0x80) {
+            buf[len] = std.ascii.toUpper(@intCast(cp));
+            len += 1;
+        } else {
+            @memcpy(buf[len..][0..n], w[0..n]);
+            len += n;
+        }
+    }
+    return buf[0..len];
+}
+
+/// A colour that stays with a name, light enough for white initials.
+pub fn colorForName(name: []const u8) Rgba {
+    const h = utils.hash.fnv1a64(name);
+    const hue: f32 = @as(f32, @floatFromInt(h % 360)) / 360.0;
+    return core.color.fromHsv(.{ .h = hue, .s = 0.5, .v = 0.62 }, 1);
+}
+
+/// Page numbers to show, with null for a gap: 1 … 4 5 6 … 20.
+pub fn pageSlots(out: []?usize, page: usize, count: usize, around: usize) []const ?usize {
+    var n: usize = 0;
+    if (count == 0) return out[0..0];
+    const lo = page -| around;
+    const hi = @min(count - 1, page + around);
+    var i: usize = 0;
+    while (i < count and n < out.len) : (i += 1) {
+        const near = i >= lo and i <= hi;
+        // A gap of one page shows the page instead of the gap.
+        const edge = i == 0 or i == count - 1 or (i == 1 and lo == 2) or (i == count - 2 and hi + 3 == count);
+        if (near or edge) {
+            out[n] = i;
+            n += 1;
+        } else if (n > 0 and out[n - 1] != null) {
+            out[n] = null;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
 fn subKey(key: ids.Key, comptime part: []const u8) ids.Key {
     return ids.Key.item(utils.hash.combine(key.hashOf(), comptime utils.hash.fnv1a64(part)));
 }
@@ -397,6 +857,11 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         fn nodeOf(self: *Self, idx: u32) *descriptor.StagedNode {
             return &self.staged.nodes.items[idx];
+        }
+
+        /// A height or padding for the density of the theme in effect.
+        fn dense(self: *const Self, base: f32) f32 {
+            return self.metrics().dense(base);
         }
 
         fn flag(self: *Self, idx: u32, tag: props.PropTag, value: bool) !void {
@@ -500,7 +965,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             const on = try look.enabled.current(self.graph);
             const ink: Input(Rgba) = .theme(if (!on) .disabled else if (look.muted) .muted else fill.text);
             var w = try self.interactive(key, .{
-                .height = .{ .px = look.height },
+                .height = .{ .px = dense(self, look.height) },
                 .width = look.width,
                 .flex_grow = look.flex_grow,
                 .margin = look.margin,
@@ -596,7 +1061,32 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             w.setRole(.list);
             if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
             try w.arrowKeys(.vertical);
+            if (opts.multi_select) try w.addLateProp(w.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
             return w;
+        }
+
+        /// One row of a `list`: a label, maybe a glyph and a detail.
+        pub fn listItem(self: *Self, key: anytype, opts: ListItemOptions(Action)) !void {
+            const idx = try line_item(self, key, .list_item, .{ .label = opts.label, .detail = opts.detail, .glyph = opts.glyph, .enabled = opts.enabled, .selected = opts.selected });
+            nodeOf(self, idx).selected = opts.selected;
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+            if (opts.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
+            try selectable(self, idx, opts.index, opts.select);
+        }
+
+        /// Make the widget added last a row of item `index` that sends
+        /// `select` when clicked or reached with the arrow keys, Ctrl and
+        /// Shift saying how, as list items do. For grids of cards and the like.
+        pub fn selects(self: *Self, index: usize, handler: Handler(Action, SelectEvent)) !void {
+            const idx = self.lastIndex() orelse return;
+            try selectable(self, idx, index, handler);
+        }
+
+        /// A row that sends `select` when clicked or reached with the keys.
+        fn selectable(self: *Self, idx: u32, index: usize, handler: ?Handler(Action, SelectEvent)) !void {
+            const h = handler orelse return;
+            try self.recordAction(idx, .value_change, h.action);
+            try react(self, idx, .on_activate, .select, 0, @intCast(@min(index, std.math.maxInt(i32))));
         }
 
         const Face = struct {
@@ -610,16 +1100,20 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             enabled: bool = true,
             danger: bool = false,
             selected: bool = false,
+            /// Marked for Enter while focus stays in a field, which is not
+            /// the same as chosen.
+            highlighted: bool = false,
             focusable: bool = true,
         };
 
         /// One line of a menu or list.
         fn line_item(self: *Self, key: anytype, role: semantics.Role, f: Face) !u32 {
             var w = try self.interactive(key, .{
-                .height = .{ .px = 30 },
+                .height = .{ .px = dense(self, 30) },
                 .flex_shrink = 0,
                 .corner_radius = 5,
-                .padding = .symmetric(10, 0),
+                .padding = .symmetric(dense(self, 10), 0),
+                .background = if (f.highlighted) .theme(.surface_raised) else null,
                 .states = .{
                     .hover = .{ .background = .theme(.surface_raised) },
                     .focused = .{ .background = .theme(.surface_raised) },
@@ -627,6 +1121,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 },
             }, .{ .accessible_name = f.label, .enabled = .val(f.enabled), .selected = .val(f.selected), .focusable = f.focusable });
             w.setRole(role);
+            if (f.highlighted) try w.addLateProp(w.parent_index, .{ .tag = .highlighted, .value = .{ .bool_val = true } });
             const ink: Input(Rgba) = .theme(if (!f.enabled) .disabled else if (f.danger) .danger else .foreground);
             var row = try w.row(.face, .{ .gap = 8, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
             if (f.mark) |m| {
@@ -752,7 +1247,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .flags = .{ .modal = false, .scrim = false, .match_width = true, .takes_focus = false },
             }, .listbox, 80);
             for (opts.options, 0..) |o, i| {
-                const at = try line_item(&items, i, .option, .{ .label = o, .selected = i == marked, .focusable = false });
+                const at = try line_item(&items, i, .option, .{ .label = o, .highlighted = i == marked, .selected = opts.selected == i, .mark = if (opts.selected == i) .check else null, .marks = opts.selected != null, .focusable = false });
                 if (filled(opts.choose, i)) |act| try items.recordAction(at, .activate, act);
                 try react(&items, at, .on_activate, .choose, target, 0);
             }
@@ -763,7 +1258,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         pub fn disclosure(self: *Self, key: anytype, opts: DisclosureOptions) !?Self {
             const k = ids.normalizeKey(key);
             var w = try self.interactive(k, .{
-                .height = .{ .px = 34 },
+                .height = .{ .px = dense(self, 34) },
                 .corner_radius = 6,
                 .padding = .symmetric(4, 0),
                 .states = .{ .hover = .{ .background = .theme(.surface_raised) } },
@@ -820,8 +1315,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         /// A few options side by side, one of them chosen.
         pub fn segmented(self: *Self, key: anytype, opts: SegmentedOptions(Action)) !void {
+            const height = dense(self, opts.height);
             var box = try self.row(key, .{
-                .height = .{ .px = opts.height },
+                .height = .{ .px = height },
                 .align_self = .start,
                 .padding = .all(3),
                 .gap = 2,
@@ -835,7 +1331,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 try box.button(i, .{
                     .label = o,
                     .variant = .bare,
-                    .height = .{ .px = opts.height - 6 },
+                    .height = .{ .px = height - 6 },
                     .corner_radius = 6,
                     .font_size = 14,
                     .enabled = .val(opts.enabled),
@@ -864,7 +1360,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return self.row(key, .{
                 .width = width,
                 .flex_grow = grow,
-                .height = .{ .px = 36 },
+                .height = .{ .px = dense(self, 36) },
                 .align_items = .center,
                 .corner_radius = 8,
                 .border_width = 1,
@@ -883,7 +1379,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .accessible_name = opts.accessible_name,
                 .value = opts.value,
                 .flex_grow = 1,
-                .height = .{ .px = 34 },
+                .height = .{ .px = dense(self, 36) - 2 },
                 .style = bare_field,
                 .change = opts.change,
                 .submit = opts.submit,
@@ -909,7 +1405,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .value = text,
                 .flex_grow = 1,
                 .width = .{ .px = 0 },
-                .height = .{ .px = 34 },
+                .height = .{ .px = dense(self, 36) - 2 },
                 .style = bare_field,
                 .submit = opts.submit,
             };
@@ -945,7 +1441,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             var o = onSurface(.{ .width = .{ .px = opts.width }, .padding = .all(20), .gap = 10, .corner_radius = 12, .shadow_radius = 24 });
             o.enter = .{ .scale = 0.97, .duration_ms = 130 };
             o.exit = .{ .scale = 0.97, .duration_ms = 100 };
-            var w = try self.floating(key, o, .{ .flags = .{ .outside_click = false } }, opts.cancel);
+            var w = try self.floating(key, o, .{ .flags = .{ .outside_click = false, .restore_focus = opts.restore_focus } }, opts.cancel);
+            if (opts.initial_focus) |f| try focusFirst(&w, @as([]const u8, @tagName(f)));
             try w.setName(opts.title);
             try w.heading(.title, opts.title, .{ .font_size = 18, .weight = 600, .wrap = .word });
             if (opts.message.len > 0) try w.label(.message, opts.message, .{ .wrap = .word, .color = .theme(.muted) });
@@ -967,7 +1464,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         pub fn treeItem(self: *Self, key: anytype, opts: TreeItemOptions(Action)) !?Self {
             const k = ids.normalizeKey(key);
             var w = try self.interactive(k, .{
-                .height = .{ .px = 28 },
+                .height = .{ .px = dense(self, 28) },
                 .flex_shrink = 0,
                 .corner_radius = 5,
                 .padding = .symmetric(6, 0),
@@ -975,6 +1472,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }, .{ .accessible_name = opts.label, .enabled = .val(opts.enabled), .selected = .val(opts.selected), .activate = opts.activate });
             w.setRole(.tree_item);
             const idx = w.parent_index;
+            try selectable(self, idx, opts.index, opts.select);
             const target = pathOf(self, idx);
             const open = opts.expandable and try openState(self, target, opts.initially_open);
             const ink: Input(Rgba) = .theme(if (opts.enabled) .foreground else .disabled);
@@ -999,7 +1497,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return under;
         }
 
-        fn cellOptions(c: Column) view.ContainerOptions {
+        fn cellOptions(column: Column, resized: ?f32) view.ContainerOptions {
+            var c = column;
+            if (resized) |w| c.width = .{ .px = w };
             return .{
                 .width = switch (c.width) {
                     .px => |w| .{ .px = w },
@@ -1031,22 +1531,48 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         /// The titles above a table's rows. `table` adds it by itself.
         pub fn tableHeader(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize)) !void {
-            var row = try self.row(key, .{ .height = .{ .px = 34 }, .flex_shrink = 0, .background = .theme(.surface) });
+            return tableHeaderWith(self, key, columns, sort, change, null, null);
+        }
+
+        fn tableHeaderWith(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize), resized: ?Handler(Action, ColumnWidth), moved: ?Handler(Action, DropMove)) !void {
+            var row = try self.row(key, .{ .height = .{ .px = dense(self, 34) }, .flex_shrink = 0, .background = .theme(.surface) });
             row.setRole(.table_row);
+            if (moved) |h| {
+                // The header is a zone of its own: its cells reorder among themselves.
+                try row.addLateProp(row.parent_index, .{ .tag = .drop_zone, .value = .{ .int_val = (ZoneSpec{ .id = 0, .group = column_group, .axis = .horizontal }).pack() } });
+                try row.recordAction(row.parent_index, .value_change, h.action);
+            }
+            const in_table = tableOf(self, self.parent_index);
             for (columns, 0..) |c, i| {
                 const sorted = if (sort) |s| s.column == i else false;
                 const act = if (c.sortable) filled(change, i) else null;
-                var o = cellOptions(c);
+                var o = cellOptions(c, columnWidth(self, in_table, i));
+                o.position = .relative;
                 if (act != null) o.states = .{ .hover = .{ .background = .theme(.surface_raised) } };
-                var cell = if (act) |a| blk: {
-                    const w = try row.interactive(i, o, .{ .accessible_name = c.title, .activate = a });
-                    // The cell is a column, so the line must span it to honour the alignment.
-                    break :blk try @constCast(&w).row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true });
-                } else try row.row(i, o);
+                var head = if (act != null or moved != null) try row.interactive(i, o, .{ .accessible_name = c.title, .activate = act }) else try row.row(i, o);
+                // The cell is a column, so the line must span it to honour the alignment.
+                var cell = if (act != null or moved != null) try head.row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true }) else head;
                 const at = row.lastIndex().?;
                 nodeOf(&row, at).role = .column_header;
-                try cell.label(.title, c.title, .{ .font_size = 13, .weight = 600, .color = .theme(if (sorted) .foreground else .muted), .overflow = .ellipsis, .pointer_transparent = act != null });
+                // Screen readers say which way a sorted column runs.
+                if (sorted) nodeOf(&row, at).tip_slice = if (sort.?.descending) "Sorted descending" else "Sorted ascending";
+                try cell.label(.title, c.title, .{ .font_size = 13, .weight = 600, .color = .theme(if (sorted) .foreground else .muted), .overflow = .ellipsis, .pointer_transparent = act != null or moved != null });
                 if (sorted) try cell.glyph(.order, if (sort.?.descending) .arrow_down else .arrow_up, .{ .size = 12, .color = .theme(.muted) });
+                if (c.resizable and in_table != null) {
+                    // A thin grip over the column's right edge.
+                    var title_buf: [96]u8 = undefined;
+                    var grip = try head.interactive(.edge, .{
+                        .position = .absolute,
+                        .inset = .{ .right = 0, .top = 0, .bottom = 0 },
+                        .width = .{ .px = 7 },
+                        .cursor = .ew_resize,
+                        .background = .val(.transparent),
+                        .states = .{ .hover = .{ .background = .theme(.border) }, .focused = .{ .background = .theme(.accent) }, .pressed = .{ .background = .theme(.accent) } },
+                    }, .{ .accessible_name = std.fmt.bufPrint(&title_buf, "Resize {s}", .{c.title}) catch "Resize" });
+                    grip.setRole(.separator);
+                    try react(&head, grip.parent_index, .on_drag, .resize_column, columnPath(in_table.?, i), widget.packLimits(c.min_width, c.max_width));
+                    if (resized) |h| try head.recordAction(grip.parent_index, .value_change, h.action);
+                }
             }
         }
 
@@ -1055,11 +1581,14 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             view: Self,
             columns: []const Column,
             next: usize = 0,
+            /// The table it is in, for column widths.
+            table: ?widget.PathId = null,
 
             pub fn cell(r: *TableRow) !Self {
                 const i = r.next;
                 r.next += 1;
-                var w = try r.view.row(i, cellOptions(if (i < r.columns.len) r.columns[i] else .{ .title = "" }));
+                const c: Column = if (i < r.columns.len) r.columns[i] else .{ .title = "" };
+                var w = try r.view.row(i, cellOptions(c, columnWidth(&r.view, r.table, i)));
                 w.setRole(.table_cell);
                 return w;
             }
@@ -1073,13 +1602,13 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         pub fn tableRow(self: *Self, key: anytype, opts: TableRowOptions(Action)) !TableRow {
             const o: view.ContainerOptions = .{
-                .height = .{ .px = opts.height },
+                .height = .{ .px = dense(self, opts.height) },
                 .width = .{ .percent = 1 },
                 .flex_shrink = 0,
-                .background = if (opts.striped and opts.index % 2 == 1) .theme(.surface) else null,
+                .background = if (opts.striped and opts.index % 2 == 1) .theme(.stripe) else null,
                 .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .selected = .{ .background = .theme(.surface_raised) } },
             };
-            var w = if (opts.activate != null or opts.secondary_activate != null) try self.interactive(key, o, .{
+            var w = if (opts.activate != null or opts.secondary_activate != null or opts.select != null) try self.interactive(key, o, .{
                 .accessible_name = if (opts.accessible_name.len > 0) opts.accessible_name else null,
                 .selected = .val(opts.selected),
                 .activate = opts.activate,
@@ -1087,10 +1616,45 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }) else try self.row(key, o);
             nodeOf(self, w.parent_index).selected = opts.selected;
             w.setRole(.table_row);
+            try selectable(self, w.parent_index, opts.index, opts.select);
+            const actionable = opts.activate != null or opts.secondary_activate != null or opts.select != null;
             // The row lays its cells out side by side, whichever kind it is.
-            const inner = try w.row(.cells, .{ .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .pointer_transparent = opts.activate != null });
+            const inner = try w.row(.cells, .{ .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .pointer_transparent = actionable });
             self.staged.nodes.items[inner.parent_index].role = .none;
-            return .{ .view = inner, .columns = opts.columns };
+            return .{ .view = inner, .columns = opts.columns, .table = tableOf(self, self.parent_index) };
+        }
+
+        /// The path of the table a row is in, to find the widths the user
+        /// gave its columns.
+        fn tableOf(self: *const Self, from: u32) ?widget.PathId {
+            var i = from;
+            var guard: usize = 0;
+            while (i != descriptor.none_index and guard < 64) : (guard += 1) {
+                const n = self.staged.nodes.items[i];
+                if (n.role == .table) return n.path;
+                i = n.parent_index;
+            }
+            // Rows the runtime builds on their own start at the list, which
+            // `table` left a note on.
+            const store = self.staged.widgets orelse return null;
+            const note = store.map.get(widget.childPath(self.staged.base_path, table_note)) orelse return null;
+            return if (note.has_value) @bitCast(note.value) else null;
+        }
+
+        const table_note: ids.Key = .name("zer0:table");
+
+        /// The drop group of table headers, apart from any an app would pick.
+        const column_group: u16 = 0xc01;
+
+        fn columnPath(table_path: widget.PathId, column: usize) widget.PathId {
+            return widget.childPath(table_path, ids.Key.item(@as(u64, 0xc0_1000_0000) + column));
+        }
+
+        /// A column's width as the user left it, if they resized it.
+        fn columnWidth(self: *const Self, table_path: ?widget.PathId, column: usize) ?f32 {
+            const t = table_path orelse return null;
+            const s = stateOf(self, columnPath(t, column));
+            return if (s.has_value) @floatFromInt(s.value) else null;
         }
 
         /// A header and as many rows as there are, of which only those in sight
@@ -1106,11 +1670,19 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             var box = try self.column(key, opts.container);
             box.setRole(.table);
             if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
-            try tableHeader(&box, .header, opts.columns, opts.sort, opts.sort_change);
+            if (opts.multi_select) try box.addLateProp(box.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
+            try tableHeaderWith(&box, .header, opts.columns, opts.sort, opts.sort_change, opts.column_resize, opts.column_move);
             try box.divider(.line, .{});
+            if (box.staged.widgets) |store| {
+                // Tell the rows, built later on their own, which table they are in.
+                const list_path = widget.childPath(pathOf(&box, box.parent_index), ids.Key.name("rows"));
+                const note = try store.ptr(widget.childPath(list_path, table_note));
+                note.value = @bitCast(pathOf(&box, box.parent_index));
+                note.has_value = true;
+            }
             try box.virtualList(.rows, .{
                 .container = .{ .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 }, .min_height = .{ .px = 0 } },
-                .rows = .{ .uniform = .{ .count = opts.count, .height = opts.row_height } },
+                .rows = .{ .uniform = .{ .count = opts.count, .height = dense(&box, opts.row_height) } },
             }, ctx, build);
             const at = box.lastIndex().?;
             nodeOf(&box, at).role = .none;
@@ -1287,12 +1859,536 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return slot;
         }
 
+        /// A button that stays pressed until it is pressed again, such as Bold.
+        pub fn toggleButton(self: *Self, key: anytype, opts: ToggleButtonOptions(Action)) !void {
+            const k = ids.normalizeKey(key);
+            const name = opts.accessible_name orelse opts.label;
+            const on = try opts.enabled.current(self.graph);
+            var w = try self.interactive(k, .{
+                .height = .{ .px = dense(self, opts.height) },
+                .width = opts.width,
+                .margin = opts.margin,
+                .gap = 6,
+                .padding = .{ .left = if (opts.label.len > 0) 12 else 8, .right = if (opts.label.len > 0) 12 else 8 },
+                .align_items = .center,
+                .corner_radius = 8,
+                .border_width = 1,
+                .border_color = .theme(if (opts.pressed) .accent else .border),
+                .background = .theme(if (opts.pressed) .surface_raised else .surface),
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .pressed = .{ .background = .theme(.border) } },
+                .transition_ms = 90,
+            }, .{ .accessible_name = name, .enabled = opts.enabled, .activate = opts.activate });
+            w.setRole(.toggle_button);
+            nodeOf(self, w.parent_index).checked = opts.pressed;
+            const ink: Input(Rgba) = .theme(if (!on) .disabled else if (opts.pressed) .accent else .foreground);
+            var face = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
+            if (opts.glyph) |g| try face.glyph(.glyph, g, .{ .color = ink });
+            if (opts.label.len > 0) try face.label(.text, opts.label, .{ .color = ink, .pointer_transparent = true, .overflow = .ellipsis });
+        }
+
+        /// Options of which one is chosen. Tab reaches the group once; the arrow
+        /// keys move through it and choose as they go.
+        pub fn radioGroup(self: *Self, key: anytype, opts: RadioGroupOptions(Action)) !void {
+            const across = opts.axis == .horizontal;
+            var box = if (across) try self.row(key, .{ .gap = opts.gap * 2, .align_items = .center }) else try self.column(key, .{ .gap = opts.gap });
+            if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
+            try box.arrowKeys(if (across) .horizontal else .vertical);
+            try box.addLateProp(box.parent_index, .{ .tag = .roving, .value = .{ .u32_val = (widget.Roving{ .choose = true }).toInt() } });
+            for (opts.options, 0..) |o, i| {
+                try box.radio(i, .{ .label = o, .selected = .val(opts.selected == i), .enabled = .val(opts.enabled), .activate = filled(opts.change, i) });
+            }
+        }
+
+        /// A message across the top of a page or panel, such as "You are offline".
+        pub fn banner(self: *Self, key: anytype, opts: BannerOptions(Action)) !void {
+            var box = try self.row(key, .{
+                .gap = 12,
+                .padding = .{ .top = 10, .bottom = 10, .left = 12, .right = 8 },
+                .align_items = .center,
+                .margin = opts.margin,
+                .corner_radius = 8,
+                .border_width = 1,
+                .border_color = .theme(toneColor(opts.tone)),
+                .background = .theme(.surface),
+                .flex_shrink = 0,
+            });
+            box.setRole(if (opts.tone == .failure or opts.tone == .warning) .alert else .status);
+            try box.setName(opts.title);
+            try box.glyph(.mark, if (opts.tone == .warning or opts.tone == .failure) .warning else if (opts.tone == .success) .check else .info, .{ .color = .theme(toneColor(opts.tone)) });
+            var texts = try box.column(.texts, .{ .gap = 2, .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 } });
+            try texts.label(.title, opts.title, .{ .font_size = 14, .weight = 600, .wrap = .word });
+            if (opts.body.len > 0) try texts.label(.body, opts.body, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
+            // The buttons keep their size; the text wraps instead.
+            var end = try box.row(.end, .{ .gap = 4, .align_items = .center, .flex_shrink = 0 });
+            end.setRole(.none);
+            if (opts.action_label.len > 0) try end.button(.act, .{ .label = opts.action_label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = opts.action });
+            if (opts.dismiss) |d| try end.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28, .activate = d });
+        }
+
+        /// A round picture of a person, or their initials.
+        pub fn avatar(self: *Self, key: anytype, opts: AvatarOptions) !void {
+            var circle = try self.panel(key, .{
+                .width = .{ .px = opts.size },
+                .height = .{ .px = opts.size },
+                .flex_shrink = 0,
+                .corner_radius = opts.size * 0.5,
+                .clip = .rounded,
+                .clip_radius = opts.size * 0.5,
+                .align_items = .center,
+                .justify_content = .center,
+                .margin = opts.margin,
+                .background = opts.color orelse .val(colorForName(opts.name)),
+            });
+            circle.setRole(.image);
+            try circle.setName(opts.name);
+            if (opts.texture_id) |t| {
+                try circle.image(.picture, .{ .texture_id = t, .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .fit = .cover, .pointer_transparent = true });
+                return;
+            }
+            var buf: [8]u8 = undefined;
+            try circle.label(.initials, initials(&buf, opts.name), .{ .font_size = @round(opts.size * 0.4), .weight = 600, .color = .val(.white), .pointer_transparent = true });
+        }
+
+        /// A raised box that groups related content, with an optional title.
+        /// Returns where to put the content.
+        pub fn card(self: *Self, key: anytype, opts: CardOptions(Action)) !Self {
+            var o = opts.container;
+            if (o.background == null) o.background = .theme(.surface);
+            if (o.border_color == null) o.border_color = .theme(if (opts.selected) .accent else .border);
+            if (o.border_width == 0) o.border_width = if (opts.selected) 2 else 1;
+            if (o.corner_radius == 0) o.corner_radius = 12;
+            var box = if (opts.activate != null) blk: {
+                o.states = .{ .hover = .{ .background = .theme(.surface_raised) }, .pressed = .{ .background = .theme(.surface_raised) } };
+                if (o.transition_ms == 0) o.transition_ms = 90;
+                break :blk try self.interactive(key, o, .{ .accessible_name = opts.accessible_name orelse opts.title, .selected = .val(opts.selected), .activate = opts.activate });
+            } else try self.column(key, o);
+            if (opts.activate == null) {
+                box.setRole(.region);
+                if (opts.accessible_name orelse if (opts.title.len > 0) opts.title else null) |n| try box.setName(n);
+            }
+            if (opts.title.len > 0 or opts.subtitle.len > 0) {
+                var head = try box.column(.head, .{ .gap = 2, .pointer_transparent = opts.activate != null });
+                if (opts.title.len > 0) try head.heading(.title, opts.title, .{ .font_size = 16, .weight = 600, .wrap = .word, .pointer_transparent = true });
+                if (opts.subtitle.len > 0) try head.label(.subtitle, opts.subtitle, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted), .pointer_transparent = true });
+            }
+            return box;
+        }
+
+        /// What a list or page shows while it has nothing in it.
+        pub fn emptyState(self: *Self, key: anytype, opts: EmptyStateOptions(Action)) !void {
+            var box = try self.column(key, opts.container);
+            box.setRole(.status);
+            try box.setName(opts.title);
+            if (opts.glyph) |g| try box.glyph(.glyph, g, .{ .size = 40, .color = .theme(.muted), .margin = .{ .bottom = 4 } });
+            try box.label(.title, opts.title, .{ .font_size = 17, .weight = 600, .wrap = .word, .text_align = .center });
+            if (opts.body.len > 0) try box.label(.body, opts.body, .{ .wrap = .word, .text_align = .center, .color = .theme(.muted), .max_width = .{ .px = 420 } });
+            if (opts.action_label.len > 0) try box.button(.act, .{ .label = opts.action_label, .margin = .{ .top = 8 }, .activate = opts.action });
+        }
+
+        /// Where the user is, from the top down. Every level but the last is a link.
+        pub fn breadcrumb(self: *Self, key: anytype, opts: BreadcrumbOptions(Action)) !void {
+            var trail = try self.row(key, .{ .gap = 4, .align_items = .center, .flex_wrap = .wrap });
+            try trail.setName(opts.accessible_name);
+            try trail.arrowKeys(.horizontal);
+            for (opts.items, 0..) |item, i| {
+                if (i > 0) try trail.glyph(@as(u64, i) << 32, .chevron_right, .{ .size = 14, .color = .theme(.muted) });
+                if (i + 1 < opts.items.len) {
+                    try trail.link(i, item, .{ .activate = filled(opts.navigate, i) });
+                } else {
+                    try trail.label(i, item, .{ .weight = 600, .accessible_name = item });
+                    // Screen readers say this is where the user is.
+                    trail.staged.nodes.items[trail.lastIndex().?].selected = true;
+                }
+            }
+        }
+
+        /// Buttons to move between pages: Previous, the pages near this one, Next.
+        pub fn pagination(self: *Self, key: anytype, opts: PaginationOptions(Action)) !void {
+            var bar = try self.row(key, .{ .gap = 4, .align_items = .center });
+            try bar.setName(opts.accessible_name);
+            try bar.arrowKeys(.horizontal);
+            const last = opts.count -| 1;
+            try bar.iconButton(.previous, .{ .glyph = .chevron_left, .accessible_name = "Previous page", .enabled = .val(opts.page > 0), .activate = if (opts.page > 0) filled(opts.change, opts.page - 1) else null });
+            var slots: [16]?usize = undefined;
+            var gap: u32 = 0;
+            for (pageSlots(&slots, opts.page, opts.count, opts.around)) |slot| {
+                const p = slot orelse {
+                    try bar.label((@as(u64, 1) << 40) + gap, "…", .{ .color = .theme(.muted), .width = .{ .px = 20 }, .text_align = .center });
+                    gap += 1;
+                    continue;
+                };
+                const here = p == opts.page;
+                var num: [24]u8 = undefined;
+                var name: [32]u8 = undefined;
+                try bar.button(p, .{
+                    .label = std.fmt.bufPrint(&num, "{d}", .{p + 1}) catch "",
+                    .accessible_name = std.fmt.bufPrint(&name, "Page {d}", .{p + 1}) catch "",
+                    .variant = if (here) .primary else .bare,
+                    .min_width = .{ .px = 32 },
+                    .height = .{ .px = 32 },
+                    .font_size = 14,
+                    .selected = .val(here),
+                    .activate = if (here) null else filled(opts.change, p),
+                });
+            }
+            try bar.iconButton(.next, .{ .glyph = .chevron_right, .accessible_name = "Next page", .enabled = .val(opts.page < last), .activate = if (opts.page < last) filled(opts.change, opts.page + 1) else null });
+        }
+
+        /// The steps of a task in order, with those done ticked off.
+        pub fn stepper(self: *Self, key: anytype, opts: StepperOptions(Action)) !void {
+            const across = opts.axis == .horizontal;
+            var box = if (across) try self.row(key, .{ .gap = 8, .align_items = .center }) else try self.column(key, .{ .gap = 4 });
+            box.setRole(.list);
+            try box.setName(opts.accessible_name);
+            try box.arrowKeys(if (across) .horizontal else .vertical);
+            for (opts.steps, 0..) |step, i| {
+                const done = i < opts.current;
+                const here = i == opts.current;
+                if (i > 0) _ = try box.panel(@as(u64, i) << 32, .{
+                    .width = if (across) .{ .px = 24 } else .{ .px = 2 },
+                    .height = if (across) .{ .px = 2 } else .{ .px = 16 },
+                    .margin = if (across) null else .{ .left = 13 },
+                    .flex_grow = if (across) 1 else 0,
+                    .background = .theme(if (done or here) .accent else .border),
+                });
+                var w = try box.interactive(i, .{ .gap = 8, .align_items = .center, .corner_radius = 6, .padding = .symmetric(2, 2) }, .{
+                    .accessible_name = step,
+                    .selected = .val(here),
+                    .focusable = opts.change != null and (done or here),
+                    .enabled = .val(done or here or opts.change == null),
+                    .activate = if (done or here) filled(opts.change, i) else null,
+                });
+                w.setRole(.list_item);
+                nodeOf(&box, w.parent_index).checked = done;
+                var face = try w.row(.face, .{ .gap = 8, .align_items = .center, .pointer_transparent = true });
+                var dot = try face.panel(.dot, .{
+                    .width = .{ .px = 28 },
+                    .height = .{ .px = 28 },
+                    .flex_shrink = 0,
+                    .corner_radius = 14,
+                    .align_items = .center,
+                    .justify_content = .center,
+                    .border_width = if (done or here) 0 else 1,
+                    .border_color = .theme(.border),
+                    .background = .theme(if (done or here) .accent else .surface),
+                    .pointer_transparent = true,
+                });
+                if (done) {
+                    try dot.glyph(.mark, .check, .{ .size = 16, .color = .theme(.background) });
+                } else {
+                    var num: [24]u8 = undefined;
+                    try dot.label(.num, std.fmt.bufPrint(&num, "{d}", .{i + 1}) catch "", .{ .font_size = 13, .weight = 600, .color = .theme(if (here) .background else .muted), .pointer_transparent = true });
+                }
+                try face.label(.text, step, .{ .weight = if (here) 600 else 400, .color = .theme(if (done or here) .foreground else .muted), .pointer_transparent = true });
+            }
+        }
+
+        /// A slider with two thumbs, for a range such as a price from and to.
+        /// Each thumb is a slider of its own for the keyboard and screen readers.
+        pub fn rangeSlider(self: *Self, key: anytype, opts: RangeSliderOptions(Action)) !void {
+            const span = @max(opts.max - opts.min, 1e-6);
+            const lo = std.math.clamp(@min(opts.low, opts.high), opts.min, opts.max);
+            const hi = std.math.clamp(@max(opts.low, opts.high), opts.min, opts.max);
+            const lo_t = (lo - opts.min) / span;
+            const hi_t = (hi - opts.min) / span;
+            var outer = try self.interactive(key, .{
+                .width = opts.width,
+                .flex_grow = opts.flex_grow,
+                .margin = opts.margin,
+                .height = .{ .px = 28 },
+                // Something painted, so a press on the bare track finds it.
+                .background = .val(.transparent),
+            }, .{ .accessible_name = opts.accessible_name, .focusable = false, .enabled = .val(opts.enabled) });
+            outer.setRole(.group);
+            const target = pathOf(self, outer.parent_index);
+            try react(self, outer.parent_index, .on_drag, .range_track, target, 0);
+            // The thumbs' row holds the whole range, which the runtime reads
+            // to turn a pointer position into a value.
+            var box = try outer.row(.line, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .align_items = .center, .pointer_transparent = true });
+            box.setRole(.none);
+            inline for (.{ .slider_min, .slider_max, .slider_step }, .{ opts.min, opts.max, opts.step }) |tag, v| {
+                try box.addLateProp(box.parent_index, .{ .tag = tag, .value = .{ .f32_val = v } });
+            }
+            const half = thumb_size * 0.5;
+            const on = opts.enabled;
+            // The whole track, behind the thumbs.
+            _ = try box.panel(.track, .{
+                .position = .absolute,
+                .inset = .{ .left = half, .right = half, .top = 12 },
+                .height = .{ .px = 4 },
+                .corner_radius = 2,
+                .background = .theme(.track),
+                .pointer_transparent = true,
+            });
+            // Segments grow in proportion to the values, so each thumb sits at
+            // its value along what the two thumbs leave of the width.
+            _ = try box.panel(.before, .{ .flex_grow = lo_t, .flex_basis = .{ .px = 0 }, .flex_shrink = 1, .pointer_transparent = true });
+            try rangeThumb(&box, 0, target, lo, opts.min, hi - opts.min_gap, opts, on);
+            _ = try box.panel(.fill, .{ .flex_grow = hi_t - lo_t, .flex_basis = .{ .px = 0 }, .flex_shrink = 1, .height = .{ .px = 4 }, .background = .theme(if (on) .accent else .disabled), .pointer_transparent = true });
+            try rangeThumb(&box, 1, target, hi, lo + opts.min_gap, opts.max, opts, on);
+            _ = try box.panel(.after, .{ .flex_grow = 1 - hi_t, .flex_basis = .{ .px = 0 }, .flex_shrink = 1, .pointer_transparent = true });
+        }
+
+        fn rangeThumb(box: *Self, comptime which: u1, target: widget.PathId, value: f32, least: f32, most: f32, opts: RangeSliderOptions(Action), on: bool) !void {
+            const w = try box.interactive(@as([]const u8, if (which == 0) "low" else "high"), .{
+                .width = .{ .px = thumb_size },
+                .height = .{ .px = thumb_size },
+                .flex_shrink = 0,
+                .corner_radius = thumb_size * 0.5,
+                .border_width = 2,
+                .border_color = .theme(if (on) .accent else .disabled),
+                .background = .theme(.surface),
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .focused = .{ .border = .theme(.focus_ring) }, .pressed = .{ .background = .theme(.accent) } },
+                .cursor = .grab,
+                .transition_ms = 90,
+            }, .{ .accessible_name = if (which == 0) opts.low_name else opts.high_name, .enabled = .val(on) });
+            const idx = w.parent_index;
+            nodeOf(box, idx).role = .slider;
+            inline for (.{ .slider_value, .slider_min, .slider_max, .slider_step }, .{ value, least, @max(least, most), opts.step }) |tag, v| {
+                try box.addLateProp(idx, .{ .tag = tag, .value = .{ .f32_val = v } });
+            }
+            try react(box, idx, .on_drag, .thumb, target, which);
+            if (opts.change) |h| try box.recordAction(idx, .value_change, h.action);
+        }
+
+        /// A row of tabs with the chosen one shown, and the panel under it for
+        /// its content. Tab reaches the row once; the arrow keys move along it.
+        pub fn tabBar(self: *Self, key: anytype, opts: TabBarOptions(Action)) !Self {
+            var box = try self.column(key, .{ .gap = 8 });
+            var row = try box.tabsWith(.tabs, opts.container, .{ .choose = opts.follow_focus });
+            if (opts.accessible_name.len > 0) try row.setName(opts.accessible_name);
+            for (opts.tabs, 0..) |t, i| try row.tab(i, .{ .label = t, .selected = .val(i == opts.selected), .activate = filled(opts.change, i) });
+            var body = try box.column(.panel, .{ .gap = 8 });
+            body.setRole(.region);
+            if (opts.selected < opts.tabs.len) try body.setName(opts.tabs[opts.selected]);
+            return body;
+        }
+
+        /// A list whose items can be dragged to another place in it, or to
+        /// another zone of the same group, with a line showing where they
+        /// will land. Every row added directly to it is an item. From the
+        /// keyboard, Alt and the arrow keys along it move the focused item one
+        /// place; with Shift too, to the zone before or after.
+        pub fn dropZone(self: *Self, key: anytype, opts: DropZoneOptions(Action)) !Self {
+            var w = if (opts.axis == .vertical) try self.column(key, opts.container) else try self.row(key, opts.container);
+            w.setRole(.list);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            try w.arrowKeys(if (opts.axis == .vertical) .vertical else .horizontal);
+            try w.addLateProp(w.parent_index, .{ .tag = .drop_zone, .value = .{ .int_val = (ZoneSpec{ .id = opts.id, .group = opts.group, .axis = opts.axis }).pack() } });
+            if (opts.multi_select) try w.addLateProp(w.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
+            if (opts.move) |h| try w.recordAction(w.parent_index, .value_change, h.action);
+            return w;
+        }
+
+        /// Minimise, maximise and close buttons for a window that draws its
+        /// own frame. They act on the window the view is in.
+        pub fn windowControls(self: *Self, key: anytype, opts: WindowControlsOptions) !void {
+            var row = try self.row(key, .{ .align_items = .center, .flex_shrink = 0 });
+            row.setRole(.group);
+            try row.setName("Window");
+            const Item = struct { key: []const u8, glyph: widget.Glyph, name: []const u8, chrome: widget.Chrome, shown: bool };
+            const items = [_]Item{
+                .{ .key = "minimize", .glyph = .minus, .name = "Minimise", .chrome = .minimize, .shown = opts.minimize },
+                .{ .key = "maximize", .glyph = if (opts.maximized) .restore else .square, .name = if (opts.maximized) "Restore" else "Maximise", .chrome = .maximize, .shown = opts.maximize },
+                .{ .key = "close", .glyph = .close, .name = "Close", .chrome = .close, .shown = true },
+            };
+            for (items) |it| {
+                if (!it.shown) continue;
+                const closing = it.chrome == .close;
+                try row.button(it.key, .{
+                    .label = "",
+                    .accessible_name = it.name,
+                    .variant = .bare,
+                    .width = .{ .px = opts.width },
+                    .height = .{ .px = opts.height },
+                    .corner_radius = 0,
+                    .style = .{ .states = .{
+                        .hover = .{ .background = .theme(if (closing) .danger else .surface_raised), .foreground = if (closing) .val(.white) else null },
+                        .pressed = .{ .background = .theme(if (closing) .danger else .border) },
+                    } },
+                });
+                const at = row.lastIndex().?;
+                try row.addLateProp(at, .{ .tag = .glyph, .value = .{ .glyph_val = it.glyph } });
+                try row.addLateProp(at, .{ .tag = .window_chrome, .value = .{ .u32_val = @backingInt(it.chrome) } });
+                try react(&row, at, .on_activate, .window, 0, @backingInt(it.chrome));
+            }
+        }
+
+        /// A title bar for a window that draws its own frame: drag it to move
+        /// the window, double click to maximise, the title, and the window
+        /// buttons. Returns the room between title and buttons for the app's
+        /// own controls, which keep working.
+        pub fn titleBar(self: *Self, key: anytype, opts: TitleBarOptions) !Self {
+            var o = opts.container;
+            o.height = .{ .px = opts.height };
+            o.flex_shrink = 0;
+            o.align_items = .center;
+            o.window_drag = true;
+            if (o.background == null) o.background = .theme(.surface);
+            var bar = try self.row(key, o);
+            bar.setRole(.toolbar);
+            if (opts.title.len > 0) {
+                try bar.setName(opts.title);
+                try bar.label(.title, opts.title, .{ .weight = 600, .font_size = 14, .overflow = .ellipsis, .pointer_transparent = true });
+            }
+            const room = try bar.row(.room, .{ .flex_grow = 1, .flex_shrink = 1, .align_items = .center, .gap = 8, .height = .{ .percent = 1 } });
+            if (opts.controls) try bar.windowControls(.controls, .{ .maximized = opts.maximized, .height = opts.height });
+            return room;
+        }
+
+        /// A ring that fills as work gets done, or turns while nobody knows how long.
+        pub fn progressRing(self: *Self, key: anytype, opts: ProgressRingOptions) !void {
+            try self.icon(key, 0, .{
+                .name = opts.accessible_name,
+                .decorative = false,
+                .tint = opts.color orelse .theme(.accent),
+                .width = .{ .px = opts.size },
+                .height = .{ .px = opts.size },
+                .margin = opts.margin,
+            });
+            const idx = self.lastIndex().?;
+            nodeOf(self, idx).role = .progressbar;
+            nodeOf(self, idx).busy = opts.value == null;
+            try self.addLateProp(idx, .{ .tag = .ring_value, .value = .{ .f32_val = if (opts.value) |v| std.math.clamp(v, 0, 1) else -1 } });
+            if (opts.value) |v| try self.addLateProp(idx, .{ .tag = .progress_value, .value = .{ .f32_val = std.math.clamp(v, 0, 1) } });
+            try self.addLateProp(idx, .{ .tag = .flex_shrink, .value = .{ .f32_val = 0 } });
+        }
+
+        /// A panel that slides in from an edge of the window, such as settings
+        /// or details. Call it while the app wants it shown.
+        pub fn sheet(self: *Self, key: anytype, opts: SheetOptions(Action)) !Self {
+            const across = opts.side == .left or opts.side == .right;
+            var o = opts.container;
+            if (o.background == null) o.background = .theme(.surface);
+            if (o.border_color == null) o.border_color = .theme(.border);
+            if (o.border_width == 0) o.border_width = 1;
+            if (o.shadow_radius == 0) o.shadow_radius = 24;
+            if (across) {
+                o.width = o.width orelse .{ .px = opts.size };
+                o.height = o.height orelse .{ .percent = 1 };
+                // Without its own, the runtime keeps a margin free above and below.
+                o.max_height = o.max_height orelse .{ .percent = 1 };
+            } else {
+                o.height = o.height orelse .{ .px = opts.size };
+                o.width = o.width orelse .{ .percent = 1 };
+            }
+            const away: f32 = switch (opts.side) {
+                .left, .top => -opts.size,
+                .right, .bottom => opts.size,
+            };
+            o.enter = .{ .opacity = 1, .x = if (across) away else 0, .y = if (across) 0 else away, .duration_ms = 220 };
+            o.exit = .{ .opacity = 1, .x = if (across) away else 0, .y = if (across) 0 else away, .duration_ms = 180 };
+            const closable = opts.dismiss != null;
+            var w = try self.floating(key, o, .{
+                .anchor = .window,
+                .side = opts.side,
+                .alignment = .start,
+                .gap = 0,
+                .flags = .{
+                    .modal = opts.modal,
+                    .scrim = opts.modal,
+                    .escape = closable,
+                    .outside_click = closable and opts.modal,
+                    .takes_focus = true,
+                    .restore_focus = opts.restore_focus,
+                },
+            }, opts.dismiss);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            if (opts.initial_focus) |f| try focusFirst(&w, f);
+            return w;
+        }
+
+        /// Give focus to the control with `key`, anywhere under this floating
+        /// surface, when it opens.
+        pub fn focusFirst(self: *Self, key: anytype) !void {
+            const hash = ids.normalizeKey(key).hashOf();
+            try self.addLateProp(self.parent_index, .{ .tag = .initial_focus, .value = .{ .int_val = @bitCast(hash) } });
+        }
+
         /// A key as printed on the keyboard, such as "Ctrl".
         pub fn keyHint(self: *Self, key: anytype, text: []const u8) !void {
             var w = try self.row(key, .{ .padding = .symmetric(6, 2), .corner_radius = 4, .border_width = 1, .border_color = .theme(.border), .background = .theme(.surface_raised), .align_self = .start });
             try w.label(.text, text, .{ .font_size = 12, .color = .theme(.muted) });
         }
     };
+}
+
+test "initials, page slots and name colours" {
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("AL", initials(&b, "ada lovelace"));
+    try std.testing.expectEqualStrings("G", initials(&b, "Grace"));
+    try std.testing.expectEqualStrings("JD", initials(&b, "  jean-paul  de  dupont "));
+    try std.testing.expectEqualStrings("ÉZ", initials(&b, "Émile Zola"));
+    try std.testing.expectEqualStrings("", initials(&b, "   "));
+    var slots: [16]?usize = undefined;
+    const got = pageSlots(&slots, 9, 20, 1);
+    const want = [_]?usize{ 0, null, 8, 9, 10, null, 19 };
+    try std.testing.expectEqualSlices(?usize, &want, got);
+    // A gap of one page shows that page.
+    const near = pageSlots(&slots, 3, 20, 1);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 1, 2, 3, 4, null, 19 }, near);
+    try std.testing.expectEqual(@as(usize, 0), pageSlots(&slots, 0, 0, 1).len);
+    try std.testing.expectEqualSlices(?usize, &.{0}, pageSlots(&slots, 0, 1, 1));
+    try std.testing.expect(colorForName("Ada").eql(colorForName("Ada")));
+}
+
+test "a selection follows plain, Ctrl, Shift and all choices" {
+    const al = std.testing.allocator;
+    var sel: Selection = .{};
+    defer sel.deinit(al);
+    try sel.apply(al, .{ .index = 2, .mode = .replace }, 10);
+    try std.testing.expect(sel.contains(2) and sel.count() == 1);
+    try sel.apply(al, .{ .index = 5, .mode = .toggle }, 10);
+    try std.testing.expect(sel.contains(2) and sel.contains(5) and sel.count() == 2);
+    // Shift stretches from the last row chosen without it.
+    try sel.apply(al, .{ .index = 8, .mode = .extend }, 10);
+    try std.testing.expectEqual(@as(usize, 4), sel.count());
+    try std.testing.expect(sel.contains(5) and sel.contains(8) and !sel.contains(2));
+    try sel.apply(al, .{ .index = 3, .mode = .extend }, 10);
+    try std.testing.expect(sel.contains(3) and sel.contains(5) and !sel.contains(8));
+    try sel.apply(al, .{ .index = 5, .mode = .toggle }, 10);
+    try std.testing.expect(!sel.contains(5));
+    try sel.apply(al, .{ .index = 0, .mode = .all }, 10);
+    try std.testing.expectEqual(@as(usize, 10), sel.count());
+    // Fewer rows than before: the choice shrinks with them.
+    try sel.apply(al, .{ .index = 9, .mode = .replace }, 4);
+    try std.testing.expect(sel.contains(3) and sel.count() == 1);
+    try sel.apply(al, .{ .index = 0, .mode = .replace }, 0);
+    try std.testing.expectEqual(@as(usize, 0), sel.count());
+}
+
+test "a drop move carries an item within a list and between lists" {
+    const al = std.testing.allocator;
+    var todo: std.ArrayList(u8) = .empty;
+    defer todo.deinit(al);
+    var done: std.ArrayList(u8) = .empty;
+    defer done.deinit(al);
+    try todo.appendSlice(al, "abcd");
+    try done.appendSlice(al, "x");
+    const lists = [_]*std.ArrayList(u8){ &todo, &done };
+    try (DropMove{ .from_list = 0, .from = 0, .to_list = 0, .to = 2 }).apply(u8, al, &lists);
+    try std.testing.expectEqualStrings("bcad", todo.items);
+    try (DropMove{ .from_list = 0, .from = 3, .to_list = 1, .to = 0 }).apply(u8, al, &lists);
+    try std.testing.expectEqualStrings("bca", todo.items);
+    try std.testing.expectEqualStrings("dx", done.items);
+    try (DropMove{ .from_list = 1, .from = 1, .to_list = 0, .to = 99 }).apply(u8, al, &lists);
+    try std.testing.expectEqualStrings("bcax", todo.items);
+    try std.testing.expectError(error.NoSuchItem, (DropMove{ .from_list = 1, .from = 5, .to_list = 0, .to = 0 }).apply(u8, al, &lists));
+    try std.testing.expectError(error.NoSuchList, (DropMove{ .from_list = 4, .from = 0, .to_list = 0, .to = 0 }).apply(u8, al, &lists));
+    const spec: ZoneSpec = .{ .id = 70000, .group = 513, .axis = .horizontal };
+    try std.testing.expectEqual(spec, ZoneSpec.unpack(spec.pack()));
+}
+
+test "table stripes differ from the rows and the surface in both built-in themes" {
+    var reg = @import("style_tokens.zig").ThemeRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const bt = @import("style_tokens.zig").builtin_tokens;
+    for ([_]ids.ThemeId{ try reg.publishDark(), try reg.publishLight() }) |id| {
+        const t = reg.get(id).?;
+        const stripe = t.getColor(bt.stripe).?;
+        try std.testing.expect(!stripe.eql(t.getColor(bt.surface).?));
+        try std.testing.expect(!stripe.eql(t.getColor(bt.background).?));
+    }
 }
 
 test "dates convert both ways and know their weekday" {
@@ -1322,6 +2418,10 @@ const TestAction = union(enum) {
     number: f64,
     day: Date,
     colour: Rgba,
+    span: Range,
+    choose: SelectEvent,
+    width: ColumnWidth,
+    moved: DropMove,
     go,
     stop: u32,
     back,
@@ -1343,7 +2443,7 @@ fn testMessage(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
 }
 
 fn testRow(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
-    var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size", .width = .{ .px = 80 } } }, .index = i, .activate = .go });
+    var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size", .width = .{ .px = 80 } } }, .index = i, .striped = true, .activate = .go, .select = .to(.choose) });
     try r.text("a");
     try r.text("b");
 }
@@ -1385,7 +2485,7 @@ fn testBuild(v: *view.View(TestAction)) !void {
         try w.menuItem(.copy, .{ .label = "Copy" });
     }
     try v.select(.size, .{ .options = &.{ "Small", "Large" }, .selected = 1, .change = .to(.pick) });
-    try v.autocomplete(.city, .{ .options = &.{ "Oslo", "Osaka" }, .value = "Os", .change = .to(.text), .choose = .to(.pick), .submit = .go });
+    try v.autocomplete(.city, .{ .options = &.{ "Oslo", "Osaka" }, .value = "Os", .selected = 1, .change = .to(.text), .choose = .to(.pick), .submit = .go });
     if (try v.disclosure(.details, .{ .title = "Details", .initially_open = true })) |b| {
         var w = b;
         try w.label(.text, "Shown", .{});
@@ -1409,7 +2509,16 @@ fn testBuild(v: *view.View(TestAction)) !void {
         .count = 3,
         .sort = .{ .column = 0 },
         .sort_change = .to(.pick),
+        .column_resize = .to(.width),
+        .column_move = .to(.moved),
+        .multi_select = true,
     }, &ctx, testRow);
+    var zone = try v.dropZone(.todo, .{ .id = 1, .group = 2, .accessible_name = "To do", .move = .to(.moved) });
+    try zone.listItem(.first, .{ .label = "First" });
+    _ = try zone.card(.tile, .{ .title = "Tile", .activate = .go });
+    try zone.selects(1, .to(.choose));
+    var items = try v.list(.items, .{ .multi_select = true });
+    try items.listItem(0, .{ .label = "One", .detail = "1 KB", .glyph = .copy, .index = 0, .selected = true, .select = .to(.choose), .activate = .go });
     try testRow(&ctx, v, 1);
     try v.calendar(.month, .{ .value = .{ .year = 2026, .month = 2, .day = 3 }, .change = .to(.day) });
     try v.datePicker(.date, .{ .calendar = .{ .change = .to(.day) } });
@@ -1420,7 +2529,31 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.richText(.para, &.{ .{ .text = "See " }, .{ .text = "the docs", .weight = 700, .underline = true, .link = "docs" } }, .{ .link = .to(.text), .selectable = true, .features = &.{.{ .tag = "liga".*, .value = 0 }} });
     try v.label(.figures, "0123", .{ .selectable = true, .features = &.{.{ .tag = "tnum".* }}, .variations = &.{.{ .tag = "wght".*, .value = 450 }} });
     try v.textArea(.notes, .{ .placeholder = "Notes", .rows = 3, .tab_inserts = true, .value = "a\nb", .change = .to(.text), .submit = .go });
-    try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back });
+    try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back, .initial_focus = .cancel });
+    try v.toggleButton(.bold, .{ .label = "Bold", .glyph = .check, .pressed = true, .activate = .go });
+    try v.radioGroup(.size_group, .{ .options = &.{ "S", "M", "L" }, .selected = 1, .axis = .horizontal, .change = .to(.pick) });
+    try v.banner(.offline, .{ .tone = .warning, .title = "Offline", .body = "Changes are kept here.", .action_label = "Retry", .action = .go, .dismiss = .back });
+    try v.avatar(.who, .{ .name = "Ada Lovelace" });
+    try v.avatar(.pic, .{ .name = "Grace", .texture_id = 7 });
+    var c = try v.card(.card, .{ .title = "Title", .subtitle = "Sub", .activate = .go });
+    try c.label(.body, "Body", .{});
+    _ = try v.card(.plain_card, .{ .title = "Plain" });
+    try v.emptyState(.empty, .{ .title = "Nothing here", .body = "Add something.", .action_label = "Add", .action = .go });
+    try v.breadcrumb(.trail, .{ .items = &.{ "Home", "Docs", "Page" }, .navigate = .to(.pick) });
+    try v.pagination(.pages, .{ .page = 4, .count = 20, .change = .to(.pick) });
+    try v.stepper(.steps, .{ .steps = &.{ "Cart", "Address", "Pay" }, .current = 1, .change = .to(.pick) });
+    try v.stepper(.steps_down, .{ .steps = &.{ "One", "Two" }, .axis = .vertical });
+    try v.rangeSlider(.price, .{ .low = 0.2, .high = 0.8, .min_gap = 0.1, .change = .to(.span) });
+    var shown = try v.tabBar(.views, .{ .tabs = &.{ "One", "Two" }, .selected = 1, .change = .to(.pick) });
+    try shown.label(.in_tab, "Two", .{});
+    var room = try v.titleBar(.chrome_bar, .{ .title = "Gallery", .maximized = true });
+    try room.button(.in_bar, .{ .label = "Share", .variant = .quiet });
+    var drag_zone = try v.row(.drag_zone, .{ .window_drag = true });
+    try drag_zone.label(.hint, "Drag me", .{});
+    try v.progressRing(.ring, .{ .value = 0.4 });
+    try v.progressRing(.ring_busy, .{});
+    var side = try v.sheet(.details_sheet, .{ .side = .right, .accessible_name = "Details", .dismiss = .back, .initial_focus = "done" });
+    try side.button(.done, .{ .label = "Done", .activate = .back });
     try v.command(.run_go, .{ .name = "Go", .shortcut = "Ctrl+G", .action = .go });
     // Without a command registry (a bare build) there is nothing to look up.
     v.commandItem(.go_item, .run_go) catch |err| switch (err) {

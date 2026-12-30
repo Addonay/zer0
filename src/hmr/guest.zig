@@ -189,6 +189,20 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return @backingInt(abi.StatusCode.ok);
         }
 
+        fn onStructChange(raw_app: *anyopaque, ptr: [*]const u8, len: usize, kind: u64, bytes: [*]const u8, bytes_len: usize) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
+            inline for (@import("../ui/widgets.zig").struct_payloads) |T| {
+                if (kind == abi.payloadKind(T) and bytes_len == @sizeOf(T)) {
+                    var value: T = undefined;
+                    @memcpy(std.mem.asBytes(&value), bytes[0..@sizeOf(T)]);
+                    deliver(app_ptr, act, value) catch return @backingInt(abi.StatusCode.err);
+                    return @backingInt(abi.StatusCode.ok);
+                }
+            }
+            return @backingInt(abi.StatusCode.err);
+        }
+
         fn onDragEvent(raw_app: *anyopaque, ptr: [*]const u8, len: usize, ev: *const abi.HmrDragEvent) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
@@ -240,6 +254,8 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
                 .accent = if (a.has_accent) a.accent else null,
                 .high_contrast = a.high_contrast,
                 .reduce_motion = a.reduce_motion,
+                .reduce_transparency = a.reduce_transparency,
+                .text_scale = a.text_scale,
             };
             app_ptr.onAppearanceChanged(typed) catch return @backingInt(abi.StatusCode.err);
             return @backingInt(abi.StatusCode.ok);
@@ -337,6 +353,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             .on_key_info = onKeyInfo,
             .on_list_range = onListRange,
             .on_drag_event = if (@hasDecl(App, "onDragEvent")) onDragEvent else null,
+            .on_struct_change = onStructChange,
             .on_key_event = if (@hasDecl(App, "onKeyEvent")) onKeyEvent else null,
             .on_aux_button = if (@hasDecl(App, "onAuxButton")) onAuxButton else null,
             .on_middle_click = if (@hasDecl(App, "onMiddleClick")) onMiddleClick else null,

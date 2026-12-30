@@ -169,6 +169,33 @@ pub const AppWindow = struct {
         self.vtable.repaint(self);
     }
 
+    pub fn title(self: *const AppWindow) []const u8 {
+        return self.window.title();
+    }
+
+    pub fn setTitle(self: *AppWindow, text: []const u8) void {
+        self.window.setTitle(text);
+    }
+
+    pub fn mode(self: *const AppWindow) os.WindowMode {
+        return self.window.mode();
+    }
+
+    pub fn setMode(self: *AppWindow, m: os.WindowMode) void {
+        self.window.setMode(m);
+    }
+
+    /// Maximise, or restore when maximised.
+    pub fn toggleMaximize(self: *AppWindow) void {
+        self.window.setMode(if (self.window.mode() == .maximized) .normal else .maximized);
+    }
+
+    /// True when the app draws the frame (`custom_chrome`), so its view
+    /// needs a title bar (`View.titleBar`).
+    pub fn drawsFrame(self: *const AppWindow) bool {
+        return self.window.clientDecorated();
+    }
+
     /// The hosted application, or null when it is not an `App`.
     pub fn as(self: *AppWindow, comptime App: type) ?*App {
         const Host = WindowHost(App);
@@ -235,6 +262,56 @@ pub fn WindowHost(comptime App: type) type {
         last: std.Io.Timestamp,
 
         const vtable: AppWindow.VTable = .{ .handle = handleEvent, .tick = tick, .repaint = repaint, .destroy = destroyHandle };
+
+        /// What a view's title bar asks of this window.
+        const window_ops: @import("widget_host.zig").WindowOps.VTable = .{
+            .startMove = struct {
+                fn f(ctx: *anyopaque) void {
+                    ofOps(ctx).handle.window.startMove();
+                }
+            }.f,
+            .startResize = struct {
+                fn f(ctx: *anyopaque, edge: os.ResizeEdge) void {
+                    ofOps(ctx).handle.window.startResize(edge);
+                }
+            }.f,
+            .showMenu = struct {
+                fn f(ctx: *anyopaque, at: core.geometry.Point) void {
+                    ofOps(ctx).handle.window.showWindowMenu(.{ .x = at.x, .y = at.y });
+                }
+            }.f,
+            .mode = struct {
+                fn f(ctx: *anyopaque) os.WindowMode {
+                    return ofOps(ctx).handle.window.mode();
+                }
+            }.f,
+            .setMode = struct {
+                fn f(ctx: *anyopaque, m: os.WindowMode) void {
+                    ofOps(ctx).handle.window.setMode(m);
+                }
+            }.f,
+            .drawsFrame = struct {
+                fn f(ctx: *anyopaque) bool {
+                    return ofOps(ctx).handle.window.clientDecorated();
+                }
+            }.f,
+            .close = struct {
+                fn f(ctx: *anyopaque) void {
+                    const self = ofOps(ctx);
+                    // As the system's close button: the app may say no.
+                    if (self.runtime.handleCloseRequested() catch true) self.handle.closing = true;
+                }
+            }.f,
+            .setTitle = struct {
+                fn f(ctx: *anyopaque, text: []const u8) void {
+                    ofOps(ctx).handle.window.setTitle(text);
+                }
+            }.f,
+        };
+
+        fn ofOps(ctx: *anyopaque) *Self {
+            return @ptrCast(@alignCast(ctx));
+        }
 
         fn create(application: *Application, init_ctx: anytype, options: runtime_mod.WindowOptions) !*Self {
             if (options.width == 0 or options.height == 0) return error.InvalidSize;
@@ -319,6 +396,7 @@ pub fn WindowHost(comptime App: type) type {
             runtime.fields.set_primary_fn = ClipboardBridge.setPrimary;
             runtime.fields.request_primary_fn = ClipboardBridge.requestPrimaryPaste;
             runtime.services.bridge = self.services_bridge.bridge();
+            runtime.w9.window = .{ .ctx = self, .vtable = &window_ops };
 
             try runtime.handleSystemThemeChanged(plat.theme());
             try runtime.handleAppearanceChanged(plat.appearance(), options.reduce_motion);
@@ -337,6 +415,7 @@ pub fn WindowHost(comptime App: type) type {
             if (self.ime_enabled) self.handle.window.setTextInput(null);
             self.runtime.fields.set_clip_ctx = null;
             self.runtime.services.bridge = null;
+            self.runtime.w9.window = null;
             self.runtime.destroy();
             self.ctx.wait_idle();
             self.dev.deinit();

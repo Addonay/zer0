@@ -123,6 +123,10 @@ pub const ContainerOptions = struct {
     loop: ?motion_spec.Loop = null,
     /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
     scroll_motion: ?motion_spec.ScrollMotion = null,
+    /// In a window that draws its own frame: dragging this moves the window,
+    /// a double click maximises it, a right click shows the window menu.
+    /// Controls inside it still work.
+    window_drag: bool = false,
     /// Where it sits in the `grid` it is a child of. Lines count from 1;
     /// negative ones from the end. Null lets the grid place it.
     column: ?i16 = null,
@@ -661,7 +665,16 @@ pub fn DialogOptions(comptime Action: type) type {
     return struct {
         title: []const u8,
         open: bool = true,
+        /// Escape asks for it to close. Without one only the app closes it.
         dismiss: ?Action = null,
+        /// Show `title` as a heading at the top. Screen readers say it either way.
+        show_title: bool = true,
+        /// The control that gets focus when it opens, by the name of its key
+        /// anywhere inside: "save" for `.save`. The first one, else.
+        initial_focus: ?[]const u8 = null,
+        /// Give focus back to what had it when the dialog closes.
+        restore_focus: bool = true,
+        width: f32 = 420,
     };
 }
 
@@ -754,6 +767,25 @@ pub fn View(comptime Action: type) type {
         pub const list = W.list;
         pub const formField = W.formField;
         pub const keyHint = W.keyHint;
+        pub const toggleButton = W.toggleButton;
+        pub const radioGroup = W.radioGroup;
+        pub const banner = W.banner;
+        pub const avatar = W.avatar;
+        pub const card = W.card;
+        pub const emptyState = W.emptyState;
+        pub const breadcrumb = W.breadcrumb;
+        pub const pagination = W.pagination;
+        pub const stepper = W.stepper;
+        pub const progressRing = W.progressRing;
+        pub const rangeSlider = W.rangeSlider;
+        pub const tabBar = W.tabBar;
+        pub const listItem = W.listItem;
+        pub const dropZone = W.dropZone;
+        pub const windowControls = W.windowControls;
+        pub const titleBar = W.titleBar;
+        pub const selects = W.selects;
+        pub const sheet = W.sheet;
+        pub const focusFirst = W.focusFirst;
 
         pub fn ensureEpoch(self: *const Self) errors.Error!void {
             if (!self.staged.active or self.staged.epoch != self.epoch) {
@@ -875,6 +907,7 @@ pub fn View(comptime Action: type) type {
             if (opts.rotation) |value| try self.setProp(node_idx, .rotation, value);
             if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+            if (opts.window_drag) try self.staged.addProp(node_idx, .{ .tag = .window_chrome, .value = .{ .u32_val = @backingInt(widget.Chrome.drag) } });
             try self.applyStates(node_idx, opts.states, opts.transition_ms);
             try self.applyMotion(node_idx, opts);
             const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
@@ -1009,6 +1042,34 @@ pub fn View(comptime Action: type) type {
             return if (i == descriptor.none_index) null else i;
         }
 
+        /// Density, spacing, corner radius and text scale of the theme in
+        /// effect here: the nearest `theme` above, else the default.
+        pub fn metrics(self: *const Self) style_tokens.Metrics {
+            const themes = self.staged.themes orelse return .{};
+            const id = self.themeHere();
+            const t = themes.get(id) orelse themes.get(style_tokens.default_theme) orelse return .{};
+            return style_tokens.Metrics.of(t);
+        }
+
+        /// A token of the theme in effect here, such as one of the app's own:
+        /// `v.token(style_tokens.tokenId("gutter"))`.
+        pub fn token(self: *const Self, id: ids.StyleTokenId) ?style_tokens.TokenValue {
+            const themes = self.staged.themes orelse return null;
+            const t = themes.get(self.themeHere()) orelse themes.get(style_tokens.default_theme) orelse return null;
+            return t.get(id);
+        }
+
+        fn themeHere(self: *const Self) ids.ThemeId {
+            var i = self.parent_index;
+            var guard: usize = 0;
+            while (i != descriptor.none_index and guard < 256) : (guard += 1) {
+                const n = self.staged.nodes.items[i];
+                if (n.theme_id.isValid()) return n.theme_id;
+                i = n.parent_index;
+            }
+            return style_tokens.default_theme;
+        }
+
         /// What assistive technology calls this container.
         pub fn setRole(self: *Self, role: semantics_mod.Role) void {
             self.staged.nodes.items[self.parent_index].role = role;
@@ -1080,17 +1141,29 @@ pub fn View(comptime Action: type) type {
             return self.childWriter(idx);
         }
 
+        /// A modal surface in the middle of the window: nothing behind it can
+        /// be used, Tab stays inside, and focus goes back when it closes.
+        /// Add its content to the writer it returns.
         pub fn dialog(self: *Self, key: anytype, opts: DialogOptions(Action)) !Self {
-            try self.ensureEpoch();
-            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .dialog, .none);
-            var node = &self.staged.nodes.items[idx];
-            node.role = .dialog;
-            node.visible = opts.open;
-            node.accessible_name_slice = try self.staged.copyString(opts.title);
-            if (opts.dismiss) |act| {
-                try self.recordAction(idx, .dismiss, act);
-            }
-            return self.childWriter(idx);
+            // Closed, its content goes into a hidden box: building it costs
+            // little, and the surface itself comes and goes as a whole.
+            if (!opts.open) return self.emitContainer(.column, key, .{ .visible = false }, .none);
+            var w = try self.floating(key, .{
+                .width = .{ .px = opts.width },
+                .padding = .all(20),
+                .gap = 12,
+                .background = .theme(.surface),
+                .border_color = .theme(.border),
+                .border_width = 1,
+                .corner_radius = 12,
+                .shadow_radius = 24,
+                .enter = .{ .scale = 0.97, .duration_ms = 130 },
+                .exit = .{ .scale = 0.97, .duration_ms = 100 },
+            }, .{ .flags = .{ .outside_click = false, .escape = opts.dismiss != null, .restore_focus = opts.restore_focus } }, opts.dismiss);
+            try w.setName(opts.title);
+            if (opts.show_title) try w.heading(.title, opts.title, .{ .font_size = 18, .weight = 600, .wrap = .word });
+            if (opts.initial_focus) |f| try w.focusFirst(f);
+            return w;
         }
 
         pub fn label(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {
@@ -1389,8 +1462,15 @@ pub fn View(comptime Action: type) type {
         }
 
         pub fn tabs(self: *Self, key: anytype, opts: ContainerOptions) !Self {
+            return self.tabsWith(key, opts, .{});
+        }
+
+        /// A tab list whose arrow keys also show the tab they reach when
+        /// `roving.choose` is set. Tab reaches it once, on the chosen tab.
+        pub fn tabsWith(self: *Self, key: anytype, opts: ContainerOptions, roving: widget.Roving) !Self {
             const child_w = try self.emitContainer(.tabs, key, opts, .none);
             self.staged.nodes.items[child_w.parent_index].role = .tab_list;
+            try self.staged.addProp(child_w.parent_index, .{ .tag = .roving, .value = .{ .u32_val = roving.toInt() } });
             return child_w;
         }
 

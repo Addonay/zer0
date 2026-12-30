@@ -44,13 +44,89 @@ pub fn Timer(comptime Action: type) type {
 pub const Toast = struct {
     id: u64,
     data: ui_handle.ToastData,
+    /// While toasts are held, how long this one had left.
+    left_ns: u64 = 0,
 };
+
+/// What the widgets of stream W9 keep in the runtime between events.
+pub const Extra = struct {
+    /// Where the pointer was before its latest move, to tell whether it is
+    /// heading for an open submenu.
+    last_pointer: core.geometry.Point = .zero,
+    /// The pointer or keyboard focus is on a toast, so none times out.
+    toasts_held: bool = false,
+    /// Shift and Ctrl as the latest key or pointer event had them, for
+    /// choosing rows.
+    shift: bool = false,
+    ctrl: bool = false,
+    /// An item of a drop zone being pressed or dragged.
+    drag: ui.drag_drop.DragController = .{},
+    drag_zone: MountId = MountId.invalid(),
+    /// Where it would land: a zone and the place before which it goes, as
+    /// that zone is now.
+    drop_zone: MountId = MountId.invalid(),
+    drop_index: u32 = 0,
+    /// What the built-in themes follow besides their palettes.
+    theme: @import("theme_host.zig").ThemeHost = .{},
+    /// The window the view is in, for title bars drawn by the view. Unset
+    /// without one, as in tests.
+    window: ?WindowOps = null,
+    /// The last press on a drag region, to tell a double click.
+    chrome_press: struct { at_ns: i64 = 0, pos: core.geometry.Point = .zero } = .{},
+
+    pub fn deinit(self: *Extra, allocator: std.mem.Allocator) void {
+        self.theme.deinit(allocator);
+    }
+};
+
+/// What the view can ask of its window: the runtime knows no `os.Window`,
+/// so the window host lends it these.
+pub const WindowOps = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        startMove: *const fn (ctx: *anyopaque) void,
+        startResize: *const fn (ctx: *anyopaque, edge: @import("../os/root.zig").ResizeEdge) void,
+        showMenu: *const fn (ctx: *anyopaque, at: core.geometry.Point) void,
+        mode: *const fn (ctx: *anyopaque) @import("../os/root.zig").WindowMode,
+        setMode: *const fn (ctx: *anyopaque, mode: @import("../os/root.zig").WindowMode) void,
+        /// The app draws the frame, so it also needs edges to resize by.
+        drawsFrame: *const fn (ctx: *anyopaque) bool,
+        /// As the system's close button would: the app may still say no.
+        close: *const fn (ctx: *anyopaque) void,
+        setTitle: *const fn (ctx: *anyopaque, title: []const u8) void,
+    };
+};
+
+/// Rebuild the built-in themes from what the desktop and the app ask for,
+/// and redo what depends on them: every text size, every layout, and the
+/// view, whose widgets read the density while it is built.
+pub fn applyTheme(rt: anytype) !void {
+    try rt.w9.theme.rebuild(rt.allocator, &rt.themes, rt.dark_theme_id, rt.light_theme_id);
+    const scale = rt.w9.theme.textScale();
+    rt.labels.text_scale = scale;
+    rt.fields.text_scale = scale;
+    // Every label is shaped again on the next sync.
+    rt.labels.last_sync_version = 0;
+    var mask = core.flags.DirtySet.empty;
+    inline for (.{ .text, .measure, .layout, .paint, .semantics }) |d| mask.insert(d);
+    const tree = &rt.host.tree;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        ui.invalidation.markDirty(tree, MountId.init(@intCast(slot), hn.generation), mask);
+    }
+    rt.needs_rebuild = true;
+    rt.needs_paint = true;
+}
 
 /// Ids above every timer an app can start.
 const tip_timer: u64 = std.math.maxInt(u64);
 const hover_timer: u64 = tip_timer - 1;
 const typeahead_timer: u64 = tip_timer - 2;
 const toast_timers: u64 = 1 << 62;
+/// Key of the floating surface that holds the toasts.
+const toast_stack = "zer0:toasts";
 
 pub const Tip = struct {
     mount: MountId = MountId.invalid(),
@@ -86,6 +162,7 @@ pub fn advance(rt: anytype, now: core.time.Instant) !void {
     for (rt.timers.items) |*t| {
         if (t.deadline == null) t.deadline = now.ns +| @as(i64, @intCast(@min(t.delay_ns, std.math.maxInt(i63))));
     }
+    try holdToasts(rt);
     // A callback may start or stop timers, so look again after each one. The
     // bound keeps a timer that restarts itself from holding the frame.
     var fired: usize = 0;
@@ -311,7 +388,11 @@ pub fn syncPortalRecords(rt: anytype) void {
         const rec = rt.portal_records.items[i];
         if (isShown(tree, rec.mount)) continue;
         _ = rt.host.overlays.close(rec.overlay_id);
-        if (rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
+        // Only focus that was inside what closed goes back: focus the user
+        // has since put elsewhere, such as on a sibling menu item, stays.
+        const now = rt.host.focus.current();
+        const was_inside = !now.isValid() or !ui.focus.canFocus(tree, now) or rt.isDescendantOf(now, rec.mount);
+        if (rec.config.flags.restore_focus and was_inside and rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
         if (rec.state) |path| if (rt.widgets.map.getPtr(path)) |s| {
             s.open = false;
         };
@@ -353,7 +434,7 @@ pub fn syncPortalRecords(rt: anytype) void {
             added = true;
             // A submenu that opened under the pointer leaves focus on its item.
             if (cfg.flags.takes_focus and !(cfg.flags.menu and rt.opened_by_hover)) {
-                if (firstFocus(rt, mount)) |f| {
+                if (initialFocus(rt, mount) orelse firstFocus(rt, mount)) |f| {
                     _ = rt.host.focus.setFocus(tree, f);
                     if (!cfg.flags.menu or rt.last_input_key) rt.keyboard_focus_visible = true;
                     rt.pending_reveal_focus = true;
@@ -363,6 +444,7 @@ pub fn syncPortalRecords(rt: anytype) void {
     }
     rt.opened_by_hover = false;
     confineFocus(rt);
+    syncActiveDescendant(rt);
 }
 
 fn closingState(tree: *const ui.MountTree, mount: MountId) ?ui.widget.PathId {
@@ -380,6 +462,30 @@ fn confineFocus(rt: anytype) void {
         rt.host.focus.confine_to = rec.mount;
         return;
     }
+}
+
+/// The control a surface asked to give focus to when it opens (`focusFirst`),
+/// or one inside it when it is a group.
+fn initialFocus(rt: anytype, surface: MountId) ?MountId {
+    const tree = &rt.host.tree;
+    const want: u64 = @bitCast((tree.propOf(surface, .initial_focus) orelse return null).int_val);
+    const found = findKeyed(tree, surface, want) orelse return null;
+    return rt.findFirstFocusable(found);
+}
+
+fn findKeyed(tree: *const ui.MountTree, mount: MountId, hash: u64) ?MountId {
+    const hn = tree.resolveConst(mount) orelse return null;
+    if (tree.keyOf(mount).hashOf() == hash) return mount;
+    var slot = hn.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        // Surfaces hanging from this one keep their own controls.
+        if ((n.flags & HotNode.flag_portal) == 0) {
+            if (findKeyed(tree, MountId.init(slot, n.generation), hash)) |m| return m;
+        }
+        slot = n.next_sibling;
+    }
+    return null;
 }
 
 /// The selected control if there is one, else the first.
@@ -476,8 +582,10 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
             rt.updateImeFocusFlag();
             try w.setOpen(in.target, false);
         },
-        // Only by dragging, see `dragTo`.
-        .resize_x, .resize_y => {},
+        // Only by dragging and keys, see `dragTo` and `navKey`.
+        .resize_x, .resize_y, .thumb, .range_track, .resize_column => {},
+        .select => try sendSelect(rt, mount, @intCast(@max(in.arg, 0)), if (rt.w9.shift) .extend else if (rt.w9.ctrl) .toggle else .replace),
+        .window => windowDo(rt, @enumFromInt(@as(u8, @intCast(std.math.clamp(in.arg, 0, 255))))),
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
@@ -503,7 +611,34 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
 /// The marked row of the surface in front.
 fn highlighted(rt: anytype) ?MountId {
     const top = rt.host.overlays.top() orelse return null;
-    return findSelected(&rt.host.tree, top.mount);
+    return findHighlighted(&rt.host.tree, top.mount);
+}
+
+fn findHighlighted(tree: *const ui.MountTree, mount: MountId) ?MountId {
+    const hn = tree.resolveConst(mount) orelse return null;
+    if (tree.propOf(mount, .highlighted)) |v| if (v.bool_val) return mount;
+    var slot = hn.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if (findHighlighted(tree, MountId.init(slot, n.generation))) |m| return m;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+/// A combobox keeps focus while its list is open; tell assistive technology
+/// which option is marked, as the active descendant of the field.
+pub fn syncActiveDescendant(rt: anytype) void {
+    const tree = &rt.host.tree;
+    const field = rt.host.focus.current();
+    const np = tree.getPropsConst(field) orelse return;
+    if (np.role != .combobox) return;
+    const open = if (tree.propOf(field, .expanded)) |v| v.bool_val else false;
+    const marked: MountId = if (open) highlighted(rt) orelse MountId.invalid() else MountId.invalid();
+    if (!marked.eql(rt.host.focus.activeDescendant())) {
+        rt.host.focus.setActiveDescendant(marked);
+        rt.needs_paint = true;
+    }
 }
 
 fn findSelected(tree: *const ui.MountTree, mount: MountId) ?MountId {
@@ -526,17 +661,607 @@ pub const Drag = struct {
     size: f32 = 0,
 };
 
-/// A press on a divider starts resizing. True when it did.
-pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) bool {
+/// A press on a divider starts resizing, one on a range slider moves a
+/// thumb. True when it did.
+pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) !bool {
     const v = rt.host.tree.propOf(mount, .on_drag) orelse return false;
+    switch (v.intent.op) {
+        .thumb, .range_track => {
+            const thumb = if (v.intent.op == .thumb) mount else nearestThumb(rt, mount, at) orelse return false;
+            rt.divider = .{ .mount = thumb, .start = at };
+            try moveThumb(rt, thumb, at);
+            return true;
+        },
+        .resize_column => {
+            const cell = rt.host.tree.resolveConst(parentOf(&rt.host.tree, mount) orelse return false) orelse return false;
+            rt.divider = .{ .mount = mount, .start = at, .size = cell.rect.size.width };
+            return true;
+        },
+        else => {},
+    }
     rt.divider = .{ .mount = mount, .start = at, .size = sizeBefore(rt, mount, v.intent.op) orelse return false };
     return true;
 }
 
 pub fn dragTo(rt: anytype, at: core.geometry.Point) !void {
     const v = rt.host.tree.propOf(rt.divider.mount, .on_drag) orelse return;
+    if (v.intent.op == .thumb) return moveThumb(rt, rt.divider.mount, at);
+    if (v.intent.op == .resize_column) return resizeColumn(rt, rt.divider.mount, v.intent, rt.divider.size + at.x - rt.divider.start.x);
     const moved = if (v.intent.op == .resize_x) at.x - rt.divider.start.x else at.y - rt.divider.start.y;
     try resizeTo(rt, rt.divider.mount, v.intent, rt.divider.size + moved);
+}
+
+// ---- tables ----
+
+/// Give the column whose edge `grip` is a new width, kept within its limits,
+/// and tell the app.
+fn resizeColumn(rt: anytype, grip: MountId, in: Intent, want: f32) !void {
+    const tree = &rt.host.tree;
+    const limits = ui.widget.unpackLimits(in.arg);
+    const width = @round(std.math.clamp(want, limits.before, @max(limits.before, limits.after)));
+    const had = rt.widgets.get(in.target);
+    if (had.has_value and had.value == @as(i64, @intFromFloat(width))) return;
+    try rt.widgets.setValue(in.target, @intFromFloat(width));
+    rt.needs_paint = true;
+    const act = rt.actions.get(.{ .mount = grip, .event = .value_change }) orelse return;
+    // The grip's cell is the header's child at the column's place.
+    const cell = parentOf(tree, grip) orelse return;
+    const header = parentOf(tree, cell) orelse return;
+    const column = childIndex(tree, header, cell) orelse return;
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.ColumnWidth{ .column = @intCast(column), .width = width });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+}
+
+/// Send a row's `select` with how it was chosen.
+fn sendSelect(rt: anytype, row: MountId, index: u32, mode: ui.widgets.SelectMode) !void {
+    const act = rt.actions.get(.{ .mount = row, .event = .value_change }) orelse return;
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.SelectEvent{ .index = index, .mode = mode });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+    rt.needs_paint = true;
+}
+
+/// The row that sends `select`, at or around `m`.
+fn selectRow(tree: *const ui.MountTree, m: MountId) ?struct { row: MountId, index: u32 } {
+    var cur = m;
+    var guard: usize = 0;
+    while (guard < 8) : (guard += 1) {
+        if (tree.propOf(cur, .on_activate)) |v| if (v.intent.op == .select) return .{ .row = cur, .index = @intCast(@max(v.intent.arg, 0)) };
+        cur = parentOf(tree, cur) orelse return null;
+    }
+    return null;
+}
+
+fn multiSelect(tree: *const ui.MountTree, m: MountId) bool {
+    var cur = m;
+    while (parentOf(tree, cur)) |p| {
+        if (tree.propOf(p, .multi_select)) |v| return v.bool_val;
+        if ((tree.resolveConst(p).?.flags & HotNode.flag_portal) != 0) return false;
+        cur = p;
+    }
+    return false;
+}
+
+/// The arrow keys and the rest of `navKey`, plus choosing rows as focus
+/// moves: plain arrows choose the row reached, Shift stretches the choice to
+/// it, Ctrl only moves. Ctrl+A chooses every row of a list that allows more
+/// than one.
+pub fn navKeyWith(rt: anytype, focused: MountId, ev: ui.input_router.KeyEvent) !bool {
+    const tree = &rt.host.tree;
+    if (ev.alt and !ev.ctrl and try moveKey(rt, focused, ev.code)) return true;
+    if (ev.ctrl and ev.code == .key_a and multiSelect(tree, focused)) {
+        const r = selectRow(tree, focused) orelse return false;
+        try sendSelect(rt, r.row, r.index, .all);
+        return true;
+    }
+    if (!try navKey(rt, focused, ev.code)) return false;
+    const now = rt.host.focus.current();
+    if (now.eql(focused) or ev.ctrl) return true;
+    const r = selectRow(tree, now) orelse return true;
+    try sendSelect(rt, r.row, r.index, if (ev.shift and multiSelect(tree, now)) .extend else .replace);
+    return true;
+}
+
+// ---- dragging items between places ----
+
+const drag_drop = ui.drag_drop;
+const ZoneSpec = ui.widgets.ZoneSpec;
+
+fn zoneSpec(tree: *const ui.MountTree, zone: MountId) ?ZoneSpec {
+    return ZoneSpec.unpack((tree.propOf(zone, .drop_zone) orelse return null).int_val);
+}
+
+/// The drop zone `m` is an item of, and its place there: `m` or the
+/// nearest node above it that is a child of a zone.
+fn zoneItem(tree: *const ui.MountTree, m: MountId) ?struct { zone: MountId, item: MountId, index: u32 } {
+    var cur = m;
+    var guard: usize = 0;
+    while (guard < 8) : (guard += 1) {
+        const parent = parentOf(tree, cur) orelse return null;
+        if (zoneSpec(tree, parent) != null) {
+            return .{ .zone = parent, .item = cur, .index = @intCast(itemIndex(tree, parent, cur) orelse return null) };
+        }
+        if ((tree.resolveConst(cur).?.flags & HotNode.flag_portal) != 0) return null;
+        cur = parent;
+    }
+    return null;
+}
+
+/// Place of `item` among the shown children of `zone`.
+fn itemIndex(tree: *const ui.MountTree, zone: MountId, item: MountId) ?usize {
+    var slot = (tree.resolveConst(zone) orelse return null).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if (slot == item.slot) return i;
+        if (n.isVisible() and !n.isExiting()) i += 1;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+fn itemCount(tree: *const ui.MountTree, zone: MountId) usize {
+    var slot = (tree.resolveConst(zone) orelse return 0).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) : (slot = tree.hot.items[slot].next_sibling) {
+        const n = tree.hot.items[slot];
+        if (n.isVisible() and !n.isExiting()) i += 1;
+    }
+    return i;
+}
+
+fn nthItem(tree: *const ui.MountTree, zone: MountId, index: usize) ?MountId {
+    var slot = (tree.resolveConst(zone) orelse return null).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) : (slot = tree.hot.items[slot].next_sibling) {
+        const n = tree.hot.items[slot];
+        if (!n.isVisible() or n.isExiting()) continue;
+        if (i == index) return MountId.init(slot, n.generation);
+        i += 1;
+    }
+    return null;
+}
+
+/// A press on an item of a drop zone may become a drag once it moves far
+/// enough. Until then it is an ordinary press.
+pub fn dragPress(rt: anytype, target: MountId, at: core.geometry.Point) void {
+    const tree = &rt.host.tree;
+    rt.w9.drag.reset();
+    const zi = zoneItem(tree, target) orelse return;
+    // Only a press on the item itself, not on a control inside it.
+    if (!zi.item.eql(target)) return;
+    const spec = zoneSpec(tree, zi.zone).?;
+    const r = windowRect(rt, zi.item) orelse return;
+    rt.w9.drag.beginPress(0, at, r.origin, .{ .type_id = @as(u32, spec.group) + 1, .source_mount = zi.item, .source_index = zi.index });
+    rt.w9.drag_zone = zi.zone;
+}
+
+/// Places items of every zone of `group` can be dropped at: each item
+/// stands for the stretch of its zone from halfway to the item before to
+/// halfway to the item after, so gaps between items count too, and the room
+/// after the last item stands for the end.
+fn dropZones(rt: anytype, group: u16, out: *std.ArrayList(drag_drop.DropZone)) !void {
+    const tree = &rt.host.tree;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        const zone = MountId.init(@intCast(slot), hn.generation);
+        const spec = zoneSpec(tree, zone) orelse continue;
+        if (spec.group != group or !isShown(tree, zone)) continue;
+        const box = windowRect(rt, zone) orelse continue;
+        const across = spec.axis == .horizontal;
+        const count = itemCount(tree, zone);
+        var start = if (across) box.origin.x else box.origin.y;
+        for (0..count) |i| {
+            const r = windowRect(rt, nthItem(tree, zone, i).?) orelse continue;
+            const end = if (i + 1 == count) (if (across) r.right() else r.bottom()) else blk: {
+                const next = windowRect(rt, nthItem(tree, zone, i + 1).?) orelse r;
+                break :blk if (across) (r.right() + next.origin.x) * 0.5 else (r.bottom() + next.origin.y) * 0.5;
+            };
+            const bounds = if (across) Rect.init(start, box.origin.y, @max(1, end - start), box.size.height) else Rect.init(box.origin.x, start, box.size.width, @max(1, end - start));
+            try out.append(rt.allocator, .{ .mount = zone, .bounds = bounds, .accepts_type = @as(u32, group) + 1, .index = i, .axis = spec.axis });
+            start = end;
+        }
+        // Past the last item, or anywhere in an empty zone: the end.
+        const far = if (across) box.right() else box.bottom();
+        if (far > start) {
+            const tail = if (across) Rect.init(start, box.origin.y, far - start, box.size.height) else Rect.init(box.origin.x, start, box.size.width, far - start);
+            try out.append(rt.allocator, .{ .mount = zone, .bounds = tail, .accepts_type = @as(u32, group) + 1, .index = count, .axis = spec.axis });
+        }
+    }
+}
+
+/// A pointer move while an item is pressed or dragged. True when the drag
+/// owns the move.
+pub fn dragMove(rt: anytype, at: core.geometry.Point) !bool {
+    const d = &rt.w9.drag;
+    if (!d.isActive()) return false;
+    const tree = &rt.host.tree;
+    const p = d.payload.?;
+    if (!tree.isAlive(p.source_mount)) {
+        d.reset();
+        return false;
+    }
+    var zones: std.ArrayList(drag_drop.DropZone) = .empty;
+    defer zones.deinit(rt.allocator);
+    try dropZones(rt, @intCast(p.type_id - 1), &zones);
+    const was_dragging = d.isDragging();
+    const out = d.updateMove(0, at, Rect.init(0, 0, rt.host.viewport.width, rt.host.viewport.height), zones.items);
+    if (out == .none) return was_dragging;
+    if (out == .started) {
+        // A drag, not a click: the press no longer counts.
+        rt.host.input.releaseCapture();
+        rt.host.input.press.cancel();
+        hideTip(rt);
+        try announceItem(rt, "Dragging", p.source_mount);
+    }
+    if (d.active_target) |t| {
+        rt.w9.drop_zone = t.mount;
+        rt.w9.drop_index = @intCast(@min(t.index, itemCount(tree, t.mount)));
+    } else rt.w9.drop_zone = MountId.invalid();
+    rt.needs_paint = true;
+    return true;
+}
+
+/// The pointer was released. True when it ended a drag, which then owns
+/// the release: no click follows.
+pub fn dragRelease(rt: anytype) !bool {
+    const d = &rt.w9.drag;
+    if (!d.isActive()) return false;
+    const dragging = d.isDragging();
+    const source = d.payload.?.source_mount;
+    const from = d.payload.?.source_index;
+    _ = d.release(0);
+    if (!dragging) return false;
+    rt.needs_paint = true;
+    defer rt.w9.drop_zone = MountId.invalid();
+    if (!rt.w9.drop_zone.isValid() or !rt.host.tree.isAlive(rt.w9.drag_zone)) return true;
+    try moveItem(rt, source, rt.w9.drag_zone, @intCast(from), rt.w9.drop_zone, rt.w9.drop_index);
+    return true;
+}
+
+/// Escape while dragging puts the item back. True when there was a drag.
+pub fn dragCancel(rt: anytype) !bool {
+    const d = &rt.w9.drag;
+    if (!d.isDragging()) return false;
+    const source = d.payload.?.source_mount;
+    _ = d.cancel();
+    rt.w9.drop_zone = MountId.invalid();
+    rt.needs_paint = true;
+    try announceItem(rt, "Put back", source);
+    return true;
+}
+
+/// Send the move of the item at `from` in `src` to before place `raw_to`
+/// of `dst`, counted with the item still where it was.
+fn moveItem(rt: anytype, item: MountId, src: MountId, from: u32, dst: MountId, raw_to: u32) !void {
+    const tree = &rt.host.tree;
+    const a = zoneSpec(tree, src) orelse return;
+    const b = zoneSpec(tree, dst) orelse return;
+    const same = src.eql(dst);
+    const to: u32 = if (same) @intCast(drag_drop.settledIndex(from, raw_to)) else raw_to;
+    if (same and to == from) return;
+    // The zone it lands in says what to do; else the one it left.
+    const act = rt.actions.get(.{ .mount = dst, .event = .value_change }) orelse rt.actions.get(.{ .mount = src, .event = .value_change }) orelse return;
+    const key = tree.keyOf(item);
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.DropMove{ .from_list = a.id, .from = from, .to_list = b.id, .to = to });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+    rt.needs_paint = true;
+    // Keep focus on the item in its new place, found again by its key.
+    if (tree.isAlive(rt.host.focus.current()) and rt.host.focus.current().eql(item)) rt.handle().focus(key);
+    var buf: [64]u8 = undefined;
+    const said = std.fmt.bufPrint(&buf, "Moved to place {d} of {d}", .{ to + 1, itemCount(tree, dst) + @intFromBool(!same) }) catch "Moved";
+    try rt.queueAnnouncement(said, false);
+}
+
+fn announceItem(rt: anytype, what: []const u8, item: MountId) !void {
+    var buf: [160]u8 = undefined;
+    const name = accessibleText(&rt.host.tree, item);
+    try rt.queueAnnouncement(std.fmt.bufPrint(&buf, "{s} {s}", .{ what, name }) catch what, false);
+}
+
+/// Alt and an arrow key along a drop zone move the focused item one place;
+/// Alt and an arrow across it, to the zone beside, in the same group.
+fn moveKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !bool {
+    const tree = &rt.host.tree;
+    const zi = zoneItem(tree, focused) orelse return false;
+    const spec = zoneSpec(tree, zi.zone).?;
+    const across = spec.axis == .horizontal;
+    const dir: i32 = switch (code) {
+        .arrow_up => if (across) return otherZone(rt, zi.zone, zi.item, zi.index, spec, -1) else -1,
+        .arrow_down => if (across) return otherZone(rt, zi.zone, zi.item, zi.index, spec, 1) else 1,
+        .arrow_left => if (across) -1 else return otherZone(rt, zi.zone, zi.item, zi.index, spec, -1),
+        .arrow_right => if (across) 1 else return otherZone(rt, zi.zone, zi.item, zi.index, spec, 1),
+        else => return false,
+    };
+    const count = itemCount(tree, zi.zone);
+    const want = @as(i64, zi.index) + dir;
+    if (want < 0 or want >= count) return true;
+    // Before the place it moves to, counted with the item still there.
+    const raw: u32 = @intCast(if (dir > 0) want + 1 else want);
+    try moveItem(rt, zi.item, zi.zone, zi.index, zi.zone, raw);
+    return true;
+}
+
+fn otherZone(rt: anytype, zone: MountId, item: MountId, index: u32, spec: ZoneSpec, dir: i32) !bool {
+    const tree = &rt.host.tree;
+    // Zones of the group in the order they are in the tree.
+    var prev: ?MountId = null;
+    var found = false;
+    var next: ?MountId = null;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        const m = MountId.init(@intCast(slot), hn.generation);
+        const s = zoneSpec(tree, m) orelse continue;
+        if (s.group != spec.group or !isShown(tree, m)) continue;
+        if (m.eql(zone)) {
+            found = true;
+            continue;
+        }
+        if (!found) prev = m else if (next == null) next = m;
+    }
+    const to = (if (dir < 0) prev else next) orelse return true;
+    try moveItem(rt, item, zone, index, to, @intCast(@min(index, itemCount(tree, to))));
+    return true;
+}
+
+/// The line where a dragged item would land, and a faint copy of the item
+/// under the pointer.
+pub fn paintDrop(rt: anytype, ec: *const scene_prep.EmitContext, snap: *scene.snapshot.SceneSnapshot) !void {
+    const d = &rt.w9.drag;
+    if (!d.isDragging()) return;
+    const tree = &rt.host.tree;
+    const source = d.payload.?.source_mount;
+    const palette = scene_prep.paletteFor(ec, source);
+    const t = snap.transforms.root_id;
+    if (windowRect(rt, source)) |r| {
+        const at = d.previewOrigin();
+        const ghost = scene.geometry.Rect.init(at.x, at.y, r.size.width, r.size.height);
+        try snap.paint.emitRoundedRect(t, snap.clips.root_id, snap.effects.root_id, .{ .rect = ghost, .radii = scene.geometry.CornerRadii.uniform(6) }, scene_prep.encodeForTarget(palette.surface_raised.scaleAlpha(0.7), ec.target_is_srgb), MountId.invalid());
+    }
+    const zone = rt.w9.drop_zone;
+    if (!zone.isValid()) return;
+    const spec = zoneSpec(tree, zone) orelse return;
+    const box = windowRect(rt, zone) orelse return;
+    const count = itemCount(tree, zone);
+    const across = spec.axis == .horizontal;
+    // Halfway between the items it falls between, or at an end.
+    const pos: f32 = if (count == 0)
+        (if (across) box.origin.x + 2 else box.origin.y + 2)
+    else if (rt.w9.drop_index >= count) blk: {
+        const r = windowRect(rt, nthItem(tree, zone, count - 1).?) orelse return;
+        break :blk if (across) r.right() else r.bottom();
+    } else blk: {
+        const r = windowRect(rt, nthItem(tree, zone, rt.w9.drop_index).?) orelse return;
+        if (rt.w9.drop_index == 0) break :blk if (across) r.origin.x else r.origin.y;
+        const before = windowRect(rt, nthItem(tree, zone, rt.w9.drop_index - 1).?) orelse r;
+        break :blk if (across) (before.right() + r.origin.x) * 0.5 else (before.bottom() + r.origin.y) * 0.5;
+    };
+    const line = if (across) scene.geometry.Rect.init(pos - 1, box.origin.y, 2, box.size.height) else scene.geometry.Rect.init(box.origin.x, pos - 1, box.size.width, 2);
+    try snap.paint.emitRoundedRect(t, snap.clips.root_id, snap.effects.root_id, .{ .rect = line, .radii = scene.geometry.CornerRadii.uniform(1) }, scene_prep.encodeForTarget(palette.primary_bg, ec.target_is_srgb), MountId.invalid());
+}
+
+// ---- window chrome ----
+
+const Chrome = ui.widget.Chrome;
+
+/// Do to the window what a title bar control stands for.
+pub fn windowDo(rt: anytype, what: Chrome) void {
+    const w = rt.w9.window orelse return;
+    switch (what) {
+        .none, .drag => {},
+        .minimize => w.vtable.setMode(w.ctx, .minimized),
+        .maximize => w.vtable.setMode(w.ctx, if (w.vtable.mode(w.ctx) == .maximized) .normal else .maximized),
+        .close => w.vtable.close(w.ctx),
+    }
+}
+
+/// Room at the window's border where a press resizes a window that draws
+/// its own frame.
+const edge_px: f32 = 6;
+
+/// The edge or corner of the window `at` is on, when the app draws the frame
+/// and the window is neither maximised nor full screen.
+fn resizeEdge(rt: anytype, at: core.geometry.Point) ?@import("../os/root.zig").ResizeEdge {
+    const w = rt.w9.window orelse return null;
+    if (!w.vtable.drawsFrame(w.ctx) or w.vtable.mode(w.ctx) != .normal) return null;
+    const vw = rt.host.viewport.width;
+    const vh = rt.host.viewport.height;
+    const left = at.x < edge_px;
+    const right = at.x >= vw - edge_px;
+    const top = at.y < edge_px;
+    const bottom = at.y >= vh - edge_px;
+    if (top and left) return .top_left;
+    if (top and right) return .top_right;
+    if (bottom and left) return .bottom_left;
+    if (bottom and right) return .bottom_right;
+    if (top) return .top;
+    if (bottom) return .bottom;
+    if (left) return .left;
+    if (right) return .right;
+    return null;
+}
+
+/// The cursor over a resize edge of a window that draws its own frame.
+pub fn edgeCursor(rt: anytype) ?ui.props.CursorShape {
+    return switch (resizeEdge(rt, rt.pointer) orelse return null) {
+        .top, .bottom => .ns_resize,
+        .left, .right => .ew_resize,
+        .top_left, .bottom_right => .nwse_resize,
+        .top_right, .bottom_left => .nesw_resize,
+    };
+}
+
+/// The drag region `hit` is in: the nearest node above with `window_drag`,
+/// unless a control comes first, which keeps its press.
+fn dragRegion(tree: *const ui.MountTree, hit: MountId) bool {
+    var cur = hit;
+    var guard: usize = 0;
+    while (guard < 64) : (guard += 1) {
+        if (tree.propOf(cur, .window_chrome)) |v| return v.u32_val == @backingInt(Chrome.drag);
+        if (tree.getPropsConst(cur)) |np| if (np.actionable) return false;
+        cur = parentOf(tree, cur) orelse return false;
+    }
+    return false;
+}
+
+/// A press on the window's frame drawn by the view: an edge resizes, a drag
+/// region moves, a double click there maximises or restores, a right click
+/// shows the window menu. True when it took the press.
+pub fn chromePress(rt: anytype, hit: MountId, ev: ui.input_router.PointerEvent) !bool {
+    const w = rt.w9.window orelse return false;
+    const at = ev.position;
+    const button = ev.button;
+    const left = button == ui.input_router.PointerButton.left;
+    if (left) if (resizeEdge(rt, at)) |edge| {
+        releasePress(rt);
+        w.vtable.startResize(w.ctx, edge);
+        return true;
+    };
+    if (!hit.isValid() or !dragRegion(&rt.host.tree, hit)) return false;
+    releasePress(rt);
+    if (button == ui.input_router.PointerButton.right) {
+        w.vtable.showMenu(w.ctx, at);
+    } else if (left) {
+        // The window manager takes the first press for the move, so no
+        // click is counted: tell a double click by time and place.
+        const last = rt.w9.chrome_press;
+        const twice = last.at_ns != 0 and ev.timestamp_ns - last.at_ns <= 400 * ms and
+            @abs(at.x - last.pos.x) <= 4 and @abs(at.y - last.pos.y) <= 4;
+        rt.w9.chrome_press = if (twice) .{} else .{ .at_ns = @max(ev.timestamp_ns, 1), .pos = at };
+        if (twice) windowDo(rt, .maximize) else w.vtable.startMove(w.ctx);
+    }
+    return true;
+}
+
+fn releasePress(rt: anytype) void {
+    rt.host.input.releaseCapture();
+    rt.host.input.press.cancel();
+}
+
+// ---- range sliders ----
+
+const Limits = struct { value: f32 = 0, min: f32 = 0, max: f32 = 1, step: f32 = 0 };
+
+fn limitsOf(tree: *const ui.MountTree, m: MountId) Limits {
+    var l: Limits = .{};
+    if (tree.propOf(m, .slider_value)) |v| l.value = v.f32_val;
+    if (tree.propOf(m, .slider_min)) |v| l.min = v.f32_val;
+    if (tree.propOf(m, .slider_max)) |v| l.max = v.f32_val;
+    if (tree.propOf(m, .slider_step)) |v| l.step = v.f32_val;
+    return l;
+}
+
+fn parentOf(tree: *const ui.MountTree, m: MountId) ?MountId {
+    const hn = tree.resolveConst(m) orelse return null;
+    if (hn.parent == none_slot) return null;
+    return MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+}
+
+/// The other thumb of the range slider `thumb` is on.
+fn otherThumb(tree: *const ui.MountTree, thumb: MountId) ?MountId {
+    const box = parentOf(tree, thumb) orelse return null;
+    var slot = tree.resolveConst(box).?.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        const m = MountId.init(slot, n.generation);
+        if (!m.eql(thumb)) if (tree.propOf(m, .on_drag)) |v| if (v.intent.op == .thumb) return m;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+/// The thumb whose middle is nearer to where the track was pressed.
+fn nearestThumb(rt: anytype, box: MountId, at: core.geometry.Point) ?MountId {
+    const tree = &rt.host.tree;
+    var best: ?MountId = null;
+    var best_d: f32 = std.math.inf(f32);
+    // The thumbs are in the row inside the slider.
+    const line = (tree.resolveConst(box) orelse return null).first_child;
+    if (line == none_slot) return null;
+    var slot = tree.hot.items[line].first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        const m = MountId.init(slot, n.generation);
+        if (tree.propOf(m, .on_drag)) |v| if (v.intent.op == .thumb) {
+            const r = windowRect(rt, m) orelse continue;
+            const d = @abs(r.origin.x + r.size.width * 0.5 - at.x);
+            // Thumbs at the same place: the pointer's side of them decides.
+            if (d < best_d or (d == best_d and at.x > r.origin.x + r.size.width * 0.5)) {
+                best_d = d;
+                best = m;
+            }
+        };
+        slot = n.next_sibling;
+    }
+    return best;
+}
+
+/// Put a range slider's thumb where the pointer is along its track.
+fn moveThumb(rt: anytype, thumb: MountId, at: core.geometry.Point) !void {
+    const tree = &rt.host.tree;
+    if (!(tree.resolveConst(thumb) orelse return).isEnabled()) return;
+    const box = parentOf(tree, thumb) orelse return;
+    const r = windowRect(rt, box) orelse return;
+    const which: f32 = @floatFromInt((tree.propOf(thumb, .on_drag) orelse return).intent.arg);
+    const size = ui.widgets.thumb_size;
+    const whole = limitsOf(tree, box);
+    // Each thumb moves along the width the two of them leave.
+    const room = @max(r.size.width - size * 2, 1);
+    const t = std.math.clamp((at.x - r.origin.x - size * 0.5 - size * which) / room, 0, 1);
+    try setThumb(rt, thumb, whole.min + t * (whole.max - whole.min));
+}
+
+/// Move a thumb to `want`, kept on its step and inside what the other thumb
+/// leaves it, and send both ends to the app.
+fn setThumb(rt: anytype, thumb: MountId, want: f32) !void {
+    const tree = &rt.host.tree;
+    const box = parentOf(tree, thumb) orelse return;
+    const whole = limitsOf(tree, box);
+    const own = limitsOf(tree, thumb);
+    var v = want;
+    if (whole.step > 0 and std.math.isFinite(whole.step)) v = whole.min + @round((v - whole.min) / whole.step) * whole.step;
+    v = std.math.clamp(v, own.min, own.max);
+    if (@abs(v - own.value) < 1e-6) return;
+    // Keep the new value until the app's next build, so moves before it
+    // compare against where the thumb now is.
+    if (tree.getProps(thumb)) |np| for (np.items.items) |*p| if (p.tag == .slider_value) {
+        p.value = .{ .f32_val = v };
+    };
+    ui.invalidation.markDirty(tree, thumb, ui.props.PropTag.slider_value.dirtyMask());
+    rt.needs_paint = true;
+    const act = rt.actions.get(.{ .mount = thumb, .event = .value_change }) orelse return;
+    const other = if (otherThumb(tree, thumb)) |o| limitsOf(tree, o).value else v;
+    const low = tree.propOf(thumb, .on_drag).?.intent.arg == 0;
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.Range{ .low = if (low) v else other, .high = if (low) other else v });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+}
+
+/// Arrow, page, Home and End keys on a range slider's thumb.
+fn thumbKey(rt: anytype, thumb: MountId, code: ui.input_router.KeyCode) !bool {
+    const tree = &rt.host.tree;
+    const box = parentOf(tree, thumb) orelse return false;
+    const whole = limitsOf(tree, box);
+    const own = limitsOf(tree, thumb);
+    const step = if (whole.step > 0) whole.step else (whole.max - whole.min) * 0.05;
+    const want = switch (code) {
+        .arrow_left, .arrow_down => own.value - step,
+        .arrow_right, .arrow_up => own.value + step,
+        .page_down => own.value - step * 10,
+        .page_up => own.value + step * 10,
+        .home => own.min,
+        .end => own.max,
+        else => return false,
+    };
+    rt.keyboard_focus_visible = true;
+    try setThumb(rt, thumb, want);
+    return true;
 }
 
 fn sizeBefore(rt: anytype, divider: MountId, op: Intent.Op) ?f32 {
@@ -607,6 +1332,18 @@ fn focusByKey(rt: anytype, m: MountId) void {
 pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !bool {
     const tree = &rt.host.tree;
     if (tree.propOf(focused, .on_drag)) |v| {
+        if (v.intent.op == .thumb) return thumbKey(rt, focused, code);
+        if (v.intent.op == .range_track) return false;
+        if (v.intent.op == .resize_column) {
+            const by: f32 = switch (code) {
+                .arrow_left => -16,
+                .arrow_right => 16,
+                else => return false,
+            };
+            const cell = tree.resolveConst(parentOf(tree, focused) orelse return false) orelse return false;
+            try resizeColumn(rt, focused, v.intent, cell.rect.size.width + by);
+            return true;
+        }
         const across = v.intent.op == .resize_x;
         const by: f32 = switch (code) {
             .arrow_left => if (across) -16 else return false,
@@ -714,6 +1451,10 @@ pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !boo
                 @mod(at + step, @as(isize, @intCast(items.len))))
         ];
     focusByKey(rt, target);
+    // In a radio group the arrow keys choose as they go.
+    if (tree.propOf(box.mount, .roving)) |r| if (ui.widget.Roving.fromInt(r.u32_val).choose and !target.eql(focused)) {
+        _ = try rt.dispatchAction(target, .activate);
+    };
     return true;
 }
 
@@ -928,6 +1669,12 @@ pub fn hoverChanged(rt: anytype, target: MountId) !void {
     if (overlayOf(tree, item)) |surface| {
         const rec = recordOf(rt, surface) orelse return;
         if (navContainer(tree, item) == null or tree.resolveConst(item).?.kindId() == .input) return;
+        if (rec.config.flags.menu and aimingAtSubmenu(rt, rec.*)) {
+            // On the way to the submenu that is open: leave it and its item
+            // alone unless the pointer stops here.
+            try startTimer(rt, .{ .id = hover_timer, .delay_ns = 300 * ms, .what = .menu_hover });
+            return;
+        }
         if (rt.host.focus.setFocus(tree, item)) rt.keyboard_focus_visible = false;
         if (rec.config.flags.menu) try startTimer(rt, .{ .id = hover_timer, .delay_ns = 180 * ms, .what = .menu_hover });
         return;
@@ -946,6 +1693,38 @@ pub fn hoverChanged(rt: anytype, target: MountId) !void {
     try perform(rt, item, v.intent);
 }
 
+/// Note every pointer event: where it came from, for `aimingAtSubmenu`, and
+/// the modifiers, for choosing rows.
+pub fn pointerEvent(rt: anytype, ev: ui.input_router.PointerEvent) void {
+    if (ev.position.x != rt.pointer.x or ev.position.y != rt.pointer.y) rt.w9.last_pointer = rt.pointer;
+    if (ev.kind == .down or ev.kind == .up) {
+        rt.w9.shift = ev.shift;
+        rt.w9.ctrl = ev.ctrl;
+    }
+}
+
+/// Note the modifiers of a key, for choosing rows with Space.
+pub fn keyEvent(rt: anytype, ev: ui.input_router.KeyEvent) void {
+    rt.w9.shift = ev.shift;
+    rt.w9.ctrl = ev.ctrl;
+}
+
+/// Whether the pointer, moving across the menu `rec`, is heading for the
+/// submenu open beside it: inside the triangle from where it was to that
+/// submenu's near edge.
+fn aimingAtSubmenu(rt: anytype, rec: PortalRecord) bool {
+    const tree = &rt.host.tree;
+    const sub = for (rt.portal_records.items) |r| {
+        if (!r.config.flags.menu or r.mount.eql(rec.mount)) continue;
+        const from = anchorOf(tree, r.mount, r.config.anchor) orelse continue;
+        if (overlayOf(tree, from)) |o| if (o.eql(rec.mount)) break r;
+    } else return false;
+    const box = windowRect(rt, sub.mount) orelse return false;
+    const from = rt.w9.last_pointer;
+    const edge = if (box.origin.x >= from.x) box.origin.x else box.right();
+    return ui.floating.pointInTriangle(rt.pointer, from, .init(edge, box.origin.y), .init(edge, box.bottom()));
+}
+
 /// The pointer rested on a menu item: open its submenu, close others.
 fn settleMenuHover(rt: anytype) !void {
     const tree = &rt.host.tree;
@@ -955,6 +1734,8 @@ fn settleMenuHover(rt: anytype) !void {
         item = MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
     }
     const surface = overlayOf(tree, item) orelse return;
+    // Focus waited while the pointer was on its way to a submenu.
+    if (ui.focus.canFocus(tree, item) and rt.host.focus.setFocus(tree, item)) rt.keyboard_focus_visible = false;
     const opens: ?Intent = if (tree.propOf(item, .on_hover)) |v| v.intent else null;
     if (opens) |o| if (rt.widgets.get(o.target).open) return;
     var guard: usize = 0;
@@ -1075,7 +1856,38 @@ fn addToast(rt: anytype, data: ui_handle.ToastData) !void {
         try rt.toasts.append(rt.allocator, .{ .id = id, .data = data });
     }
     rt.widgets.changed = true;
-    if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .deadline = deadlineAfter(rt, data.duration_ns), .what = .{ .toast = id } });
+    if (rt.w9.toasts_held) {
+        rt.toasts.items[rt.toasts.items.len - 1].left_ns = data.duration_ns;
+    } else if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .deadline = deadlineAfter(rt, data.duration_ns), .what = .{ .toast = id } });
+}
+
+/// Whether `m` is inside the stack of toasts.
+fn inToasts(tree: *const ui.MountTree, m: MountId) bool {
+    const surface = overlayOf(tree, m) orelse return false;
+    return tree.keyOf(surface).eql(ui.Key.name(toast_stack));
+}
+
+/// Stop the toasts' clocks while someone reads or uses one, and start them
+/// again, with what each had left, once the pointer and focus move away.
+fn holdToasts(rt: anytype) !void {
+    const tree = &rt.host.tree;
+    const hold = rt.toasts.items.len > 0 and (inToasts(tree, rt.host.input.hovered) or inToasts(tree, rt.host.focus.current()));
+    if (hold == rt.w9.toasts_held) return;
+    rt.w9.toasts_held = hold;
+    for (rt.toasts.items) |*t| {
+        if (t.data.duration_ns == 0) continue;
+        const id = toast_timers + t.id;
+        if (hold) {
+            for (rt.timers.items) |timer| if (timer.id == id) {
+                t.left_ns = if (timer.deadline) |d| @intCast(@max(0, d - rt.now.ns)) else timer.delay_ns;
+            };
+            stopTimer(rt, id);
+        } else {
+            // Long enough to read the toast again after looking away.
+            const left = @max(t.left_ns, 1500 * ms);
+            try startTimer(rt, .{ .id = id, .delay_ns = left, .deadline = deadlineAfter(rt, left), .what = .{ .toast = t.id } });
+        }
+    }
 }
 
 pub fn closeToast(rt: anytype, id: u64) void {
@@ -1092,7 +1904,7 @@ pub fn closeToast(rt: anytype, id: u64) void {
 /// Add the open toasts to the end of the app's view.
 pub fn buildToasts(rt: anytype, v: anytype) !void {
     if (rt.toasts.items.len == 0) return;
-    var stack = try v.floating("zer0:toasts", .{ .gap = 8 }, .{
+    var stack = try v.floating(toast_stack, .{ .gap = 8 }, .{
         .anchor = .window,
         .side = .bottom,
         .alignment = .end,
@@ -1126,6 +1938,10 @@ pub fn buildToasts(rt: anytype, v: anytype) !void {
         if (d.body.len > 0) try texts.label(.body, d.body, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
         if (d.action) |bytes| {
             try card.button(.act, .{ .label = d.label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = @TypeOf(rt.*).decodeAction(bytes) });
+            try card.reaction(.on_activate, .{ .op = .close_toast, .arg = @intCast(t.id) });
+        }
+        if (d.action2) |bytes| {
+            try card.button(.act2, .{ .label = d.label2, .variant = .bare, .height = .{ .px = 30 }, .font_size = 13, .activate = @TypeOf(rt.*).decodeAction(bytes) });
             try card.reaction(.on_activate, .{ .op = .close_toast, .arg = @intCast(t.id) });
         }
         try card.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28 });
@@ -1256,5 +2072,18 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .repaint => {},
         .service => |call| try services.run(rt, call),
         .animate, .play, .stop_timeline, .burst => try rt.motion_host.runCommand(rt, c),
+        .window => |wc| switch (wc) {
+            .chrome => |what| windowDo(rt, what),
+            .title => |t| if (rt.w9.window) |w| w.vtable.setTitle(w.ctx, t),
+        },
+        .theme => |t| {
+            switch (t) {
+                .density => |d| rt.w9.theme.density = d,
+                .text_scale => |v| rt.w9.theme.app_text_scale = v,
+                .solid => |v| rt.w9.theme.app_solid = v,
+                .tokens => |tk| try rt.w9.theme.setAppTokens(rt.allocator, tk.dark, tk.light),
+            }
+            try applyTheme(rt);
+        },
     }
 }

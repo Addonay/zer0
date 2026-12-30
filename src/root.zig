@@ -104,6 +104,7 @@ test {
     _ = @import("tests/motion.zig");
     _ = @import("tests/authoring.zig");
     _ = @import("tests/layout.zig");
+    _ = @import("tests/w9_widgets.zig");
     _ = os;
     _ = testing;
 }
