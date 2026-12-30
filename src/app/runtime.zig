@@ -1227,7 +1227,10 @@ pub fn UiRuntime(comptime App: type) type {
 
                 // Narrow selection update (flips flag_selected + .paint dirty only;
                 // zero rebuild, zero layout, zero reshape of unchanged rows!).
-                if (virtual_host_mod.syncSelectionFlags(&self.host.tree, vl.mount, eff.active_key)) {
+                // A list without a selection of its own leaves the rows' `selected` alone.
+                if ((eff.active_key != null or vl.last_active_key != null) and
+                    virtual_host_mod.syncSelectionFlags(&self.host.tree, vl.mount, eff.active_key))
+                {
                     self.stats.selection_toggles += 1;
                     self.needs_paint = true;
                 }
