@@ -72,6 +72,12 @@ pub fn stopTimer(rt: anytype, id: u64) void {
     };
 }
 
+/// For a timer started while the app's calls run: `pump` has just moved the
+/// clock, so the wait can start now rather than at the next turn.
+fn deadlineAfter(rt: anytype, delay_ns: u64) i64 {
+    return rt.now.ns +| @as(i64, @intCast(@min(delay_ns, std.math.maxInt(i63))));
+}
+
 /// Move the clock to `now` and fire what is due.
 pub fn advance(rt: anytype, now: core.time.Instant) !void {
     rt.now = now;
@@ -932,7 +938,7 @@ fn addToast(rt: anytype, data: ui_handle.ToastData) !void {
         try rt.toasts.append(rt.allocator, .{ .id = id, .data = data });
     }
     rt.widgets.changed = true;
-    if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .what = .{ .toast = id } });
+    if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .deadline = deadlineAfter(rt, data.duration_ns), .what = .{ .toast = id } });
 }
 
 pub fn closeToast(rt: anytype, id: u64) void {
@@ -1051,6 +1057,7 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .timer => |t| try startTimer(rt, .{
             .id = @backingInt(t.id),
             .delay_ns = t.delay_ns,
+            .deadline = deadlineAfter(rt, t.delay_ns),
             .repeat = t.repeat,
             .what = .{ .action = Rt.decodeAction(t.action) },
         }),
