@@ -727,6 +727,7 @@ pub fn View(comptime Action: type) type {
         pub const dropZone = W.dropZone;
         pub const windowControls = W.windowControls;
         pub const titleBar = W.titleBar;
+        pub const selects = W.selects;
         pub const sheet = W.sheet;
         pub const focusFirst = W.focusFirst;
 

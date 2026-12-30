@@ -1074,6 +1074,14 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             try selectable(self, idx, opts.index, opts.select);
         }
 
+        /// Make the widget added last a row of item `index` that sends
+        /// `select` when clicked or reached with the arrow keys, Ctrl and
+        /// Shift saying how, as list items do. For grids of cards and the like.
+        pub fn selects(self: *Self, index: usize, handler: Handler(Action, SelectEvent)) !void {
+            const idx = self.lastIndex() orelse return;
+            try selectable(self, idx, index, handler);
+        }
+
         /// A row that sends `select` when clicked or reached with the keys.
         fn selectable(self: *Self, idx: u32, index: usize, handler: ?Handler(Action, SelectEvent)) !void {
             const h = handler orelse return;
@@ -2492,6 +2500,8 @@ fn testBuild(v: *view.View(TestAction)) !void {
     }, &ctx, testRow);
     var zone = try v.dropZone(.todo, .{ .id = 1, .group = 2, .accessible_name = "To do", .move = .to(.moved) });
     try zone.listItem(.first, .{ .label = "First" });
+    _ = try zone.card(.tile, .{ .title = "Tile", .activate = .go });
+    try zone.selects(1, .to(.choose));
     var items = try v.list(.items, .{ .multi_select = true });
     try items.listItem(0, .{ .label = "One", .detail = "1 KB", .glyph = .copy, .index = 0, .selected = true, .select = .to(.choose), .activate = .go });
     try testRow(&ctx, v, 1);

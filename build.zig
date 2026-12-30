@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "node-editor", .shader = false },
         .{ .name = "windows", .shader = false },
         .{ .name = "widgets", .shader = false },
+        .{ .name = "gallery", .shader = false },
         .{ .name = "desktop", .shader = false },
         .{ .name = "motion-lab", .shader = false },
     }) |spec| {
