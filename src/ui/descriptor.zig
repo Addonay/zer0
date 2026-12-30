@@ -128,6 +128,8 @@ pub const StagedNode = struct {
     placeholder_slice: ?[]const u8 = null,
     /// Styled runs and font settings (`rich_text.encode`), for labels.
     rich_slice: ?[]const u8 = null,
+    /// Track templates of a grid (`grid.encode`), for `View.grid`.
+    grid_slice: ?[]const u8 = null,
     role: semantics_mod.Role = .none,
     actionable: bool = false,
     visible: bool = true,

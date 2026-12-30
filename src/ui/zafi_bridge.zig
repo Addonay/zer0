@@ -12,6 +12,7 @@ const ids = @import("ids.zig");
 const props_mod = @import("props.zig");
 const hot_node = @import("hot_node.zig");
 const tree_mod = @import("tree.zig");
+const grid_mod = @import("grid.zig");
 
 pub const ZafiEntry = struct {
     node: zafi.NodeId,
@@ -21,6 +22,21 @@ pub const ZafiEntry = struct {
     /// Limits from where a floating surface was placed, on top of its style.
     min_width: f32 = 0,
     max_height: f32 = 0,
+    /// Rows and text run right to left here, own or inherited.
+    rtl: bool = false,
+    /// The `sync` in which `rtl` last changed, so children re-inherit it.
+    rtl_changed_in: u64 = 0,
+};
+
+/// A grid's decoded tracks, kept because zafi's style points into them.
+const GridTracks = struct {
+    bytes: []u8,
+    tracks: grid_mod.Decoded,
+
+    fn deinit(self: *GridTracks, allocator: std.mem.Allocator) void {
+        allocator.free(self.bytes);
+        self.tracks.deinit(allocator);
+    }
 };
 
 pub const LayoutStats = struct {
@@ -56,6 +72,11 @@ pub const ZafiBridge = struct {
     measure_ctx: ?*anyopaque = null,
     measure_fn: ?MeasureFn = null,
     stats: LayoutStats = .{},
+    /// Track lists of the grids in the tree, by mount.
+    grids: std.AutoHashMapUnmanaged(ids.MountId, GridTracks) = .empty,
+    /// `MountTree.default_rtl` at the last sync.
+    last_default_rtl: bool = false,
+    sync_count: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) ZafiBridge {
         return .{
@@ -70,6 +91,9 @@ pub const ZafiBridge = struct {
         self.child_ids.deinit(self.allocator);
         self.z_children.deinit(self.allocator);
         self.floating.deinit(self.allocator);
+        var git = self.grids.valueIterator();
+        while (git.next()) |g| g.deinit(self.allocator);
+        self.grids.deinit(self.allocator);
         self.zafi_to_mount.deinit(self.allocator);
         self.map.deinit();
         self.ztree.deinit();
@@ -202,6 +226,11 @@ pub const ZafiBridge = struct {
                     .wrap_reverse => .wrap_reverse,
                 },
                 .aspect_ratio => style.aspect_ratio = prop.value.f32_val,
+                .grid_place => {
+                    const at = grid_mod.Place.fromRaw(prop.value.f32x4);
+                    style.grid_column = at.columnLine();
+                    style.grid_row = at.rowLine();
+                },
                 .position_mode => style.position = switch (prop.value.position_val) {
                     .relative => .relative,
                     .absolute => .absolute,
@@ -256,6 +285,53 @@ pub const ZafiBridge = struct {
         return style;
     }
 
+    /// Whether rows and text run right to left at `mount`, as laid out last.
+    pub fn isRtl(self: *const ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId) bool {
+        const e = self.map.getConst(mount) orelse return tree.isRtlAt(mount);
+        return e.rtl;
+    }
+
+    fn parentEntry(self: *const ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId) ?*const ZafiEntry {
+        const hn = tree.resolveConst(mount) orelse return null;
+        if (hn.parent == hot_node.none_slot) return null;
+        return self.map.getConst(ids.MountId.init(hn.parent, tree.hot.items[hn.parent].generation));
+    }
+
+    /// Direction for `mount`: its own, else its parent's, else the window's.
+    fn inheritedRtl(self: *const ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId) bool {
+        return switch (tree.ownDirection(mount)) {
+            .ltr => false,
+            .rtl => true,
+            .inherit => if (self.parentEntry(tree, mount)) |pe| pe.rtl else tree.default_rtl,
+        };
+    }
+
+    /// `buildStyle` plus what needs the bridge's own state: the inherited
+    /// direction and a grid's track lists, which the style points into.
+    fn styleFor(self: *ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId, rtl: bool) !zafi.Style {
+        var style = buildStyle(tree, mount);
+        style.direction = if (rtl) .rtl else .ltr;
+        const bytes = if (style.display == .none) null else tree.gridOf(mount);
+        if (bytes) |b| {
+            const gop = try self.grids.getOrPut(self.allocator, mount);
+            if (!gop.found_existing or !std.mem.eql(u8, gop.value_ptr.bytes, b)) {
+                var tracks = grid_mod.decode(b, self.allocator) catch |err| {
+                    if (!gop.found_existing) self.grids.removeByPtr(gop.key_ptr);
+                    return err;
+                };
+                errdefer tracks.deinit(self.allocator);
+                const owned = try self.allocator.dupe(u8, b);
+                if (gop.found_existing) gop.value_ptr.deinit(self.allocator);
+                gop.value_ptr.* = .{ .bytes = owned, .tracks = tracks };
+            }
+            gop.value_ptr.tracks.apply(&style);
+        } else if (self.grids.fetchRemove(mount)) |kv| {
+            var old = kv.value;
+            old.deinit(self.allocator);
+        }
+        return style;
+    }
+
     /// Limit a floating surface to the room beside its anchor. Returns whether
     /// that changed its style, so the layout must run again.
     pub fn setFloatingLimits(self: *ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId, min_width: f32, max_height: f32) !bool {
@@ -263,7 +339,7 @@ pub const ZafiBridge = struct {
         if (entry.min_width == min_width and entry.max_height == max_height) return false;
         entry.min_width = min_width;
         entry.max_height = max_height;
-        var style = buildStyle(tree, mount);
+        var style = try self.styleFor(tree, mount, entry.rtl);
         applyLimits(entry, &style);
         try self.ztree.set_style(entry.node, style);
         self.stats.styles_updated += 1;
@@ -346,14 +422,23 @@ pub const ZafiBridge = struct {
         const known_w: ?f32 = style.size.width.into_option();
         const known_h: ?f32 = style.size.height.into_option();
         const measured = cb(self.measure_ctx, mount, known_w, known_h);
-        if (needs_w and measured.width > 0) style.size.width = zafi.prelude.length(measured.width);
-        if (needs_h and measured.height > 0) style.size.height = zafi.prelude.length(measured.height);
+        // A grid cell stretches what is in it, so there the content's size is
+        // only the least it may get.
+        const in_grid = hn.parent != hot_node.none_slot and tree.gridOf(ids.MountId.init(hn.parent, tree.hot.items[hn.parent].generation)) != null;
+        if (in_grid) {
+            if (needs_w and measured.width > 0 and style.min_size.width.is_auto()) style.min_size.width = zafi.LengthPercentageAuto.length(measured.width);
+            if (needs_h and measured.height > 0 and style.min_size.height.is_auto()) style.min_size.height = zafi.LengthPercentageAuto.length(measured.height);
+        } else {
+            if (needs_w and measured.width > 0) style.size.width = zafi.prelude.length(measured.width);
+            if (needs_h and measured.height > 0) style.size.height = zafi.prelude.length(measured.height);
+        }
         self.stats.intrinsic_measured += 1;
     }
 
     fn ensureEntry(self: *ZafiBridge, tree: *const tree_mod.MountTree, mount: ids.MountId) !*ZafiEntry {
         if (self.map.get(mount)) |existing| return existing;
-        var style = buildStyle(tree, mount);
+        const rtl = self.inheritedRtl(tree, mount);
+        var style = try self.styleFor(tree, mount, rtl);
         const dynamic_measure = self.measure_fn != null and leafNeedsDynamicMeasure(tree, mount, &style);
         if (!dynamic_measure) self.applyMeasureFallback(tree, mount, &style);
         const zid = if (dynamic_measure)
@@ -363,7 +448,7 @@ pub const ZafiBridge = struct {
         errdefer _ = self.ztree.remove(zid) catch {};
         try self.zafi_to_mount.put(self.allocator, zid, mount);
         errdefer _ = self.zafi_to_mount.remove(zid);
-        _ = try self.map.insert(mount, .{ .node = zid });
+        _ = try self.map.insert(mount, .{ .node = zid, .rtl = rtl, .rtl_changed_in = self.sync_count });
         self.stats.nodes_created += 1;
         return self.map.get(mount).?;
     }
@@ -372,12 +457,21 @@ pub const ZafiBridge = struct {
     /// node creation, removal, style change, or child reorder occurred.
     pub fn sync(self: *ZafiBridge, tree: *const tree_mod.MountTree) !struct { root: zafi.NodeId, changed: bool } {
         var changed = false;
+        self.sync_count += 1;
+        // A new window direction reaches every node that inherits it.
+        const default_changed = tree.default_rtl != self.last_default_rtl;
+        self.last_default_rtl = tree.default_rtl;
+        if (default_changed) changed = true;
 
         // Prune dead mount entries first.
         for (self.map.entries.items, 0..) |*entry, slot| {
             if (entry.generation == 0) continue;
             const mid = ids.MountId.init(@intCast(slot), entry.generation);
             if (!tree.isAlive(mid)) {
+                if (self.grids.fetchRemove(mid)) |kv| {
+                    var old = kv.value;
+                    old.deinit(self.allocator);
+                }
                 _ = self.zafi_to_mount.remove(entry.value.node);
                 _ = self.ztree.remove(entry.value.node) catch {};
                 entry.generation = 0;
@@ -401,8 +495,17 @@ pub const ZafiBridge = struct {
                 changed = true;
             } else {
                 const ds = hn.dirtySet();
-                if (ds.contains(.measure) or ds.contains(.layout) or ds.contains(.visibility) or ds.contains(.text)) {
-                    var style = buildStyle(tree, mid);
+                // Parents come before their children here, so a parent's
+                // direction is already settled.
+                const parent_flipped = if (self.parentEntry(tree, mid)) |pe| pe.rtl_changed_in == self.sync_count else default_changed;
+                const rtl_now = if (parent_flipped or ds.contains(.layout)) self.inheritedRtl(tree, mid) else entry.rtl;
+                const flipped = rtl_now != entry.rtl;
+                if (flipped) {
+                    entry.rtl = rtl_now;
+                    entry.rtl_changed_in = self.sync_count;
+                }
+                if (flipped or ds.contains(.measure) or ds.contains(.layout) or ds.contains(.visibility) or ds.contains(.text)) {
+                    var style = try self.styleFor(tree, mid, entry.rtl);
                     const dynamic_measure = self.measure_fn != null and leafNeedsDynamicMeasure(tree, mid, &style);
                     if (dynamic_measure) {
                         try self.ztree.set_node_context(entry.node, self);

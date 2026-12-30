@@ -449,6 +449,8 @@ pub const LabelCache = struct {
             .left => null,
             .center => .center,
             .right => .right,
+            .start => if (tree.isRtlAt(mount)) .right else null,
+            .end => if (tree.isRtlAt(mount)) null else .right,
         } else null;
 
         const wrap: renderer_mod.text_system.Wrap = switch (wrap_mode) {

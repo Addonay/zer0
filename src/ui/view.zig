@@ -120,6 +120,40 @@ pub const ContainerOptions = struct {
     loop: ?motion_spec.Loop = null,
     /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
     scroll_motion: ?motion_spec.ScrollMotion = null,
+    /// Where it sits in the `grid` it is a child of. Lines count from 1;
+    /// negative ones from the end. Null lets the grid place it.
+    column: ?i16 = null,
+    row: ?i16 = null,
+    column_span: u16 = 1,
+    row_span: u16 = 1,
+    /// Which way its rows and text run. `inherit` takes the parent's.
+    direction: props_mod.Direction = .inherit,
+};
+
+pub const grid_mod = @import("grid.zig");
+pub const Track = grid_mod.Track;
+pub const Template = grid_mod.Template;
+pub const GridPlace = grid_mod.Place;
+
+/// A grid's tracks and spacing; the rest of its box is `container`.
+pub const GridOptions = struct {
+    /// The columns: `.{ .count = 3 }`, `.{ .tracks = &.{ .px(120), .fr(1) } }`,
+    /// or `.autoFill(&.{ .minmax(.{ .px = 160 }, .{ .fr = 1 }) })`.
+    columns: grid_mod.Template = .none,
+    rows: grid_mod.Template = .none,
+    /// Size of the rows (columns) made for children past the template.
+    auto_rows: []const grid_mod.Track = &.{},
+    auto_columns: []const grid_mod.Track = &.{},
+    /// The order children without a place fill the cells in.
+    flow: grid_mod.Flow = .row,
+    gap: f32 = 0,
+    /// Space between columns, and between rows. Null takes `gap`.
+    column_gap: ?f32 = null,
+    row_gap: ?f32 = null,
+    /// Where children sit horizontally in their cells. Vertically is
+    /// `container.align_items`.
+    justify_items: grid_mod.ItemAlign = .stretch,
+    container: ContainerOptions = .{},
 };
 
 pub const motion_spec = @import("motion_spec.zig");
@@ -821,6 +855,9 @@ pub fn View(comptime Action: type) type {
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             try self.applyStates(node_idx, opts.states, opts.transition_ms);
             try self.applyMotion(node_idx, opts);
+            const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
+            if (!at.isDefault()) try self.staged.addProp(node_idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
+            if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
         }
 
@@ -1589,6 +1626,44 @@ pub fn View(comptime Action: type) type {
 
             var child_w = self.childWriter(idx);
             try build_fn(ctx, &child_w);
+        }
+
+        /// A container that lays its children out in columns and rows.
+        ///
+        /// ```zig
+        /// var g = try v.grid(.cards, .{ .columns = .autoFill(&.{ .minmax(.{ .px = 160 }, .{ .fr = 1 }) }), .gap = 12 });
+        /// try g.label(.title, "Wide", .{});
+        /// try g.place(.{ .column_span = 2 });
+        /// ```
+        pub fn grid(self: *Self, key: anytype, opts: GridOptions) !Self {
+            const w = try self.emitContainer(.column, key, opts.container, .none);
+            var buf: [1024]u8 = undefined;
+            const bytes = grid_mod.encode(.{
+                .columns = opts.columns,
+                .rows = opts.rows,
+                .auto_columns = opts.auto_columns,
+                .auto_rows = opts.auto_rows,
+                .flow = opts.flow,
+                .gap = opts.gap,
+                .column_gap = opts.column_gap,
+                .row_gap = opts.row_gap,
+                .justify_items = opts.justify_items,
+            }, &buf) catch {
+                self.diagnostic.clear();
+                self.diagnostic.setMessage("grid {any} has more tracks than fit in 1 KiB", .{ids.normalizeKey(key)});
+                return error.CapacityExceeded;
+            };
+            self.staged.nodes.items[w.parent_index].grid_slice = try self.staged.copyString(bytes);
+            return w;
+        }
+
+        /// Put the widget added last at a place in the grid it is in, for
+        /// widgets whose options have no `column` and `row`.
+        pub fn place(self: *Self, at: grid_mod.Place) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            if (at.isDefault()) return;
+            try self.addLateProp(idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
         }
 
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {

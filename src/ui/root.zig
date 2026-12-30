@@ -36,6 +36,7 @@ pub const scroll_view = @import("scroll_view.zig");
 pub const text_field = @import("text_field.zig");
 pub const text_area = @import("text_area.zig");
 pub const rich_text = @import("rich_text.zig");
+pub const grid = @import("grid.zig");
 pub const list_adapter = @import("list_adapter.zig");
 pub const accessibility_bridge = @import("accessibility_bridge.zig");
 pub const component_host = @import("component_host.zig");
