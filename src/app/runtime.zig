@@ -23,6 +23,7 @@ const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
 const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
+const access_host = @import("access_host.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 
@@ -2472,8 +2473,16 @@ pub fn UiRuntime(comptime App: type) type {
                         .modal = sn.flags.modal,
                         .busy = sn.flags.busy,
                         .actionable = sn.flags.actionable,
+                        .multi_line = sn.flags.multi_line,
                     },
-                    .bounds = .{ .x = sn.bounds.origin.x, .y = sn.bounds.origin.y, .width = sn.bounds.size.width, .height = sn.bounds.size.height },
+                    // Where it is on screen now: scrolled, and in a list that builds rows in sight.
+                    .bounds = blk: {
+                        const r = widgets_mod.windowRect(self, sn.mount) orelse sn.bounds;
+                        break :blk .{ .x = r.origin.x, .y = r.origin.y, .width = r.size.width, .height = r.size.height };
+                    },
+                    .labelled_by = if (sn.labelled_by.isValid()) accessId(sn.labelled_by) else 0,
+                    .described_by = if (sn.described_by.isValid()) accessId(sn.described_by) else 0,
+                    .live = @enumFromInt(@intFromEnum(sn.live)),
                     .level = sn.heading_level,
                     .pos_in_set = sn.pos_in_set,
                     .set_size = sn.set_size,
@@ -2510,13 +2519,19 @@ pub fn UiRuntime(comptime App: type) type {
                     else => {},
                 }
             }
+            // A control with no name of its own is named by its caption, and
+            // described by its help or error, as a browser computes them.
+            for (sem, out) |sn, *n| {
+                if (n.name.len == 0 and sn.labelled_by.isValid()) n.name = relatedText(sem, out, sn.labelled_by);
+                if (n.description.len == 0 and sn.described_by.isValid()) n.description = relatedText(sem, out, sn.described_by);
+            }
             return out;
         }
 
         /// Changes whenever `accessNodes` would return something new: a new
         /// snapshot, or an edit, caret or selection move in the focused field.
         pub fn accessStamp(self: *const Self) u64 {
-            var h = std.hash.Wyhash.init(self.host.a11y.snapshot_version);
+            var h = std.hash.Wyhash.init(self.host.a11y.snapshot_version +% access_host.scrollStamp(self));
             const cur = self.host.focus.current();
             if (self.fields.getConst(cur)) |entry| {
                 h.update(std.mem.asBytes(&.{ entry.field.revision, entry.field.caret, entry.field.anchor }));
@@ -2540,6 +2555,7 @@ pub fn UiRuntime(comptime App: type) type {
                         try self.setSliderValueAndDispatch(mount, quantizeSliderValue(@floatCast(v), cfg));
                     }
                 },
+                else => try access_host.handleRequest(self, mount, req.action),
             }
             return .accepted;
         }
@@ -2681,6 +2697,7 @@ pub fn UiRuntime(comptime App: type) type {
                 widgets_mod.placeOverlays(self);
             }
             _ = self.host.exits.retireFinished(now);
+            access_host.syncActiveDescendant(self);
             const needs_a11y = !self.host.a11y.has_published or
                 needs_layout or
                 self.host.tree.version != self.host.a11y.last_tree_version or
@@ -2689,7 +2706,8 @@ pub fn UiRuntime(comptime App: type) type {
                 !self.host.focus.current().eql(self.host.a11y.last_focus) or
                 !self.host.focus.activeDescendant().eql(self.host.a11y.last_active_descendant);
             if (needs_a11y) {
-                _ = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+                const patches = try self.host.a11y.publishBorrowed(&self.host.tree, &self.host.focus);
+                try access_host.queueLiveChanges(self, patches);
             }
             ui.invalidation.clearAll(&self.host.tree);
             self.host.frame_number += 1;
@@ -2844,6 +2862,12 @@ pub fn accessRole(role: ui.semantics.Role) os.AccessRole {
         .none, .window => .unknown,
         inline else => |r| @field(os.AccessRole, @tagName(r)),
     };
+}
+
+/// The name a related node published, for naming or describing another.
+fn relatedText(sem: []const ui.semantics.SemanticNode, out: []const os.AccessNode, mount: ui.ids.MountId) []const u8 {
+    for (sem, out) |sn, n| if (sn.mount.eql(mount)) return n.name;
+    return "";
 }
 
 /// Password fields expose one bullet per character, as GTK does.

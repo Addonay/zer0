@@ -976,6 +976,41 @@ pub fn View(comptime Action: type) type {
             self.staged.nodes.items[idx].tip_slice = if (text.len > 0) try self.staged.copyString(text) else null;
         }
 
+        /// Where the widget added last stands in its set, for rows of a list
+        /// that builds only those in sight: `pos` is 1-based. Rows, options,
+        /// tabs and radios that are all built are numbered by themselves.
+        pub fn positionInSet(self: *Self, pos: u32, size: u32) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            try self.addLateProp(idx, .{ .tag = .a11y_pos, .value = .{ .u32_val = pos } });
+            if (size > 0) try self.addLateProp(idx, .{ .tag = .a11y_set_size, .value = .{ .u32_val = size } });
+        }
+
+        /// Have screen readers read the widget added last when it appears or
+        /// its text changes, without it being focused. `alert` and `status`
+        /// widgets are live already.
+        pub fn liveRegion(self: *Self, live: semantics_mod.Live) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            try self.addLateProp(idx, .{ .tag = .a11y_live, .value = .{ .u32_val = @intFromEnum(live) } });
+        }
+
+        /// Make this container tie its parts together for screen readers:
+        /// the part marked `label` names the `control`, and the `description`
+        /// describes it, as `formField` does with its caption and error.
+        pub fn relatesParts(self: *Self) !void {
+            try self.ensureEpoch();
+            try self.addLateProp(self.parent_index, .{ .tag = .a11y_relate, .value = .{ .bool_val = true } });
+        }
+
+        /// Mark the widget added last as one part of the nearest container
+        /// above it that `relatesParts`.
+        pub fn accessiblePart(self: *Self, part: semantics_mod.Part) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            try self.addLateProp(idx, .{ .tag = .a11y_part, .value = .{ .u32_val = @intFromEnum(part) } });
+        }
+
         /// Give the widget added last a built-in reaction.
         pub fn reaction(self: *Self, on: props_mod.PropTag, intent: widget.Intent) !void {
             const idx = self.lastIndex() orelse return;

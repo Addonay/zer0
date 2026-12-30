@@ -839,7 +839,10 @@ pub const AccessStates = packed struct(u16) {
     protected: bool = false,
     /// Default activation runs an action (a button, a checkbox).
     actionable: bool = false,
-    _pad: u3 = 0,
+    /// Text that may hold several lines (a text area). Single-line
+    /// otherwise.
+    multi_line: bool = false,
+    _pad: u2 = 0,
 };
 
 pub const AccessValue = struct {
@@ -882,7 +885,20 @@ pub const AccessNode = struct {
     set_size: u32 = 0,
     /// The highlighted descendant (a combobox's active row), 0 if none.
     active_descendant: u64 = 0,
+    /// The node whose text names this one (a form field's caption), 0 if
+    /// none. The reverse relation (label-for) is derived from it.
+    labelled_by: u64 = 0,
+    /// The node whose text describes this one (a field's help or error).
+    described_by: u64 = 0,
+    /// Spoken without being focused when it appears or changes: `polite`
+    /// waits for the reader to finish, `assertive` interrupts.
+    live: Live = .off,
+
+    pub const Live = enum(u2) { off, polite, assertive };
 };
+
+/// How urgent a spoken announcement is, as AT-SPI orders them.
+pub const Politeness = enum(u8) { polite = 1, assertive = 2 };
 
 /// Delivered as `Event.Data.accessibility`. `snapshot` is the version passed
 /// to `Accessibility.update` when the request arrived, so the application
@@ -898,7 +914,24 @@ pub const AccessRequest = struct {
         /// Move keyboard focus to the node.
         focus,
         set_value: f64,
+        /// Scroll the node into view.
+        scroll_to,
+        /// Select (or deselect) a selectable node, like a list row.
+        select: bool,
+        /// Text edits. Offsets are UTF-8 byte offsets into the text the
+        /// node had in the snapshot; `text` lives until the next `pump`.
+        set_caret: u32,
+        set_selection: Range,
+        set_text: []const u8,
+        insert_text: Insert,
+        delete_text: Range,
+        copy_text: Range,
+        cut_text: Range,
+        paste_text: u32,
     };
+
+    pub const Range = struct { start: u32, end: u32 };
+    pub const Insert = struct { offset: u32, text: []const u8 };
 };
 
 /// Multi-click detection shared by backends: a press within `interval_ns`

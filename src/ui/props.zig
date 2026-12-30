@@ -283,6 +283,15 @@ pub const PropTag = enum(ids.PropId) {
     particles_d = 318,
     particles_color_a = 319,
     particles_color_b = 320,
+    /// Accessibility (550-599). 1-based position among a set and the set's
+    /// size, for rows that are not all built (a virtual list).
+    a11y_pos = 550,
+    a11y_set_size = 551,
+    /// `semantics.Part` of a group that relates its parts (`a11y_relate`).
+    a11y_part = 552,
+    a11y_relate = 553,
+    /// `semantics.Live`: read out when it appears or changes.
+    a11y_live = 554,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -441,6 +450,9 @@ pub const PropTag = enum(ids.PropId) {
             .selectable => {
                 mask.insert(.hit);
                 mask.insert(.paint);
+            },
+            .a11y_pos, .a11y_set_size, .a11y_part, .a11y_relate, .a11y_live => {
+                mask.insert(.semantics);
             },
             .theme_id => {
                 mask.insert(.style);

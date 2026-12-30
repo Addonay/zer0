@@ -94,6 +94,7 @@ pub const AccessRole = types.AccessRole;
 pub const AccessStates = types.AccessStates;
 pub const AccessValue = types.AccessValue;
 pub const AccessText = types.AccessText;
+pub const Politeness = types.Politeness;
 pub const AccessNode = types.AccessNode;
 pub const AccessRequest = types.AccessRequest;
 /// The screen-reader bridge (AT-SPI2). See `Platform.accessibility`.

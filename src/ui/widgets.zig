@@ -1087,6 +1087,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }) else try self.row(key, o);
             nodeOf(self, w.parent_index).selected = opts.selected;
             w.setRole(.table_row);
+            try self.addLateProp(w.parent_index, .{ .tag = .a11y_pos, .value = .{ .u32_val = @intCast(opts.index + 1) } });
             // The row lays its cells out side by side, whichever kind it is.
             const inner = try w.row(.cells, .{ .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .pointer_transparent = opts.activate != null });
             self.staged.nodes.items[inner.parent_index].role = .none;
@@ -1106,6 +1107,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             var box = try self.column(key, opts.container);
             box.setRole(.table);
             if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
+            // Rows are built only in sight; the table tells readers how many there are.
+            try box.addLateProp(box.parent_index, .{ .tag = .a11y_set_size, .value = .{ .u32_val = @intCast(opts.count) } });
             try tableHeader(&box, .header, opts.columns, opts.sort, opts.sort_change);
             try box.divider(.line, .{});
             try box.virtualList(.rows, .{
@@ -1276,14 +1279,22 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         /// Add the control to the writer it returns, then nothing else.
         pub fn formField(self: *Self, key: anytype, opts: FormFieldOptions) !Self {
             var box = try self.column(key, opts.container);
+            // Screen readers name the control by the caption and describe it by the help or problem.
+            try box.relatesParts();
             var head = try box.row(.caption, .{ .gap = 4 });
             try head.label(.text, opts.label, .{ .font_size = 14, .weight = 600 });
+            try head.accessiblePart(.label);
             if (opts.required) try head.label(.required, "*", .{ .font_size = 14, .color = .theme(.danger), .accessible_name = "required" });
             const slot = try box.column(.control, .{});
+            try box.accessiblePart(.control);
             if (opts.problem.len > 0) {
                 try box.label(.problem, opts.problem, .{ .font_size = 13, .wrap = .word, .color = .theme(.danger) });
                 nodeOf(&box, box.lastIndex().?).role = .alert;
-            } else if (opts.help.len > 0) try box.label(.help, opts.help, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
+                try box.accessiblePart(.description);
+            } else if (opts.help.len > 0) {
+                try box.label(.help, opts.help, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
+                try box.accessiblePart(.description);
+            }
             return slot;
         }
 
