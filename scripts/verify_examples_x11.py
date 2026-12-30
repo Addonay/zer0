@@ -74,7 +74,7 @@ def exercise(name, folder):
             initial = xdo("getwindowgeometry", wid)
             drag(265, 24, 80, 50)
             assert xdo("getwindowgeometry", wid) != initial, "Titlebar did not move window"
-            move(60, 26)
+            move(140, 20)
             xdo("click", 1)
             move(20, 60)
         elif name == "node-editor":
