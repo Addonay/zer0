@@ -153,3 +153,93 @@ test "golden: cards tilted in perspective, with a clipped child" {
     try h.frame();
     try goldens.expectGolden(&h, "tilt");
 }
+
+const CanvasArt = struct {
+    pub const Action = union(enum) { none };
+    card: []const u8 = "",
+
+    pub fn init(_: *zer0.Graph) !CanvasArt {
+        return .{};
+    }
+
+    const C = zer0.Color;
+    const cp = zer0.ui.custom_paint;
+    const warm = [_]cp.Stop{ .{ .position = 0, .color = C.fromHex(0xff595eff) }, .{ .position = 0.5, .color = C.fromHex(0xffca3aff) }, .{ .position = 1, .color = C.fromHex(0x8ac926ff) } };
+    const cool = [_]cp.Stop{ .{ .position = 0, .color = C.fromHex(0xffffffff) }, .{ .position = 1, .color = C.fromHex(0x1982c4ff) } };
+
+    fn paint(raw: ?*anyopaque, list: *zer0.PaintList) anyerror!void {
+        const self: *CanvasArt = @ptrCast(@alignCast(raw.?));
+        // A five-point star: nonzero fills its middle, even-odd leaves a hole.
+        inline for (.{ .nonzero, .even_odd }, 0..) |rule, i| {
+            var star = list.path();
+            const cx: f32 = 45 + @as(f32, @floatFromInt(i)) * 90;
+            for (0..5) |k| {
+                const a = -std.math.pi / 2.0 + @as(f32, @floatFromInt(k * 2 % 5)) * std.math.tau / 5.0;
+                if (k == 0) try star.moveTo(cx + 35 * @cos(a), 50 + 35 * @sin(a)) else try star.lineTo(cx + 35 * @cos(a), 50 + 35 * @sin(a));
+            }
+            try star.close();
+            try list.fill(star.end(), .color(C.fromHex(0xffca3aff)), rule);
+        }
+        // Gradient fills: linear rounded rectangle, radial and conic circles.
+        var rr = list.path();
+        try rr.roundedRect(.init(190, 15, 90, 70), 18);
+        try list.fill(rr.end(), .{ .linear = .{ .start = .init(190, 15), .end = .init(280, 85), .stops = &warm } }, .nonzero);
+        var c1 = list.path();
+        try c1.circle(330, 50, 35);
+        try list.fill(c1.end(), .{ .radial = .{ .center = .init(320, 40), .radius = 45, .stops = &cool } }, .nonzero);
+        var c2 = list.path();
+        try c2.circle(415, 50, 35);
+        try list.fill(c2.end(), .{ .conic = .{ .center = .init(415, 50), .stops = &warm } }, .nonzero);
+
+        // Strokes: miter, round and bevel joins on a zigzag; caps; dashes; a curve.
+        inline for (.{ .miter, .round, .bevel }, 0..) |join, i| {
+            var z = list.path();
+            const x0: f32 = 15 + @as(f32, @floatFromInt(i)) * 75;
+            try z.moveTo(x0, 160);
+            try z.lineTo(x0 + 20, 115);
+            try z.lineTo(x0 + 40, 160);
+            try z.lineTo(x0 + 60, 125);
+            try list.stroke(z.end(), .color(C.fromHex(0xf1faeeff)), .{ .width = 9, .join = join, .cap = if (i == 1) .round else .butt });
+        }
+        var dashed = list.path();
+        try dashed.moveTo(250, 120);
+        try dashed.lineTo(440, 120);
+        try list.stroke(dashed.end(), .{ .linear = .{ .start = .init(250, 0), .end = .init(440, 0), .stops = &warm } }, .{ .width = 6, .dash = &.{ 18, 8 }, .cap = .square });
+        var curve = list.path();
+        try curve.moveTo(250, 165);
+        try curve.cubicTo(300, 120, 360, 200, 440, 145);
+        try list.stroke(curve.end(), .color(C.fromHex(0x3a86ffff)), .{ .width = 3, .cap = .round });
+
+        // A turned frame with a rounded clip, a picture and text.
+        try list.pushTransform(zer0.ui.custom_paint.Affine.rotate(-0.2).then(.translate(40, 215)));
+        try list.pushRoundedClip(.init(0, 0, 120, 60), 14);
+        try list.fillRect(.init(0, 0, 120, 60), C.fromHex(0x6a4c93ff), 0);
+        try list.image(.{ .static_bytes = self.card }, .init(60, 0, 60, 60), .{});
+        try list.popClip();
+        try list.popTransform();
+        try list.text(.init(200, 205), "Canvas text", .{ .size = 20, .color = C.fromHex(0xffffffff) });
+    }
+
+    pub fn view(self: *CanvasArt, v: *zer0.View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .background = .val(.rgbHex(0x1d2430, 1)) });
+        try root.canvasWith(.art, .{ .width = .{ .px = 460 }, .height = .{ .px = 290 }, .paint_fn = paint, .ctx = self, .accessible_name = "art" });
+    }
+
+    pub fn onAction(_: *CanvasArt, _: Action) !void {}
+};
+
+test "golden: canvas paths, fill rules, gradient paints, joins, caps, dashes, transforms, clips, images and text" {
+    const a = std.testing.allocator;
+    var g = try goldens.Gpu.init(a);
+    defer g.deinit(a);
+    const card = try zer0.app.image_cache.testCard(a, 64, 64);
+    defer a.free(card);
+    var h = try zer0.testing.Harness(CanvasArt).initOn(a, std.testing.io, g.dev, .init(460, 290), {});
+    defer h.deinit();
+    h.app().card = card;
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    h.rt.awaitImages();
+    try h.frame();
+    try goldens.expectGolden(&h, "canvas");
+}

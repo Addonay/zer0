@@ -148,3 +148,80 @@ test "a container gradient is drawn over its background with ordered stops" {
     // A stop placed before the one ahead of it is moved up to it.
     try std.testing.expectEqual(@as(f32, 0.7), g.stops[2].position);
 }
+
+const CanvasApp = struct {
+    pub const Action = union(enum) { none };
+    painted: bool = true,
+
+    pub fn init(_: *reactive.Graph) !CanvasApp {
+        return .{};
+    }
+
+    fn paint(_: ?*anyopaque, list: *ui.custom_paint.PaintList) anyerror!void {
+        var pb = list.path();
+        try pb.circle(50, 50, 20);
+        try list.fill(pb.end(), .color(core.color.Rgba.white), .nonzero);
+        var line = list.path();
+        try line.moveTo(0, 95);
+        try line.lineTo(100, 95);
+        try list.stroke(line.end(), .{ .linear = .{ .start = .init(0, 0), .end = .init(100, 0), .stops = &.{ .{ .position = 0, .color = core.color.Rgba.white }, .{ .position = 1, .color = core.color.Rgba.black } } } }, .{ .width = 4, .cap = .round, .dash = &.{ 6, 3 } });
+        try list.pushTransform(.translate(10, 10));
+        try list.text(.init(0, 0), "hi", .{ .size = 12 });
+        try list.popTransform();
+    }
+
+    fn leftHalf(_: ?*anyopaque, p: core.geometry.Point) bool {
+        return p.x < 50;
+    }
+
+    pub fn view(self: *CanvasApp, v: *ui.View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.canvasWith(.cv, .{
+            .width = .{ .px = 100 },
+            .height = .{ .px = 100 },
+            .paint_fn = paint,
+            .hit = if (self.painted) .painted else .bounds,
+            .hit_fn = if (self.painted) null else leftHalf,
+            .accessible_name = "shapes",
+        });
+    }
+
+    pub fn onAction(_: *CanvasApp, _: Action) !void {}
+};
+
+test "a canvas maps paths, gradient strokes and text onto scene ops" {
+    var h = try testing.Harness(CanvasApp).init(std.testing.allocator, std.testing.io, .init(200, 200));
+    defer h.deinit();
+    const m = try h.find(.cv);
+    var fills: usize = 0;
+    var strokes: ?scene.paint_record.PaintOp = null;
+    for (h.rt.displayed_snap.?.paint.ops.items) |op| {
+        if (!op.mount.eql(m)) continue;
+        if (op.kind == .path_fill) fills += 1;
+        if (op.kind == .path_stroke) strokes = op;
+    }
+    try std.testing.expectEqual(@as(usize, 1), fills);
+    const st = strokes.?;
+    try std.testing.expectEqual(@as(f32, 4), st.border_width);
+    try std.testing.expectEqual(scene.path.LineCap.round, st.stroke.cap);
+    try std.testing.expectEqualSlices(f32, &.{ 6, 3 }, st.stroke.dash);
+    try std.testing.expect(st.gradient.? == .linear);
+}
+
+test "a canvas answers the pointer by its painted shape, or by its own callback" {
+    var h = try testing.Harness(CanvasApp).init(std.testing.allocator, std.testing.io, .init(200, 200));
+    defer h.deinit();
+    const m = try h.find(.cv);
+    const snap = &h.rt.displayed_snap.?;
+    // Inside the circle, on the dashed line, and on an empty corner.
+    try std.testing.expect(scene.picking.hitTestSnapshot(snap, 50, 50).?.eql(m));
+    try std.testing.expect(scene.picking.hitTestSnapshot(snap, 1, 95).?.eql(m));
+    try std.testing.expect(!scene.picking.hitTestSnapshot(snap, 95, 5).?.eql(m));
+
+    h.app().painted = false;
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    const snap2 = &h.rt.displayed_snap.?;
+    try std.testing.expect(scene.picking.hitTestSnapshot(snap2, 10, 80).?.eql(m));
+    try std.testing.expect(!scene.picking.hitTestSnapshot(snap2, 60, 50).?.eql(m));
+}

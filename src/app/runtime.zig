@@ -26,6 +26,7 @@ const widgets_mod = @import("widget_host.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 const image_cache_mod = @import("image_cache.zig");
+const canvas_host_mod = @import("canvas_host.zig");
 
 const types = @import("types.zig");
 pub const MotionRequest = types.MotionRequest;
@@ -118,7 +119,8 @@ pub fn UiRuntime(comptime App: type) type {
         owned_textures: std.AutoHashMapUnmanaged(u32, OwnedTexture) = .empty,
         external_textures: ?renderer_mod.gpu_renderer.TextureResolver = null,
         canvases: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.descriptor.StagedCanvas) = .empty,
-        canvas_paint_scratch: ui.custom_paint.PaintList,
+        /// What each canvas painted last, its text runs and pictures.
+        canvas_host: canvas_host_mod.CanvasHost,
         /// Decoded `View.image` sources shared by the window's image nodes.
         images: image_cache_mod.ImageCache,
         /// Which cached image each live image node shows.
@@ -244,8 +246,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.external_textures = null;
             self.canvases = .empty;
             errdefer self.canvases.deinit(self.allocator);
-            self.canvas_paint_scratch = ui.custom_paint.PaintList.init(allocator, core.geometry.Rect.zero, 1.0);
-            errdefer self.canvas_paint_scratch.deinit();
+            self.canvas_host = canvas_host_mod.CanvasHost.init(allocator);
+            errdefer self.canvas_host.deinit();
             self.images = image_cache_mod.ImageCache.init(allocator, io, self.imageUploader());
             self.images.waker = .{ .ctx = &self.handle_core, .wake = wakeHandleCore };
             errdefer self.images.deinit();
@@ -373,7 +375,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.actions.deinit(self.allocator);
             self.scroll.deinit();
             self.frame_arena.deinit();
-            self.canvas_paint_scratch.deinit();
+            self.canvas_host.deinit();
             self.canvases.deinit(self.allocator);
             // Before the textures: the cache releases its own through them.
             self.images.deinit();
@@ -663,6 +665,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
             const Fn = struct {
                 fn shown(rt: *Self, key: u64) bool {
+                    if (rt.canvas_host.isShown(key, rt.host.frame_number)) return true;
                     var it = rt.image_bindings.valueIterator();
                     while (it.next()) |k| if (k.* == key) return true;
                     return false;
@@ -953,6 +956,7 @@ pub fn UiRuntime(comptime App: type) type {
                     _ = self.canvases.remove(dm);
                 } else break;
             }
+            self.canvas_host.pruneDead(&self.host.tree);
             self.sweepImages();
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
@@ -1144,6 +1148,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.canvases.clearRetainingCapacity();
             // Bytes embedded in the old guest go away with it.
             self.images.forgetStatic();
+            self.canvas_host.forgetGuest();
             self.virtual_host.resetForHmr();
             self.host.tree.detachReactiveAndHandlers();
             self.scheduler.resetForHmr(&self.graph);
@@ -1507,6 +1512,9 @@ pub fn UiRuntime(comptime App: type) type {
             }
             self.displayed_snap = cand;
             self.candidate_snap = null;
+            // Retired canvases' states could only be reached from the scene
+            // shown until now.
+            self.canvas_host.releaseGraveyard();
             self.candidate_w = 0;
             self.candidate_h = 0;
             self.displayed_frame_seq += 1;
@@ -2865,7 +2873,6 @@ pub fn UiRuntime(comptime App: type) type {
                 .text = &self.text,
                 .themes = &self.themes,
                 .canvases = &self.canvases,
-                .canvas_paint = &self.canvas_paint_scratch,
                 .frame_arena = self.frame_arena.allocator(),
                 .portal_mounts = &self.portal_scratch,
                 .keyboard_focus_visible = self.keyboard_focus_visible,
@@ -2879,6 +2886,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .motion = &self.motion_host,
                 .images = &self.images,
                 .image_bindings = &self.image_bindings,
+                .canvas_host = &self.canvas_host,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);
@@ -2900,6 +2908,8 @@ pub fn UiRuntime(comptime App: type) type {
                 try scene_prep.emitTree(&ec, &snap, pm, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, true);
             }
             try widgets_mod.paintTip(self, &ec, &snap);
+            try self.canvas_host.flushImages(&self.images);
+            self.canvas_host.endFrame(self.host.frame_number);
 
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);

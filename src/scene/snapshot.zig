@@ -22,6 +22,10 @@ pub const LayerState = struct {
     alive: bool = true,
     pointer_transparent: bool = false,
     destructive: bool = false,
+    /// A shape inside the layer's box: false lets a point fall through to
+    /// what is below. Given the point in the layer's local coordinates.
+    hit_ctx: ?*const anyopaque = null,
+    hit_fn: ?*const fn (ctx: ?*const anyopaque, x: f32, y: f32) bool = null,
 };
 
 pub const SceneSnapshot = struct {

@@ -261,7 +261,6 @@ const ui_gradient_frag_stage = struct {
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
-        _ = in_col;
         const uv = in_uv.*;
         const mode = grad_ubo.data[10][0];
         // Conic: the turn from the start angle, clockwise on screen (y down).
@@ -288,7 +287,8 @@ const ui_gradient_frag_stage = struct {
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
-        out_col.* = applyNestedClips(clip_ubo, grad_col * @as(Vec4, @splat(cov)));
+        // The vertex alpha scales the whole gradient: path coverage, or 1.
+        out_col.* = applyNestedClips(clip_ubo, grad_col * @as(Vec4, @splat(cov * in_col.*[3])));
     }
 };
 

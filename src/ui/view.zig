@@ -536,6 +536,11 @@ pub const CanvasOptions = struct {
     accessible_name: []const u8 = "",
     ctx: ?*anyopaque = null,
     paint_fn: ?descriptor.CanvasPaintFn = null,
+    /// What answers the pointer: the whole box, or only what was painted
+    /// (fills, strokes, images and rectangles, inside their clips).
+    hit: enum { bounds, painted } = .bounds,
+    /// Decides instead, given the point in canvas coordinates and `ctx`.
+    hit_fn: ?descriptor.CanvasHitFn = null,
     pointer_transparent: bool = false,
     min_width: ?props_mod.Length = null,
     max_width: ?props_mod.Length = null,
@@ -1888,6 +1893,8 @@ pub fn View(comptime Action: type) type {
                     .node_index = idx,
                     .ctx = opts.ctx,
                     .paint_fn = pfn,
+                    .hit_painted = opts.hit == .painted,
+                    .hit_fn = opts.hit_fn,
                 });
             }
         }

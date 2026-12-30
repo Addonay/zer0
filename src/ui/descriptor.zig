@@ -73,10 +73,17 @@ pub const VirtualRowBuildFn = *const fn (ctx: ?*anyopaque, staged: *StagedTree, 
 /// Opaque custom canvas paint callback recorded on `StagedTree` when an app uses `v.canvasWith(...)`.
 pub const CanvasPaintFn = *const fn (ctx: ?*anyopaque, paint: *custom_paint.PaintList) anyerror!void;
 
+/// Whether a point in canvas coordinates is on the canvas for the pointer.
+pub const CanvasHitFn = *const fn (ctx: ?*anyopaque, local: @import("../core/root.zig").geometry.Point) bool;
+
 pub const StagedCanvas = struct {
     node_index: u32,
     ctx: ?*anyopaque = null,
     paint_fn: CanvasPaintFn,
+    /// Presses count only on what the canvas painted.
+    hit_painted: bool = false,
+    /// Decides presses instead, with the same `ctx`.
+    hit_fn: ?CanvasHitFn = null,
 };
 
 /// An image node's source, recorded by `v.image(...)`. Paths and copied bytes

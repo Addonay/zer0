@@ -47,6 +47,8 @@ pub const PaintOp = struct {
     /// Borrowed through prepareSnapshot. Stroke width uses border_width.
     path: ?*const @import("path.zig").Path2D = null,
     fill_rule: @import("path.zig").FillRule = .nonzero,
+    /// Caps, joins and dashes of a `path_stroke`.
+    stroke: @import("path.zig").StrokeStyle = .{},
     particles: []const Particle = &.{},
     gradient: ?GradientFill = null,
     kind: OpKind,

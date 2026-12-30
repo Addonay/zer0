@@ -159,9 +159,12 @@ test "changing the source or removing the node cancels the stale decode" {
     try h.frame();
     const e = h.rt.imageEntry(try h.find(.pic)).?;
     try std.testing.expectEqual(@as(u32, 32), e.width);
-    // The first one either never finished or was released: nothing keeps it.
-    try std.testing.expect(h.rt.images.get(first_key) == null);
-    try std.testing.expect(h.rt.images.stats.cancelled + h.rt.images.stats.evicted <= 1);
+    // The first one was cancelled, or finished first and waits, unshown, for
+    // the budget to release it.
+    if (h.rt.images.get(first_key)) |left| {
+        try std.testing.expectEqual(image_cache.State.ready, left.state);
+        try std.testing.expect(!left.referenced);
+    } else try std.testing.expectEqual(@as(u64, 1), h.rt.images.stats.cancelled);
 
     // Removing the node: a running decode is cancelled, nothing leaks.
     const third = try image_cache.testPng(a, 16, 16);

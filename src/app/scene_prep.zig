@@ -651,6 +651,7 @@ fn emitTextArea(
 }
 const motion_host_mod = @import("motion_host.zig");
 const image_cache_mod = @import("image_cache.zig");
+const canvas_host_mod = @import("canvas_host.zig");
 
 pub const EmitContext = struct {
     tree: *const ui.tree.MountTree,
@@ -663,7 +664,6 @@ pub const EmitContext = struct {
     text: *renderer_mod.TextEngine,
     themes: *const ui.style_tokens.ThemeRegistry,
     canvases: *const std.AutoHashMapUnmanaged(ui.ids.MountId, ui.descriptor.StagedCanvas),
-    canvas_paint: *ui.custom_paint.PaintList,
     frame_arena: std.mem.Allocator,
     portal_mounts: *std.ArrayList(ui.ids.MountId),
     keyboard_focus_visible: bool,
@@ -680,6 +680,9 @@ pub const EmitContext = struct {
     /// Decoded `View.image` sources and which one each image node shows.
     /// Without them image nodes draw only textures the app registered.
     images: ?*const image_cache_mod.ImageCache = null,
+    /// Canvases' recorded lists, text runs and pictures. Without it canvases
+    /// are not painted.
+    canvas_host: ?*canvas_host_mod.CanvasHost = null,
     image_bindings: ?*const std.AutoHashMapUnmanaged(ui.ids.MountId, u64) = null,
 };
 
@@ -1377,7 +1380,7 @@ fn emitTreeWithTheme(
         });
     }
 
-    _ = try snap.addLayer(.{
+    const layer_id = try snap.addLayer(.{
         .id = scene.ids.SceneNodeId.init(0, mount.generation),
         .mount = mount,
         .transform_id = tx,
@@ -1527,73 +1530,16 @@ fn emitTreeWithTheme(
         });
     }
     if (kind == .canvas) {
-        if (ec.canvases.get(mount)) |sc| {
-            ec.canvas_paint.commands.clearRetainingCapacity();
-            ec.canvas_paint.clip_depth = 0;
-            ec.canvas_paint.clip_bounds = local_rect;
-            ec.canvas_paint.scale = @floatCast(snap.scale_factor);
-            try sc.paint_fn(sc.ctx, ec.canvas_paint);
-
-            var cstack: [16]scene.ids.ClipId = undefined;
-            const base_clip = try snap.clips.add(clip_id, tx, if (radii.isZero()) .rect else .rounded_rect, .{
-                .rect = local_rect,
-                .radii = radii,
-            });
-            cstack[0] = base_clip;
-            var cdepth: usize = 1;
-            for (ec.canvas_paint.commands.items) |cmd| {
-                const active_c = cstack[cdepth - 1];
-                switch (cmd) {
-                    .fill_rect => |fr| {
-                        const col = encodeForTarget(LinearPremul.fromSrgb(fr.color.r, fr.color.g, fr.color.b, fr.color.a), ec.target_is_srgb);
-                        if (fr.radius > 0) {
-                            try snap.paint.emitRoundedRect(tx, active_c, eff_id, .{
-                                .rect = fr.rect,
-                                .radii = scene.geometry.CornerRadii.uniform(fr.radius),
-                            }, col, mount);
-                        } else {
-                            try snap.paint.emitSolidRect(tx, active_c, eff_id, fr.rect, col, mount);
-                        }
-                    },
-                    .stroke_rect => |sr| {
-                        const col = encodeForTarget(LinearPremul.fromSrgb(sr.color.r, sr.color.g, sr.color.b, sr.color.a), ec.target_is_srgb);
-                        try snap.paint.emit(.{
-                            .kind = .border,
-                            .transform = tx,
-                            .clip = active_c,
-                            .effect = eff_id,
-                            .local_bounds = sr.rect,
-                            .ink_bounds = scene.geometry.InkBounds.fromRect(sr.rect).expand(1.0),
-                            .border_width = sr.width,
-                            .color = col,
-                            .mount = mount,
-                        });
-                    },
-                    .line => |ln| {
-                        const dx = ln.to.x - ln.from.x;
-                        const dy = ln.to.y - ln.from.y;
-                        const len = @sqrt(dx * dx + dy * dy);
-                        if (len > 0.001) {
-                            const w = @max(ln.width, 1.0);
-                            const col = encodeForTarget(LinearPremul.fromSrgb(ln.color.r, ln.color.g, ln.color.b, ln.color.a), ec.target_is_srgb);
-                            const ang = std.math.atan2(@as(f64, dy), @as(f64, dx));
-                            const ltx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(ln.from.x, ln.from.y, 0).mul(scene.geometry.Mat4.rotationZ(ang)));
-                            try snap.paint.emitSolidRect(ltx, active_c, eff_id, scene.geometry.Rect.init(0, -w * 0.5, len, w), col, mount);
-                        }
-                    },
-                    .push_clip => |cr| {
-                        const next_c = try snap.clips.add(active_c, tx, .rect, .{ .rect = cr });
-                        if (cdepth < cstack.len) {
-                            cstack[cdepth] = next_c;
-                            cdepth += 1;
-                        }
-                    },
-                    .pop_clip => {
-                        if (cdepth > 1) cdepth -= 1;
-                    },
-                }
-            }
-        }
+        if (ec.canvases.get(mount)) |sc| try canvas_host_mod.emitCanvas(ec, snap, .{
+            .mount = mount,
+            .tx = tx,
+            .clip = clip_id,
+            .eff = eff_id,
+            .box = local_rect,
+            .radii = radii,
+            .layer = layer_id,
+            .staged = sc,
+        });
     }
 
     // Standard interactive controls vector chrome.

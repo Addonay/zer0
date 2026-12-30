@@ -827,6 +827,24 @@ pub const GpuRenderer = struct {
         return first;
     }
 
+    fn gradientBlock(fill: scene.paint_record.GradientFill) !GradientBlock {
+        var data: GradientBlock = @splat(@splat(0));
+        const mode: f32 = switch (fill) {
+            .linear => 0,
+            .radial => 1,
+            .mesh => 2,
+            .conic => 3,
+        };
+        switch (fill) {
+            .mesh => |colors| for (colors, 0..) |c, i| {
+                data[i] = .{ c.r, c.g, c.b, c.a };
+            },
+            inline .linear, .radial, .conic => |g| try packStops(&data, g.stops),
+        }
+        data[10] = .{ mode, if (fill == .conic) fill.conic.start_angle else 0, 0, 0 };
+        return data;
+    }
+
     /// Eight stops for the gradient shader: colours in rows 0-7, positions in
     /// rows 8-9. Fewer stops repeat the last one, which the shader treats as
     /// a flat run to the end.
@@ -862,9 +880,12 @@ pub const GpuRenderer = struct {
         };
     }
 
-    /// Fill one horizontal span per winding interval, including implicit
-    /// closing edges for open contours. Evaluate coverage at pixel centers.
-    fn appendFill(self: *GpuRenderer, points: []scene.path.Pt, contours: []const usize, op: scene.paint_record.PaintOp, world: scene.geometry.Mat4, scale: f32, bounds: scene.geometry.Rect) !void {
+    /// Antialiased scanline fill of `points` (local, projected here) inside
+    /// `bounds` (device pixels): four sub-rows per pixel row with exact
+    /// horizontal coverage at span ends, then one quad per run of pixels with
+    /// equal coverage, coloured `color` scaled by that coverage. Open
+    /// contours close implicitly.
+    fn appendFill(self: *GpuRenderer, points: []scene.path.Pt, contours: []const usize, rule: scene.path.FillRule, color: scene.color_space.LinearPremul, world: scene.geometry.Mat4, scale: f32, bounds: scene.geometry.Rect) !void {
         const Crossing = struct {
             x: f32,
             winding: i32,
@@ -876,81 +897,133 @@ pub const GpuRenderer = struct {
             const projected = world.projectPoint2D(point.x, point.y) orelse return error.InvalidPathProjection;
             point.* = .{ .x = @floatCast(projected.x * scale), .y = @floatCast(projected.y * scale) };
         }
+        const x_left = @floor(bounds.origin.x);
+        const x_right = @ceil(bounds.right());
+        if (!(x_right > x_left)) return;
+        const width: usize = @intFromFloat(x_right - x_left);
+        const cov = try self.allocator.alloc(f32, width);
+        defer self.allocator.free(cov);
         const crossings = try self.allocator.alloc(Crossing, points.len);
         defer self.allocator.free(crossings);
-        var y = @floor(bounds.origin.y) + 0.5;
+        const sub = 4;
+        const weight: f32 = 1.0 / @as(f32, sub);
+        var y = @floor(bounds.origin.y);
         while (y < bounds.bottom()) : (y += 1) {
-            var count: usize = 0;
-            for (contours, 0..) |begin, i| {
-                const end = if (i + 1 < contours.len) contours[i + 1] else points.len;
-                if (end <= begin + 1) continue;
-                var a = points[end - 1];
-                for (points[begin..end]) |b| {
-                    defer a = b;
-                    if ((a.y > y) == (b.y > y)) continue;
-                    crossings[count] = .{ .x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y), .winding = if (b.y > a.y) 1 else -1 };
-                    count += 1;
+            @memset(cov, 0);
+            var any = false;
+            for (0..sub) |si| {
+                const sy = y + (@as(f32, @floatFromInt(si)) + 0.5) * weight;
+                var count: usize = 0;
+                for (contours, 0..) |begin, i| {
+                    const end = if (i + 1 < contours.len) contours[i + 1] else points.len;
+                    if (end <= begin + 1) continue;
+                    var a = points[end - 1];
+                    for (points[begin..end]) |b| {
+                        defer a = b;
+                        if ((a.y > sy) == (b.y > sy)) continue;
+                        crossings[count] = .{ .x = a.x + (sy - a.y) * (b.x - a.x) / (b.y - a.y), .winding = if (b.y > a.y) 1 else -1 };
+                        count += 1;
+                    }
+                }
+                std.mem.sort(Crossing, crossings[0..count], {}, Crossing.less);
+                var winding: i32 = 0;
+                var left: f32 = 0;
+                for (crossings[0..count]) |edge| {
+                    const inside = if (rule == .even_odd) @mod(winding, 2) != 0 else winding != 0;
+                    if (inside) {
+                        addCoverage(cov, left - x_left, edge.x - x_left, weight);
+                        any = true;
+                    }
+                    winding += edge.winding;
+                    left = edge.x;
                 }
             }
-            std.mem.sort(Crossing, crossings[0..count], {}, Crossing.less);
-            var winding: i32 = 0;
-            var left: f32 = 0;
-            for (crossings[0..count]) |edge| {
-                const right = @ceil(std.math.clamp(edge.x, bounds.origin.x, bounds.right()) - 0.5);
-                const inside = if (op.fill_rule == .even_odd) @mod(winding, 2) != 0 else winding != 0;
-                if (inside and right > left) _ = try self.appendQuad(scene.geometry.Rect.init(left, y - 0.5, right - left, 1), .zero, op.color, @splat(0), @splat(0));
-                winding += edge.winding;
-                left = right;
+            if (!any) continue;
+            var k: usize = 0;
+            while (k < width) {
+                const c = @min(cov[k], 1);
+                var j = k + 1;
+                while (j < width and @abs(@min(cov[j], 1) - c) < 1.0 / 256.0) : (j += 1) {}
+                if (c >= 1.0 / 512.0) {
+                    const x0 = x_left + @as(f32, @floatFromInt(k));
+                    _ = try self.appendQuad(scene.geometry.Rect.init(x0, y, @floatFromInt(j - k), 1), .zero, color.scaleAlpha(c), @splat(0), .{ x0, y, 1e7, 1e7 });
+                }
+                k = j;
             }
         }
     }
 
-    /// Flatten once, then emit horizontal coverage spans. Overlapping stroke
-    /// segments are unioned before blending so translucent joins stay uniform.
-    fn appendPath(self: *GpuRenderer, path: *const scene.path.Path2D, op: scene.paint_record.PaintOp, world: scene.geometry.Mat4, scale: f32, bounds: scene.geometry.Rect) !void {
+    /// Add `w` times the covered part of each pixel between `a` and `b`
+    /// (pixel units from the row's left edge).
+    fn addCoverage(cov: []f32, a_raw: f32, b_raw: f32, w: f32) void {
+        const n: f32 = @floatFromInt(cov.len);
+        const a = std.math.clamp(a_raw, 0, n);
+        const b = std.math.clamp(b_raw, 0, n);
+        if (!(b > a)) return;
+        const ia: usize = @intFromFloat(@floor(a));
+        const ib: usize = @intFromFloat(@floor(b));
+        if (ia == ib) {
+            if (ia < cov.len) cov[ia] += (b - a) * w;
+            return;
+        }
+        cov[ia] += (@as(f32, @floatFromInt(ia + 1)) - a) * w;
+        for (ia + 1..@min(ib, cov.len)) |k| cov[k] += w;
+        if (ib < cov.len) cov[ib] += (b - @as(f32, @floatFromInt(ib))) * w;
+    }
+
+    /// Flatten once; a stroke is outlined into polygons first. Both are
+    /// filled with antialiasing. A gradient paint turns the fill's quads into
+    /// gradient quads: each vertex gets its gradient coordinate from the
+    /// local point under it.
+    fn appendPath(self: *GpuRenderer, path: *const scene.path.Path2D, op: scene.paint_record.PaintOp, pl: Placement, bounds: scene.geometry.Rect) !void {
         var points: std.ArrayList(scene.path.Pt) = .empty;
         defer points.deinit(self.allocator);
         var contours: std.ArrayList(usize) = .empty;
         defer contours.deinit(self.allocator);
-        try path.flatten(self.allocator, .standard, scale, &points, &contours);
-        if (op.kind == .path_fill) return self.appendFill(points.items, contours.items, op, world, scale, bounds);
-        if (op.border_width <= 0) return;
-        const inverse = world.inverseHomography2D() orelse return;
-        const radius = op.border_width * 0.5;
-        var y = @floor(bounds.origin.y);
-        while (y < bounds.bottom()) : (y += 1) {
-            var start: ?f32 = null;
-            var x = @floor(bounds.origin.x);
-            while (x <= @ceil(bounds.right())) : (x += 1) {
-                const inside = hit: {
-                    if (x >= @ceil(bounds.right())) break :hit false;
-                    const local = scene.geometry.unprojectWithHomography(inverse, (x + 0.5) / scale, (y + 0.5) / scale) orelse break :hit false;
-                    const px: f32 = @floatCast(local.x);
-                    const py: f32 = @floatCast(local.y);
-                    for (contours.items, 0..) |begin, i| {
-                        const end = if (i + 1 < contours.items.len) contours.items[i + 1] else points.items.len;
-                        var k = begin + 1;
-                        while (k < end) : (k += 1) {
-                            const a = points.items[k - 1];
-                            const b = points.items[k];
-                            const dx = b.x - a.x;
-                            const dy = b.y - a.y;
-                            const t = std.math.clamp(((px - a.x) * dx + (py - a.y) * dy) / @max(dx * dx + dy * dy, 1e-12), 0, 1);
-                            const ex = px - a.x - t * dx;
-                            const ey = py - a.y - t * dy;
-                            if (ex * ex + ey * ey <= radius * radius) break :hit true;
-                        }
-                    }
-                    break :hit false;
-                };
-                if (inside) {
-                    if (start == null) start = x;
-                } else if (start) |left| {
-                    _ = try self.appendQuad(scene.geometry.Rect.init(left, y, x - left, 1), .zero, op.color, @splat(0), @splat(0));
-                    start = null;
-                }
-            }
+        try path.flatten(self.allocator, .standard, pl.unit, &points, &contours);
+        const color = if (op.gradient != null) scene.color_space.LinearPremul.white_opaque else op.color;
+        const first = self.vertices.items.len;
+        if (op.kind == .path_fill) {
+            try self.appendFill(points.items, contours.items, op.fill_rule, color, pl.world, pl.scale, bounds);
+        } else {
+            if (op.border_width <= 0) return;
+            var outline: std.ArrayList(scene.path.Pt) = .empty;
+            defer outline.deinit(self.allocator);
+            var outline_contours: std.ArrayList(usize) = .empty;
+            defer outline_contours.deinit(self.allocator);
+            try scene.path.strokeToPolygons(self.allocator, points.items, contours.items, op.border_width, op.stroke, 0.25 * pl.scale / pl.unit, &outline, &outline_contours);
+            try self.appendFill(outline.items, outline_contours.items, .nonzero, color, pl.world, pl.scale, bounds);
         }
+        const fill = op.gradient orelse return;
+        const inverse = pl.world.inverseHomography2D() orelse return error.InvalidPathProjection;
+        const lb = op.local_bounds;
+        for (self.vertices.items[first..]) |*v| {
+            const local = scene.geometry.unprojectWithHomography(inverse, v.pos[0] / pl.scale, v.pos[1] / pl.scale) orelse continue;
+            const u: f32 = @floatCast((local.x - lb.origin.x) / @max(lb.size.width, 1e-6));
+            const w: f32 = @floatCast((local.y - lb.origin.y) / @max(lb.size.height, 1e-6));
+            v.uv = try gradientCoord(fill, .{ u, w }, lb.size);
+        }
+    }
+
+    /// The coordinate the gradient shader expects at box-relative `uv`.
+    fn gradientCoord(fill: scene.paint_record.GradientFill, uv: [2]f32, size: @import("../core/root.zig").geometry.Size) ![2]f32 {
+        return switch (fill) {
+            .linear => |g| blk: {
+                const dx = g.end[0] - g.start[0];
+                const dy = g.end[1] - g.start[1];
+                const denom = dx * dx + dy * dy;
+                if (!(denom > 0)) return error.InvalidGradient;
+                break :blk .{ ((uv[0] - g.start[0]) * dx + (uv[1] - g.start[1]) * dy) / denom, uv[1] };
+            },
+            .radial => |g| blk: {
+                if (!(g.radius > 0)) return error.InvalidGradient;
+                break :blk .{ (uv[0] - g.center[0]) / g.radius, (uv[1] - g.center[1]) / g.radius };
+            },
+            // In the op's own proportions, so a circle's sweep stays even
+            // on a wide box.
+            .conic => |g| .{ (uv[0] - g.center[0]) * size.width, (uv[1] - g.center[1]) * size.height },
+            .mesh => uv,
+        };
     }
 
     fn mapWorldRect(tw: scene.geometry.Mat4, local: scene.geometry.Rect, scale: f32) ?scene.geometry.Rect {
@@ -1372,11 +1445,18 @@ pub const GpuRenderer = struct {
                 },
                 .path_fill, .path_stroke => {
                     const path = op.path orelse return error.MissingPath;
-                    const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const start: u32 = @intCast(self.vertices.items.len);
-                    try self.appendPath(path, op, tw.world, scale, draw_rect_px.intersect(sc_rect).?);
+                    try self.appendPath(path, op, pl, draw_rect_px.intersect(sc_rect).?);
                     const count: u32 = @intCast(self.vertices.items.len - start);
-                    if (count != 0) try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, start, count, null);
+                    if (count != 0) {
+                        if (op.gradient) |fill| {
+                            const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
+                            try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = try gradientBlock(fill), .scissor = scissor, .clip_ubo = clip_ubo, .first_vertex = start, .vertex_count = count, .binding = null });
+                        } else {
+                            const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
+                            try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, start, count, null);
+                        }
+                    }
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .particle_batch => {
@@ -1394,45 +1474,13 @@ pub const GpuRenderer = struct {
                 },
                 .gradient => {
                     const fill = op.gradient orelse return error.MissingGradient;
-                    var data: GradientBlock = @splat(@splat(0));
-                    const mode: f32 = switch (fill) {
-                        .linear => 0,
-                        .radial => 1,
-                        .mesh => 2,
-                        .conic => 3,
-                    };
-                    switch (fill) {
-                        .mesh => |colors| for (colors, 0..) |c, i| {
-                            data[i] = .{ c.r, c.g, c.b, c.a };
-                        },
-                        inline .linear, .radial, .conic => |g| try packStops(&data, g.stops),
-                    }
-                    data[10] = .{ mode, if (fill == .conic) fill.conic.start_angle else 0, 0, 0 };
+                    const data = try gradientBlock(fill);
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 0, 1, 1), op.color, radii)) orelse {
                         culled += 1;
                         continue;
                     };
-                    for (self.vertices.items[first..]) |*vertex| {
-                        const uv = vertex.uv;
-                        switch (fill) {
-                            .linear => |g| {
-                                const dx = g.end[0] - g.start[0];
-                                const dy = g.end[1] - g.start[1];
-                                const denom = dx * dx + dy * dy;
-                                if (!(denom > 0)) return error.InvalidGradient;
-                                vertex.uv[0] = ((uv[0] - g.start[0]) * dx + (uv[1] - g.start[1]) * dy) / denom;
-                            },
-                            .radial => |g| {
-                                if (!(g.radius > 0)) return error.InvalidGradient;
-                                vertex.uv = .{ (uv[0] - g.center[0]) / g.radius, (uv[1] - g.center[1]) / g.radius };
-                            },
-                            // In the op's own proportions, so a circle's sweep
-                            // stays even on a wide box.
-                            .conic => |g| vertex.uv = .{ (uv[0] - g.center[0]) * op.local_bounds.size.width, (uv[1] - g.center[1]) * op.local_bounds.size.height },
-                            .mesh => {},
-                        }
-                    }
+                    for (self.vertices.items[first..]) |*vertex| vertex.uv = try gradientCoord(fill, vertex.uv, op.local_bounds.size);
                     try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = data, .scissor = scissor, .clip_ubo = clip_ubo, .first_vertex = first, .vertex_count = 6, .binding = null });
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
