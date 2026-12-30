@@ -2662,6 +2662,7 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
             try text_select.refresh(self);
+            if (try self.fields.reflowMultiline(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
 
             var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {
                 self.recycle_snap = null;

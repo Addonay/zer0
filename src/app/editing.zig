@@ -844,6 +844,28 @@ pub const FieldRegistry = struct {
         return reshaped;
     }
 
+    /// Reshape multi-line fields whose box changed size in the layout that
+    /// just ran: their wrapping depends on the width, which the shaping
+    /// before layout could only guess. Returns whether any reshaped.
+    pub fn reflowMultiline(self: *FieldRegistry, text_engine: *renderer_mod.TextEngine, tree: *ui.tree.MountTree, family: ?[]const u8) !bool {
+        var any = false;
+        var it = self.entries.iterator();
+        while (it.next()) |kv| {
+            const entry = kv.value_ptr;
+            if (!entry.field.multiline) continue;
+            const hn = tree.resolveConst(kv.key_ptr.*) orelse continue;
+            if (!hn.isVisible()) continue;
+            const inner_w = @max(hn.rect.size.width - entry.pad_x * 2, 16.0);
+            const inner_h = @max(hn.rect.size.height - entry.pad_y * 2, 8.0);
+            if (inner_w == entry.last_inner_w and inner_h == entry.last_inner_h) continue;
+            const explicit: ?f32 = if (tree.propOf(kv.key_ptr.*, .font_size)) |p| p.f32_val else null;
+            const fs = @import("scene_prep.zig").defaultFontSizeFor(.body, explicit);
+            _ = try self.shapeField(text_engine, tree, kv.key_ptr.*, family, fs, inner_w);
+            any = true;
+        }
+        return any;
+    }
+
     /// How a multi-line field's text is shaped: wrapped at its width unless
     /// wrapping is off, and never cut off at the bottom.
     pub fn multilineConfig(entry: *const FieldEntry, txt: []const u8, family: ?[]const u8, font_size: f32, inner_w: f32) renderer_mod.text_system.LabelConfig {
