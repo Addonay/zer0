@@ -2,8 +2,8 @@
 //! splines, monotone cubic interpolation (no spurious overshoot), and binary-
 //! search sampling without side effects.
 const std = @import("std");
-const errors = @import("../../motion/errors.zig");
-const easing = @import("../../motion/easing.zig");
+const errors = @import("errors.zig");
+const easing = @import("easing.zig");
 
 pub const InterpMode = enum(u8) {
     linear,

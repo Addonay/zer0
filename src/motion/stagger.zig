@@ -1,7 +1,7 @@
 //! Stable key-based stagger planner supporting linear, reverse, from-center,
 //! grid-distance, and eased offset curves (spec/19-motion.md).
 const std = @import("std");
-const easing = @import("../../motion/easing.zig");
+const easing = @import("easing.zig");
 
 pub const Origin = enum(u8) {
     start,

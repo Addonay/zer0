@@ -3,14 +3,14 @@
 //! overtravel with derivative velocity transform on release, resize anchor
 //! remapping, cancel-vs-commit distinction, and OS momentum passthrough.
 const std = @import("std");
-const errors = @import("../../motion/errors.zig");
-const tolerances = @import("../../motion/tolerances.zig");
-const reduced_motion = @import("../../motion/reduced_motion.zig");
-const spring_params = @import("../../motion/spring_params.zig");
-const spring_solver = @import("../../motion/spring_solver.zig");
-const velocity_tracker = @import("../../motion/velocity_tracker.zig");
-const rubberband = @import("../../motion/rubberband.zig");
-const snap = @import("../../motion/snap.zig");
+const errors = @import("errors.zig");
+const tolerances = @import("tolerances.zig");
+const reduced_motion = @import("reduced_motion.zig");
+const spring_params = @import("spring_params.zig");
+const spring_solver = @import("spring_solver.zig");
+const velocity_tracker = @import("velocity_tracker.zig");
+const rubberband = @import("rubberband.zig");
+const snap = @import("snap.zig");
 
 pub const Mode = enum(u8) {
     idle,
