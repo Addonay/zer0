@@ -873,7 +873,9 @@ fn emitTreeWithTheme(
         const t = Looks.eased(l.look.shown_at, ec.now_ns, enter_ms);
         if (t < 1) {
             ec.looks.moving = true;
-            opacity *= from[0] + (1 - from[0]) * t;
+            // Something appearing takes input from its first frame. Picking
+            // skips what is almost transparent, so the fade starts just above.
+            opacity *= @max(0.01, from[0] + (1 - from[0]) * t);
             prop_tx += from[1] * (1 - t);
             prop_ty += from[2] * (1 - t);
             prop_scale *= from[3] + (1 - from[3]) * t;
