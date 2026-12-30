@@ -32,6 +32,7 @@ pub const ControlsApp = struct {
         pick_vrow: usize,
         jump_deep_row,
         chip_click: u8,
+        open_link: []const u8,
     };
 
     allocator: std.mem.Allocator,
@@ -306,6 +307,25 @@ pub const ControlsApp = struct {
                     .font_size = 13,
                     .max_width = .{ .px = 300 },
                 });
+                try right.richText(.rich_para, &.{
+                    .{ .text = "Rich text mixes " },
+                    .{ .text = "bold", .weight = 700 },
+                    .{ .text = ", " },
+                    .{ .text = "italic", .italic = true },
+                    .{ .text = ", " },
+                    .{ .text = "struck", .strike = true },
+                    .{ .text = " and " },
+                    .{ .text = "larger", .size = 18 },
+                    .{ .text = " runs with a " },
+                    .{ .text = "link", .underline = true, .color = .{ .r = 0.15, .g = 0.45, .b = 0.95 }, .link = "https://github.com/Addonay/zer0" },
+                    .{ .text = ". Drag to select, Ctrl+C to copy." },
+                }, .{ .font_size = 14, .selectable = true, .link = .to(.open_link), .features = &.{.{ .tag = "tnum".* }} });
+                try right.textArea(.notes, .{
+                    .placeholder = "Notes: several lines, soft wrap, Ctrl+Enter to finish",
+                    .rows = 4,
+                    .width = .fill,
+                    .font_size = 14,
+                });
                 try right.divider(.div_card, .{});
 
                 var surface = try right.interactive(.interactive_card, .{
@@ -472,6 +492,7 @@ pub const ControlsApp = struct {
     pub fn onAction(self: *ControlsApp, action: Action) !void {
         switch (action) {
             .select_tab => |t| try self.active_tab.set(t),
+            .open_link => |url| std.log.info("link: {s}", .{url}),
             .toggle_theme => {
                 const cur = try self.dark_mode.get();
                 try self.dark_mode.set(!cur);

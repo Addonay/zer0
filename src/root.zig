@@ -86,6 +86,7 @@ test {
     _ = @import("tests/platform_input.zig");
     _ = @import("tests/hmr.zig");
     _ = @import("tests/widgets_behaviour.zig");
+    _ = @import("tests/text_editing.zig");
     _ = os;
     _ = testing;
 }

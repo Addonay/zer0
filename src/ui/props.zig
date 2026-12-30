@@ -114,6 +114,11 @@ pub const OptionalInsets = struct {
     }
 };
 
+/// Bits of the `multiline` property.
+pub const multiline_no_wrap: u32 = 1;
+pub const multiline_tab_inserts: u32 = 2;
+pub const multiline_enter_submits: u32 = 4;
+
 /// Property identifiers owning their invalidation classification.
 pub const PropTag = enum(ids.PropId) {
     background_color = 1,
@@ -249,6 +254,13 @@ pub const PropTag = enum(ids.PropId) {
     disabled_background = 122,
     disabled_foreground = 123,
     disabled_border = 124,
+    /// A field that holds several lines (`View.textArea`). The value is a
+    /// set of the `multiline_*` bits below.
+    multiline = 160,
+    /// How many lines a text area shows before it scrolls, for its height.
+    visible_lines = 161,
+    /// The text can be selected with the pointer and copied (labels).
+    selectable = 162,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -374,6 +386,17 @@ pub const PropTag = enum(ids.PropId) {
             },
             .read_only, .password, .max_bytes => {
                 mask.insert(.semantics);
+                mask.insert(.paint);
+            },
+            .multiline, .visible_lines => {
+                mask.insert(.text);
+                mask.insert(.measure);
+                mask.insert(.layout);
+                mask.insert(.paint);
+                mask.insert(.semantics);
+            },
+            .selectable => {
+                mask.insert(.hit);
                 mask.insert(.paint);
             },
             .theme_id => {

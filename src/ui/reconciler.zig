@@ -431,6 +431,9 @@ pub const Reconciler = struct {
         if (try self.tree.setFontFamily(mount, sn.font_family_slice)) {
             invalidation.markDirty(self.tree, mount, props_mod.PropTag.font_size.dirtyMask());
         }
+        if (try self.tree.setRich(mount, sn.rich_slice)) {
+            invalidation.markDirty(self.tree, mount, props_mod.PropTag.font_size.dirtyMask());
+        }
 
         // Diff concrete props and propagate narrow dirty masks only when changed.
         const new_props = staged.propsOf(staged_idx);

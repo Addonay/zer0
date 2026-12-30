@@ -13,11 +13,31 @@ const Snapshot = struct {
     anchor: usize,
 };
 
+/// Which of the two screen places a byte offset at a soft wrap means:
+/// `upstream` is the end of the upper line, `downstream` the start of the
+/// lower one (spec/49-text-engine.md).
+pub const Affinity = enum { upstream, downstream };
+
+/// What the last edit was, for merging typing into one undo step.
+const Group = enum { none, typing, deleting_back, deleting_forward };
+
 pub const TextField = struct {
     allocator: std.mem.Allocator,
     buffer: std.ArrayList(u8) = .empty,
+    /// The active end of the selection: where the caret is drawn and what
+    /// Shift+arrow moves. Kept apart from `anchor`, so reversing a selection
+    /// changes which end the next extension moves.
     caret: usize = 0,
+    /// The fixed end of the selection.
     anchor: usize = 0,
+    /// Which line the caret is drawn on when it sits at a soft wrap.
+    affinity: Affinity = .downstream,
+    /// Line breaks are text. Off, pasted breaks become spaces.
+    multiline: bool = false,
+    /// Typing merged into the newest undo step, and where it ended.
+    group: Group = .none,
+    group_end: usize = 0,
+    group_revision: u64 = 0,
     /// Active IME composition text kept separate from committed text.
     preedit: std.ArrayList(u8) = .empty,
     composing: bool = false,
@@ -97,7 +117,28 @@ pub const TextField = struct {
         self.buffer.appendSliceAssumeCapacity(next);
         self.caret = self.buffer.items.len;
         self.anchor = self.caret;
+        self.affinity = .downstream;
+        self.group = .none;
         self.revision += 1;
+    }
+
+    /// End the current undo group, so the next edit is a step of its own.
+    /// Called on caret jumps, focus changes, pastes and commits.
+    pub fn breakUndoGroup(self: *TextField) void {
+        self.group = .none;
+    }
+
+    /// The selection with both ends kept apart.
+    pub fn selection(self: *const TextField) struct { anchor: usize, active: usize, affinity: Affinity } {
+        return .{ .anchor = self.anchor, .active = self.caret, .affinity = self.affinity };
+    }
+
+    /// Put the active end at `offset`, keeping the anchor when `extend`.
+    pub fn moveTo(self: *TextField, offset: usize, affinity: Affinity, extend: bool) void {
+        self.group = .none;
+        self.caret = @min(offset, self.buffer.items.len);
+        self.affinity = affinity;
+        if (!extend) self.anchor = self.caret;
     }
 
     /// Update active IME preedit text without mutating committed content or undo history.
@@ -120,41 +161,76 @@ pub const TextField = struct {
     pub fn commitPreedit(self: *TextField, candidate: []const u8) !void {
         if (candidate.len > 0) try self.insert(candidate);
         self.cancelPreedit();
+        self.group = .none;
     }
 
     fn prepareUndoAndApply(self: *TextField, next_bytes: []const u8, next_caret: usize, next_anchor: usize) !void {
-        const undo_copy = try self.allocator.dupe(u8, self.buffer.items);
-        errdefer self.allocator.free(undo_copy);
-        try self.undo_stack.ensureUnusedCapacity(self.allocator, 1);
+        return self.applyEdit(next_bytes, next_caret, next_anchor, true);
+    }
+
+    /// Replace the text. `push_undo` false merges the edit into the newest
+    /// undo step (continued typing).
+    fn applyEdit(self: *TextField, next_bytes: []const u8, next_caret: usize, next_anchor: usize, push_undo: bool) !void {
+        const undo_copy: []u8 = if (push_undo) try self.allocator.dupe(u8, self.buffer.items) else &.{};
+        errdefer if (push_undo) self.allocator.free(undo_copy);
+        if (push_undo) try self.undo_stack.ensureUnusedCapacity(self.allocator, 1);
         try self.buffer.ensureTotalCapacity(self.allocator, next_bytes.len);
 
         // All fallible allocations succeeded — commit state atomically.
         self.clearStack(&self.redo_stack);
-        if (self.undo_stack.items.len >= self.max_undo) {
-            const oldest = self.undo_stack.orderedRemove(0);
-            self.allocator.free(oldest.bytes);
+        if (push_undo) {
+            if (self.undo_stack.items.len >= self.max_undo) {
+                const oldest = self.undo_stack.orderedRemove(0);
+                self.allocator.free(oldest.bytes);
+            }
+            self.undo_stack.appendAssumeCapacity(.{
+                .bytes = undo_copy,
+                .caret = self.caret,
+                .anchor = self.anchor,
+            });
         }
-        self.undo_stack.appendAssumeCapacity(.{
-            .bytes = undo_copy,
-            .caret = self.caret,
-            .anchor = self.anchor,
-        });
         self.buffer.clearRetainingCapacity();
         self.buffer.appendSliceAssumeCapacity(next_bytes);
         self.caret = next_caret;
         self.anchor = next_anchor;
+        self.affinity = .downstream;
+        self.group = .none;
         self.revision += 1;
     }
 
     /// Insert UTF-8 bytes replacing any active selection.
     /// OOM-atomic: preserves previous text, selection, undo/redo stacks, and revision on failure.
     pub fn insert(self: *TextField, bytes: []const u8) !void {
-        if (self.read_only or bytes.len == 0) return;
+        return self.insertGrouped(bytes, false);
+    }
+
+    /// Insert text the user typed: consecutive typing at the caret becomes
+    /// one undo step, broken at the start of each new word and at line
+    /// breaks, so undo takes back a word at a time.
+    pub fn typeText(self: *TextField, bytes: []const u8) !void {
+        return self.insertGrouped(bytes, true);
+    }
+
+    fn insertGrouped(self: *TextField, raw: []const u8, typed: bool) !void {
+        if (self.read_only or raw.len == 0) return;
+        var clean_buf: std.ArrayList(u8) = .empty;
+        defer clean_buf.deinit(self.allocator);
+        var bytes = raw;
+        if (std.mem.indexOfAny(u8, raw, "\r\n") != null) {
+            try sanitizeBreaks(self.allocator, &clean_buf, raw, self.multiline);
+            bytes = clean_buf.items;
+        }
         const sel = self.selectionRange();
         const removed = sel.end - sel.start;
         if (self.max_bytes) |limit| {
-            if (self.buffer.items.len - removed + bytes.len > limit) return;
+            const room = limit -| (self.buffer.items.len - removed);
+            // Keep as much as fits, cut at a character boundary.
+            if (bytes.len > room) bytes = bytes[0..graphemeFloor(bytes, room)];
         }
+        if (bytes.len == 0) return;
+        const continues = typed and self.group == .typing and removed == 0 and
+            self.caret == self.group_end and self.group_revision == self.revision and
+            !startsNewWord(self.buffer.items[0..self.caret], bytes);
         const new_len = self.buffer.items.len - removed + bytes.len;
         const next = try self.allocator.alloc(u8, new_len);
         defer self.allocator.free(next);
@@ -162,7 +238,53 @@ pub const TextField = struct {
             .range = .{ .start = sel.start, .end = sel.end },
             .replacement = bytes,
         });
-        try self.prepareUndoAndApply(applied, sel.start + bytes.len, sel.start + bytes.len);
+        try self.applyEdit(applied, sel.start + bytes.len, sel.start + bytes.len, !continues);
+        if (typed and std.mem.indexOfScalar(u8, bytes, '\n') == null) {
+            self.group = .typing;
+            self.group_end = self.caret;
+            self.group_revision = self.revision;
+        }
+    }
+
+    /// Backspace from the keyboard: a run of them is one undo step.
+    pub fn backspaceTyped(self: *TextField) !bool {
+        if (self.read_only) return false;
+        if (self.hasSelection()) {
+            try self.deleteSelection();
+            return true;
+        }
+        if (self.caret == 0) return false;
+        const prev = prevGraphemeBoundary(self.buffer.items, self.caret);
+        const continues = self.group == .deleting_back and self.caret == self.group_end and self.group_revision == self.revision;
+        try self.removeRange(prev, self.caret, prev, !continues);
+        self.group = .deleting_back;
+        self.group_end = self.caret;
+        self.group_revision = self.revision;
+        return true;
+    }
+
+    /// Delete from the keyboard: a run of them is one undo step.
+    pub fn deleteForwardTyped(self: *TextField) !bool {
+        if (self.read_only) return false;
+        if (self.hasSelection()) {
+            try self.deleteSelection();
+            return true;
+        }
+        if (self.caret >= self.buffer.items.len) return false;
+        const next = nextGraphemeBoundary(self.buffer.items, self.caret);
+        const continues = self.group == .deleting_forward and self.caret == self.group_end and self.group_revision == self.revision;
+        try self.removeRange(self.caret, next, self.caret, !continues);
+        self.group = .deleting_forward;
+        self.group_end = self.caret;
+        self.group_revision = self.revision;
+        return true;
+    }
+
+    fn removeRange(self: *TextField, start: usize, end: usize, caret: usize, push_undo: bool) !void {
+        const bytes = self.buffer.items;
+        const next = try std.mem.concat(self.allocator, u8, &.{ bytes[0..start], bytes[end..] });
+        defer self.allocator.free(next);
+        try self.applyEdit(next, caret, caret, push_undo);
     }
 
     /// Delete selection or one extended grapheme cluster backward.
@@ -245,6 +367,8 @@ pub const TextField = struct {
     }
 
     pub fn selectAll(self: *TextField) void {
+        self.group = .none;
+        self.affinity = .downstream;
         self.anchor = 0;
         self.caret = self.buffer.items.len;
     }
@@ -252,32 +376,16 @@ pub const TextField = struct {
     /// Double-click word selection at UTF-8 byte `offset` (selects contiguous
     /// word characters, punctuation, or whitespace run).
     pub fn selectWordAt(self: *TextField, offset: usize) void {
-        const bytes = self.buffer.items;
-        if (bytes.len == 0) {
-            self.anchor = 0;
-            self.caret = 0;
-            return;
-        }
-        const pos = @min(offset, bytes.len);
-        const probe = if (pos < bytes.len) pos else prevGraphemeBoundary(bytes, pos);
-        const cls = byteClass(bytes[probe]);
-
-        var start = probe;
-        while (start > 0) {
-            const p = prevGraphemeBoundary(bytes, start);
-            if (byteClass(bytes[p]) != cls) break;
-            start = p;
-        }
-        var end = nextGraphemeBoundary(bytes, probe);
-        while (end < bytes.len) {
-            if (byteClass(bytes[end]) != cls) break;
-            end = nextGraphemeBoundary(bytes, end);
-        }
-        self.anchor = start;
-        self.caret = end;
+        self.group = .none;
+        self.affinity = .downstream;
+        const w = wordAt(self.buffer.items, offset);
+        self.anchor = w.start;
+        self.caret = w.end;
     }
 
     pub fn moveWordLeft(self: *TextField, extend: bool) void {
+        self.group = .none;
+        self.affinity = .downstream;
         const bytes = self.buffer.items;
         var pos = self.caret;
         while (pos > 0) {
@@ -298,6 +406,8 @@ pub const TextField = struct {
     }
 
     pub fn moveWordRight(self: *TextField, extend: bool) void {
+        self.group = .none;
+        self.affinity = .downstream;
         const bytes = self.buffer.items;
         var pos = self.caret;
         while (pos < bytes.len and byteClass(bytes[pos]) == .space) {
@@ -342,6 +452,8 @@ pub const TextField = struct {
     }
 
     pub fn moveLeft(self: *TextField, extend: bool) void {
+        self.group = .none;
+        self.affinity = .downstream;
         if (!extend and self.hasSelection()) {
             self.caret = self.selectionRange().start;
             self.anchor = self.caret;
@@ -352,6 +464,8 @@ pub const TextField = struct {
     }
 
     pub fn moveRight(self: *TextField, extend: bool) void {
+        self.group = .none;
+        self.affinity = .downstream;
         if (!extend and self.hasSelection()) {
             self.caret = self.selectionRange().end;
             self.anchor = self.caret;
@@ -362,11 +476,15 @@ pub const TextField = struct {
     }
 
     pub fn moveHome(self: *TextField, extend: bool) void {
+        self.group = .none;
+        self.affinity = .downstream;
         self.caret = 0;
         if (!extend) self.anchor = 0;
     }
 
     pub fn moveEnd(self: *TextField, extend: bool) void {
+        self.group = .none;
+        self.affinity = .downstream;
         self.caret = self.buffer.items.len;
         if (!extend) self.anchor = self.caret;
     }
@@ -387,6 +505,8 @@ pub const TextField = struct {
         self.caret = snap.caret;
         self.anchor = snap.anchor;
         self.allocator.free(snap.bytes);
+        self.group = .none;
+        self.affinity = .downstream;
         self.revision += 1;
         return true;
     }
@@ -407,6 +527,8 @@ pub const TextField = struct {
         self.caret = snap.caret;
         self.anchor = snap.anchor;
         self.allocator.free(snap.bytes);
+        self.group = .none;
+        self.affinity = .downstream;
         self.revision += 1;
         return true;
     }
@@ -426,6 +548,61 @@ fn prevGraphemeBoundary(bytes: []const u8, offset: usize) usize {
 fn nextGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset >= bytes.len) return bytes.len;
     return cozmic.unicode.nextGraphemeEnd(bytes, offset);
+}
+
+/// The run of word characters, punctuation or white space around byte
+/// `offset`, whole graphemes, as a double click selects it.
+pub fn wordAt(bytes: []const u8, offset: usize) struct { start: usize, end: usize } {
+    if (bytes.len == 0) return .{ .start = 0, .end = 0 };
+    const pos = @min(offset, bytes.len);
+    const probe = if (pos < bytes.len) pos else prevGraphemeBoundary(bytes, pos);
+    const cls = byteClass(bytes[probe]);
+    var start = probe;
+    while (start > 0) {
+        const p = prevGraphemeBoundary(bytes, start);
+        if (byteClass(bytes[p]) != cls) break;
+        start = p;
+    }
+    var end = nextGraphemeBoundary(bytes, probe);
+    while (end < bytes.len) {
+        if (byteClass(bytes[end]) != cls) break;
+        end = nextGraphemeBoundary(bytes, end);
+    }
+    return .{ .start = start, .end = end };
+}
+
+/// The largest grapheme boundary at or below `limit`.
+fn graphemeFloor(bytes: []const u8, limit: usize) usize {
+    if (limit >= bytes.len) return bytes.len;
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const next = cozmic.unicode.nextGraphemeEnd(bytes, pos);
+        if (next > limit) break;
+        pos = next;
+    }
+    return pos;
+}
+
+/// Turn every line break (CR LF, CR, LF) into LF, or into a space for a
+/// single-line field.
+fn sanitizeBreaks(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8, multiline: bool) !void {
+    try out.ensureTotalCapacity(allocator, bytes.len);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const b = bytes[i];
+        if (b == '\r' or b == '\n') {
+            if (b == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') i += 1;
+            out.appendAssumeCapacity(if (multiline) '\n' else ' ');
+        } else out.appendAssumeCapacity(b);
+    }
+}
+
+/// Typing `next` after `before` starts a new word: a word character after
+/// a space or a break. Undo groups end there.
+fn startsNewWord(before: []const u8, next: []const u8) bool {
+    if (before.len == 0 or next.len == 0) return false;
+    const prev_space = byteClass(before[before.len - 1]) == .space;
+    return prev_space and byteClass(next[0]) != .space;
 }
 
 const CharClass = enum { word, space, punct };
@@ -564,4 +741,105 @@ test "deleteSurrounding keeps the selection and whole characters" {
     try std.testing.expect(!try f.deleteSurrounding(5, 5));
     try std.testing.expect(try f.undo());
     try std.testing.expectEqualStrings("héllo wd", f.text());
+}
+
+test "typing groups into one undo step per word; deletes group by direction" {
+    var f = TextField.init(std.testing.allocator);
+    defer f.deinit();
+    for ("hello world") |ch| try f.typeText(&.{ch});
+    try std.testing.expectEqualStrings("hello world", f.text());
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("hello ", f.text());
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("", f.text());
+    try std.testing.expect(!try f.undo());
+    try std.testing.expect(try f.redo());
+    try std.testing.expectEqualStrings("hello ", f.text());
+
+    // A caret move breaks the group even when typing goes on at the same place.
+    try f.setText("ab");
+    try f.typeText("c");
+    f.moveLeft(false);
+    f.moveRight(false);
+    try f.typeText("d");
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("abc", f.text());
+
+    // Three backspaces, then two deletes: two undo steps.
+    try f.setText("0123456");
+    f.caret = 4;
+    f.anchor = 4;
+    for (0..3) |_| _ = try f.backspaceTyped();
+    for (0..2) |_| _ = try f.deleteForwardTyped();
+    try std.testing.expectEqualStrings("06", f.text());
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("0456", f.text());
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("0123456", f.text());
+    try std.testing.expectEqual(4, f.caret);
+
+    // A line break ends a group in a multi-line field.
+    f.multiline = true;
+    try f.setText("");
+    try f.typeText("a");
+    try f.typeText("\n");
+    try f.typeText("b");
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("a\n", f.text());
+}
+
+test "line breaks follow the field kind; the limit cuts at a character" {
+    var f = TextField.init(std.testing.allocator);
+    defer f.deinit();
+    try f.insert("a\r\nb\rc\nd");
+    try std.testing.expectEqualStrings("a b c d", f.text());
+    f.multiline = true;
+    try f.setText("");
+    try f.insert("a\r\nb\rc\nd");
+    try std.testing.expectEqualStrings("a\nb\nc\nd", f.text());
+
+    // Six bytes left: "é" (2) and "e\u{301}" (3) fit, the next does not.
+    f.max_bytes = 6;
+    try f.setText("x");
+    try f.insert("ée\u{301}e\u{301}");
+    try std.testing.expectEqualStrings("xée\u{301}", f.text());
+    try f.insert("z");
+    try std.testing.expectEqualStrings("xée\u{301}", f.text());
+}
+
+test "editing at both ends with combining marks and emoji" {
+    var f = TextField.init(std.testing.allocator);
+    defer f.deinit();
+    // The spec's fixture: A, U+1F600, e, U+0301, Z.
+    try f.setText("A\u{1F600}e\u{301}Z");
+    f.moveHome(false);
+    try std.testing.expect(!try f.backspaceTyped());
+    f.moveRight(false);
+    try std.testing.expectEqual(1, f.caret);
+    f.moveRight(false);
+    try std.testing.expectEqual(5, f.caret);
+    f.moveRight(false);
+    try std.testing.expectEqual(8, f.caret); // never 6, inside the accent
+    f.moveEnd(false);
+    try std.testing.expect(!try f.deleteForwardTyped());
+    try std.testing.expect(try f.backspaceTyped());
+    try std.testing.expect(try f.backspaceTyped());
+    try std.testing.expectEqualStrings("A\u{1F600}", f.text());
+    try std.testing.expect(try f.backspaceTyped());
+    try std.testing.expectEqualStrings("A", f.text());
+    f.moveHome(false);
+    try f.typeText("\u{1F600}");
+    try std.testing.expectEqualStrings("\u{1F600}A", f.text());
+    try std.testing.expectEqual(4, f.caret);
+
+    // The active end and the anchor stay apart; reversing changes what
+    // Shift+arrow moves.
+    try f.setText("abcd");
+    f.moveTo(1, .downstream, false);
+    f.moveTo(3, .downstream, true);
+    try std.testing.expectEqual(1, f.selection().anchor);
+    try std.testing.expectEqual(3, f.selection().active);
+    f.moveLeft(true);
+    try std.testing.expectEqual(2, f.caret);
+    try std.testing.expectEqual(1, f.anchor);
 }

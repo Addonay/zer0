@@ -409,7 +409,7 @@ pub fn WindowHost(comptime App: type) type {
                 .focus => |focused| if (!focused) {
                     self.active_touches = .empty;
                     runtime.handleWindowUnfocused();
-                },
+                } else runtime.handleWindowFocused(),
                 .pointer_button => |b| {
                     self.pointer_pos = core.geometry.Point.init(b.x, b.y);
                     if (b.down) self.pointer_inside = true;

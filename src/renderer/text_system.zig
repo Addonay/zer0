@@ -318,6 +318,28 @@ pub const RichSpan = struct {
     style: ?FontStyle = null,
     family: ?[]const u8 = null,
     letter_spacing: ?f32 = null,
+    /// Font size of this run; the line grows to fit it.
+    size: ?f32 = null,
+    underline: bool = false,
+    strike: bool = false,
+    /// Carried onto every glyph of the run (`LayoutGlyph.metadata`), so a
+    /// hit can tell which run it landed in. Zero means nothing.
+    tag: usize = 0,
+};
+
+/// An OpenType feature setting such as `.{ .tag = "tnum".*, .value = 1 }`.
+pub const Feature = struct {
+    tag: [4]u8,
+    value: u32 = 1,
+};
+
+/// A variable-font axis setting such as `.{ .tag = "wght".*, .value = 650 }`.
+/// The shaper and rasteriser apply `wght` as the weight coordinate, `ital`
+/// (at 0.5 or more) as italic and a non-zero `slnt` as oblique. Other axes
+/// are not exposed by cozmic and leave the face at its default instance.
+pub const Variation = struct {
+    tag: [4]u8,
+    value: f32,
 };
 
 /// Convert between zer0 and cozmic enums that share tag names.
@@ -327,16 +349,39 @@ fn sameTag(comptime To: type, from: anytype) To {
     };
 }
 
-fn spanAttrs(allocator: std.mem.Allocator, cfg: LabelConfig, span: RichSpan) cozmic.Attrs {
+/// The weight and slant a label asks for once its variable axes are applied.
+fn resolvedFace(cfg: LabelConfig) struct { weight: u16, style: FontStyle } {
+    var weight = cfg.weight;
+    var style = cfg.style;
+    for (cfg.variations) |v| {
+        if (std.mem.eql(u8, &v.tag, "wght")) {
+            weight = @intFromFloat(std.math.clamp(@round(v.value), 1, 1000));
+        } else if (std.mem.eql(u8, &v.tag, "ital")) {
+            style = if (v.value >= 0.5) .italic else .normal;
+        } else if (std.mem.eql(u8, &v.tag, "slnt")) {
+            if (v.value != 0) style = .oblique;
+        }
+    }
+    return .{ .weight = weight, .style = style };
+}
+
+fn spanAttrs(allocator: std.mem.Allocator, cfg: LabelConfig, span: RichSpan) !cozmic.Attrs {
     var attrs = cozmic.Attrs.init(allocator);
-    attrs.weight = .{ .value = span.weight orelse cfg.weight };
-    attrs.style = sameTag(cozmic.attrs.Style, span.style orelse cfg.style);
+    errdefer attrs.deinit();
+    const face = resolvedFace(cfg);
+    attrs.weight = .{ .value = span.weight orelse face.weight };
+    attrs.style = sameTag(cozmic.attrs.Style, span.style orelse face.style);
     _ = attrs.with_letter_spacing(span.letter_spacing orelse cfg.letter_spacing);
     if (span.family orelse cfg.family) |f| attrs.family = .{ .name = f };
     if (span.color) |c| {
         const rgba = c.toBytes();
         _ = attrs.with_color(cozmic.Color.rgba(rgba[0], rgba[1], rgba[2], rgba[3]));
     }
+    if (span.size) |size| attrs.metrics_opt = cozmic.CacheMetrics.new(size, size * (cfg.line_height / @max(cfg.font_size, 1)));
+    if (span.underline) attrs.text_decoration.underline = .single;
+    attrs.text_decoration.strikethrough = span.strike;
+    attrs.metadata = span.tag;
+    for (cfg.features) |f| _ = try attrs.font_features.set(.{ .bytes = f.tag }, f.value);
     return attrs;
 }
 
@@ -355,6 +400,13 @@ pub const LabelConfig = struct {
     max_width: ?f32 = null,
     wrap: Wrap = .word,
     family: ?[]const u8 = null,
+    /// Lines beyond this height are not laid out. Null lays out everything,
+    /// which an editor needs.
+    max_height: ?f32 = 10_000.0,
+    /// OpenType features for the whole label. Copied during `update`.
+    features: []const Feature = &.{},
+    /// Variable-font axes for the whole label. Copied during `update`.
+    variations: []const Variation = &.{},
 };
 
 pub const CachedGlyphQuad = struct {
@@ -363,7 +415,49 @@ pub const CachedGlyphQuad = struct {
     texture_id: u32,
     color_glyph: bool,
     explicit_color: ?scene.color_space.LinearPremul,
+    /// An underline or strike line rather than a glyph.
+    solid: bool = false,
 };
+
+/// An underline or strike line of `span` as a solid quad (cosmic-text's
+/// `renderDecoration` geometry).
+fn appendDecoration(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(CachedGlyphQuad),
+    run: cozmic.LayoutRun,
+    span: *const cozmic.layout.DecorationSpan,
+    origin_x: f32,
+    origin_y: f32,
+) !void {
+    if (span.glyph_range.start >= span.glyph_range.end or span.glyph_range.end > run.glyphs.len) return;
+    const xr = span.xRange(run.glyphs);
+    const w = xr.end - xr.start;
+    if (!(w > 0)) return;
+    const td = span.data.text_decoration;
+    const fs = span.font_size;
+    const colour = struct {
+        fn of(c: ?cozmic.Color) ?scene.color_space.LinearPremul {
+            const v = c orelse return null;
+            return scene.color_space.LinearPremul.fromSrgbHex((@as(u32, v.r()) << 16) | (@as(u32, v.g()) << 8) | v.b(), @as(f32, @floatFromInt(v.a())) / 255.0);
+        }
+    };
+    if (td.underline != .none) {
+        const m = span.data.underline_metrics;
+        const t = @max(1.0, m.thickness * fs);
+        const y = run.line_y - m.offset * fs;
+        const col = colour.of(td.underline_color_opt orelse span.color_opt);
+        try out.append(allocator, .{ .local_bounds = .init(origin_x + xr.start, origin_y + y, w, t), .source_uv = .init(0, 0, 0, 0), .texture_id = 0, .color_glyph = false, .explicit_color = col, .solid = true });
+        if (td.underline == .double) {
+            try out.append(allocator, .{ .local_bounds = .init(origin_x + xr.start, origin_y + y + 2 * t, w, t), .source_uv = .init(0, 0, 0, 0), .texture_id = 0, .color_glyph = false, .explicit_color = col, .solid = true });
+        }
+    }
+    if (td.strikethrough) {
+        const m = span.data.strikethrough_metrics;
+        const t = @max(1.0, m.thickness * fs);
+        const y = run.line_y - m.offset * fs;
+        try out.append(allocator, .{ .local_bounds = .init(origin_x + xr.start, origin_y + y, w, t), .source_uv = .init(0, 0, 0, 0), .texture_id = 0, .color_glyph = false, .explicit_color = colour.of(td.strikethrough_color_opt orelse span.color_opt), .solid = true });
+    }
+}
 
 pub const ShapedLabel = struct {
     allocator: std.mem.Allocator,
@@ -371,6 +465,9 @@ pub const ShapedLabel = struct {
     text_buf: std.ArrayList(u8) = .empty,
     family_buf: std.ArrayList(u8) = .empty,
     has_family: bool = false,
+    /// The features and variations the label was shaped with, as bytes.
+    face_buf: std.ArrayList(u8) = .empty,
+    max_height: ?f32 = 10_000.0,
     cached_quads: std.ArrayList(CachedGlyphQuad) = .empty,
     cached_quads_shape: u64 = 0,
     cached_quads_scale: f32 = 0,
@@ -400,6 +497,7 @@ pub const ShapedLabel = struct {
 
     pub fn deinit(self: *ShapedLabel) void {
         self.cached_quads.deinit(self.allocator);
+        self.face_buf.deinit(self.allocator);
         self.family_buf.deinit(self.allocator);
         self.text_buf.deinit(self.allocator);
         self.buffer.deinit();
@@ -411,7 +509,10 @@ pub const ShapedLabel = struct {
             (self.max_width != null and cfg.max_width != null and @abs(self.max_width.? - cfg.max_width.?) < 0.01);
         const same_fam = (!self.has_family and cfg.family == null) or
             (self.has_family and cfg.family != null and std.mem.eql(u8, self.family_buf.items, cfg.family.?));
-        return !self.rich and cfg.spans.len == 0 and self.shape_count > 0 and
+        const same_h = (self.max_height == null and cfg.max_height == null) or
+            (self.max_height != null and cfg.max_height != null and self.max_height.? == cfg.max_height.?);
+        return !self.rich and cfg.spans.len == 0 and self.shape_count > 0 and same_h and
+            self.faceMatches(cfg) and
             self.alignment == cfg.alignment and self.max_lines == cfg.max_lines and self.overflow == cfg.overflow and
             std.mem.eql(u8, self.text_buf.items, cfg.text) and
             self.weight == cfg.weight and self.style == cfg.style and self.letter_spacing == cfg.letter_spacing and
@@ -421,9 +522,21 @@ pub const ShapedLabel = struct {
             same_w and same_fam;
     }
 
+    fn faceMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
+        const f = std.mem.sliceAsBytes(cfg.features);
+        const v = std.mem.sliceAsBytes(cfg.variations);
+        const have = self.face_buf.items;
+        return have.len == f.len + v.len and std.mem.eql(u8, have[0..f.len], f) and std.mem.eql(u8, have[f.len..], v);
+    }
+
     /// Shape text with Cozmic ONLY if content, metrics, wrapping, width, or family changed.
     /// Color-only changes do not pass through here and never trigger reshaping.
     pub fn update(self: *ShapedLabel, engine: *TextEngine, cfg: LabelConfig) !bool {
+        return self.updateWith(&engine.fsys, cfg);
+    }
+
+    /// `update` with only the font system, for shaping without a GPU.
+    pub fn updateWith(self: *ShapedLabel, fsys: *cozmic.FontSystem, cfg: LabelConfig) !bool {
         if (self.configMatches(cfg)) return false;
 
         if (cfg.max_lines == 0) return error.InvalidLineLimit;
@@ -440,14 +553,17 @@ pub const ShapedLabel = struct {
         if (cfg.family) |f| {
             try self.family_buf.ensureTotalCapacity(self.allocator, f.len);
         }
+        const face_f = std.mem.sliceAsBytes(cfg.features);
+        const face_v = std.mem.sliceAsBytes(cfg.variations);
+        try self.face_buf.ensureTotalCapacity(self.allocator, face_f.len + face_v.len);
 
-        var attrs = spanAttrs(self.allocator, cfg, .{ .text = cfg.text });
+        var attrs = try spanAttrs(self.allocator, cfg, .{ .text = cfg.text });
         defer attrs.deinit();
         const alignment: ?cozmic.Align = if (cfg.alignment) |a| sameTag(cozmic.Align, a) else null;
 
         try self.buffer.setMetrics(cozmic.Metrics.new(cfg.font_size, cfg.line_height));
         self.buffer.setWrap(sameTag(cozmic.Wrap, cfg.wrap));
-        self.buffer.setSize(cfg.max_width orelse 10_000.0, 10_000.0);
+        self.buffer.setSize(cfg.max_width orelse 10_000.0, cfg.max_height);
         self.buffer.setEllipsize(if (cfg.overflow == .ellipsis)
             .{ .end = .{ .lines = cfg.max_lines orelse 1 } }
         else
@@ -457,20 +573,27 @@ pub const ShapedLabel = struct {
         } else {
             const spans = try self.allocator.alloc(cozmic.Buffer.RichSpan, cfg.spans.len);
             defer self.allocator.free(spans);
-            for (spans, cfg.spans) |*out, span| out.* = .{ .text = span.text, .attrs = spanAttrs(self.allocator, cfg, span) };
-            defer for (spans) |*span| span.attrs.deinit();
+            var made: usize = 0;
+            defer for (spans[0..made]) |*span| span.attrs.deinit();
+            for (spans, cfg.spans) |*out, span| {
+                out.* = .{ .text = span.text, .attrs = try spanAttrs(self.allocator, cfg, span) };
+                made += 1;
+            }
             try self.buffer.setRichText(spans, &attrs, .advanced, alignment);
         }
-        try self.buffer.shapeUntilScroll(&engine.fsys, false);
+        try self.buffer.shapeUntilScroll(fsys, false);
 
         var max_w: f32 = 0;
         var lines: usize = 0;
         var first_base: f32 = cfg.line_height;
+        var bottom: f32 = 0;
         var it = self.buffer.layoutRuns();
         while (it.next()) |run| {
             if (lines == (cfg.max_lines orelse std.math.maxInt(usize))) break;
             if (lines == 0) first_base = run.line_y;
             max_w = @max(max_w, run.line_w);
+            // Runs with a bigger size make their line taller.
+            bottom = run.line_top + run.line_height;
             lines += 1;
         }
 
@@ -483,6 +606,10 @@ pub const ShapedLabel = struct {
         } else {
             self.has_family = false;
         }
+        self.face_buf.clearRetainingCapacity();
+        self.face_buf.appendSliceAssumeCapacity(face_f);
+        self.face_buf.appendSliceAssumeCapacity(face_v);
+        self.max_height = cfg.max_height;
         self.rich = cfg.spans.len != 0;
         self.alignment = cfg.alignment;
         self.max_lines = cfg.max_lines;
@@ -495,7 +622,7 @@ pub const ShapedLabel = struct {
         self.max_width = cfg.max_width;
         self.wrap = cfg.wrap;
         self.measured_width = max_w;
-        self.measured_height = @as(f32, @floatFromInt(@max(lines, 1))) * cfg.line_height;
+        self.measured_height = @max(bottom, cfg.line_height);
         self.first_baseline_y = first_base;
         self.line_count = lines;
         self.shape_count += 1;
@@ -600,6 +727,7 @@ pub const ShapedLabel = struct {
                         .explicit_color = explicit_col,
                     });
                 }
+                for (run.decorations) |*span| try appendDecoration(self.allocator, &self.cached_quads, run, span, origin_x, origin_y);
             }
             self.cached_quads_shape = self.shape_count;
             self.cached_quads_scale = scale;
@@ -611,6 +739,10 @@ pub const ShapedLabel = struct {
         if (quads.len == 0) return 0;
         try snap.paint.ops.ensureUnusedCapacity(snap.paint.allocator, quads.len);
         for (quads) |q| {
+            if (q.solid) {
+                try snap.paint.emitSolidRect(transform, clip, effect, q.local_bounds, q.explicit_color orelse color, mount);
+                continue;
+            }
             try snap.paint.emit(.{
                 .kind = if (q.color_glyph) .image else .glyph_run,
                 .transform = transform,
@@ -690,8 +822,30 @@ pub const ShapedLabel = struct {
                 });
                 emitted += 1;
             }
+            if (run.decorations.len > 0) {
+                var lines: std.ArrayList(CachedGlyphQuad) = .empty;
+                defer lines.deinit(self.allocator);
+                for (run.decorations) |*span| try appendDecoration(self.allocator, &lines, run, span, origin_x, origin_y);
+                for (lines.items) |q| try snap.paint.emitSolidRect(transform, clip, effect, q.local_bounds, q.explicit_color orelse color, mount);
+            }
         }
         return emitted;
+    }
+
+    /// The run-metadata tag of the glyph under a point in label
+    /// coordinates, zero when no tagged glyph is there.
+    pub fn tagAt(self: *const ShapedLabel, x: f32, y: f32) usize {
+        var it = self.buffer.layoutRuns();
+        var remaining = self.line_count;
+        while (it.next()) |run| {
+            if (remaining == 0) break;
+            remaining -= 1;
+            if (y < run.line_top or y >= run.line_top + run.line_height) continue;
+            for (run.glyphs) |g| {
+                if (x >= g.x and x < g.x + g.w) return g.metadata;
+            }
+        }
+        return 0;
     }
 
     pub fn usedFontIds(self: *const ShapedLabel, out: *std.ArrayList(u32), allocator: std.mem.Allocator) !void {
@@ -721,4 +875,71 @@ test "hashCacheKey distinguishes glyph ids, fonts, and subpixel bins" {
     const k3 = cozmic.CacheKey.new(2, 42, 16.0, .{ .x = 0.0, .y = 0.0 }, 400, .{}).key;
     try std.testing.expect(hashCacheKey(k1) != hashCacheKey(k2));
     try std.testing.expect(hashCacheKey(k1) != hashCacheKey(k3));
+}
+
+/// A font system holding one sans face from the usual system paths, named
+/// "Test Sans", for shaping in tests without a GPU. Null when none of the
+/// faces is installed.
+pub fn testFontSystem(allocator: std.mem.Allocator, io: std.Io) !?cozmic.FontSystem {
+    const paths = [_][]const u8{
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    };
+    for (paths) |path| {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024 * 1024)) catch continue;
+        defer allocator.free(bytes);
+        var fsys = try cozmic.FontSystem.init(allocator);
+        errdefer fsys.deinit();
+        const id = try fsys.dbMut().addFace(path, 0, &.{"Test Sans"}, "Test Sans", 400, .normal, .normal, false);
+        fsys.addFontData(id, bytes, 0, false, null) catch continue;
+        return fsys;
+    }
+    return null;
+}
+
+test "rich runs shape with their own size, decorations, tags and features" {
+    const a = std.testing.allocator;
+    var fsys = (try testFontSystem(a, std.testing.io)) orelse return error.SkipZigTest;
+    defer fsys.deinit();
+    var label = try ShapedLabel.init(a, 16, 20);
+    defer label.deinit();
+    const spans = [_]RichSpan{
+        .{ .text = "plain " },
+        .{ .text = "big", .size = 32, .underline = true, .tag = 7 },
+        .{ .text = " gone", .strike = true },
+    };
+    _ = try label.updateWith(&fsys, .{ .text = "plain big gone", .spans = &spans, .font_size = 16, .line_height = 20, .family = "Test Sans", .wrap = .none });
+    // The 32 px run makes the line taller than the label's own line height.
+    try std.testing.expect(label.measured_height > 30);
+    var it = label.buffer.layoutRuns();
+    const run = it.next().?;
+    try std.testing.expectEqual(2, run.decorations.len);
+    // A hit in the middle of "big" finds its tag; one in "plain" finds none.
+    var big_x: f32 = 0;
+    for (run.glyphs) |g| {
+        if (g.start == 6) big_x = g.x + g.w * 0.5;
+    }
+    try std.testing.expectEqual(7, label.tagAt(big_x, run.line_top + 2));
+    try std.testing.expectEqual(0, label.tagAt(2, run.line_top + 2));
+
+    // Features and variations take part in deciding whether to reshape.
+    var plain = try ShapedLabel.init(a, 16, 20);
+    defer plain.deinit();
+    const base: LabelConfig = .{ .text = "0123", .font_size = 16, .line_height = 20, .family = "Test Sans" };
+    try std.testing.expect(try plain.updateWith(&fsys, base));
+    try std.testing.expect(!try plain.updateWith(&fsys, base));
+    var with_tnum = base;
+    with_tnum.features = &.{.{ .tag = "tnum".* }};
+    try std.testing.expect(try plain.updateWith(&fsys, with_tnum));
+    try std.testing.expect(!try plain.updateWith(&fsys, with_tnum));
+    var heavy = base;
+    heavy.variations = &.{.{ .tag = "wght".*, .value = 700 }};
+    try std.testing.expect(try plain.updateWith(&fsys, heavy));
+    try std.testing.expectEqual(700, resolvedFace(heavy).weight);
+    try std.testing.expectEqual(FontStyle.italic, resolvedFace(.{ .text = "", .variations = &.{.{ .tag = "ital".*, .value = 1 }} }).style);
 }

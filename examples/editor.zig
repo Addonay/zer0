@@ -197,6 +197,7 @@ const Editor = struct {
 };
 pub fn main(init: std.process.Init) !void {
     var editor: Editor = .{ .field = z.ui.TextField.init(init.gpa) };
+    editor.field.multiline = true;
     defer editor.field.deinit();
     editor.field.max_bytes = 65536;
     const bytes = std.Io.Dir.cwd().readFileAlloc(init.io, file_name, init.gpa, .limited(65536)) catch |err| switch (err) {

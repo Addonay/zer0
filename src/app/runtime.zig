@@ -15,6 +15,8 @@ const os = @import("../os/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const structural_mod = @import("structural.zig");
 const editing_mod = @import("editing.zig");
+const caret_mod = @import("caret.zig");
+const text_select = @import("text_select.zig");
 const input_mod = @import("input.zig");
 const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
@@ -167,6 +169,11 @@ pub fn UiRuntime(comptime App: type) type {
         last_target_is_srgb: bool = false,
         /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
         last_rebuild_error: ?anyerror = null,
+        /// The focused field's caret blink; the window's own focus gates it.
+        caret_blink: caret_mod.Blink = .{},
+        window_focused: bool = true,
+        /// The selection in a selectable label, at most one per window.
+        label_selection: text_select.Selection = .{},
 
         pub fn create(
             allocator: std.mem.Allocator,
@@ -301,6 +308,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.ime_area_dirty = false;
             self.last_target_is_srgb = false;
             self.last_rebuild_error = null;
+            self.caret_blink = .{};
+            self.window_focused = true;
+            self.label_selection = .{};
 
             self.loadDefaultFonts();
             self.app = if (@hasDecl(App, "initWith"))
@@ -354,6 +364,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.user_textures.deinit(self.allocator);
             self.themes.deinit();
             self.fields.deinit();
+            self.label_selection.deinit(self.allocator);
             self.labels.deinit();
             self.text.deinit();
             self.renderer.deinit();
@@ -396,12 +407,39 @@ pub fn UiRuntime(comptime App: type) type {
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
             try self.flushDirtyScopes();
+            self.updateCaretBlink(now.ns);
         }
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
         pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
             if (self.handle_core.pending()) return 0;
-            return widgets_mod.nextWake(self, now.ns);
+            const timers = widgets_mod.nextWake(self, now.ns);
+            const blink = self.caret_blink.nextWake(now.ns);
+            if (timers == null) return blink;
+            if (blink == null) return timers;
+            return @min(timers.?, blink.?);
+        }
+
+        /// Turn the focused field's caret on or off for `now_ns`, asking for
+        /// a frame when that changes.
+        pub fn updateCaretBlink(self: *Self, now_ns: i64) void {
+            const cur = self.host.focus.current();
+            const entry = if (cur.isValid()) self.fields.get(cur) else null;
+            var stamp: u64 = 0;
+            if (entry) |e| {
+                var h = std.hash.Wyhash.init(@as(u64, cur.slot) << 32 | cur.generation);
+                h.update(std.mem.asBytes(&.{ e.field.revision, e.field.caret, e.field.anchor, e.field.preeditText().len }));
+                h.update(std.mem.asBytes(&e.field.composing));
+                stamp = h.final() | 1;
+            }
+            const active = entry != null and self.window_focused and !entry.?.field.read_only;
+            if (self.caret_blink.update(now_ns, stamp, active, self.motions.prefs.reduce_motion)) self.needs_paint = true;
+            if (entry) |e| e.caret_visible = self.caret_blink.visible;
+        }
+
+        pub fn handleWindowFocused(self: *Self) void {
+            self.window_focused = true;
+            self.needs_paint = true;
         }
 
         /// Replace a field's text as one edit the user can undo.
@@ -1470,16 +1508,25 @@ pub fn UiRuntime(comptime App: type) type {
             }
 
             var caret_off: f32 = 10.0;
+            var caret_y: f32 = 0;
+            var caret_h: f32 = height;
             var purpose: os.TextPurpose = .normal;
             var around: @typeInfo(@TypeOf(editing_mod.FieldEntry.surroundingText)).@"fn".return_type.? = .{};
             if (self.fields.getConst(cur)) |entry| {
                 around = entry.surroundingText(2000);
-                caret_off = std.math.clamp(entry.pad_x + entry.caret_x - entry.scroll_x, 0.0, @max(1.0, width));
+                // The candidate window follows the caret's line in a text area.
+                const box = entry.caretBox(height);
+                caret_off = std.math.clamp(box.x, 0.0, @max(1.0, width));
+                if (entry.isMultiline()) {
+                    caret_y = std.math.clamp(box.y, 0.0, @max(0.0, height - 1));
+                    caret_h = @min(box.height, height - caret_y);
+                }
                 if (entry.field.password) purpose = .password;
+                if (entry.isMultiline()) purpose = .multiline;
             }
             return .{
                 .area = .{ .x = origin_x, .y = origin_y, .width = @max(1, width), .height = @max(1, height) },
-                .caret = .{ .x = origin_x + caret_off, .y = origin_y, .width = 1, .height = @max(1, height) },
+                .caret = .{ .x = origin_x + caret_off, .y = origin_y + caret_y, .width = 1, .height = @max(1, caret_h) },
                 .purpose = purpose,
                 .surrounding = around.text,
                 .cursor = @intCast(around.caret),
@@ -1536,6 +1583,16 @@ pub fn UiRuntime(comptime App: type) type {
         fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
             if (comptime @hasDecl(App, "forwardPayload")) return self.app.forwardPayload(act, value);
             try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
+        }
+
+        /// Send a rich text's `link` action with the clicked run's link text.
+        pub fn activateLink(self: *Self, mount: ui.ids.MountId, link: []const u8) !void {
+            const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
+            self.stats.actions_dispatched += 1;
+            try self.dispatchPayload(act, link);
+            _ = try self.graph.flushBindings();
+            if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+            self.needs_paint = true;
         }
 
         pub fn dispatchTextChange(self: *Self, mount: ui.ids.MountId) !void {
@@ -1995,12 +2052,16 @@ pub fn UiRuntime(comptime App: type) type {
                         return;
                     }
                     self.active_slider = ui.ids.MountId.invalid();
+                    // A press selects in a selectable label, or clears its selection.
+                    if (try text_select.pointerDown(self, if (out.captured) out.captured_target else out.hit, out.local_point, out.clicks, ev.shift)) {
+                        self.drag = .{};
+                    }
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
                         if (widgets_mod.dragStart(self, out.captured_target, ev.position)) {
                             self.drag = .{};
                         } else if (cap_kind == .input) {
-                            _ = try self.fields.handlePointerDownClicks(&self.host.tree, out.captured_target, out.local_point.x, ev.shift, out.clicks);
+                            _ = try self.fields.handlePointerDownAt(&self.host.tree, out.captured_target, out.local_point.x, out.local_point.y, ev.shift, out.clicks);
                             self.ime_area_dirty = true;
                             self.needs_paint = true;
                             self.drag = .{};
@@ -2035,9 +2096,10 @@ pub fn UiRuntime(comptime App: type) type {
                     if (self.active_slider.isValid() and self.host.input.captured.eql(self.active_slider)) {
                         try self.updateSliderFromLocalX(self.active_slider, out.local_point.x);
                     }
-                    if (self.host.input.captured.isValid() and self.fields.handlePointerMove(self.host.input.captured, out.local_point.x)) {
+                    if (self.host.input.captured.isValid() and self.fields.handlePointerMoveAt(self.host.input.captured, out.local_point.x, out.local_point.y)) {
                         self.needs_paint = true;
                     }
+                    _ = text_select.pointerMove(self, out.local_point);
                     if (self.drag.mount.isValid()) {
                         const valid = self.host.input.captured.eql(self.drag.mount) and
                             self.host.tree.isAlive(self.drag.mount) and
@@ -2119,6 +2181,7 @@ pub fn UiRuntime(comptime App: type) type {
                     if (out.captured_target.isValid()) {
                         self.fields.handlePointerUp(out.captured_target);
                     }
+                    text_select.pointerUp(self);
                     var suppress_click = false;
                     if (self.drag.mount.isValid()) {
                         const was_started = self.drag.started;
@@ -2143,11 +2206,19 @@ pub fn UiRuntime(comptime App: type) type {
                             }
                         }
                     }
-                    if (!suppress_click and out.activated.isValid()) {
+                    if (!suppress_click and out.activated.isValid() and text_select.hasLinks(&self.host.tree, out.activated)) {
+                        // In rich text only a link reacts, with its own text.
+                        if (text_select.linkAt(self, out.activated, out.local_point)) |link| try self.activateLink(out.activated, link);
+                    } else if (!suppress_click and out.activated.isValid()) {
                         _ = try self.dispatchAction(out.activated, .activate);
                     }
                 },
                 .wheel => {
+                    // A text area under the pointer scrolls before the page.
+                    if (self.fields.scrollBy(out.hit, ev.wheel_dx * 40.0, ev.wheel_dy * 40.0)) {
+                        self.needs_paint = true;
+                        return;
+                    }
                     var consumed_y: f32 = 0;
                     if (ev.wheel_dy != 0) {
                         consumed_y = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
@@ -2202,10 +2273,16 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
 
+            // Ctrl+C copies a label selection unless the focused field has one.
+            if (ev.ctrl and ev.code == .key_c) {
+                const field_sel = if (self.fields.getConst(self.host.focus.current())) |e| e.field.hasSelection() else false;
+                if (!field_sel and try text_select.copy(self)) return;
+            }
+
             // Active text field gets first crack at editing keys, IME guards,
             // Space as text, Home/End, Shift selection, clipboard, and undo/redo.
             const cur_focus = self.host.focus.current();
-            if (cur_focus.isValid() and ev.code != .tab) {
+            if (cur_focus.isValid() and (ev.code != .tab or self.fields.wantsTab(cur_focus, ev.shift, ev.ctrl))) {
                 const outcome = try self.fields.handleKey(&self.host.tree, cur_focus, ev.code, ev.shift, ev.ctrl);
                 switch (outcome) {
                     .changed => {
@@ -2459,6 +2536,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleWindowUnfocused(self: *Self) void {
+            self.window_focused = false;
             self.active_slider = ui.ids.MountId.invalid();
             if (self.drag.mount.isValid()) self.cancelActiveDrag() catch {};
             self.fields.cancelAllPreeditExcept(ui.ids.MountId.invalid());
@@ -2471,7 +2549,12 @@ pub fn UiRuntime(comptime App: type) type {
             const hn = self.host.tree.resolveConst(mount) orelse return core.geometry.Size.zero;
             const kind = hn.kindId();
             switch (kind) {
-                .input => return core.geometry.Size.init(220.0, 38.0),
+                .input => {
+                    // A text area is as tall as its rows of text.
+                    const rows = self.host.tree.propOf(mount, .visible_lines) orelse return core.geometry.Size.init(220.0, 38.0);
+                    const fs = if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
+                    return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * fs * 1.25 + 16.0);
+                },
                 .slider => return core.geometry.Size.init(180.0, 28.0),
                 .progress => return core.geometry.Size.init(180.0, 8.0),
                 .divider => {
@@ -2599,6 +2682,8 @@ pub fn UiRuntime(comptime App: type) type {
                     _ = try self.revealMount(self.host.focus.current());
                 }
             }
+            try text_select.refresh(self);
+            if (try self.fields.reflowMultiline(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
 
             var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {
                 self.recycle_snap = null;
@@ -2645,6 +2730,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .looks = &self.looks,
                 .now_ns = now.ns,
                 .reduce_motion = self.motions.prefs.reduce_motion,
+                .label_selection = &self.label_selection,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);
