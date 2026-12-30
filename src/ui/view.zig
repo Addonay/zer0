@@ -120,6 +120,10 @@ pub const ContainerOptions = struct {
     loop: ?motion_spec.Loop = null,
     /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
     scroll_motion: ?motion_spec.ScrollMotion = null,
+    /// In a window that draws its own frame: dragging this moves the window,
+    /// a double click maximises it, a right click shows the window menu.
+    /// Controls inside it still work.
+    window_drag: bool = false,
 };
 
 pub const motion_spec = @import("motion_spec.zig");
@@ -721,6 +725,8 @@ pub fn View(comptime Action: type) type {
         pub const tabBar = W.tabBar;
         pub const listItem = W.listItem;
         pub const dropZone = W.dropZone;
+        pub const windowControls = W.windowControls;
+        pub const titleBar = W.titleBar;
         pub const sheet = W.sheet;
         pub const focusFirst = W.focusFirst;
 
@@ -844,6 +850,7 @@ pub fn View(comptime Action: type) type {
             if (opts.rotation) |value| try self.setProp(node_idx, .rotation, value);
             if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+            if (opts.window_drag) try self.staged.addProp(node_idx, .{ .tag = .window_chrome, .value = .{ .u32_val = @backingInt(widget.Chrome.drag) } });
             try self.applyStates(node_idx, opts.states, opts.transition_ms);
             try self.applyMotion(node_idx, opts);
             self.staged.nodes.items[node_idx].visible = opts.visible;

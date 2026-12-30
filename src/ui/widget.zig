@@ -113,6 +113,8 @@ pub const Intent = struct {
         /// Drag the edge of a table column; the width goes to `target`, `arg`
         /// holds the least and most width (`packLimits`).
         resize_column,
+        /// Do to the window what `Chrome` value `arg` stands for.
+        window,
     };
 
     pub fn eql(a: Intent, b: Intent) bool {
@@ -151,6 +153,20 @@ pub const Roving = packed struct(u32) {
     pub fn fromInt(v: u32) Roving {
         return @bitCast(v);
     }
+};
+
+/// What part of the window frame a node stands for, in a window that draws
+/// its own frame (`WindowOptions.custom_chrome`).
+pub const Chrome = enum(u8) {
+    none,
+    /// Dragging it moves the window, a double click maximises or restores
+    /// it, and a right click shows the window menu.
+    drag,
+    minimize,
+    /// Maximise, or restore when maximised.
+    maximize,
+    /// As the system's close button: the app's `onCloseRequested` decides.
+    close,
 };
 
 /// How a floating surface is placed and what closes it.
@@ -227,6 +243,10 @@ pub const Glyph = enum(u8) {
     refresh,
     /// Turns while it is shown.
     spinner,
+    /// A window's maximise button.
+    square,
+    /// A maximised window's restore button: two squares.
+    restore,
 };
 
 /// One stroke of a glyph in a unit square.
@@ -283,6 +303,14 @@ fn strokesOf(comptime g: Glyph) []const Stroke {
             s(.{ 0.5, 0.12, 0.5, 0.28 }),   s(.{ 0.77, 0.23, 0.66, 0.34 }), s(.{ 0.88, 0.5, 0.72, 0.5 }),
             s(.{ 0.77, 0.77, 0.66, 0.66 }), s(.{ 0.5, 0.88, 0.5, 0.72 }),   s(.{ 0.23, 0.77, 0.34, 0.66 }),
             s(.{ 0.12, 0.5, 0.28, 0.5 }),   s(.{ 0.23, 0.23, 0.34, 0.34 }),
+        },
+        .square => &.{
+            s(.{ 0.24, 0.24, 0.76, 0.24 }), s(.{ 0.76, 0.24, 0.76, 0.76 }),
+            s(.{ 0.76, 0.76, 0.24, 0.76 }), s(.{ 0.24, 0.76, 0.24, 0.24 }),
+        },
+        .restore => &.{
+            s(.{ 0.22, 0.38, 0.62, 0.38 }), s(.{ 0.62, 0.38, 0.62, 0.78 }), s(.{ 0.62, 0.78, 0.22, 0.78 }),
+            s(.{ 0.22, 0.78, 0.22, 0.38 }), s(.{ 0.38, 0.22, 0.78, 0.22 }), s(.{ 0.78, 0.22, 0.78, 0.62 }),
         },
         .refresh => &.{
             s(.{ 0.8, 0.5, 0.71, 0.71 }), s(.{ 0.71, 0.71, 0.5, 0.8 }),  s(.{ 0.5, 0.8, 0.29, 0.71 }),

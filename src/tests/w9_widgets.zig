@@ -1088,3 +1088,153 @@ test "W9 a text scale makes text larger and leaves icons alone" {
     try h.frame();
     try std.testing.expectApproxEqAbs(before.size.height, (try h.rectOf(.{ .root, .text })).size.height, 0.5);
 }
+
+// ---- window chrome ----
+
+const os_mod = @import("../os/root.zig");
+const WindowOps = @import("../app/widget_host.zig").WindowOps;
+
+/// Stands in for the window: notes what the view asked of it.
+const FakeWindow = struct {
+    moves: usize = 0,
+    menus: usize = 0,
+    closes: usize = 0,
+    resized: ?os_mod.ResizeEdge = null,
+    mode: os_mod.WindowMode = .normal,
+    frame: bool = true,
+    title: [32]u8 = undefined,
+    title_len: usize = 0,
+
+    fn of(ctx: *anyopaque) *FakeWindow {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    const vtable: WindowOps.VTable = .{
+        .startMove = struct {
+            fn f(c: *anyopaque) void {
+                of(c).moves += 1;
+            }
+        }.f,
+        .startResize = struct {
+            fn f(c: *anyopaque, e: os_mod.ResizeEdge) void {
+                of(c).resized = e;
+            }
+        }.f,
+        .showMenu = struct {
+            fn f(c: *anyopaque, _: @import("../core/root.zig").geometry.Point) void {
+                of(c).menus += 1;
+            }
+        }.f,
+        .mode = struct {
+            fn f(c: *anyopaque) os_mod.WindowMode {
+                return of(c).mode;
+            }
+        }.f,
+        .setMode = struct {
+            fn f(c: *anyopaque, m: os_mod.WindowMode) void {
+                of(c).mode = m;
+            }
+        }.f,
+        .drawsFrame = struct {
+            fn f(c: *anyopaque) bool {
+                return of(c).frame;
+            }
+        }.f,
+        .close = struct {
+            fn f(c: *anyopaque) void {
+                of(c).closes += 1;
+            }
+        }.f,
+        .setTitle = struct {
+            fn f(c: *anyopaque, t: []const u8) void {
+                const w = of(c);
+                w.title_len = @min(t.len, w.title.len);
+                @memcpy(w.title[0..w.title_len], t[0..w.title_len]);
+            }
+        }.f,
+    };
+};
+
+const Framed = struct {
+    pub const Action = union(enum) { share };
+    shared: usize = 0,
+
+    pub fn init(_: *reactive.Graph) !Framed {
+        return .{};
+    }
+
+    pub fn view(_: *Framed, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var room = try root.titleBar(.bar, .{ .title = "Swatches" });
+        try room.button(.share, .{ .label = "Share", .variant = .quiet, .activate = .share });
+        try room.spacer(.gap, .fill);
+        try root.label(.body, "Body", .{ .margin = .all(20) });
+    }
+
+    pub fn onAction(self: *Framed, _: Action) !void {
+        self.shared += 1;
+    }
+};
+
+test "W9 a title bar moves the window, maximises on a double click and shows the menu; its controls still work" {
+    var h = try testing.Harness(Framed).init(a, io, .init(600, 400));
+    defer h.deinit();
+    var win: FakeWindow = .{};
+    h.rt.w9.window = .{ .ctx = &win, .vtable = &FakeWindow.vtable };
+    const gap = try h.rectOf(.{ .room, .gap });
+    const spot = P(gap.origin.x + 10, gap.origin.y + gap.size.height * 0.5);
+    try h.moveTo(spot);
+    try h.press(0, .{});
+    try h.release(0, .{});
+    try expectEqual(@as(usize, 1), win.moves);
+    try h.press(0, .{});
+    try h.release(0, .{});
+    try expectEqual(os_mod.WindowMode.maximized, win.mode);
+    try h.clickWith(spot, 1, .{});
+    try expectEqual(@as(usize, 1), win.menus);
+    // A control in the bar is a control, not a handle.
+    try h.advance(600);
+    try h.click(.share);
+    try expectEqual(@as(usize, 1), h.app().shared);
+    try expectEqual(@as(usize, 1), win.moves);
+}
+
+test "W9 window controls minimise, maximise and restore, and close; the edges resize" {
+    var h = try testing.Harness(Framed).init(a, io, .init(600, 400));
+    defer h.deinit();
+    var win: FakeWindow = .{};
+    h.rt.w9.window = .{ .ctx = &win, .vtable = &FakeWindow.vtable };
+    try expectEqual(@import("../os/root.zig").AccessRole.button, (try h.accessOf(.{ .controls, "close" })).role);
+    try h.click(.{ .controls, "maximize" });
+    try expectEqual(os_mod.WindowMode.maximized, win.mode);
+    try h.click(.{ .controls, "maximize" });
+    try expectEqual(os_mod.WindowMode.normal, win.mode);
+    try h.click(.{ .controls, "close" });
+    try expectEqual(@as(usize, 1), win.closes);
+    try h.click(.{ .controls, "minimize" });
+    try expectEqual(os_mod.WindowMode.minimized, win.mode);
+    win.mode = .normal;
+    try h.moveTo(P(2, 200));
+    try expectEqual(ui.props.CursorShape.ew_resize, h.rt.cursorShape());
+    try h.press(0, .{});
+    try h.release(0, .{});
+    try expectEqual(os_mod.ResizeEdge.left, win.resized.?);
+    try h.moveTo(P(598, 398));
+    try h.press(0, .{});
+    try h.release(0, .{});
+    try expectEqual(os_mod.ResizeEdge.bottom_right, win.resized.?);
+    // Maximised, or with a frame the system draws, the edges are content.
+    win.resized = null;
+    win.mode = .maximized;
+    try h.moveTo(P(2, 200));
+    try h.press(0, .{});
+    try h.release(0, .{});
+    try expect(win.resized == null);
+    // The app's handle reaches the window too.
+    win.mode = .normal;
+    h.handle().toggleMaximize();
+    h.handle().setWindowTitle("Renamed");
+    try h.frame();
+    try expectEqual(os_mod.WindowMode.maximized, win.mode);
+    try std.testing.expectEqualStrings("Renamed", win.title[0..win.title_len]);
+}

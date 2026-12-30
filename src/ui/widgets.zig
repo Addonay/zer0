@@ -724,6 +724,24 @@ pub fn TabBarOptions(comptime Action: type) type {
     };
 }
 
+pub const WindowControlsOptions = struct {
+    /// Show restore instead of maximise.
+    maximized: bool = false,
+    minimize: bool = true,
+    maximize: bool = true,
+    /// Width of each button; the height is the bar's.
+    width: f32 = 46,
+    height: f32 = 32,
+};
+
+pub const TitleBarOptions = struct {
+    title: []const u8 = "",
+    maximized: bool = false,
+    height: f32 = 40,
+    controls: bool = true,
+    container: view.ContainerOptions = .{ .padding = .{ .left = 12 }, .gap = 8 },
+};
+
 pub const ProgressRingOptions = struct {
     /// 0 to 1. Null for work whose length is not known: the ring turns.
     value: ?f32 = null,
@@ -2150,6 +2168,62 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return w;
         }
 
+        /// Minimise, maximise and close buttons for a window that draws its
+        /// own frame. They act on the window the view is in.
+        pub fn windowControls(self: *Self, key: anytype, opts: WindowControlsOptions) !void {
+            var row = try self.row(key, .{ .align_items = .center, .flex_shrink = 0 });
+            row.setRole(.group);
+            try row.setName("Window");
+            const Item = struct { key: []const u8, glyph: widget.Glyph, name: []const u8, chrome: widget.Chrome, shown: bool };
+            const items = [_]Item{
+                .{ .key = "minimize", .glyph = .minus, .name = "Minimise", .chrome = .minimize, .shown = opts.minimize },
+                .{ .key = "maximize", .glyph = if (opts.maximized) .restore else .square, .name = if (opts.maximized) "Restore" else "Maximise", .chrome = .maximize, .shown = opts.maximize },
+                .{ .key = "close", .glyph = .close, .name = "Close", .chrome = .close, .shown = true },
+            };
+            for (items) |it| {
+                if (!it.shown) continue;
+                const closing = it.chrome == .close;
+                try row.button(it.key, .{
+                    .label = "",
+                    .accessible_name = it.name,
+                    .variant = .bare,
+                    .width = .{ .px = opts.width },
+                    .height = .{ .px = opts.height },
+                    .corner_radius = 0,
+                    .style = .{ .states = .{
+                        .hover = .{ .background = .theme(if (closing) .danger else .surface_raised), .foreground = if (closing) .val(.white) else null },
+                        .pressed = .{ .background = .theme(if (closing) .danger else .border) },
+                    } },
+                });
+                const at = row.lastIndex().?;
+                try row.addLateProp(at, .{ .tag = .glyph, .value = .{ .glyph_val = it.glyph } });
+                try row.addLateProp(at, .{ .tag = .window_chrome, .value = .{ .u32_val = @backingInt(it.chrome) } });
+                try react(&row, at, .on_activate, .window, 0, @backingInt(it.chrome));
+            }
+        }
+
+        /// A title bar for a window that draws its own frame: drag it to move
+        /// the window, double click to maximise, the title, and the window
+        /// buttons. Returns the room between title and buttons for the app's
+        /// own controls, which keep working.
+        pub fn titleBar(self: *Self, key: anytype, opts: TitleBarOptions) !Self {
+            var o = opts.container;
+            o.height = .{ .px = opts.height };
+            o.flex_shrink = 0;
+            o.align_items = .center;
+            o.window_drag = true;
+            if (o.background == null) o.background = .theme(.surface);
+            var bar = try self.row(key, o);
+            bar.setRole(.toolbar);
+            if (opts.title.len > 0) {
+                try bar.setName(opts.title);
+                try bar.label(.title, opts.title, .{ .weight = 600, .font_size = 14, .overflow = .ellipsis, .pointer_transparent = true });
+            }
+            const room = try bar.row(.room, .{ .flex_grow = 1, .flex_shrink = 1, .align_items = .center, .gap = 8, .height = .{ .percent = 1 } });
+            if (opts.controls) try bar.windowControls(.controls, .{ .maximized = opts.maximized, .height = opts.height });
+            return room;
+        }
+
         /// A ring that fills as work gets done, or turns while nobody knows how long.
         pub fn progressRing(self: *Self, key: anytype, opts: ProgressRingOptions) !void {
             try self.icon(key, 0, .{
@@ -2443,6 +2517,10 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.rangeSlider(.price, .{ .low = 0.2, .high = 0.8, .min_gap = 0.1, .change = .to(.span) });
     var shown = try v.tabBar(.views, .{ .tabs = &.{ "One", "Two" }, .selected = 1, .change = .to(.pick) });
     try shown.label(.in_tab, "Two", .{});
+    var room = try v.titleBar(.chrome_bar, .{ .title = "Gallery", .maximized = true });
+    try room.button(.in_bar, .{ .label = "Share", .variant = .quiet });
+    var drag_zone = try v.row(.drag_zone, .{ .window_drag = true });
+    try drag_zone.label(.hint, "Drag me", .{});
     try v.progressRing(.ring, .{ .value = 0.4 });
     try v.progressRing(.ring_busy, .{});
     var side = try v.sheet(.details_sheet, .{ .side = .right, .accessible_name = "Details", .dismiss = .back, .initial_focus = "done" });

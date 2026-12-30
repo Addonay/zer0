@@ -67,10 +67,35 @@ pub const Extra = struct {
     drop_index: u32 = 0,
     /// What the built-in themes follow besides their palettes.
     theme: @import("theme_host.zig").ThemeHost = .{},
+    /// The window the view is in, for title bars drawn by the view. Unset
+    /// without one, as in tests.
+    window: ?WindowOps = null,
+    /// The last press on a drag region, to tell a double click.
+    chrome_press: struct { at_ns: i64 = 0, pos: core.geometry.Point = .zero } = .{},
 
     pub fn deinit(self: *Extra, allocator: std.mem.Allocator) void {
         self.theme.deinit(allocator);
     }
+};
+
+/// What the view can ask of its window: the runtime knows no `os.Window`,
+/// so the window host lends it these.
+pub const WindowOps = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        startMove: *const fn (ctx: *anyopaque) void,
+        startResize: *const fn (ctx: *anyopaque, edge: @import("../os/root.zig").ResizeEdge) void,
+        showMenu: *const fn (ctx: *anyopaque, at: core.geometry.Point) void,
+        mode: *const fn (ctx: *anyopaque) @import("../os/root.zig").WindowMode,
+        setMode: *const fn (ctx: *anyopaque, mode: @import("../os/root.zig").WindowMode) void,
+        /// The app draws the frame, so it also needs edges to resize by.
+        drawsFrame: *const fn (ctx: *anyopaque) bool,
+        /// As the system's close button would: the app may still say no.
+        close: *const fn (ctx: *anyopaque) void,
+        setTitle: *const fn (ctx: *anyopaque, title: []const u8) void,
+    };
 };
 
 /// Rebuild the built-in themes from what the desktop and the app ask for,
@@ -556,6 +581,7 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
         // Only by dragging and keys, see `dragTo` and `navKey`.
         .resize_x, .resize_y, .thumb, .range_track, .resize_column => {},
         .select => try sendSelect(rt, mount, @intCast(@max(in.arg, 0)), if (rt.w9.shift) .extend else if (rt.w9.ctrl) .toggle else .replace),
+        .window => windowDo(rt, @enumFromInt(@as(u8, @intCast(std.math.clamp(in.arg, 0, 255))))),
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
@@ -1004,6 +1030,104 @@ pub fn paintDrop(rt: anytype, ec: *const scene_prep.EmitContext, snap: *scene.sn
     };
     const line = if (across) scene.geometry.Rect.init(pos - 1, box.origin.y, 2, box.size.height) else scene.geometry.Rect.init(box.origin.x, pos - 1, box.size.width, 2);
     try snap.paint.emitRoundedRect(t, snap.clips.root_id, snap.effects.root_id, .{ .rect = line, .radii = scene.geometry.CornerRadii.uniform(1) }, scene_prep.encodeForTarget(palette.primary_bg, ec.target_is_srgb), MountId.invalid());
+}
+
+// ---- window chrome ----
+
+const Chrome = ui.widget.Chrome;
+
+/// Do to the window what a title bar control stands for.
+pub fn windowDo(rt: anytype, what: Chrome) void {
+    const w = rt.w9.window orelse return;
+    switch (what) {
+        .none, .drag => {},
+        .minimize => w.vtable.setMode(w.ctx, .minimized),
+        .maximize => w.vtable.setMode(w.ctx, if (w.vtable.mode(w.ctx) == .maximized) .normal else .maximized),
+        .close => w.vtable.close(w.ctx),
+    }
+}
+
+/// Room at the window's border where a press resizes a window that draws
+/// its own frame.
+const edge_px: f32 = 6;
+
+/// The edge or corner of the window `at` is on, when the app draws the frame
+/// and the window is neither maximised nor full screen.
+fn resizeEdge(rt: anytype, at: core.geometry.Point) ?@import("../os/root.zig").ResizeEdge {
+    const w = rt.w9.window orelse return null;
+    if (!w.vtable.drawsFrame(w.ctx) or w.vtable.mode(w.ctx) != .normal) return null;
+    const vw = rt.host.viewport.width;
+    const vh = rt.host.viewport.height;
+    const left = at.x < edge_px;
+    const right = at.x >= vw - edge_px;
+    const top = at.y < edge_px;
+    const bottom = at.y >= vh - edge_px;
+    if (top and left) return .top_left;
+    if (top and right) return .top_right;
+    if (bottom and left) return .bottom_left;
+    if (bottom and right) return .bottom_right;
+    if (top) return .top;
+    if (bottom) return .bottom;
+    if (left) return .left;
+    if (right) return .right;
+    return null;
+}
+
+/// The cursor over a resize edge of a window that draws its own frame.
+pub fn edgeCursor(rt: anytype) ?ui.props.CursorShape {
+    return switch (resizeEdge(rt, rt.pointer) orelse return null) {
+        .top, .bottom => .ns_resize,
+        .left, .right => .ew_resize,
+        .top_left, .bottom_right => .nwse_resize,
+        .top_right, .bottom_left => .nesw_resize,
+    };
+}
+
+/// The drag region `hit` is in: the nearest node above with `window_drag`,
+/// unless a control comes first, which keeps its press.
+fn dragRegion(tree: *const ui.MountTree, hit: MountId) bool {
+    var cur = hit;
+    var guard: usize = 0;
+    while (guard < 64) : (guard += 1) {
+        if (tree.propOf(cur, .window_chrome)) |v| return v.u32_val == @backingInt(Chrome.drag);
+        if (tree.getPropsConst(cur)) |np| if (np.actionable) return false;
+        cur = parentOf(tree, cur) orelse return false;
+    }
+    return false;
+}
+
+/// A press on the window's frame drawn by the view: an edge resizes, a drag
+/// region moves, a double click there maximises or restores, a right click
+/// shows the window menu. True when it took the press.
+pub fn chromePress(rt: anytype, hit: MountId, ev: ui.input_router.PointerEvent) !bool {
+    const w = rt.w9.window orelse return false;
+    const at = ev.position;
+    const button = ev.button;
+    const left = button == ui.input_router.PointerButton.left;
+    if (left) if (resizeEdge(rt, at)) |edge| {
+        releasePress(rt);
+        w.vtable.startResize(w.ctx, edge);
+        return true;
+    };
+    if (!hit.isValid() or !dragRegion(&rt.host.tree, hit)) return false;
+    releasePress(rt);
+    if (button == ui.input_router.PointerButton.right) {
+        w.vtable.showMenu(w.ctx, at);
+    } else if (left) {
+        // The window manager takes the first press for the move, so no
+        // click is counted: tell a double click by time and place.
+        const last = rt.w9.chrome_press;
+        const twice = last.at_ns != 0 and ev.timestamp_ns - last.at_ns <= 400 * ms and
+            @abs(at.x - last.pos.x) <= 4 and @abs(at.y - last.pos.y) <= 4;
+        rt.w9.chrome_press = if (twice) .{} else .{ .at_ns = @max(ev.timestamp_ns, 1), .pos = at };
+        if (twice) windowDo(rt, .maximize) else w.vtable.startMove(w.ctx);
+    }
+    return true;
+}
+
+fn releasePress(rt: anytype) void {
+    rt.host.input.releaseCapture();
+    rt.host.input.press.cancel();
 }
 
 // ---- range sliders ----
@@ -1923,6 +2047,10 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .repaint => {},
         .service => |call| try services.run(rt, call),
         .animate, .play, .stop_timeline, .burst => try rt.motion_host.runCommand(rt, c),
+        .window => |wc| switch (wc) {
+            .chrome => |what| windowDo(rt, what),
+            .title => |t| if (rt.w9.window) |w| w.vtable.setTitle(w.ctx, t),
+        },
         .theme => |t| {
             switch (t) {
                 .density => |d| rt.w9.theme.density = d,

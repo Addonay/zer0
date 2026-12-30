@@ -1454,6 +1454,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// Resolve the desired native mouse cursor shape for the current hover/capture/drag state.
         pub fn cursorShape(self: *const Self) ui.props.CursorShape {
             if (self.hasActiveDrag()) return .grabbing;
+            if (widgets_mod.edgeCursor(self)) |c| return c;
             const target = if (self.host.input.captured.isValid())
                 self.host.input.captured
             else
@@ -2102,6 +2103,8 @@ pub fn UiRuntime(comptime App: type) type {
                         return;
                     }
                     self.active_slider = ui.ids.MountId.invalid();
+                    // The window's frame drawn by the view: edges, drag regions.
+                    if (try widgets_mod.chromePress(self, out.hit, ev)) return;
                     // A press selects in a selectable label, or clears its selection.
                     if (try text_select.pointerDown(self, if (out.captured) out.captured_target else out.hit, out.local_point, out.clicks, ev.shift)) {
                         self.drag = .{};

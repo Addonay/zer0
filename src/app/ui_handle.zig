@@ -74,6 +74,8 @@ pub const Command = union(enum) {
     burst: struct { key: ui.Key, count: u16 },
     /// Density, text scale, solid surfaces or the app's own tokens.
     theme: ThemeCall,
+    /// Minimise, maximise, close or retitle the window.
+    window: WindowCall,
 
     pub fn deinit(self: Command, a: std.mem.Allocator) void {
         switch (self) {
@@ -92,6 +94,7 @@ pub const Command = union(enum) {
             .service => |c| c.destroy(),
             .animate => |c| freeKey(a, c.key),
             .burst => |c| freeKey(a, c.key),
+            .window => |c| if (c == .title) a.free(c.title),
             .theme => |c| if (c == .tokens) {
                 a.free(c.tokens.dark);
                 a.free(c.tokens.light);
@@ -105,6 +108,11 @@ pub const Command = union(enum) {
             else => {},
         }
     }
+};
+
+pub const WindowCall = union(enum) {
+    chrome: ui.widget.Chrome,
+    title: []u8,
 };
 
 pub const ThemeCall = union(enum) {
@@ -355,6 +363,26 @@ pub fn Ui(comptime Action: type) type {
 
         pub fn closeToasts(self: Self) void {
             self.core.push(.close_toasts);
+        }
+
+        /// Minimise the window the view is in.
+        pub fn minimizeWindow(self: Self) void {
+            self.core.push(.{ .window = .{ .chrome = .minimize } });
+        }
+
+        /// Maximise the window, or restore it when it is maximised.
+        pub fn toggleMaximize(self: Self) void {
+            self.core.push(.{ .window = .{ .chrome = .maximize } });
+        }
+
+        /// Ask the window to close, as its close button would: the app's
+        /// `onCloseRequested` still decides.
+        pub fn closeWindow(self: Self) void {
+            self.core.push(.{ .window = .{ .chrome = .close } });
+        }
+
+        pub fn setWindowTitle(self: Self, title: []const u8) void {
+            self.core.push(if (self.core.allocator.dupe(u8, title)) |t| .{ .window = .{ .title = t } } else |e| e);
         }
 
         /// How tightly the built-in widgets pack: row heights and paddings.
