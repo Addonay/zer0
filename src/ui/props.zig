@@ -43,9 +43,14 @@ pub const BadgeVariant = enum(u8) { neutral, accent, success, warning, destructi
 pub const ControlBehavior = enum(u8) { none, button, toggle, checkbox, radio, input, combobox, option, dialog, tab, slider, progress };
 pub const TextRole = enum(u8) { body, caption, title, heading1, heading2, heading3, mono, number };
 pub const TextWrap = enum(u8) { none, word, glyph };
-pub const TextAlign = enum(u8) { left, center, right };
+/// `start` and `end` follow the direction text runs in: `start` is the left
+/// edge left to right and the right edge right to left.
+pub const TextAlign = enum(u8) { left, center, right, start, end };
 pub const TextOverflow = enum(u8) { clip, ellipsis };
 pub const ScrollDirection = enum(u8) { vertical, horizontal, both };
+/// Which way text and rows run. `inherit` takes the parent's, and at the top
+/// the window's.
+pub const Direction = enum(u8) { inherit, ltr, rtl };
 pub const DividerAxis = enum(u8) { horizontal, vertical };
 pub const ImageFit = enum(u8) { contain, cover, fill, none };
 pub const GradientKind = enum(u8) { linear, radial, mesh };
@@ -113,6 +118,45 @@ pub const OptionalInsets = struct {
         };
     }
 };
+
+/// How a scroll area shows its bars.
+pub const ScrollbarMode = enum(u8) {
+    always,
+    /// Shown while scrolling or pointed at, faded out after a rest.
+    auto_hide,
+    /// Never shown; the area still scrolls by wheel, keys and touch.
+    hidden,
+
+    pub fn fromBits(b: u32) ScrollbarMode {
+        if (b & scrollbar_hidden != 0) return .hidden;
+        if (b & scrollbar_auto_hide != 0) return .auto_hide;
+        return .always;
+    }
+
+    pub fn toBits(self: ScrollbarMode) u32 {
+        return switch (self) {
+            .always => 0,
+            .auto_hide => scrollbar_auto_hide,
+            .hidden => scrollbar_hidden,
+        };
+    }
+};
+
+/// Bits of the `scrollbars` property.
+/// The bars fade out while the area is not scrolled or pointed at.
+pub const scrollbar_auto_hide: u32 = 1;
+/// No bars at all; the area still scrolls by wheel, keys and touch.
+pub const scrollbar_hidden: u32 = 2;
+
+/// Bits of the `input_flags` property.
+/// Pointer events handled here do not go on to the handlers of enclosing nodes.
+pub const input_stop_pointer: u32 = 1;
+/// Pointer events handled here skip the library's own reaction (click, focus, drag, scroll).
+pub const input_prevent_pointer: u32 = 2;
+/// Key events handled here do not go on to enclosing nodes' key handlers.
+pub const input_stop_key: u32 = 4;
+/// Key events handled here skip the library's own reaction and `onKeyEvent`.
+pub const input_prevent_key: u32 = 8;
 
 /// Bits of the `multiline` property.
 pub const multiline_no_wrap: u32 = 1;
@@ -283,6 +327,30 @@ pub const PropTag = enum(ids.PropId) {
     particles_d = 318,
     particles_color_a = 319,
     particles_color_b = 320,
+    /// Layout, input and lists. Numbered apart so other additions do not collide.
+    /// Where a child sits in its grid (`grid.Place.toRaw`).
+    grid_place = 400,
+    /// Left-to-right or right-to-left (`Direction`), inherited by children.
+    direction = 401,
+    /// Stays at the top (bit 1) or left (bit 2) edge of the scroll area it is
+    /// in while its parent is in view.
+    sticky = 402,
+    /// How a scroll area's bars look and behave (`scrollbar_*` bits).
+    scrollbars = 403,
+    /// Notched wheel scrolling glides (1) or jumps (2); 0 follows the window.
+    smooth_wheel = 404,
+    /// How the node's own pointer and key handlers pass events on (`input_*` bits).
+    input_flags = 405,
+    /// The keys a node's key handler takes (`node_input.KeyFilter`); absent takes all.
+    key_filter = 406,
+    /// Position in its set and the set's size, for assistive technology:
+    /// `(position << 32) | size`, position from 1. Rows of a virtual list.
+    set_position = 407,
+    /// The widths (or heights) at which a `View.adaptive` changes layout,
+    /// up to four, unused ones NaN.
+    adaptive_breaks = 408,
+    /// Of a `View.adaptive`: hysteresis in pixels, and 1 to go by height.
+    adaptive_how = 409,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -348,9 +416,25 @@ pub const PropTag = enum(ids.PropId) {
             .particles_d,
             .particles_color_a,
             .particles_color_b,
+            .scrollbars,
             => {
                 mask.insert(.paint);
             },
+            .sticky => {
+                mask.insert(.paint);
+                mask.insert(.composite);
+                mask.insert(.hit);
+            },
+            .grid_place, .direction => {
+                mask.insert(.measure);
+                mask.insert(.layout);
+                mask.insert(.paint);
+                mask.insert(.hit);
+                mask.insert(.semantics);
+            },
+            .smooth_wheel, .input_flags, .key_filter => {},
+            .set_position => mask.insert(.semantics),
+            .adaptive_breaks, .adaptive_how => {},
             .opacity, .translate_x, .translate_y, .scale, .rotation, .z_index => {
                 mask.insert(.composite);
                 mask.insert(.hit);

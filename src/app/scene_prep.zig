@@ -10,6 +10,9 @@ const gpu = @import("gpu");
 const renderer_mod = @import("../renderer/root.zig");
 const editing_mod = @import("editing.zig");
 const input_mod = @import("input.zig");
+const scrollbars = @import("scrollbars.zig");
+const input_host_mod = @import("input_host.zig");
+const sticky_mod = @import("sticky.zig");
 
 const LinearPremul = scene.color_space.LinearPremul;
 
@@ -449,6 +452,8 @@ pub const LabelCache = struct {
             .left => null,
             .center => .center,
             .right => .right,
+            .start => if (tree.isRtlAt(mount)) .right else null,
+            .end => if (tree.isRtlAt(mount)) null else .right,
         } else null;
 
         const wrap: renderer_mod.text_system.Wrap = switch (wrap_mode) {
@@ -676,6 +681,8 @@ pub const EmitContext = struct {
     label_selection: ?*const @import("text_select.zig").Selection = null,
     /// Motion options and `Ui` animations; null draws every value as given.
     motion: ?*motion_host_mod.MotionHost = null,
+    /// How scroll bars look under the pointer and over time; null draws them thin.
+    bars: ?*input_host_mod.InputHost = null,
 };
 
 /// Colours on their way to a new interaction state, and nodes on their way in.
@@ -786,6 +793,24 @@ pub fn emitTree(
 /// The renderer draws a rounded rectangle under rotation as its upright
 /// bounding box, so slanted strokes are laid down as a row of overlapping
 /// dots instead of one rotated bar.
+fn isDirectional(g: ui.widget.Glyph) bool {
+    return switch (g) {
+        .chevron_left, .chevron_right, .arrow_left, .arrow_right => true,
+        else => false,
+    };
+}
+
+/// The glyph pointing the other way across.
+pub fn mirrored(g: ui.widget.Glyph) ui.widget.Glyph {
+    return switch (g) {
+        .chevron_left => .chevron_right,
+        .chevron_right => .chevron_left,
+        .arrow_left => .arrow_right,
+        .arrow_right => .arrow_left,
+        else => g,
+    };
+}
+
 pub fn emitGlyph(
     snap: *scene.snapshot.SceneSnapshot,
     g: ui.widget.Glyph,
@@ -970,6 +995,12 @@ fn emitTreeWithTheme(
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
                 .enter_delay => enter_delay_ms = prop.value.f32_val,
+                .sticky => {
+                    const by = sticky_mod.shift(ec.tree, ec.scroll, ec.motions, mount);
+                    prop_tx += by.x;
+                    prop_ty += by.y;
+                },
+                .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter, .set_position, .adaptive_breaks, .adaptive_how => {},
                 else => {
                     if (@backingInt(prop.tag) >= @backingInt(ui.props.PropTag.animate)) has_motion = true;
                     const first = @backingInt(ui.props.PropTag.hover_background);
@@ -1614,7 +1645,9 @@ fn emitTreeWithTheme(
         const col = if (kind == .icon and !has_explicit_fg and !hn.isEnabled()) palette.text_disabled else fg_col;
         if (g == .spinner and !ec.reduce_motion) ec.looks.moving = true;
         const turn: f32 = if (g == .spinner and !ec.reduce_motion) @floatFromInt(@mod(@divFloor(ec.now_ns, 90 * std.time.ns_per_ms), 8)) else 0;
-        try emitGlyph(snap, g, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
+        // Pointing glyphs point the other way where things run right to left.
+        const shown = if (isDirectional(g) and ec.tree.isRtlAt(mount)) mirrored(g) else g;
+        try emitGlyph(snap, shown, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
     }
 
     if (kind == .input and ec.fields.getConst(mount) != null and ec.fields.getConst(mount).?.isMultiline()) {
@@ -1717,10 +1750,17 @@ fn emitTreeWithTheme(
         }
     }
     if (!has_nonzero_z or child_count <= 1) {
+        // Sticky children go last, so rows scrolling under them stay beneath.
+        var stuck = false;
         var child = hn.first_child;
         while (child != ui.hot_node.none_slot) {
             const cn = ec.tree.hot.items[child];
             const cm = ui.ids.MountId.init(child, cn.generation);
+            if (sticky_mod.isSticky(ec.tree, cm)) {
+                stuck = true;
+                child = cn.next_sibling;
+                continue;
+            }
             if (can_scroll_cull and cn.first_child == ui.hot_node.none_slot and
                 (cn.flags & ui.hot_node.HotNode.flag_portal) == 0 and
                 !hasTransformOrShadowProp(ec.tree, cm))
@@ -1736,6 +1776,15 @@ fn emitTreeWithTheme(
             }
             try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, false, palette);
             child = cn.next_sibling;
+        }
+        if (stuck) {
+            child = hn.first_child;
+            while (child != ui.hot_node.none_slot) {
+                const cn = ec.tree.hot.items[child];
+                const cm = ui.ids.MountId.init(child, cn.generation);
+                if (sticky_mod.isSticky(ec.tree, cm)) try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, false, palette);
+                child = cn.next_sibling;
+            }
         }
     } else {
         const ZItem = struct { mount: ui.ids.MountId, z: i32 };
@@ -1769,39 +1818,10 @@ fn emitTreeWithTheme(
 
     if (ec.motion) |mh| try mh.paintLeavingUnder(snap, mount);
 
-    if (is_scroll and scroll_max > 0 and hn.rect.size.height > 8) {
-        const vh = hn.rect.size.height;
-        const total_h = vh + scroll_max;
-        const thumb_h = @max(24.0, vh * (vh / total_h));
-        const thumb_y = (scroll_y / scroll_max) * (vh - thumb_h);
-        const track_x = @max(0.0, hn.rect.size.width - 7.0);
-        const track_rect = scene.geometry.Rect.init(track_x, 2.0, 4.0, @max(0.0, vh - 4.0));
-        const thumb_rect = scene.geometry.Rect.init(track_x, thumb_y, 4.0, thumb_h);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = track_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), mount);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = thumb_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb), mount);
-    }
-    if (is_scroll and !is_virtual and scroll_max_x > 0 and hn.rect.size.width > 8) {
-        const vw = hn.rect.size.width;
-        const total_w = vw + scroll_max_x;
-        const thumb_w = @max(24.0, vw * (vw / total_w));
-        const thumb_x = (scroll_x / scroll_max_x) * (vw - thumb_w);
-        const track_y = @max(0.0, hn.rect.size.height - 7.0);
-        const track_rect = scene.geometry.Rect.init(2.0, track_y, @max(0.0, vw - 4.0), 4.0);
-        const thumb_rect = scene.geometry.Rect.init(thumb_x, track_y, thumb_w, 4.0);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = track_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), mount);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = thumb_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb), mount);
+    if (is_scroll) {
+        const mode = scrollbars.modeOf(ec.tree, mount);
+        const look: scrollbars.Look = if (ec.bars) |b| b.barLook(mount, mode, scroll_x, scroll_y) else if (mode == .hidden) .{ .alpha = 0 } else .{};
+        try scrollbars.paint(snap, tx, clip_id, eff_id, mount, hn.rect.size, scroll_max, scroll_y, if (is_virtual) 0 else scroll_max_x, scroll_x, look, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb));
     }
 
     if (has_group) {

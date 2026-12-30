@@ -25,6 +25,8 @@ const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
+const input_host_mod = @import("input_host.zig");
+const adaptive_mod = @import("adaptive.zig");
 
 const types = @import("types.zig");
 const log = std.log.scoped(.zer0);
@@ -206,6 +208,8 @@ pub fn UiRuntime(comptime App: type) type {
         window_focused: bool = true,
         /// The selection in a selectable label, at most one per window.
         label_selection: text_select.Selection = .{},
+        /// Scroll bars, scrolling keys, wheel glides, touch scrolling.
+        input_host: input_host_mod.InputHost,
 
         pub fn create(
             allocator: std.mem.Allocator,
@@ -384,6 +388,11 @@ pub fn UiRuntime(comptime App: type) type {
             self.caret_blink = .{};
             self.window_focused = true;
             self.label_selection = .{};
+            self.input_host = input_host_mod.InputHost.init(allocator);
+            errdefer self.input_host.deinit();
+            if (@hasDecl(App, "smooth_wheel")) self.input_host.smooth_default = App.smooth_wheel;
+            // `pub const direction = .rtl;` lays out the whole window right to left.
+            if (@hasDecl(App, "direction")) self.host.tree.setDefaultRtl(@as(ui.props.Direction, App.direction) == .rtl);
 
             self.loadDefaultFonts();
             self.window_scope = (try self.scopes.createRoot()).id;
@@ -451,6 +460,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.labels.deinit();
             self.text.deinit();
             self.renderer.deinit();
+            self.input_host.deinit();
             self.motion_host.deinit();
             self.motions.deinit();
             self.scheduler.deinit(self.graph);
@@ -738,11 +748,11 @@ pub fn UiRuntime(comptime App: type) type {
             return true;
         }
 
-        const RecorderCtx = struct {
+        pub const RecorderCtx = struct {
             alloc: std.mem.Allocator,
             pending: std.AutoHashMapUnmanaged(PendingActionKey, Action) = .empty,
 
-            fn record(raw: ?*anyopaque, node_index: u32, event: ui.descriptor.HandlerEvent, bytes: []const u8) anyerror!void {
+            pub fn record(raw: ?*anyopaque, node_index: u32, event: ui.descriptor.HandlerEvent, bytes: []const u8) anyerror!void {
                 const rc: *@This() = @ptrCast(@alignCast(raw.?));
                 var act: Action = undefined;
                 if (comptime @hasDecl(Action, "fromRawBytes")) {
@@ -802,6 +812,13 @@ pub fn UiRuntime(comptime App: type) type {
                     errdefer fh.deinit();
                     try fh.buildFromF32(rh);
                     try pending_fenwicks.append(self.allocator, .{ .mount = vm, .fh = fh });
+                } else if (svl.estimated) {
+                    // Measured heights stay while the row count does.
+                    if (self.virtual_host.fenwicks.getPtr(vm)) |old| if (old.count() == svl.item_count) continue;
+                    var fh = ui.virtual_list.FenwickHeights.init(self.allocator);
+                    errdefer fh.deinit();
+                    try virtual_host_mod.buildEstimated(&self.virtual_host, vm, &fh, svl);
+                    try pending_fenwicks.append(self.allocator, .{ .mount = vm, .fh = fh });
                 }
             }
             if (pending_fenwicks.items.len > 0) {
@@ -830,9 +847,14 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
             var pf_cursor: usize = 0;
+            const first_registered = self.virtual_host.lists.items.len;
             for (staged.virtual_lists.items) |svl| {
                 const vm = self.staged_to_mount.get(svl.node_index) orelse continue;
-                const is_var = svl.row_heights != null;
+                const is_var = svl.row_heights != null or svl.estimated;
+                const kept_fenwick: ?*ui.virtual_list.FenwickHeights = if (svl.estimated and (pf_cursor >= pending_fenwicks.items.len or !pending_fenwicks.items[pf_cursor].mount.eql(vm)))
+                    self.virtual_host.fenwicks.getPtr(vm)
+                else
+                    null;
                 var entry: virtual_host_mod.VirtualListEntry = .{
                     .mount = vm,
                     .item_count = svl.item_count,
@@ -849,10 +871,15 @@ pub fn UiRuntime(comptime App: type) type {
                     .reveal_seq_source = svl.reveal_seq_source,
                     .reveal_on_resize = svl.reveal_on_resize,
                     .dirty = true,
+                    .estimated = svl.estimated,
+                    .follow_end = svl.follow_end,
+                    .row_key_fn = svl.row_key_fn,
                 };
                 virtual_host_mod.preserveExistingState(self.virtual_host.backup_lists.items, &entry);
                 const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, vm);
-                const total_h: f32 = if (is_var) blk: {
+                const total_h: f32 = if (kept_fenwick) |fh|
+                    @floatCast(fh.totalHeight() + insets.top + insets.bottom)
+                else if (is_var) blk: {
                     const th = pending_fenwicks.items[pf_cursor].fh.totalHeight();
                     pf_cursor += 1;
                     break :blk @floatCast(th + insets.top + insets.bottom);
@@ -885,7 +912,10 @@ pub fn UiRuntime(comptime App: type) type {
                 self.virtual_host.fenwicks.putAssumeCapacity(pf.mount, pf.fh);
             }
             pending_fenwicks_committed = true;
+            // Rows changed under the view: keep it on the row it showed.
+            virtual_host_mod.afterRegister(self, first_registered);
 
+            try virtual_host_mod.registerGrids(self, staged, owner_scope_mount);
             if (owner_scope_mount == null) {
                 self.canvases.clearRetainingCapacity();
             }
@@ -1172,7 +1202,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Prepare an infallible action-map swap for `owner` BEFORE mutating the
         /// live tree (prevents half-cleared action maps on OOM).
-        fn prepareScopeActionSwap(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) !void {
+        pub fn prepareScopeActionSwap(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) !void {
             self.reusable_to_remove.clearRetainingCapacity();
             var it = self.actions.keyIterator();
             while (it.next()) |kp| {
@@ -1188,7 +1218,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        fn applyPreparedScopeActions(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) void {
+        pub fn applyPreparedScopeActions(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) void {
             for (self.reusable_to_remove.items) |k| {
                 _ = self.actions.remove(k);
                 _ = self.action_owner.remove(k.mount);
@@ -1338,9 +1368,10 @@ pub fn UiRuntime(comptime App: type) type {
 
                 const eff = virtual_host_mod.VirtualHost.resolveSelectionAndReveal(self.graph, vl);
                 const max_s = @max(0.0, total_h - view_h);
-                const raw_scroll_y = self.scroll.getOffset(vl.mount);
+                // A list that follows its end stays there as it grows.
+                const raw_scroll_y = if (virtual_host_mod.following(vl, self.scroll.getOffset(vl.mount))) max_s else self.scroll.getOffset(vl.mount);
                 var scroll_y = std.math.clamp(raw_scroll_y, 0.0, max_s);
-                if (@abs(scroll_y - raw_scroll_y) > 0.01) {
+                if (@abs(scroll_y - self.scroll.getOffset(vl.mount)) > 0.01) {
                     if (self.scroll.offsets.getPtr(vl.mount)) |op| {
                         op.* = scroll_y;
                     } else {
@@ -1403,7 +1434,10 @@ pub fn UiRuntime(comptime App: type) type {
                     try self.host.staged.begin(self.host.reconciler.nextEpoch());
                     errdefer self.host.staged.end();
                     for (range.start..range.end) |row_idx| {
+                        const first_node = self.host.staged.nodes.items.len;
                         try vl.build_row_fn(vl.ctx, &self.host.staged, self.graph, @ptrCast(&diag), 0, row_idx, &rctx, RecorderCtx.record);
+                        // Screen readers hear "row 5 of 10,000", not "row 5 of 12".
+                        try virtual_host_mod.tagRowNodes(&self.host.staged, first_node, row_idx, vl.item_count);
                         self.stats.virtual_row_builds += 1;
                         self.virtual_host.row_builds += 1;
                     }
@@ -1438,6 +1472,34 @@ pub fn UiRuntime(comptime App: type) type {
                 if (try self.virtual_host.updateOffsets(&self.host.tree, vl, range.start, range.end, scroll_y, insets.top)) {
                     self.needs_paint = true;
                 }
+                virtual_host_mod.noteAnchor(&self.virtual_host, vl, scroll_y, max_s, insets.top);
+                try virtual_host_mod.tellVisible(self, vl, scroll_y, inner_h, insets.top);
+            }
+        }
+
+        /// Lay out the window right to left or left to right, for nodes with
+        /// no `direction` of their own up the tree. Everything that follows it
+        /// is laid out and shaped again.
+        pub fn setDefaultDirection(self: *Self, dir: ui.props.Direction) void {
+            self.host.tree.setDefaultRtl(dir == .rtl);
+            self.needs_paint = true;
+        }
+
+        /// Scroll a list that builds only what is in sight so that row
+        /// `index` shows as `alignment` asks. A list of measured rows aims
+        /// again once the row is built and has its height.
+        pub fn scrollToIndex(self: *Self, mount: ui.ids.MountId, index: usize, alignment: ui.virtual_list.ScrollAlign) !void {
+            for (self.virtual_host.lists.items) |*vl| {
+                if (!vl.mount.eql(mount)) continue;
+                const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, mount);
+                const view_h = virtual_host_mod.constrainedViewHeight(&self.host.tree, mount, self.host.viewport.height);
+                const t = virtual_host_mod.offsetForIndex(&self.virtual_host, vl, index, alignment, self.scroll.getOffset(mount), view_h, insets.top, insets.bottom);
+                try self.scroll.offsets.put(self.allocator, mount, t);
+                self.scroll.scroll_events += 1;
+                vl.at_end = false;
+                if (vl.estimated) vl.scroll_request = .{ .index = index, .alignment = alignment };
+                self.needs_paint = true;
+                return;
             }
         }
 
@@ -1569,7 +1631,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         /// Resolve the desired native mouse cursor shape for the current hover/capture/drag state.
-        pub fn cursorShape(self: *const Self) ui.props.CursorShape {
+        pub fn cursorShape(self: *Self) ui.props.CursorShape {
             if (self.hasActiveDrag()) return .grabbing;
             const target = if (self.host.input.captured.isValid())
                 self.host.input.captured
@@ -1585,6 +1647,18 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
             const kind = hn.kindId();
+            if (kind == .label or kind == .heading) {
+                // A hand over a link in rich text, a text cursor over text
+                // that can be selected.
+                if (text_select.hasLinks(&self.host.tree, target)) {
+                    if (self.displayed_snap) |*snap| {
+                        if (scene.picking.screenToMountLocal(snap, target, self.pointer.x, self.pointer.y)) |p| {
+                            if (text_select.linkAt(self, target, core.geometry.Point.init(@floatCast(p.x), @floatCast(p.y))) != null) return .pointer;
+                        }
+                    }
+                }
+                if (text_select.isSelectable(&self.host.tree, target)) return .text;
+            }
             if (!hn.isEnabled()) {
                 return switch (kind) {
                     .button, .option_row, .checkbox, .toggle_switch, .radio, .slider, .tab, .input, .control => .not_allowed,
@@ -1733,7 +1807,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Deliver a control's new value inside its action. The HMR host only
         /// holds opaque guest actions, so it forwards the value to the guest.
-        fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
+        pub fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
             if (comptime @hasDecl(App, "forwardPayload")) return self.runHook(void, App.forwardPayload, .{ &self.app, act, value });
             try self.deliverAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
@@ -1942,6 +2016,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handlePointerLeave(self: *Self) void {
             const prev = self.host.input.hovered;
             widgets_mod.hideTip(self);
+            self.input_host.pointerLeft(self) catch {};
             if (self.host.input.onPointerLeave()) {
                 if (prev.isValid()) _ = self.dispatchAction(prev, .pointer_leave) catch {};
                 self.needs_paint = true;
@@ -2111,6 +2186,14 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Text and pictures inside a control are part of it: a press on them is
         /// one on the control.
+        /// What the pointer at `pos` is over, as `handlePointer` would route it:
+        /// nothing behind a modal surface, and the control around text in it.
+        pub fn hoverTargetAt(self: *Self, pos: core.geometry.Point) ui.ids.MountId {
+            const hit = self.resolveDisplayedHit(pos) orelse return ui.ids.MountId.invalid();
+            if (widgets_mod.blockedByModal(self, hit.mount.id)) return ui.ids.MountId.invalid();
+            return self.controlAround(hit, pos).mount.id;
+        }
+
         fn controlAround(self: *Self, hit: ui.hit_test.HitResult, at: core.geometry.Point) ui.hit_test.HitResult {
             const tree = &self.host.tree;
             const start = tree.resolveConst(hit.mount.id) orelse return hit;
@@ -2139,7 +2222,8 @@ pub fn UiRuntime(comptime App: type) type {
             const prev_cap = self.host.input.captured;
             const prev_focus = self.host.focus.current();
             if (ev.kind == .down) self.keyboard_focus_visible = false;
-            self.last_input_key = false;
+            // A pick made because content moved is not the person using the mouse.
+            if (!self.input_host.synthetic) self.last_input_key = false;
             self.pointer = ev.position;
             if (ev.kind == .down or ev.kind == .wheel) widgets_mod.hideTip(self);
             if (self.displayed_snap == null) return;
@@ -2152,7 +2236,10 @@ pub fn UiRuntime(comptime App: type) type {
             if (resolved) |hit| if (widgets_mod.blockedByModal(self, hit.mount.id)) {
                 resolved = null;
             };
+            const raw_hit = if (resolved) |r| r.mount.id else ui.ids.MountId.invalid();
             if (resolved) |hit| resolved = self.controlAround(hit, ev.position);
+            // Scroll bars, finger scrolling and nodes' own handlers come first.
+            if (try self.input_host.pointerFirst(self, ev, raw_hit, if (resolved) |r| r.mount.id else ui.ids.MountId.invalid())) return;
             const cap_local: ?core.geometry.Point = if (self.host.input.captured.isValid()) blk: {
                 const pt = scene.picking.screenToMountLocal(&self.displayed_snap.?, self.host.input.captured, ev.position.x, ev.position.y) orelse break :blk null;
                 break :blk core.geometry.Point.init(pt.x, pt.y);
@@ -2201,7 +2288,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .down => {
                     if (out.aux_button >= ui.input_router.PointerButton.back) {
                         if (@hasDecl(App, "onAuxButton")) {
-                            try self.app.onAuxButton(out.aux_button, true);
+                            _ = try self.runHook(void, App.onAuxButton, .{ &self.app, out.aux_button, true });
                             _ = try self.graph.flushBindings();
                             self.needs_paint = true;
                         }
@@ -2249,7 +2336,9 @@ pub fn UiRuntime(comptime App: type) type {
                     if (out.hover_entered.isValid()) {
                         _ = try self.dispatchAction(out.hover_entered, .pointer_enter);
                     }
-                    if (out.hover_left.isValid() or out.hover_entered.isValid()) {
+                    // Menus follow the pointer only when it really moves, so
+                    // one opening under a still pointer keeps the keyboard's item.
+                    if ((out.hover_left.isValid() or out.hover_entered.isValid()) and !self.input_host.synthetic) {
                         try widgets_mod.hoverChanged(self, self.host.input.hovered);
                     }
                     if (self.active_slider.isValid() and self.host.input.captured.eql(self.active_slider)) {
@@ -2311,7 +2400,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .up => {
                     if (out.aux_button >= ui.input_router.PointerButton.back) {
                         if (@hasDecl(App, "onAuxButton")) {
-                            try self.app.onAuxButton(out.aux_button, false);
+                            _ = try self.runHook(void, App.onAuxButton, .{ &self.app, out.aux_button, false });
                             _ = try self.graph.flushBindings();
                             self.needs_paint = true;
                         }
@@ -2336,7 +2425,7 @@ pub fn UiRuntime(comptime App: type) type {
                             }
                         }
                         if (@hasDecl(App, "onMiddleClick")) {
-                            try self.app.onMiddleClick(out.middle_activated);
+                            _ = try self.runHook(void, App.onMiddleClick, .{ &self.app, out.middle_activated });
                             _ = try self.graph.flushBindings();
                             self.needs_paint = true;
                         }
@@ -2386,6 +2475,7 @@ pub fn UiRuntime(comptime App: type) type {
                         self.needs_paint = true;
                         return;
                     }
+                    if (try self.input_host.smoothWheel(self, out.hit, ev)) return;
                     var consumed_y: f32 = 0;
                     if (ev.wheel_dy != 0) {
                         consumed_y = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
@@ -2409,16 +2499,21 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
+        pub fn handleKey(self: *Self, raw: ui.input_router.KeyEvent) !void {
+            // Left and Right follow the way the focused widget runs; nodes'
+            // own handlers and text get the keys as pressed.
+            const ev = self.input_host.mirrorKey(self, raw);
             if (ev.down) {
                 self.last_input_key = true;
                 if (self.tip.visible) {
                     widgets_mod.hideTip(self);
                     if (ev.code == .escape) return;
                 }
+                // The focused node's own key handlers come before the library's.
+                if (!self.isComposing() and try self.input_host.nodeKey(self, raw)) return;
                 // Arrow keys move a focused `drag` node between its stops.
                 if (!self.isComposing() and try self.motion_host.handleKey(self, ev)) return;
-            }
+            } else if (!self.isComposing() and try self.input_host.nodeKey(self, raw)) return;
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
                     if (try self.runHook(bool, App.onKeyEvent, .{ &self.app, ev })) {
@@ -2507,6 +2602,9 @@ pub fn UiRuntime(comptime App: type) type {
                 },
             };
 
+            // The Menu key and Shift+F10 open the focused node's context menu.
+            if (try self.input_host.contextMenuKey(self, ev)) return;
+
             // Never let Space activate or scroll a focused text input; Wio `.char`
             // delivers `' '` exactly once when text input is enabled.
             if (ev.code == .space and self.isInputFocused()) return;
@@ -2548,7 +2646,11 @@ pub fn UiRuntime(comptime App: type) type {
                 return;
             }
             const focused = self.host.focus.current();
-            if (!focused.isValid()) return;
+            if (!focused.isValid()) {
+                // With nothing focused, keys scroll the area under the pointer.
+                _ = try self.input_host.key(self, focused, ev);
+                return;
+            }
             if (self.host.tree.resolveConst(focused)) |fhn| {
                 if (fhn.isEnabled() and fhn.kindId() == .slider) {
                     const cfg = self.readSliderConfig(focused);
@@ -2594,22 +2696,7 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                 }
             }
-            if (input_mod.ScrollController.nearestScrollAncestor(&self.host.tree, focused)) |sm| {
-                const delta: ?f32 = switch (ev.code) {
-                    .arrow_down => 40.0,
-                    .arrow_up => -40.0,
-                    .page_down => 120.0,
-                    .page_up => -120.0,
-                    .home => -self.scroll.getOffset(sm),
-                    .end => self.scroll.maxScrollFor(&self.host.tree, &self.motions, sm) - self.scroll.getOffset(sm),
-                    else => null,
-                };
-                if (delta) |d| {
-                    _ = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, sm, d);
-                    self.stats.scroll_events = self.scroll.scroll_events;
-                    self.needs_paint = true;
-                }
-            }
+            _ = try self.input_host.key(self, focused, ev);
         }
 
         /// The published semantic snapshot as `zer0.os` accessibility nodes,
@@ -2825,7 +2912,9 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.pending_reveal_focus and self.host.focus.current().isValid()) _ = try widgets_mod.revealInList(self, self.host.focus.current());
             if (self.pending_reveal.isValid()) _ = try widgets_mod.revealInList(self, self.pending_reveal);
             try self.motion_host.beginFrame(self, now.ns, self.motions.prefs.reduce_motion);
+            try self.input_host.tick(self, now.ns);
             try self.syncVirtualLists();
+            try virtual_host_mod.syncGrids(self);
             try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
             self.stats.text_reshapes = self.labels.text_reshapes;
 
@@ -2836,6 +2925,25 @@ pub fn UiRuntime(comptime App: type) type {
             const root_dirty = if (self.host.tree.resolveConst(self.host.tree.root_id)) |r| r.dirtySet() else core.flags.DirtySet.empty;
             const needs_layout = root_dirty.contains(.measure) or root_dirty.contains(.layout) or self.host.layout.stats.layout_runs == 0;
             if (needs_layout) {
+                try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+                self.scroll.invalidateExtents();
+            }
+            // Rows of lists built at their natural height get measured; if that
+            // changes which rows are in sight, build and lay them out again.
+            if (try virtual_host_mod.measureRows(self)) {
+                try self.syncVirtualLists();
+                try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
+                try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+                self.scroll.invalidateExtents();
+                _ = try virtual_host_mod.measureRows(self);
+            }
+            // A container that chose its layout by its size and got another
+            // size builds again, before anything is drawn.
+            if (try adaptive_mod.check(self)) {
+                try self.flushDirtyScopes();
+                try self.syncVirtualLists();
+                try virtual_host_mod.syncGrids(self);
+                try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
                 self.scroll.invalidateExtents();
             }
@@ -2921,6 +3029,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .reduce_motion = self.motions.prefs.reduce_motion,
                 .label_selection = &self.label_selection,
                 .motion = &self.motion_host,
+                .bars = &self.input_host,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);
@@ -2942,6 +3051,8 @@ pub fn UiRuntime(comptime App: type) type {
                 try scene_prep.emitTree(&ec, &snap, pm, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, true);
             }
             try widgets_mod.paintTip(self, &ec, &snap);
+            // A fading bar, a wheel glide or held paging draws the next frame too.
+            if (self.input_host.animating) self.looks.moving = true;
 
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);

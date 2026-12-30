@@ -103,6 +103,7 @@ test {
     _ = @import("tests/text_editing.zig");
     _ = @import("tests/motion.zig");
     _ = @import("tests/authoring.zig");
+    _ = @import("tests/layout.zig");
     _ = os;
     _ = testing;
 }

@@ -1325,7 +1325,22 @@ const TestAction = union(enum) {
     go,
     stop: u32,
     back,
+    pointer: view.PointerInfo,
+    key: view.KeyInfo,
+    range: @import("virtual_list.zig").ListRange,
 };
+
+fn testCell(_: *u8, v: *view.View(TestAction), row: usize, col: usize) anyerror!void {
+    try v.label(.t, if (row == 0) "Head" else if (col == 0) "Side" else "Cell", .{});
+}
+
+fn testFits(_: *u8, v: *view.View(TestAction), layout: usize) anyerror!void {
+    _ = if (layout == 0) try v.column(.box, .{}) else try v.row(.box, .{});
+}
+
+fn testMessage(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
+    try v.label(i, "Message", .{ .wrap = .word });
+}
 
 fn testRow(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
     var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size", .width = .{ .px = 80 } } }, .index = i, .activate = .go });
@@ -1413,6 +1428,17 @@ fn testBuild(v: *view.View(TestAction)) !void {
         else => return err,
     };
     try v.commandPalette(.palette, .{});
+    // Layout, input and lists.
+    var cells = try v.grid(.cells, .{ .columns = .{ .tracks = &.{ .px(80), .fr(1), .minmax(.{ .px = 40 }, .auto) } }, .auto_rows = &.{.px(20)}, .gap = 4, .row_gap = 2 });
+    try cells.label(.wide, "Wide", .{});
+    try cells.place(.{ .column_span = 2 });
+    _ = try cells.panel(.placed, .{ .column = -2, .row = 2, .row_span = 2, .sticky = true });
+    try cells.on(.{ .pointer_down = .to(.pointer), .pointer_move = .to(.pointer), .key_down = .to(.key), .keys = &.{.enter}, .prevent_default = true });
+    _ = try v.interactive(.pad, .{ .direction = .rtl }, .{ .accessible_name = "Pad", .on = .{ .pointer_enter = .to(.pointer), .pointer_leave = .to(.pointer) } });
+    try v.adaptive(.fits, .{ .breakpoints = &.{ 200, 400 }, .hysteresis = 4 }, &ctx, testFits);
+    try v.virtualGrid(.sheet, .{ .rows = 100, .columns = 10, .sticky_rows = 1, .sticky_columns = 1, .row_heights = &.{30}, .accessible_name = "Sheet" }, &ctx, testCell);
+    try v.virtualList(.chat, .{ .rows = .{ .estimated = .{ .count = 10, .height = 30 } }, .follow_end = true, .visible = .to(.range) }, &ctx, testMessage);
+    _ = try v.scroll(.bars, .{ .scrollbars = .auto_hide, .smooth_wheel = true });
 }
 
 test "every widget builds, closed and open" {

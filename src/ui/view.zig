@@ -18,6 +18,7 @@ const owner_mod = @import("owner.zig");
 const commands_mod = @import("commands.zig");
 const widgets = @import("widgets.zig");
 const rich_text = @import("rich_text.zig");
+const node_input = @import("node_input.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -122,6 +123,49 @@ pub const ContainerOptions = struct {
     loop: ?motion_spec.Loop = null,
     /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
     scroll_motion: ?motion_spec.ScrollMotion = null,
+    /// Where it sits in the `grid` it is a child of. Lines count from 1;
+    /// negative ones from the end. Null lets the grid place it.
+    column: ?i16 = null,
+    row: ?i16 = null,
+    column_span: u16 = 1,
+    row_span: u16 = 1,
+    /// Which way its rows and text run. `inherit` takes the parent's.
+    direction: props_mod.Direction = .inherit,
+    /// Stay at the top edge of the scroll area it is in while its parent is in
+    /// view, pushed away by the parent's end: a section header in a list.
+    sticky: bool = false,
+    /// For a scroll area: whether its bars always show, hide at rest, or never show.
+    scrollbars: props_mod.ScrollbarMode = .always,
+    /// For a scroll area: whether a notched wheel glides (true) or jumps
+    /// (false). Null follows the app (`pub const smooth_wheel` on it), which
+    /// jumps unless it says otherwise.
+    smooth_wheel: ?bool = null,
+};
+
+pub const grid_mod = @import("grid.zig");
+pub const Track = grid_mod.Track;
+pub const Template = grid_mod.Template;
+pub const GridPlace = grid_mod.Place;
+
+/// A grid's tracks and spacing; the rest of its box is `container`.
+pub const GridOptions = struct {
+    /// The columns: `.{ .count = 3 }`, `.{ .tracks = &.{ .px(120), .fr(1) } }`,
+    /// or `.autoFill(&.{ .minmax(.{ .px = 160 }, .{ .fr = 1 }) })`.
+    columns: grid_mod.Template = .none,
+    rows: grid_mod.Template = .none,
+    /// Size of the rows (columns) made for children past the template.
+    auto_rows: []const grid_mod.Track = &.{},
+    auto_columns: []const grid_mod.Track = &.{},
+    /// The order children without a place fill the cells in.
+    flow: grid_mod.Flow = .row,
+    gap: f32 = 0,
+    /// Space between columns, and between rows. Null takes `gap`.
+    column_gap: ?f32 = null,
+    row_gap: ?f32 = null,
+    /// Where children sit horizontally in their cells. Vertically is
+    /// `container.align_items`.
+    justify_items: grid_mod.ItemAlign = .stretch,
+    container: ContainerOptions = .{},
 };
 
 pub const motion_spec = @import("motion_spec.zig");
@@ -302,8 +346,14 @@ pub fn InteractiveActions(comptime Action: type) type {
         hover_leave: ?Action = null,
         /// Sent with the stop index when a `drag` comes to rest at a stop.
         drag_settled: ?payload.Handler(Action, u32) = null,
+        /// Its own pointer and key handlers, with the point in its coordinates.
+        on: node_input.NodeHandlers(Action) = .{},
     };
 }
+
+pub const PointerInfo = node_input.PointerInfo;
+pub const KeyInfo = node_input.KeyInfo;
+pub const NodeHandlers = node_input.NodeHandlers;
 
 pub fn CheckboxOptions(comptime Action: type) type {
     return struct {
@@ -827,6 +877,12 @@ pub fn View(comptime Action: type) type {
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             try self.applyStates(node_idx, opts.states, opts.transition_ms);
             try self.applyMotion(node_idx, opts);
+            const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
+            if (!at.isDefault()) try self.staged.addProp(node_idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
+            if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
+            if (opts.sticky) try self.staged.addProp(node_idx, .{ .tag = .sticky, .value = .{ .u32_val = 1 } });
+            if (opts.scrollbars != .always) try self.staged.addProp(node_idx, .{ .tag = .scrollbars, .value = .{ .u32_val = opts.scrollbars.toBits() } });
+            if (opts.smooth_wheel) |glide| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (glide) 1 else 2 } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
         }
 
@@ -983,9 +1039,9 @@ pub fn View(comptime Action: type) type {
         }
 
         /// Give the widget added last a built-in reaction.
-        pub fn reaction(self: *Self, on: props_mod.PropTag, intent: widget.Intent) !void {
+        pub fn reaction(self: *Self, when: props_mod.PropTag, intent: widget.Intent) !void {
             const idx = self.lastIndex() orelse return;
-            try self.addLateProp(idx, .{ .tag = on, .value = .{ .intent = intent } });
+            try self.addLateProp(idx, .{ .tag = when, .value = .{ .intent = intent } });
         }
 
         /// Add a property to a node that already has children or later siblings.
@@ -1199,7 +1255,40 @@ pub fn View(comptime Action: type) type {
             if (actions.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
             if (actions.hover_leave) |act| try self.recordAction(idx, .pointer_leave, act);
             if (actions.drag_settled) |h| try self.recordAction(idx, .value_change, h.action);
+            try self.stageHandlers(idx, actions.on);
             return child_w;
+        }
+
+        /// Give the widget added last its own pointer and key handlers. See
+        /// `NodeHandlers` for how events pass between nested handlers.
+        pub fn on(self: *Self, handlers: node_input.NodeHandlers(Action)) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            try self.stageHandlers(idx, handlers);
+        }
+
+        fn stageHandlers(self: *Self, idx: u32, h: node_input.NodeHandlers(Action)) !void {
+            if (!h.hasPointer() and !h.hasKey()) return;
+            inline for (.{
+                .{ "pointer_down", descriptor.HandlerEvent.pointer_down },
+                .{ "pointer_move", descriptor.HandlerEvent.pointer_move },
+                .{ "pointer_up", descriptor.HandlerEvent.pointer_up },
+                .{ "pointer_enter", descriptor.HandlerEvent.pointer_enter_at },
+                .{ "pointer_leave", descriptor.HandlerEvent.pointer_leave_at },
+                .{ "key_down", descriptor.HandlerEvent.key_down },
+                .{ "key_up", descriptor.HandlerEvent.key_up },
+            }) |pair| {
+                if (@field(h, pair[0])) |handler| try self.recordAction(idx, pair[1], handler.action);
+            }
+            try self.addLateProp(idx, .{ .tag = .input_flags, .value = .{ .u32_val = h.flags() } });
+            if (h.keys.len > 0) {
+                const raw = node_input.KeyFilter.encode(h.keys) catch {
+                    self.diagnostic.clear();
+                    self.diagnostic.setMessage("a key handler takes at most {d} keys", .{node_input.max_filter_keys});
+                    return error.CapacityExceeded;
+                };
+                try self.addLateProp(idx, .{ .tag = .key_filter, .value = .{ .f32x4 = raw } });
+            }
         }
 
         pub fn checkbox(self: *Self, key: anytype, opts: CheckboxOptions(Action)) !void {
@@ -1656,6 +1745,98 @@ pub fn View(comptime Action: type) type {
             return self.scope(key, opts, ctx, WithOwner.build);
         }
 
+        /// A container that lays its children out in columns and rows.
+        ///
+        /// ```zig
+        /// var g = try v.grid(.cards, .{ .columns = .autoFill(&.{ .minmax(.{ .px = 160 }, .{ .fr = 1 }) }), .gap = 12 });
+        /// try g.label(.title, "Wide", .{});
+        /// try g.place(.{ .column_span = 2 });
+        /// ```
+        pub fn grid(self: *Self, key: anytype, opts: GridOptions) !Self {
+            const w = try self.emitContainer(.column, key, opts.container, .none);
+            var buf: [1024]u8 = undefined;
+            const bytes = grid_mod.encode(.{
+                .columns = opts.columns,
+                .rows = opts.rows,
+                .auto_columns = opts.auto_columns,
+                .auto_rows = opts.auto_rows,
+                .flow = opts.flow,
+                .gap = opts.gap,
+                .column_gap = opts.column_gap,
+                .row_gap = opts.row_gap,
+                .justify_items = opts.justify_items,
+            }, &buf) catch {
+                self.diagnostic.clear();
+                self.diagnostic.setMessage("grid {any} has more tracks than fit in 1 KiB", .{ids.normalizeKey(key)});
+                return error.CapacityExceeded;
+            };
+            self.staged.nodes.items[w.parent_index].grid_slice = try self.staged.copyString(bytes);
+            return w;
+        }
+
+        /// Put the widget added last at a place in the grid it is in, for
+        /// widgets whose options have no `column` and `row`.
+        pub fn place(self: *Self, at: grid_mod.Place) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            if (at.isDefault()) return;
+            try self.addLateProp(idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
+        }
+
+        pub const AdaptiveOptions = struct {
+            container: ContainerOptions = .{},
+            /// Widths at which the layout changes, smallest first, up to four.
+            /// The build gets how many of them the width reaches: 0 below the
+            /// first, 1 from the first to the second, and so on.
+            breakpoints: []const f32,
+            /// How far past a breakpoint the size has to go before the layout
+            /// changes, so a size resting near one does not flip back and forth.
+            hysteresis: f32 = 8,
+            /// Go by the height the container gets instead of the width.
+            by_height: bool = false,
+        };
+
+        /// A container that picks its layout by the room it gets rather than
+        /// the window's size: a container query. `build_fn` gets the index of
+        /// the layout to build (see `AdaptiveOptions.breakpoints`). It builds
+        /// again only when that index changes, in the same frame, before
+        /// anything is drawn. `ctx` must outlive the view, as for `scope`.
+        ///
+        /// ```zig
+        /// try v.adaptive(.card, .{ .breakpoints = &.{ 360, 720 }, .container = .{ .flex_grow = 1 } }, self, struct {
+        ///     fn build(app: *App, w: *View(Action), layout: usize) !void {
+        ///         var box = if (layout == 0) try w.column(.box, .{}) else try w.row(.box, .{});
+        ///         ...
+        ///     }
+        /// }.build);
+        /// ```
+        pub fn adaptive(
+            self: *Self,
+            key: anytype,
+            opts: AdaptiveOptions,
+            ctx: anytype,
+            comptime build_fn: fn (@TypeOf(ctx), *Self, usize) anyerror!void,
+        ) !void {
+            if (opts.breakpoints.len == 0 or opts.breakpoints.len > 4) {
+                self.diagnostic.clear();
+                self.diagnostic.setMessage("adaptive takes one to four breakpoints, {any} has {d}", .{ ids.normalizeKey(key), opts.breakpoints.len });
+                return error.InvalidRange;
+            }
+            var breaks: [4]f32 = @splat(std.math.nan(f32));
+            for (opts.breakpoints, 0..) |b, i| breaks[i] = b;
+            const Adapt = struct {
+                fn build(c: @TypeOf(ctx), w: *Self) anyerror!void {
+                    const path = w.staged.nodes.items[w.parent_index].path;
+                    const st = if (w.staged.widgets) |store| store.get(path) else widget.State{};
+                    try build_fn(c, w, if (st.has_value) @intCast(@max(st.value, 0)) else 0);
+                }
+            };
+            try self.scope(key, opts.container, ctx, Adapt.build);
+            const idx = self.lastIndex().?;
+            try self.addLateProp(idx, .{ .tag = .adaptive_breaks, .value = .{ .f32x4 = breaks } });
+            try self.addLateProp(idx, .{ .tag = .adaptive_how, .value = .{ .f32x4 = .{ @max(opts.hysteresis, 0), if (opts.by_height) 1 else 0, 0, 0 } } });
+        }
+
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.scrollWith(key, opts, .vertical);
         }
@@ -1677,7 +1858,17 @@ pub fn View(comptime Action: type) type {
                 uniform: struct { count: usize, height: f32 },
                 /// One height per row, copied during the call.
                 heights: []const f32,
+                /// `count` rows built at their natural height. `height` is the
+                /// guess for rows not yet built; each row is measured once built
+                /// and the guess corrected, keeping what is in sight still.
+                estimated: struct { count: usize, height: f32 },
             },
+            /// While scrolled to the end, stay at the end as rows are added or
+            /// grow, as a chat log does.
+            follow_end: bool = false,
+            /// Sent with the rows in sight whenever they change, to fetch
+            /// data around them.
+            visible: ?payload.Handler(Action, @import("virtual_list.zig").ListRange) = null,
             /// Extra rows built beyond each edge of the viewport.
             overscan: usize = 2,
             /// Id passed to `Key.item` for the selected row. Bind it so that moving
@@ -1739,7 +1930,10 @@ pub fn View(comptime Action: type) type {
                 .ctx = ctx,
                 .build_row_fn = Trampoline.call,
                 .reveal_on_resize = opts.reveal_on_resize,
+                .follow_end = opts.follow_end,
+                .row_key_fn = rowKeyFn(@TypeOf(ctx)),
             };
+            if (opts.visible) |h| try self.recordAction(idx, .scroll, h.action);
             switch (opts.rows) {
                 .uniform => |rows| {
                     entry.item_count = rows.count;
@@ -1749,6 +1943,11 @@ pub fn View(comptime Action: type) type {
                     entry.item_count = heights.len;
                     entry.row_height = if (heights.len > 0) @max(heights[0], 1.0) else 32.0;
                     entry.row_heights = try self.staged.copyF32Slice(heights);
+                },
+                .estimated => |rows| {
+                    entry.item_count = rows.count;
+                    entry.row_height = @max(rows.height, 1.0);
+                    entry.estimated = true;
                 },
             }
             if (opts.active_item) |item| switch (item) {
@@ -1767,6 +1966,101 @@ pub fn View(comptime Action: type) type {
                 .themed => {},
             }
             try self.staged.virtual_lists.append(self.staged.allocator, entry);
+        }
+
+        /// When `ctx` points to a type with `pub fn rowKey(self, index: usize) u64`,
+        /// returning a stable id for the item at `index`, a list keeps the row
+        /// in sight where it is when rows are inserted or removed above it.
+        fn rowKeyFn(comptime Ctx: type) ?descriptor.RowKeyFn {
+            const info = @typeInfo(Ctx);
+            if (info != .pointer) return null;
+            const T = info.pointer.child;
+            if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "rowKey")) return null;
+            return struct {
+                fn call(raw: ?*anyopaque, index: usize) u64 {
+                    const typed: Ctx = @ptrCast(@alignCast(raw.?));
+                    return T.rowKey(typed, index);
+                }
+            }.call;
+        }
+
+        pub const VirtualGridOptions = struct {
+            container: ContainerOptions = .{},
+            rows: usize,
+            columns: usize,
+            row_height: f32 = 28,
+            column_width: f32 = 100,
+            /// One height per row, or one width per column, copied during the call.
+            row_heights: ?[]const f32 = null,
+            column_widths: ?[]const f32 = null,
+            /// Leading rows and columns that stay in view while the rest
+            /// scrolls under them: table headers.
+            sticky_rows: usize = 0,
+            sticky_columns: usize = 0,
+            /// Extra rows and columns built beyond each edge of the view.
+            overscan_rows: usize = 2,
+            overscan_columns: usize = 1,
+            accessible_name: ?[]const u8 = null,
+        };
+
+        /// A grid that scrolls both ways and builds only the cells near the
+        /// view: a spreadsheet, a large table. `build_cell_fn` fills the cell
+        /// at a row and column; the cell is sized and placed for it. `ctx`
+        /// must outlive the view, as for `virtualList`.
+        pub fn virtualGrid(
+            self: *Self,
+            key: anytype,
+            opts: VirtualGridOptions,
+            ctx: anytype,
+            comptime build_cell_fn: fn (@TypeOf(ctx), *Self, usize, usize) anyerror!void,
+        ) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .scroll, .none);
+            self.staged.nodes.items[idx].role = .table;
+            if (opts.accessible_name) |n| self.staged.nodes.items[idx].accessible_name_slice = try self.staged.copyString(n);
+            try self.applyContainerOpts(idx, opts.container);
+            try self.staged.addProp(idx, .{ .tag = .scroll_direction, .value = .{ .scroll_dir_val = .both } });
+
+            const Trampoline = struct {
+                fn call(
+                    raw_ctx: ?*anyopaque,
+                    st: *descriptor.StagedTree,
+                    g: *reactive.Graph,
+                    diag_raw: *anyopaque,
+                    parent_idx: u32,
+                    row_idx: usize,
+                    col_idx: usize,
+                    rec_ctx: ?*anyopaque,
+                    rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
+                ) anyerror!void {
+                    const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
+                    var writer: Self = .{
+                        .staged = st,
+                        .graph = g,
+                        .diagnostic = typed_diag,
+                        .parent_index = parent_idx,
+                        .epoch = st.epoch,
+                        .recorder = .{ .ctx = rec_ctx, .record_fn = rec_fn },
+                    };
+                    try build_cell_fn(typed_ctx, &writer, row_idx, col_idx);
+                }
+            };
+            try self.staged.virtual_grids.append(self.staged.allocator, .{
+                .node_index = idx,
+                .rows = opts.rows,
+                .cols = opts.columns,
+                .row_height = @max(opts.row_height, 1),
+                .col_width = @max(opts.column_width, 1),
+                .row_heights = if (opts.row_heights) |h| try self.staged.copyF32Slice(h) else null,
+                .col_widths = if (opts.column_widths) |w| try self.staged.copyF32Slice(w) else null,
+                .sticky_rows = opts.sticky_rows,
+                .sticky_cols = opts.sticky_columns,
+                .overscan_rows = opts.overscan_rows,
+                .overscan_cols = opts.overscan_columns,
+                .ctx = ctx,
+                .build_cell_fn = Trampoline.call,
+            });
         }
 
         pub fn combobox(self: *Self, key: anytype, name: []const u8) !Self {

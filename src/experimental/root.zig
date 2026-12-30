@@ -18,7 +18,6 @@ pub const ui = struct {
     pub const toast = @import("ui/toast.zig");
     pub const tooltip = @import("ui/tooltip.zig");
     pub const tree_view = @import("ui/tree_view.zig");
-    pub const virtual_grid = @import("ui/virtual_grid.zig");
 };
 
 pub const reactive = struct {

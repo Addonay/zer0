@@ -2,8 +2,8 @@
 //! dynamic row heights and column widths, sticky header offsets, overscan
 //! clamping, and minimal-scroll cell reveal.
 const std = @import("std");
-const core = @import("../../core/root.zig");
-const virtual_list = @import("../../ui/virtual_list.zig");
+const core = @import("../core/root.zig");
+const virtual_list = @import("virtual_list.zig");
 
 pub const GridRange = struct {
     row_start: usize,

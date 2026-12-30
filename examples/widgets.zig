@@ -64,6 +64,9 @@ pub const Gallery = struct {
         paste,
         theme,
         link,
+        // Layout, input and lists.
+        pad: zer0.ui.node_input.PointerInfo,
+        toggle_rtl,
     };
 
     handle: ?zer0.Ui(Action) = null,
@@ -95,6 +98,8 @@ pub const Gallery = struct {
     asking: bool = false,
     deleted: u32 = 0,
     status: []const u8 = "Ready",
+    rtl: bool = false,
+    pad_at: [2]f32 = .{ 0, 0 },
 
     pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, options: Options) !Gallery {
         var g: Gallery = .{ .options = options, .version = try .create(graph, 0), .dark = !options.light };
@@ -189,6 +194,14 @@ pub const Gallery = struct {
             .paste => self.status = "Pasted",
             .theme => self.dark = !self.dark,
             .link => self.status = "Link followed",
+            .pad => |p| {
+                self.pad_at = .{ p.x, p.y };
+                self.status = "Pad pressed";
+            },
+            .toggle_rtl => {
+                self.rtl = !self.rtl;
+                if (self.handle) |h| h.setDirection(if (self.rtl) .rtl else .ltr);
+            },
         }
         try self.version.set(try self.version.get() +% 1);
     }
@@ -229,6 +242,7 @@ pub const Gallery = struct {
         try self.fields(&grid);
         try self.structure(&grid);
         try self.small(&grid);
+        try self.layoutAndLists(&grid);
 
         if (self.asking) try page.confirm(.ask, .{
             .title = "Delete “notes.txt”?",
@@ -455,7 +469,67 @@ pub const Gallery = struct {
             try c.label(.deleted, std.fmt.bufPrint(&buf, "Deleted {d} times", .{self.deleted}) catch "", .{ .color = .theme(.muted), .font_size = 13 });
         }
     }
+
+    fn layoutAndLists(self: *Gallery, grid: *zer0.View(Action)) !void {
+        var c = try section(grid, .layout, "Layout, input and lists");
+        try caption(&c, .grid_caption, "A grid that fits as many 90 px columns as it can");
+        var cards = try c.grid(.cards, .{ .columns = .autoFill(&.{.minmax(.{ .px = 90 }, .{ .fr = 1 })}), .gap = 6, .container = .{ .width = .{ .percent = 1 } } });
+        for (0..7) |i| {
+            var cell = try cards.column(i, .{ .padding = .all(8), .corner_radius = 6, .background = .theme(.surface_raised), .column_span = if (i == 0) 2 else 1 });
+            try cell.label(.t, if (i == 0) "Two wide" else "Card", .{ .font_size = 12 });
+        }
+
+        try caption(&c, .sticky_caption, "Sticky headers; bars hide at rest");
+        var list = try c.scroll(.sections, .{ .width = .{ .percent = 1 }, .height = .{ .px = 140 }, .scrollbars = .auto_hide, .smooth_wheel = true });
+        for ([_][]const u8{ "Fruit", "Vegetables", "Grains" }, 0..) |name, s| {
+            var sec = try list.column(s, .{});
+            var head = try sec.row(.head, .{ .sticky = true, .padding = .symmetric(8, 4), .background = .theme(.surface_raised) });
+            try head.label(.name, name, .{ .font_size = 12, .weight = 600 });
+            for (0..6) |i| {
+                var buf: [24]u8 = undefined;
+                try sec.label(i, std.fmt.bufPrint(&buf, "{s} {d}", .{ name, i + 1 }) catch "", .{ .margin = .symmetric(8, 3) });
+            }
+        }
+
+        try caption(&c, .sheet_caption, "A virtual grid: 10,000 rows, 200 columns, headers stay");
+        try c.virtualGrid(.sheet, .{
+            .container = .{ .width = .{ .percent = 1 }, .height = .{ .px = 150 }, .corner_radius = 6 },
+            .rows = 10_000,
+            .columns = 200,
+            .row_height = 24,
+            .column_width = 72,
+            .column_widths = &.{48},
+            .sticky_rows = 1,
+            .sticky_columns = 1,
+            .accessible_name = "Sheet",
+        }, self, sheetCell);
+
+        try caption(&c, .adaptive_caption, "Picks its layout by the width it gets");
+        try c.adaptive(.adaptive, .{ .breakpoints = &.{280}, .container = .{ .width = .{ .percent = 1 } } }, self, adaptiveCard);
+
+        try caption(&c, .pad_caption, "A pad with its own pointer handler");
+        var pad = try c.panel(.pad, .{ .width = .{ .percent = 1 }, .height = .{ .px = 60 }, .corner_radius = 6, .background = .theme(.surface_raised) });
+        var buf: [48]u8 = undefined;
+        try pad.label(.at, std.fmt.bufPrint(&buf, "Pressed at {d:.0}, {d:.0}", .{ self.pad_at[0], self.pad_at[1] }) catch "", .{ .margin = .all(8), .color = .theme(.muted), .pointer_transparent = true });
+        try c.on(.{ .pointer_down = .to(.pad) });
+
+        try c.button(.rtl, .{ .label = if (self.rtl) "Left to right" else "Right to left", .variant = .secondary, .activate = .toggle_rtl });
+    }
 };
+
+fn sheetCell(_: *Gallery, v: *zer0.View(Gallery.Action), row: usize, col: usize) anyerror!void {
+    var buf: [24]u8 = undefined;
+    const text = if (row == 0 and col == 0) "" else if (row == 0) std.fmt.bufPrint(&buf, "Col {d}", .{col}) catch "" else if (col == 0) std.fmt.bufPrint(&buf, "{d}", .{row}) catch "" else std.fmt.bufPrint(&buf, "{d}:{d}", .{ row, col }) catch "";
+    const header = row == 0 or col == 0;
+    var box = try v.column(.box, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .padding = .symmetric(6, 4), .background = .theme(if (header) .surface_raised else .surface), .border_width = 0.5, .border_color = .theme(.border) });
+    try box.label(.t, text, .{ .font_size = 12, .color = .theme(if (header) .foreground else .muted) });
+}
+
+fn adaptiveCard(_: *Gallery, v: *zer0.View(Gallery.Action), layout: usize) anyerror!void {
+    var box = if (layout == 0) try v.column(.box, .{ .gap = 6 }) else try v.row(.box, .{ .gap = 12, .align_items = .center });
+    _ = try box.panel(.swatch, .{ .width = .{ .px = 48 }, .height = .{ .px = 48 }, .corner_radius = 8, .background = .theme(.accent) });
+    try box.label(.what, if (layout == 0) "Narrow: stacked" else "Wide: side by side", .{ .color = .theme(.muted) });
+}
 
 pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();

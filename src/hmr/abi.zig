@@ -13,6 +13,8 @@ const reactive = @import("../reactive/root.zig");
 const ui_descriptor = @import("../ui/descriptor.zig");
 const ui_errors = @import("../ui/errors.zig");
 const ui_input = @import("../ui/input_router.zig");
+const ui_node_input = @import("../ui/node_input.zig");
+const ui_virtual_list = @import("../ui/virtual_list.zig");
 const state = @import("state.zig");
 
 pub const HmrDragEvent = extern struct {
@@ -201,6 +203,30 @@ pub const GuestVTable = extern struct {
         value: u32,
     ) callconv(.c) i32,
 
+    /// A node's own pointer handlers.
+    on_pointer_info: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: *const ui_node_input.PointerInfo,
+    ) callconv(.c) i32,
+
+    /// A node's own key handlers.
+    on_key_info: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: *const ui_node_input.KeyInfo,
+    ) callconv(.c) i32,
+
+    /// The rows in sight of a virtual list.
+    on_list_range: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: *const ui_virtual_list.ListRange,
+    ) callconv(.c) i32,
+
     on_drag_event: ?*const fn (
         app: *anyopaque,
         action_ptr: [*]const u8,
@@ -302,6 +328,9 @@ pub const abi_hash: u64 = blk: {
     hashStructLayout(ui_errors.Diagnostic, &h);
     hashStructLayout(ui_input.KeyEvent, &h);
     hashStructLayout(HmrDragEvent, &h);
+    hashStructLayout(ui_node_input.PointerInfo, &h);
+    hashStructLayout(ui_node_input.KeyInfo, &h);
+    hashStructLayout(ui_virtual_list.ListRange, &h);
     hashStructLayout(HmrPenEvent, &h);
     hashStructLayout(HmrAppearance, &h);
     hashStructLayout(state.StateBag, &h);

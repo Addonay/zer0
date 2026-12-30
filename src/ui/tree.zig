@@ -23,6 +23,8 @@ pub const NodeProps = struct {
     placeholder_text: ids.TextId = ids.TextId.invalid(),
     /// Styled runs and font settings of a label (`rich_text`).
     rich_text: ids.TextId = ids.TextId.invalid(),
+    /// Track templates of a grid (`grid.encode`).
+    grid_text: ids.TextId = ids.TextId.invalid(),
     path: u64 = 0,
     role: semantics_mod.Role = .none,
     heading_level: u8 = 0,
@@ -72,6 +74,9 @@ pub const MountTree = struct {
     free_prop_lists: std.ArrayList(std.ArrayList(props_mod.PropEntry)) = .empty,
     /// Total allocations/bytes accounted by subsystems.
     peak_nodes: usize = 0,
+    /// The window's direction: rows and text of nodes with no `direction` of
+    /// their own, or up the tree, run right to left.
+    default_rtl: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -160,6 +165,7 @@ pub const MountTree = struct {
         if (np.tip_text.isValid()) self.texts.release(np.tip_text);
         if (np.placeholder_text.isValid()) self.texts.release(np.placeholder_text);
         if (np.rich_text.isValid()) self.texts.release(np.rich_text);
+        if (np.grid_text.isValid()) self.texts.release(np.grid_text);
         if (np.scope_id.isValid()) self.scopes.disposeScope(np.scope_id);
         np.label_text = ids.TextId.invalid();
         np.accessible_name_text = ids.TextId.invalid();
@@ -167,6 +173,7 @@ pub const MountTree = struct {
         np.tip_text = ids.TextId.invalid();
         np.placeholder_text = ids.TextId.invalid();
         np.rich_text = ids.TextId.invalid();
+        np.grid_text = ids.TextId.invalid();
         np.scope_id = ids.ScopeId.invalid();
     }
 
@@ -291,6 +298,31 @@ pub const MountTree = struct {
         return true;
     }
 
+    /// Set or clear a grid's encoded track templates. Returns whether they
+    /// changed; a change lays the grid out again.
+    pub fn setGrid(self: *MountTree, id: ids.MountId, bytes: ?[]const u8) !bool {
+        const node = self.resolve(id) orelse return error.StaleMount;
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const next = if (bytes) |b| try self.texts.retain(b) else ids.TextId.invalid();
+        const old = np.grid_text;
+        if (old.eql(next)) {
+            if (next.isValid()) self.texts.release(next);
+            return false;
+        }
+        np.grid_text = next;
+        if (old.isValid()) self.texts.release(old);
+        const mask = props_mod.PropTag.gap.dirtyMask();
+        node.mergeDirty(mask);
+        self.dirty_summary = self.dirty_summary.unionWith(mask);
+        return true;
+    }
+
+    /// The encoded track templates of a grid, null for any other node.
+    pub fn gridOf(self: *const MountTree, id: ids.MountId) ?[]const u8 {
+        const np = self.props_store.getConst(id) orelse return null;
+        return if (np.grid_text.isValid()) self.texts.get(np.grid_text) else null;
+    }
+
     /// Set or clear the tooltip. Returns whether it changed.
     pub fn setTip(self: *MountTree, id: ids.MountId, tip: ?[]const u8) !bool {
         const np = self.props_store.get(id) orelse return error.StaleMount;
@@ -313,6 +345,40 @@ pub const MountTree = struct {
     pub fn tipOf(self: *const MountTree, id: ids.MountId) ?[]const u8 {
         const np = self.props_store.getConst(id) orelse return null;
         return if (np.tip_text.isValid()) self.texts.get(np.tip_text) else null;
+    }
+
+    /// The `direction` a node asked for itself.
+    pub fn ownDirection(self: *const MountTree, id: ids.MountId) props_mod.Direction {
+        const v = self.propOf(id, .direction) orelse return .inherit;
+        return std.enums.fromInt(props_mod.Direction, v.u32_val) orelse .inherit;
+    }
+
+    /// Whether rows and text run right to left at `id`: the nearest
+    /// `direction` up the tree, else the window's.
+    pub fn isRtlAt(self: *const MountTree, id: ids.MountId) bool {
+        var slot = id.slot;
+        var guard: usize = 0;
+        while (slot != hot_node.none_slot and guard < 4096) : (guard += 1) {
+            const n = self.hot.items[slot];
+            if (!n.isAlive()) break;
+            switch (self.ownDirection(ids.MountId.init(slot, n.generation))) {
+                .ltr => return false,
+                .rtl => return true,
+                .inherit => {},
+            }
+            slot = n.parent;
+        }
+        return self.default_rtl;
+    }
+
+    /// Change the window's direction. Everything that inherits it is laid
+    /// out and shaped again.
+    pub fn setDefaultRtl(self: *MountTree, rtl: bool) void {
+        if (self.default_rtl == rtl) return;
+        self.default_rtl = rtl;
+        if (self.resolve(self.root_id)) |root| root.mergeDirty(props_mod.PropTag.direction.dirtyMask().unionWith(props_mod.PropTag.text.dirtyMask()));
+        self.dirty_summary = self.dirty_summary.unionWith(props_mod.PropTag.direction.dirtyMask().unionWith(props_mod.PropTag.text.dirtyMask()));
+        _ = self.bumpVersion();
     }
 
     pub fn propOf(self: *const MountTree, id: ids.MountId, tag: props_mod.PropTag) ?props_mod.PropValue {
@@ -481,6 +547,10 @@ pub const MountTree = struct {
             if (pe.value.rich_text.isValid()) {
                 self.texts.release(pe.value.rich_text);
                 pe.value.rich_text = ids.TextId.invalid();
+            }
+            if (pe.value.grid_text.isValid()) {
+                self.texts.release(pe.value.grid_text);
+                pe.value.grid_text = ids.TextId.invalid();
             }
             pe.generation = next_gen;
         }
