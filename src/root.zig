@@ -55,6 +55,8 @@ pub const Task = reactive.Task;
 pub const Form = reactive.Form;
 /// Preferences saved in the XDG config directory: `Settings(Prefs).load`.
 pub const Settings = app.settings.Settings;
+/// Undo and redo for app state, with Ctrl+Z and Ctrl+Shift+Z commands.
+pub const History = reactive.History;
 
 // Subsystems
 pub const app = @import("app.zig");

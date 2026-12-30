@@ -821,3 +821,63 @@ test "settings show in the view, save after a pause in the background, and load 
     defer h.deinit();
     try std.testing.expectEqualStrings("light 17", try h.textOf(.size));
 }
+
+// ---- undo history ----
+
+const Counter = struct {
+    pub const Action = union(enum) { add, undo, redo };
+    history: reactive.History(i64),
+    buf: [16]u8 = undefined,
+
+    pub fn init(graph: *reactive.Graph) !Counter {
+        return .{ .history = try .init(graph, 0, .{}) };
+    }
+    pub fn deinit(self: *Counter) void {
+        self.history.deinit();
+    }
+    pub fn view(self: *Counter, v: *ui.View(Action)) !void {
+        try self.history.commands(v, Action.undo, Action.redo);
+        var col = try v.column(.root, .{});
+        try col.label(.value, std.fmt.bufPrint(&self.buf, "{d}", .{try v.read(self.history.valueCell())}) catch "", .{});
+        try col.button(.add, .{ .label = "Add", .activate = .add });
+        try col.button(.edit, .{ .label = "Edit" });
+        if (try col.popover(.edit_menu, .{})) |menu| {
+            var m = menu;
+            try m.commandItem(.undo_item, .undo);
+            try m.commandItem(.redo_item, .redo);
+        }
+    }
+    pub fn onAction(self: *Counter, act: Action) !void {
+        switch (act) {
+            .add => _ = try self.history.push(self.history.current() + 1, "Add", .fromNs(0), null),
+            .undo => _ = try self.history.undo(),
+            .redo => _ = try self.history.redo(),
+        }
+    }
+};
+
+test "undo and redo through Ctrl+Z and Ctrl+Shift+Z, and menu items that follow the history" {
+    var h = try Harness(Counter).init(std.testing.allocator, std.testing.io, .init(300, 200));
+    defer h.deinit();
+    try h.click(.add);
+    try h.click(.add);
+    try std.testing.expectEqualStrings("2", try h.textOf(.value));
+    try h.key(.key_z, .{ .ctrl = true });
+    try std.testing.expectEqualStrings("1", try h.textOf(.value));
+    try h.key(.key_z, .{ .ctrl = true, .shift = true });
+    try std.testing.expectEqualStrings("2", try h.textOf(.value));
+    try h.key(.key_z, .{ .ctrl = true });
+    try h.key(.key_y, .{ .ctrl = true });
+    try std.testing.expectEqualStrings("2", try h.textOf(.value));
+    try h.key(.key_z, .{ .ctrl = true });
+    try h.key(.key_z, .{ .ctrl = true });
+    try h.key(.key_z, .{ .ctrl = true });
+    try std.testing.expectEqualStrings("0", try h.textOf(.value));
+
+    try h.click(.edit);
+    try std.testing.expect((try h.accessOf(.undo_item)).states.disabled);
+    try std.testing.expect(!(try h.accessOf(.redo_item)).states.disabled);
+    try std.testing.expectEqualStrings("Ctrl+Shift+Z", try h.textOf(.{ .redo_item, .detail }));
+    try h.click(.redo_item);
+    try std.testing.expectEqualStrings("1", try h.textOf(.value));
+}

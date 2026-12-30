@@ -18,7 +18,6 @@ pub const ui = struct {
     pub const toast = @import("ui/toast.zig");
     pub const tooltip = @import("ui/tooltip.zig");
     pub const tree_view = @import("ui/tree_view.zig");
-    pub const undo_history = @import("ui/undo_history.zig");
     pub const virtual_grid = @import("ui/virtual_grid.zig");
 };
 
@@ -30,7 +29,6 @@ pub const reactive = struct {
     pub const entity_store = @import("reactive/entity_store.zig");
     pub const event_bus = @import("reactive/event_bus.zig");
     pub const fsm = @import("reactive/fsm.zig");
-    pub const history = @import("reactive/history.zig");
     pub const journal = @import("reactive/journal.zig");
     pub const lens = @import("reactive/lens.zig");
     pub const map_signal = @import("reactive/map_signal.zig");

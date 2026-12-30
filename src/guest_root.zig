@@ -37,6 +37,7 @@ pub const Tx = reactive.Tx;
 pub const Owner = ui.Owner;
 pub const Task = reactive.Task;
 pub const Form = reactive.Form;
+pub const History = reactive.History;
 
 pub const core = @import("core/root.zig");
 pub const reactive = @import("reactive/root.zig");

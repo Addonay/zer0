@@ -1,13 +1,28 @@
-//! Undo/redo history manager (`History(T)`) with bounded snapshot storage,
-//! time-window command coalescing (e.g. rapid typing or slider drags), branch
-//! truncation after undo, grouped multi-step edits, named checkpoints, and
-//! reactive `canUndo` / `canRedo` / `current` cells.
+//! Undo history for app state (PLAN D.5): `History(T)` keeps snapshots of a
+//! value with bounded storage, coalescing of rapid edits (typing, slider
+//! drags), a redo branch cut by a new edit, grouped multi-step edits, named
+//! checkpoints, a saved point for "unsaved changes", and reactive `value`,
+//! `canUndo` and `canRedo` cells. `commands` declares Undo (Ctrl+Z) and
+//! Redo (Ctrl+Shift+Z, Ctrl+Y) as commands, enabled as the history allows.
+//!
+//! ```zig
+//! doc: zer0.History(Doc),
+//! // view:   try self.doc.commands(v, Action.undo, Action.redo);
+//! //         const d = try v.read(self.doc.valueCell());
+//! // action: .edit => |e| _ = try self.doc.push(apply(self.doc.current(), e), "Edit", now, null),
+//! //         .undo => _ = try self.doc.undo(),
+//! //         .redo => _ = try self.doc.redo(),
+//! ```
+//!
+//! The history's own list is not part of an action's transaction: an action
+//! that pushes and then fails leaves the step in the list while its cells
+//! roll back, so push as the last thing an action does.
 const std = @import("std");
-const core = @import("../../core/root.zig");
-const equality = @import("../../reactive/equality.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const cell_mod = @import("../../reactive/cell.zig");
-const tx_mod = @import("../../reactive/tx.zig");
+const core = @import("../core/root.zig");
+const equality = @import("equality.zig");
+const graph_mod = @import("graph.zig");
+const cell_mod = @import("cell.zig");
+const tx_mod = @import("tx.zig");
 
 pub const CheckpointId = u64;
 
@@ -45,6 +60,11 @@ pub fn History(comptime T: type) type {
         can_redo_cell: cell_mod.Cell(bool),
         revision_cell: cell_mod.Cell(u64),
         history_rev: u64 = 1,
+        /// Bumped by every step; `saved_step` is its value at `markSaved`.
+        step_counter: u64 = 0,
+        saved_step: u64 = 0,
+        /// The step each entry holds, parallel to `entries`.
+        steps: std.ArrayList(u64) = .empty,
 
         const Self = @This();
 
@@ -61,8 +81,12 @@ pub fn History(comptime T: type) type {
             const can_redo_cell = try cell_mod.Cell(bool).create(graph, false);
             errdefer graph.disposeNode(can_redo_cell.nodeId());
             const revision_cell = try cell_mod.Cell(u64).create(graph, 1);
+            errdefer graph.disposeNode(revision_cell.nodeId());
+            var steps: std.ArrayList(u64) = .empty;
+            try steps.append(graph.allocator, 0);
 
             return .{
+                .steps = steps,
                 .graph = graph,
                 .options = options,
                 .entries = entries,
@@ -76,6 +100,7 @@ pub fn History(comptime T: type) type {
 
         pub fn deinit(self: *Self) void {
             self.entries.deinit(self.graph.allocator);
+            self.steps.deinit(self.graph.allocator);
             self.graph.disposeNode(self.value_cell.nodeId());
             self.graph.disposeNode(self.can_undo_cell.nodeId());
             self.graph.disposeNode(self.can_redo_cell.nodeId());
@@ -145,11 +170,13 @@ pub fn History(comptime T: type) type {
             // Truncate any redo branch above the cursor.
             if (self.canRedo()) {
                 self.entries.shrinkRetainingCapacity(self.cursor + 1);
+                self.steps.shrinkRetainingCapacity(self.cursor + 1);
             }
 
             if (self.group_depth > 0 and self.group_dirty) {
                 self.entries.items[self.cursor].value = next;
                 self.entries.items[self.cursor].timestamp = now;
+                self.restep();
                 try self.syncCells();
                 return true;
             }
@@ -163,6 +190,7 @@ pub fn History(comptime T: type) type {
                         tip.value = next;
                         tip.timestamp = now;
                         tip.label = label;
+                        self.restep();
                         try self.syncCells();
                         return true;
                     }
@@ -172,15 +200,19 @@ pub fn History(comptime T: type) type {
             // Enforce bounded history capacity by dropping oldest entry.
             if (self.entries.items.len >= self.options.max_entries) {
                 _ = self.entries.orderedRemove(0);
+                _ = self.steps.orderedRemove(0);
                 if (self.cursor > 0) self.cursor -= 1;
             }
 
+            try self.steps.ensureUnusedCapacity(self.graph.allocator, 1);
             try self.entries.append(self.graph.allocator, .{
                 .value = next,
                 .label = label,
                 .timestamp = now,
                 .coalesce_key = coalesce_key,
             });
+            self.step_counter += 1;
+            self.steps.appendAssumeCapacity(self.step_counter);
             self.cursor = self.entries.items.len - 1;
             if (self.group_depth > 0) self.group_dirty = true;
             try self.syncCells();
@@ -222,8 +254,11 @@ pub fn History(comptime T: type) type {
 
         pub fn clearHistoryKeepingCurrent(self: *Self) !void {
             const tip = self.entries.items[self.cursor];
+            const tip_step = self.steps.items[self.cursor];
             self.entries.clearRetainingCapacity();
+            self.steps.clearRetainingCapacity();
             try self.entries.append(self.graph.allocator, tip);
+            try self.steps.append(self.graph.allocator, tip_step);
             self.cursor = 0;
             try self.syncCells();
         }
@@ -237,7 +272,35 @@ pub fn History(comptime T: type) type {
             try tx.set(self.can_undo_cell, self.canUndo());
             try tx.set(self.can_redo_cell, self.canRedo());
             try tx.set(self.revision_cell, self.history_rev);
-            _ = try tx.commit();
+            try tx.apply();
+        }
+
+        /// The tip entry changed in place: it is a new step for `isDirty`.
+        fn restep(self: *Self) void {
+            self.step_counter += 1;
+            self.steps.items[self.cursor] = self.step_counter;
+        }
+
+        /// What is shown now is what was saved.
+        pub fn markSaved(self: *Self) void {
+            self.saved_step = self.steps.items[self.cursor];
+        }
+
+        /// Undo or redo back to the saved point clears this again.
+        pub fn isDirty(self: *const Self) bool {
+            return self.steps.items[self.cursor] != self.saved_step;
+        }
+
+        /// Declare Undo (Ctrl+Z) and Redo (Ctrl+Shift+Z, and Ctrl+Y) as
+        /// commands on `v`, enabled while there is something to undo or
+        /// redo, so menus (`commandItem(.x, .undo)`) and the palette show
+        /// them. A focused text field keeps its own Ctrl+Z.
+        pub fn commands(self: *Self, v: anytype, undo_action: anytype, redo_action: anytype) !void {
+            const can_undo = try v.read(self.can_undo_cell);
+            const can_redo = try v.read(self.can_redo_cell);
+            try v.command(.undo, .{ .name = "Undo", .shortcut = "Ctrl+Z", .enabled = can_undo, .action = undo_action });
+            try v.command(.redo, .{ .name = "Redo", .shortcut = "Ctrl+Shift+Z", .enabled = can_redo, .action = redo_action });
+            try v.command(.redo_y, .{ .name = "Redo", .shortcut = "Ctrl+Y", .enabled = can_redo, .action = redo_action, .in_palette = false });
         }
     };
 }
@@ -290,4 +353,23 @@ test "history supports coalescing, groups, branch truncation, and checkpoints" {
     try std.testing.expect(!h.canRedo());
     try std.testing.expectEqual(@as(usize, 3), h.depth());
     try std.testing.expectEqual(@as(i32, 99), try h.valueCell().peek(&g));
+}
+
+test "history knows when it is back at the saved point" {
+    var g = graph_mod.Graph.init(std.testing.allocator);
+    defer g.deinit();
+    var h = try History(i32).init(&g, 0, .{});
+    defer h.deinit();
+    try std.testing.expect(!h.isDirty());
+    _ = try h.push(1, "a", .fromNs(0), null);
+    try std.testing.expect(h.isDirty());
+    h.markSaved();
+    try std.testing.expect(!h.isDirty());
+    _ = try h.undo();
+    try std.testing.expect(h.isDirty());
+    _ = try h.redo();
+    try std.testing.expect(!h.isDirty());
+    _ = try h.push(2, "b", .fromNs(0), null);
+    _ = try h.undo();
+    try std.testing.expect(!h.isDirty());
 }
