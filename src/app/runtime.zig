@@ -25,6 +25,7 @@ const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
+const image_cache_mod = @import("image_cache.zig");
 
 const types = @import("types.zig");
 pub const MotionRequest = types.MotionRequest;
@@ -118,6 +119,10 @@ pub fn UiRuntime(comptime App: type) type {
         external_textures: ?renderer_mod.gpu_renderer.TextureResolver = null,
         canvases: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.descriptor.StagedCanvas) = .empty,
         canvas_paint_scratch: ui.custom_paint.PaintList,
+        /// Decoded `View.image` sources shared by the window's image nodes.
+        images: image_cache_mod.ImageCache,
+        /// Which cached image each live image node shows.
+        image_bindings: std.AutoHashMapUnmanaged(ui.ids.MountId, u64) = .empty,
         frame_arena: std.heap.ArenaAllocator,
         active_slider: ui.ids.MountId = ui.ids.MountId.invalid(),
         actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty,
@@ -241,6 +246,11 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.canvases.deinit(self.allocator);
             self.canvas_paint_scratch = ui.custom_paint.PaintList.init(allocator, core.geometry.Rect.zero, 1.0);
             errdefer self.canvas_paint_scratch.deinit();
+            self.images = image_cache_mod.ImageCache.init(allocator, io, self.imageUploader());
+            self.images.waker = .{ .ctx = &self.handle_core, .wake = wakeHandleCore };
+            errdefer self.images.deinit();
+            self.image_bindings = .empty;
+            errdefer self.image_bindings.deinit(self.allocator);
             self.frame_arena = std.heap.ArenaAllocator.init(allocator);
             errdefer self.frame_arena.deinit();
             self.active_slider = ui.ids.MountId.invalid();
@@ -365,6 +375,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.frame_arena.deinit();
             self.canvas_paint_scratch.deinit();
             self.canvases.deinit(self.allocator);
+            // Before the textures: the cache releases its own through them.
+            self.images.deinit();
+            self.image_bindings.deinit(self.allocator);
             self.deinitOwnedTextures();
             self.user_textures.deinit(self.allocator);
             self.themes.deinit();
@@ -409,6 +422,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// through `zer0.Ui`. The window host does this on every turn of its
         /// loop, also for a window that is not being drawn.
         pub fn pump(self: *Self, now: core.time.Instant) !void {
+            self.harvestImages();
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
@@ -418,7 +432,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
         pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
-            if (self.handle_core.pending()) return 0;
+            if (self.handle_core.pending() or self.images.pending()) return 0;
             const timers = widgets_mod.nextWake(self, now.ns);
             const blink = self.caret_blink.nextWake(now.ns);
             if (timers == null) return blink;
@@ -598,6 +612,78 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_paint = true;
         }
 
+        fn imageUploader(self: *Self) image_cache_mod.Uploader {
+            const Fn = struct {
+                fn upload(raw: *anyopaque, id: u32, w: u32, h: u32, px: []const u8) anyerror!void {
+                    const rt: *Self = @ptrCast(@alignCast(raw));
+                    // Pictures are sRGB. On an sRGB target the sampler decodes
+                    // them to linear light, as the target expects.
+                    try rt.createTextureWithFormat(id, w, h, if (rt.last_target_is_srgb) .srgb8a8 else .rgba8, px);
+                }
+                fn release(raw: *anyopaque, id: u32) void {
+                    const rt: *Self = @ptrCast(@alignCast(raw));
+                    rt.unregisterTexture(id);
+                }
+            };
+            return .{ .ctx = self, .upload = Fn.upload, .release = Fn.release };
+        }
+
+        fn wakeHandleCore(raw: *anyopaque) void {
+            const core_ptr: *ui_handle.Core = @ptrCast(@alignCast(raw));
+            core_ptr.wake();
+        }
+
+        /// Upload finished image decodes and repaint and re-measure the nodes
+        /// that show them.
+        fn harvestImages(self: *Self) void {
+            const Fn = struct {
+                fn changed(rt: *Self, key: u64) void {
+                    var it = rt.image_bindings.iterator();
+                    while (it.next()) |kv| {
+                        if (kv.value_ptr.* != key) continue;
+                        ui.invalidation.markDirty(&rt.host.tree, kv.key_ptr.*, core.flags.DirtySet.initMany(&.{ .measure, .layout, .paint }));
+                    }
+                    rt.needs_paint = true;
+                }
+            };
+            _ = self.images.harvest(self, Fn.changed);
+        }
+
+        /// Cancel decodes and release textures no live node shows any more.
+        fn sweepImages(self: *Self) void {
+            var dead: ?ui.ids.MountId = null;
+            while (true) : (_ = self.image_bindings.remove(dead.?)) {
+                dead = null;
+                var it = self.image_bindings.keyIterator();
+                while (it.next()) |m| if (!self.host.tree.isAlive(m.*)) {
+                    dead = m.*;
+                    break;
+                };
+                if (dead == null) break;
+            }
+            const Fn = struct {
+                fn shown(rt: *Self, key: u64) bool {
+                    var it = rt.image_bindings.valueIterator();
+                    while (it.next()) |k| if (k.* == key) return true;
+                    return false;
+                }
+            };
+            self.images.sweep(self, Fn.shown);
+        }
+
+        /// The cached image a node shows, if it shows one through the cache.
+        pub fn imageEntry(self: *const Self, mount: ui.ids.MountId) ?*const image_cache_mod.Entry {
+            const key = self.image_bindings.get(mount) orelse return null;
+            return self.images.get(key);
+        }
+
+        /// Wait for every image decode started so far and upload the results,
+        /// as the next frame would. For tests.
+        pub fn awaitImages(self: *Self) void {
+            self.images.waitIdle();
+            self.harvestImages();
+        }
+
         fn combinedTextureResolver(self: *Self) renderer_mod.gpu_renderer.TextureResolver {
             const Fn = struct {
                 fn resolve(raw: ?*anyopaque, tex_id: u32) ?renderer_mod.gpu_renderer.TextureBinding {
@@ -716,6 +802,15 @@ pub fn UiRuntime(comptime App: type) type {
             if (staged.canvases.items.len > 0) {
                 try self.canvases.ensureUnusedCapacity(self.allocator, @intCast(staged.canvases.items.len));
             }
+            if (staged.images.items.len > 0) {
+                try self.image_bindings.ensureUnusedCapacity(self.allocator, @intCast(staged.images.items.len));
+            }
+            // Starting a decode early is harmless if the commit fails: the
+            // next sweep cancels what no node shows.
+            for (staged.images.items) |si| {
+                if (self.staged_to_mount.get(si.node_index) == null) continue;
+                try self.images.request(si.key, si.source);
+            }
 
             // Build replacement list preserving runtime range/selection state for
             // surviving virtual-list mounts so overlapping rows stay cached!
@@ -799,6 +894,23 @@ pub fn UiRuntime(comptime App: type) type {
                 const cm = self.staged_to_mount.get(sc.node_index) orelse continue;
                 self.canvases.putAssumeCapacity(cm, sc);
             }
+            // A rebuilt node that no longer shows a cached image loses its binding.
+            if (owner_scope_mount) |owner| {
+                var stale: ?ui.ids.MountId = null;
+                while (true) : (_ = self.image_bindings.remove(stale.?)) {
+                    stale = null;
+                    var it = self.image_bindings.keyIterator();
+                    while (it.next()) |m| if (self.isDescendantOf(m.*, owner)) {
+                        stale = m.*;
+                        break;
+                    };
+                    if (stale == null) break;
+                }
+            } else self.image_bindings.clearRetainingCapacity();
+            for (staged.images.items) |si| {
+                const im = self.staged_to_mount.get(si.node_index) orelse continue;
+                self.image_bindings.putAssumeCapacity(im, si.key);
+            }
         }
 
         pub fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
@@ -841,6 +953,7 @@ pub fn UiRuntime(comptime App: type) type {
                     _ = self.canvases.remove(dm);
                 } else break;
             }
+            self.sweepImages();
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
             self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, &self.graph);
@@ -1029,6 +1142,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.actions.clearRetainingCapacity();
             self.action_owner.clearRetainingCapacity();
             self.canvases.clearRetainingCapacity();
+            // Bytes embedded in the old guest go away with it.
+            self.images.forgetStatic();
             self.virtual_host.resetForHmr();
             self.host.tree.detachReactiveAndHandlers();
             self.scheduler.resetForHmr(&self.graph);
@@ -2621,6 +2736,13 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                     return core.geometry.Size.init(28.0, 22.0);
                 },
+                .image => {
+                    // One picture pixel per logical unit, the aspect kept.
+                    const e = self.imageEntry(mount) orelse return core.geometry.Size.zero;
+                    if (e.state != .ready) return core.geometry.Size.zero;
+                    const px = core.geometry.Size.init(@floatFromInt(e.width), @floatFromInt(e.height));
+                    return ui.image_source.naturalSize(px, known_w, null);
+                },
                 else => {},
             }
             if (self.labels.get(mount)) |entry| {
@@ -2755,6 +2877,8 @@ pub fn UiRuntime(comptime App: type) type {
                 .reduce_motion = self.motions.prefs.reduce_motion,
                 .label_selection = &self.label_selection,
                 .motion = &self.motion_host,
+                .images = &self.images,
+                .image_bindings = &self.image_bindings,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);

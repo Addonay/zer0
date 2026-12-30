@@ -7,6 +7,7 @@ const source_loc = @import("source_loc.zig");
 const props_mod = @import("props.zig");
 const semantics_mod = @import("semantics.zig");
 const custom_paint = @import("custom_paint.zig");
+const image_source = @import("image_source.zig");
 const widget = @import("widget.zig");
 const reactive = @import("../reactive/root.zig");
 
@@ -76,6 +77,14 @@ pub const StagedCanvas = struct {
     node_index: u32,
     ctx: ?*anyopaque = null,
     paint_fn: CanvasPaintFn,
+};
+
+/// An image node's source, recorded by `v.image(...)`. Paths and copied bytes
+/// live in `StagedTree.text_arena` until the runtime hands them to its cache.
+pub const StagedImage = struct {
+    node_index: u32,
+    source: image_source.Source,
+    key: u64,
 };
 
 pub const StagedVirtualList = struct {
@@ -165,6 +174,8 @@ pub const StagedTree = struct {
     virtual_lists: std.ArrayList(StagedVirtualList) = .empty,
     /// Custom canvas paint callbacks registered during this build epoch.
     canvases: std.ArrayList(StagedCanvas) = .empty,
+    /// Image sources registered during this build epoch.
+    images: std.ArrayList(StagedImage) = .empty,
     /// Active read-collection target (0 = root `reads`, >0 = index+1 into `scopes`).
     active_scope_target: usize = 0,
     /// Whether this build called a live `read(...)` creating structural dependencies.
@@ -194,6 +205,7 @@ pub const StagedTree = struct {
         self.scopes.deinit(self.allocator);
         self.virtual_lists.deinit(self.allocator);
         self.canvases.deinit(self.allocator);
+        self.images.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -210,6 +222,7 @@ pub const StagedTree = struct {
         self.scopes.clearRetainingCapacity();
         self.virtual_lists.clearRetainingCapacity();
         self.canvases.clearRetainingCapacity();
+        self.images.clearRetainingCapacity();
         self.active_scope_target = 0;
         self.structural_reads = 0;
 

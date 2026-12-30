@@ -16,6 +16,7 @@ const style_tokens = @import("style_tokens.zig");
 const widget = @import("widget.zig");
 const widgets = @import("widgets.zig");
 const rich_text = @import("rich_text.zig");
+const image_source = @import("image_source.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -431,16 +432,32 @@ pub const BadgeOptions = struct {
     flex_grow: f32 = 0,
 };
 
+/// Where an image comes from: a file, bytes in memory or a texture of the
+/// app's own. See `image_source.Source`.
+pub const ImageSource = image_source.Source;
+
 pub const ImageOptions = struct {
-    texture_id: u32,
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
     flex_grow: f32 = 0,
     corner_radius: f32 = 0,
     corner_radii: ?core.geometry.CornerRadii = null,
+    /// How the image fills the box: stretched (`fill`), whole and
+    /// letterboxed (`contain`), cropped to fill (`cover`), at its own size
+    /// (`none`), or contained but never enlarged (`scale_down`). The corners
+    /// round the drawn picture.
     fit: props_mod.ImageFit = .fill,
+    /// Where a picture that does not fill the box sits: 0 start, 0.5 middle,
+    /// 1 end, on each axis.
+    alignment: [2]f32 = .{ 0.5, 0.5 },
     tint: Input(core.color.Rgba) = .val(core.color.Rgba.white),
+    /// The part of the texture to show, as for a sprite sheet.
     source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
+    /// Shown while the image loads and when it cannot be shown. Defaults to
+    /// the theme's raised surface.
+    placeholder: ?Input(core.color.Rgba) = null,
+    /// Draw a warning mark over the placeholder when the image failed.
+    show_error: bool = true,
     accessible_name: ?[]const u8 = null,
     pointer_transparent: bool = false,
     min_width: ?props_mod.Length = null,
@@ -1351,16 +1368,35 @@ pub fn View(comptime Action: type) type {
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
         }
 
-        pub fn image(self: *Self, key: anytype, opts: ImageOptions) !void {
+        /// A picture from a file, encoded bytes or a texture. Files and bytes
+        /// are decoded on another thread and cached for the window: nodes
+        /// showing the same source share one decode and one texture. Until it
+        /// is ready the node shows `placeholder`; a node without a width or
+        /// height of its own takes the picture's size once it is known.
+        pub fn image(self: *Self, key: anytype, source: ImageSource, opts: ImageOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .image, .none);
             var node = &self.staged.nodes.items[idx];
             node.role = if (opts.accessible_name != null) .image else .none;
             if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
-            try self.staged.addProp(idx, .{ .tag = .image_id, .value = .{ .u32_val = opts.texture_id } });
+            switch (source) {
+                .texture => |id| try self.staged.addProp(idx, .{ .tag = .image_id, .value = .{ .u32_val = id } }),
+                else => {
+                    const k = image_source.keyOf(source);
+                    const kept: ImageSource = switch (source) {
+                        .path => |p| .{ .path = try self.staged.copyString(p) },
+                        .bytes => |b| .{ .bytes = try self.staged.copyString(b) },
+                        else => source,
+                    };
+                    try self.staged.images.append(self.staged.allocator, .{ .node_index = idx, .source = kept, .key = k });
+                    try self.staged.addProp(idx, .{ .tag = .image_key, .value = .{ .u32_val = @truncate(k) } });
+                },
+            }
             try self.staged.addProp(idx, .{ .tag = .image_fit, .value = .{ .image_fit_val = opts.fit } });
+            try self.staged.addProp(idx, .{ .tag = .image_align, .value = .{ .f32x4 = .{ opts.alignment[0], opts.alignment[1], if (opts.show_error) 1 else 0, 0 } } });
             try self.staged.addProp(idx, .{ .tag = .source_uv, .value = .{ .rect = opts.source_uv } });
             try self.setProp(idx, .foreground_color, opts.tint);
+            if (opts.placeholder) |c| try self.setProp(idx, .image_placeholder, c);
             try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.corner_radii) |cr| try self.staged.addProp(idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });

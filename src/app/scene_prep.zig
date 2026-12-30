@@ -650,6 +650,7 @@ fn emitTextArea(
     }
 }
 const motion_host_mod = @import("motion_host.zig");
+const image_cache_mod = @import("image_cache.zig");
 
 pub const EmitContext = struct {
     tree: *const ui.tree.MountTree,
@@ -676,6 +677,10 @@ pub const EmitContext = struct {
     label_selection: ?*const @import("text_select.zig").Selection = null,
     /// Motion options and `Ui` animations; null draws every value as given.
     motion: ?*motion_host_mod.MotionHost = null,
+    /// Decoded `View.image` sources and which one each image node shows.
+    /// Without them image nodes draw only textures the app registered.
+    images: ?*const image_cache_mod.ImageCache = null,
+    image_bindings: ?*const std.AutoHashMapUnmanaged(ui.ids.MountId, u64) = null,
 };
 
 /// Colours on their way to a new interaction state, and nodes on their way in.
@@ -821,6 +826,72 @@ pub fn emitGlyph(
     }
 }
 
+const ImagePaint = struct {
+    mount: ui.ids.MountId,
+    tx: scene.ids.TransformId,
+    clip: scene.ids.ClipId,
+    eff: scene.ids.EffectId,
+    box: scene.geometry.Rect,
+    radii: scene.geometry.CornerRadii,
+    /// A texture of the app's own; 0 when the picture comes from the cache.
+    texture_id: u32,
+    fit: ui.props.ImageFit,
+    alignment: [2]f32,
+    show_error: bool,
+    source_uv: scene.geometry.Rect,
+    tint: LinearPremul,
+    placeholder: LinearPremul,
+    mark: LinearPremul,
+};
+
+/// Draw an image node: the cached picture fitted into its box, or the
+/// placeholder while it loads, with a warning mark if it failed.
+fn emitImage(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, ip: ImagePaint) !void {
+    var texture = ip.texture_id;
+    var size: ?core.geometry.Size = null;
+    var failed = false;
+    if (ec.image_bindings) |bindings| if (bindings.get(ip.mount)) |key| {
+        texture = 0;
+        if (ec.images.?.get(key)) |e| switch (e.state) {
+            .ready => {
+                texture = e.texture_id;
+                size = .init(@floatFromInt(e.width), @floatFromInt(e.height));
+            },
+            .loading => {},
+            .failed => failed = true,
+        };
+    };
+    if (texture == 0) {
+        if (ip.placeholder.a > 0) {
+            try snap.paint.emitRoundedRect(ip.tx, ip.clip, ip.eff, .{ .rect = ip.box, .radii = ip.radii }, encodeForTarget(ip.placeholder, ec.target_is_srgb), ip.mount);
+        }
+        if (failed and ip.show_error) {
+            const side = @min(20.0, @min(ip.box.size.width, ip.box.size.height) * 0.5);
+            const mark = scene.geometry.Rect.init(ip.box.origin.x + (ip.box.size.width - side) * 0.5, ip.box.origin.y + (ip.box.size.height - side) * 0.5, side, side);
+            try emitGlyph(snap, .warning, 0, ip.tx, ip.clip, ip.eff, mark, encodeForTarget(ip.mark, ec.target_is_srgb), ip.mount);
+        }
+        return;
+    }
+    // A texture of the app's own has no known size; it fills the box.
+    const placed = if (size) |sz|
+        ui.image_source.place(ip.fit, ip.box, sz, ip.alignment, ip.source_uv) orelse return
+    else
+        ui.image_source.Placement{ .dest = ip.box, .uv = ip.source_uv };
+    try snap.paint.emit(.{
+        .kind = .image,
+        .transform = ip.tx,
+        .clip = ip.clip,
+        .effect = ip.eff,
+        .local_bounds = placed.dest,
+        .ink_bounds = scene.geometry.InkBounds.fromRect(placed.dest),
+        .radii = ip.radii,
+        .color = encodeForTarget(ip.tint, ec.target_is_srgb),
+        .texture_id = texture,
+        .source_uv = placed.uv,
+        .mount = ip.mount,
+    });
+}
+
 fn emitTreeWithTheme(
     ec: *const EmitContext,
     snap: *scene.snapshot.SceneSnapshot,
@@ -881,6 +952,9 @@ fn emitTreeWithTheme(
     var prop_scale: f32 = 1.0;
     var prop_rot: f32 = 0.0;
     var image_id: u32 = 0;
+    var image_fit: ui.props.ImageFit = .fill;
+    var image_align: [4]f32 = .{ 0.5, 0.5, 1, 0 };
+    var image_placeholder: ?LinearPremul = null;
     var source_uv = scene.geometry.Rect.init(0, 0, 1, 1);
     var grad_kind: ui.props.GradientKind = .linear;
     var grad_start = LinearPremul.transparent;
@@ -947,6 +1021,9 @@ fn emitTreeWithTheme(
                 .badge_variant => badge_variant = prop.value.badge_variant_val,
                 .pointer_transparent => pointer_transparent = prop.value.bool_val,
                 .image_id => image_id = prop.value.u32_val,
+                .image_fit => image_fit = prop.value.image_fit_val,
+                .image_align => image_align = prop.value.f32x4,
+                .image_placeholder => image_placeholder = palette.color(prop.value),
                 .source_uv => source_uv = prop.value.rect,
                 .gradient_kind => grad_kind = prop.value.gradient_kind_val,
                 .gradient_start_color => grad_start = palette.color(prop.value),
@@ -1315,19 +1392,22 @@ fn emitTreeWithTheme(
         }
     }
     if (mo.props.particles) if (ec.motion) |mh| try mh.paintParticles(ec, snap, mount, tx, clip_id, eff_id, local_rect);
-    if (kind == .image and image_id != 0) {
-        try snap.paint.emit(.{
-            .kind = .image,
-            .transform = tx,
-            .clip = clip_id,
-            .effect = eff_id,
-            .local_bounds = local_rect,
-            .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect),
-            .radii = radii,
-            .color = encodeForTarget(if (has_explicit_fg) fg_col else LinearPremul.white_opaque, ec.target_is_srgb),
-            .texture_id = image_id,
-            .source_uv = source_uv,
+    if (kind == .image or (kind == .icon and image_id != 0)) {
+        try emitImage(ec, snap, .{
             .mount = mount,
+            .tx = tx,
+            .clip = clip_id,
+            .eff = eff_id,
+            .box = local_rect,
+            .radii = radii,
+            .texture_id = image_id,
+            .fit = image_fit,
+            .alignment = .{ image_align[0], image_align[1] },
+            .show_error = image_align[2] > 0.5,
+            .source_uv = source_uv,
+            .tint = if (has_explicit_fg) fg_col else LinearPremul.white_opaque,
+            .placeholder = image_placeholder orelse palette.surface_raised,
+            .mark = palette.text_muted,
         });
     }
     if (kind == .canvas) {

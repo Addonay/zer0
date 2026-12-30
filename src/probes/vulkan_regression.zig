@@ -1818,7 +1818,7 @@ fn runMilestoneK(
             var row2 = try root.row(.r2, .{ .gap = 12, .align_items = .center });
             try row2.slider(.sl, .{ .value = .val(0.6), .width = .{ .px = 120 }, .height = .{ .px = 28 } });
             try row2.progress(.pr, .{ .value = .{ .fixed = 0.75 }, .width = .{ .px = 120 }, .height = .{ .px = 10 } });
-            try row2.image(.img, .{ .texture_id = 7, .width = .{ .px = 40 }, .height = .{ .px = 40 }, .corner_radius = 6 });
+            try row2.image(.img, .{ .texture = 7 }, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 }, .corner_radius = 6 });
             try row2.canvasWith(.cv, .{ .width = .{ .px = 64 }, .height = .{ .px = 40 }, .paint_fn = paintCanvas });
 
             var g = try root.gradient(.grad, .{

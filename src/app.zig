@@ -25,6 +25,7 @@ pub const platform = @import("app/platform.zig");
 pub const widget_host = @import("app/widget_host.zig");
 pub const ui_handle = @import("app/ui_handle.zig");
 pub const services = @import("app/services.zig");
+pub const image_cache = @import("app/image_cache.zig");
 pub const Ui = ui_handle.Ui;
 
 pub const MotionRequest = runtime.MotionRequest;
@@ -168,4 +169,8 @@ test "UiRuntime reactive controls, semantic values, and failed rebuild rollback 
     try std.testing.expectApproxEqAbs(@as(f32, 0xeb) / 255.0, enc.b, 0.01);
     const pass = scene_prep.encodeForTarget(lin, true);
     try std.testing.expectEqual(lin.r, pass.r);
+}
+
+test {
+    _ = image_cache;
 }

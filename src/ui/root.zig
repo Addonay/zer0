@@ -13,6 +13,7 @@ pub const semantics = @import("semantics.zig");
 pub const descriptor = @import("descriptor.zig");
 pub const handler = @import("handler.zig");
 pub const custom_paint = @import("custom_paint.zig");
+pub const image_source = @import("image_source.zig");
 pub const text = @import("text.zig");
 pub const window_icons = @import("window_icons.zig");
 pub const payload = @import("payload.zig");

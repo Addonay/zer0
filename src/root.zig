@@ -88,6 +88,7 @@ test {
     _ = @import("tests/widgets_behaviour.zig");
     _ = @import("tests/text_editing.zig");
     _ = @import("tests/motion.zig");
+    _ = @import("tests/images.zig");
     _ = os;
     _ = testing;
 }

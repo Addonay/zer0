@@ -47,7 +47,7 @@ pub const TextAlign = enum(u8) { left, center, right };
 pub const TextOverflow = enum(u8) { clip, ellipsis };
 pub const ScrollDirection = enum(u8) { vertical, horizontal, both };
 pub const DividerAxis = enum(u8) { horizontal, vertical };
-pub const ImageFit = enum(u8) { contain, cover, fill, none };
+pub const ImageFit = enum(u8) { contain, cover, fill, none, scale_down };
 pub const GradientKind = enum(u8) { linear, radial, mesh };
 /// The pointer over a node. Same names as `os.Cursor`.
 pub const CursorShape = enum(u8) {
@@ -283,6 +283,14 @@ pub const PropTag = enum(ids.PropId) {
     particles_d = 318,
     particles_color_a = 319,
     particles_color_b = 320,
+    /// Drawing (images, gradients, shadows, tilt, materials). Numbered apart
+    /// so other additions do not collide.
+    /// Colour shown while an image loads or after it failed.
+    image_placeholder = 450,
+    /// `(align_x, align_y, show_error, 0)` for an image that does not fill its box.
+    image_align = 451,
+    /// Low bits of the image's cache key, so a new source repaints and re-measures.
+    image_key = 452,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -348,7 +356,14 @@ pub const PropTag = enum(ids.PropId) {
             .particles_d,
             .particles_color_a,
             .particles_color_b,
+            .image_placeholder,
+            .image_align,
             => {
+                mask.insert(.paint);
+            },
+            .image_key => {
+                mask.insert(.measure);
+                mask.insert(.layout);
                 mask.insert(.paint);
             },
             .opacity, .translate_x, .translate_y, .scale, .rotation, .z_index => {

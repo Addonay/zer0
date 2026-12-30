@@ -387,7 +387,7 @@ test "API breadth: themes, multi-gradient stops, glass, content_blur, z_index, i
                 .rotation = .{ .fixed = 0.2 },
             });
 
-            try col.image(.img, .{ .texture_id = 42, .width = .{ .px = 32 }, .height = .{ .px = 32 }, .corner_radius = 6 });
+            try col.image(.img, .{ .texture = 42 }, .{ .width = .{ .px = 32 }, .height = .{ .px = 32 }, .corner_radius = 6 });
             try col.canvasWith(.cv, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .ctx = self, .paint_fn = paintBox });
             try col.button(.themed_btn, .{ .label = "Themed", .variant = .quiet, .width = .{ .px = 100 }, .height = .{ .px = 32 } });
 
