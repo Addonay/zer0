@@ -15,6 +15,8 @@ const ui_payload = @import("../ui/payload.zig");
 const core_color = @import("../core/color.zig");
 const abi = @import("abi.zig");
 const state = @import("state.zig");
+const ui_handle = @import("../app/ui_handle.zig");
+const os_types = @import("../os/types.zig");
 
 pub const WindowOptions = @import("../app/types.zig").WindowOptions;
 
@@ -282,6 +284,18 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return @backingInt(abi.StatusCode.ok);
         }
 
+        fn onStart(raw_app: *anyopaque, core_ptr: *ui_handle.Core) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            app_ptr.onStart(ui_handle.Ui(Action){ .core = core_ptr }) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
+        fn onOsEvent(raw_app: *anyopaque, event: *const os_types.Event) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            app_ptr.onOsEvent(event.*) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
         const vtable: abi.GuestVTable = .{
             .abi_version = abi.ABI_VERSION,
             .abi_hash = abi.abi_hash,
@@ -321,6 +335,8 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             .on_drop_event = if (@hasDecl(App, "onDropEvent")) onDropEvent else null,
             .on_touch_event = if (@hasDecl(App, "onTouchEvent")) onTouchEvent else null,
             .on_gesture_event = if (@hasDecl(App, "onGestureEvent")) onGestureEvent else null,
+            .on_start = if (@hasDecl(App, "onStart")) onStart else null,
+            .on_os_event = if (@hasDecl(App, "onOsEvent")) onOsEvent else null,
         };
 
         fn entry() callconv(.c) *const abi.GuestVTable {

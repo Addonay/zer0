@@ -14,6 +14,8 @@ const ui_descriptor = @import("../ui/descriptor.zig");
 const ui_errors = @import("../ui/errors.zig");
 const ui_input = @import("../ui/input_router.zig");
 const state = @import("state.zig");
+const ui_handle = @import("../app/ui_handle.zig");
+const os_types = @import("../os/types.zig");
 
 pub const HmrDragEvent = extern struct {
     phase: u8 = 0,
@@ -53,7 +55,7 @@ pub const HmrAppearance = extern struct {
     accent: [3]f32 = @splat(0),
 };
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
 
 pub const StatusCode = enum(i32) {
@@ -263,6 +265,21 @@ pub const GuestVTable = extern struct {
         kind: u8,
         value: f32,
     ) callconv(.c) i32,
+
+    /// `App.onStart`: `core` is the host runtime's `ui_handle.Core`, the queue
+    /// behind every `Ui(Action)`. Called after `create` and after each
+    /// reload's state restore, since every guest instance is new.
+    on_start: ?*const fn (
+        app: *anyopaque,
+        core: *ui_handle.Core,
+    ) callconv(.c) i32,
+
+    /// `App.onOsEvent` with an event the runtime had no use for. Its slices
+    /// live until the host's next `pump`.
+    on_os_event: ?*const fn (
+        app: *anyopaque,
+        event: *const os_types.Event,
+    ) callconv(.c) i32,
 };
 
 pub const EntryFn = *const fn () callconv(.c) *const GuestVTable;
@@ -283,6 +300,14 @@ fn hashStructLayout(comptime T: type, h: *u64) void {
             mix(h, @offsetOf(T, fname));
         }
     }
+}
+
+/// Unions have no offsets to compare; their size, alignment and number of
+/// fields still catch drift.
+fn hashUnionLayout(comptime T: type, h: *u64) void {
+    mix(h, @sizeOf(T));
+    mix(h, @alignOf(T));
+    mix(h, @typeInfo(T).@"union".field_names.len);
 }
 
 /// Comptime ABI layout hash checked on every `dlopen` so host & guest are
@@ -306,5 +331,10 @@ pub const abi_hash: u64 = blk: {
     hashStructLayout(HmrAppearance, &h);
     hashStructLayout(state.StateBag, &h);
     hashStructLayout(GuestVTable, &h);
+    // The guest pushes `Command`s onto the host's `Core` and reads its events.
+    hashStructLayout(ui_handle.Core, &h);
+    hashUnionLayout(ui_handle.Command, &h);
+    hashStructLayout(os_types.Event, &h);
+    hashUnionLayout(os_types.Event.Data, &h);
     break :blk h;
 };
