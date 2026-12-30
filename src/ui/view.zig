@@ -1718,6 +1718,60 @@ pub fn View(comptime Action: type) type {
             try self.addLateProp(idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
         }
 
+        pub const AdaptiveOptions = struct {
+            container: ContainerOptions = .{},
+            /// Widths at which the layout changes, smallest first, up to four.
+            /// The build gets how many of them the width reaches: 0 below the
+            /// first, 1 from the first to the second, and so on.
+            breakpoints: []const f32,
+            /// How far past a breakpoint the size has to go before the layout
+            /// changes, so a size resting near one does not flip back and forth.
+            hysteresis: f32 = 8,
+            /// Go by the height the container gets instead of the width.
+            by_height: bool = false,
+        };
+
+        /// A container that picks its layout by the room it gets rather than
+        /// the window's size: a container query. `build_fn` gets the index of
+        /// the layout to build (see `AdaptiveOptions.breakpoints`). It builds
+        /// again only when that index changes, in the same frame, before
+        /// anything is drawn. `ctx` must outlive the view, as for `scope`.
+        ///
+        /// ```zig
+        /// try v.adaptive(.card, .{ .breakpoints = &.{ 360, 720 }, .container = .{ .flex_grow = 1 } }, self, struct {
+        ///     fn build(app: *App, w: *View(Action), layout: usize) !void {
+        ///         var box = if (layout == 0) try w.column(.box, .{}) else try w.row(.box, .{});
+        ///         ...
+        ///     }
+        /// }.build);
+        /// ```
+        pub fn adaptive(
+            self: *Self,
+            key: anytype,
+            opts: AdaptiveOptions,
+            ctx: anytype,
+            comptime build_fn: fn (@TypeOf(ctx), *Self, usize) anyerror!void,
+        ) !void {
+            if (opts.breakpoints.len == 0 or opts.breakpoints.len > 4) {
+                self.diagnostic.clear();
+                self.diagnostic.setMessage("adaptive takes one to four breakpoints, {any} has {d}", .{ ids.normalizeKey(key), opts.breakpoints.len });
+                return error.InvalidRange;
+            }
+            var breaks: [4]f32 = @splat(std.math.nan(f32));
+            for (opts.breakpoints, 0..) |b, i| breaks[i] = b;
+            const Adapt = struct {
+                fn build(c: @TypeOf(ctx), w: *Self) anyerror!void {
+                    const path = w.staged.nodes.items[w.parent_index].path;
+                    const st = if (w.staged.widgets) |store| store.get(path) else widget.State{};
+                    try build_fn(c, w, if (st.has_value) @intCast(@max(st.value, 0)) else 0);
+                }
+            };
+            try self.scope(key, opts.container, ctx, Adapt.build);
+            const idx = self.lastIndex().?;
+            try self.addLateProp(idx, .{ .tag = .adaptive_breaks, .value = .{ .f32x4 = breaks } });
+            try self.addLateProp(idx, .{ .tag = .adaptive_how, .value = .{ .f32x4 = .{ @max(opts.hysteresis, 0), if (opts.by_height) 1 else 0, 0, 0 } } });
+        }
+
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.scrollWith(key, opts, .vertical);
         }

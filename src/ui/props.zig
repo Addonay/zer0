@@ -346,6 +346,11 @@ pub const PropTag = enum(ids.PropId) {
     /// Position in its set and the set's size, for assistive technology:
     /// `(position << 32) | size`, position from 1. Rows of a virtual list.
     set_position = 407,
+    /// The widths (or heights) at which a `View.adaptive` changes layout,
+    /// up to four, unused ones NaN.
+    adaptive_breaks = 408,
+    /// Of a `View.adaptive`: hysteresis in pixels, and 1 to go by height.
+    adaptive_how = 409,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -429,6 +434,7 @@ pub const PropTag = enum(ids.PropId) {
             },
             .smooth_wheel, .input_flags, .key_filter => {},
             .set_position => mask.insert(.semantics),
+            .adaptive_breaks, .adaptive_how => {},
             .opacity, .translate_x, .translate_y, .scale, .rotation, .z_index => {
                 mask.insert(.composite);
                 mask.insert(.hit);

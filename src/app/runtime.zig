@@ -26,6 +26,7 @@ const widgets_mod = @import("widget_host.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 const input_host_mod = @import("input_host.zig");
+const adaptive_mod = @import("adaptive.zig");
 
 const types = @import("types.zig");
 pub const MotionRequest = types.MotionRequest;
@@ -2741,6 +2742,16 @@ pub fn UiRuntime(comptime App: type) type {
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
                 self.scroll.invalidateExtents();
                 _ = try virtual_host_mod.measureRows(self);
+            }
+            // A container that chose its layout by its size and got another
+            // size builds again, before anything is drawn.
+            if (try adaptive_mod.check(self)) {
+                try self.flushDirtyScopes();
+                try self.syncVirtualLists();
+                try virtual_host_mod.syncGrids(self);
+                try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
+                try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+                self.scroll.invalidateExtents();
             }
             if (self.portal_records.items.len > 0) {
                 if (try widgets_mod.limitOverlays(self)) {

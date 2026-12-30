@@ -982,7 +982,7 @@ fn emitTreeWithTheme(
                     prop_tx += by.x;
                     prop_ty += by.y;
                 },
-                .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter, .set_position => {},
+                .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter, .set_position, .adaptive_breaks, .adaptive_how => {},
                 else => {
                     if (@backingInt(prop.tag) >= @backingInt(ui.props.PropTag.animate)) has_motion = true;
                     const first = @backingInt(ui.props.PropTag.hover_background);

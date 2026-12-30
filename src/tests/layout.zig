@@ -703,3 +703,62 @@ test "a virtual grid builds the cells near the view and keeps header rows and co
     try h.click(core.geometry.Point.init(body.origin.x + 30, body.origin.y + 10));
     try expectEqual(@as(?u32, 101 * 1000 + 11), h.app().clicked);
 }
+
+// ---- container queries ----
+
+const Adaptive = struct {
+    pub const Action = union(enum) { none };
+    width: reactive.Cell(f32),
+    builds: u32 = 0,
+    last_layout: usize = 99,
+
+    pub fn init(graph: *reactive.Graph) !Adaptive {
+        return .{ .width = try .create(graph, 500) };
+    }
+
+    fn card(self: *Adaptive, v: *View(Action), layout: usize) !void {
+        self.builds += 1;
+        self.last_layout = layout;
+        var box = if (layout == 0) try v.column(.box, .{ .gap = 4 }) else try v.row(.box, .{ .gap = 4 });
+        _ = try box.panel(.a, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } });
+        _ = try box.panel(.b, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } });
+    }
+
+    pub fn view(self: *Adaptive, v: *View(Action)) !void {
+        var outer = try v.column(.outer, .{ .width = .{ .px = try v.read(self.width) } });
+        try outer.adaptive(.card, .{ .breakpoints = &.{400}, .hysteresis = 20 }, self, card);
+    }
+
+    pub fn onAction(_: *Adaptive, _: Action) !void {}
+};
+
+test "an adaptive container picks its layout by the width it gets, with hysteresis" {
+    var h = try testing.Harness(Adaptive).init(a, io, .init(800, 400));
+    defer h.deinit();
+    // 500 wide: past the breakpoint, so the second layout, side by side,
+    // already in the first frame drawn.
+    try expectEqual(@as(usize, 1), h.app().last_layout);
+    var ra = try h.rectOf(.{ .card, .a });
+    var rb = try h.rectOf(.{ .card, .b });
+    try expectApprox(ra.origin.y, rb.origin.y, 0.5);
+
+    // 390 is below 400 but within the hysteresis: no change.
+    try h.app().width.set(390);
+    try h.frame();
+    try expectEqual(@as(usize, 1), h.app().last_layout);
+    // 370 is far enough below: stacked.
+    try h.app().width.set(370);
+    try h.frame();
+    try expectEqual(@as(usize, 0), h.app().last_layout);
+    ra = try h.rectOf(.{ .card, .a });
+    rb = try h.rectOf(.{ .card, .b });
+    try expectApprox(ra.origin.x, rb.origin.x, 0.5);
+    try expect(rb.origin.y > ra.origin.y);
+    // And back up only past 420.
+    try h.app().width.set(410);
+    try h.frame();
+    try expectEqual(@as(usize, 0), h.app().last_layout);
+    const builds = h.app().builds;
+    try h.frame();
+    try expectEqual(builds, h.app().builds);
+}
