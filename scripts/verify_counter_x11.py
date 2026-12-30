@@ -122,6 +122,16 @@ def read_log(path):
         return f.read()
 
 
+def wait_first_frame(log_path, timeout=30.0):
+    """The window maps before Vulkan is ready, and software Vulkan is slow to start."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if "zer0 x11 / Vulkan /" in read_log(log_path):
+            time.sleep(0.6)
+            return
+        time.sleep(0.05)
+
+
 def main():
     if not os.path.exists(BIN):
         raise SystemExit(f"Missing binary {BIN}; run `zig build` first.")
@@ -163,6 +173,7 @@ def main():
             log_file.flush()
             print("counter.log:\n" + read_log(log_path), file=sys.stderr)
             raise
+        wait_first_frame(log_path)
         run(["xdotool", "windowmove", wid, "100", "100"], env=env)
         run(["xdotool", "windowfocus", "--sync", wid], env=env)
         time.sleep(0.5)

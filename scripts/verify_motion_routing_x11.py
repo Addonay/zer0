@@ -95,6 +95,16 @@ def read_log(path):
         return f.read()
 
 
+def wait_first_frame(log_path, timeout=30.0):
+    """The window maps before Vulkan is ready, and software Vulkan is slow to start."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if "zer0 x11 / Vulkan /" in read_log(log_path):
+            time.sleep(0.6)
+            return
+        time.sleep(0.05)
+
+
 def probe_case(dy, allow_failure=False):
     display = ":99"
     for cand in range(99, 130):
@@ -119,6 +129,7 @@ def probe_case(dy, allow_failure=False):
         env["VK_ICD_FILENAMES"] = LVP_ICD
         app = subprocess.Popen([BIN, "--trace", "--dy", str(dy)], env=env, stdout=log_file, stderr=subprocess.STDOUT)
         wid = wait_for_window(env)
+        wait_first_frame(log_path)
         run(["xdotool", "windowmove", wid, "100", "100"], env=env)
         run(["xdotool", "windowfocus", "--sync", wid], env=env)
         time.sleep(0.45)

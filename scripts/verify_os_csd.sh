@@ -47,6 +47,8 @@ export XDG_RUNTIME_DIR="$work/run"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 export LANG=C.UTF-8
 unset WAYLAND_DISPLAY DISPLAY ZER0_THEME GTK_THEME
+# Keep the real desktop out of it: its portal would decide the theme.
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/no-bus"
 pids=()
 cleanup() {
     for p in "${pids[@]}"; do kill "$p" 2>/dev/null && wait "$p" 2>/dev/null; done
@@ -66,21 +68,25 @@ wait_socket() { # wait_socket NAME
     return 1
 }
 
+# libwayland 1.24 writes object ids as wl_surface#3; older ones wl_surface@3.
+normalize_log() { sed -i -E 's/([a-z0-9_]+)#([0-9]+)/\1@\2/g' "$1"; }
+
 # probe OUT MS [args...]: run the probe in the foreground, protocol log in OUT.wl.
 probe() {
     local out=$1 ms=$2
     shift 2
     WAYLAND_DEBUG=client timeout 20 "$probe" --backend wayland --ms "$ms" "$@" >"$out" 2>"$out.wl"
     echo "exit $?" >>"$out"
+    normalize_log "$out.wl"
 }
 # probe_bg OUT MS [args...]: the same in the background; finish_bg waits.
 probe_bg() {
     local out=$1 ms=$2
     shift 2
     (WAYLAND_DEBUG=client timeout 20 "$probe" --backend wayland --ms "$ms" "$@" >"$out" 2>"$out.wl"; echo "exit $?" >>"$out") &
-    bg_pid=$!
+    bg_pid=$! bg_out=$out
 }
-finish_bg() { wait "$bg_pid"; }
+finish_bg() { wait "$bg_pid"; normalize_log "$bg_out.wl"; }
 
 # The wl_surface of the frame's top part: the first subsurface created.
 top_surface() { grep -m1 -oE 'get_subsurface\(new id wl_subsurface@[0-9]+, wl_surface@[0-9]+' "$1" | grep -oE 'wl_surface@[0-9]+$'; }
@@ -122,7 +128,7 @@ wait_socket zer0-csd-w1 || { echo "weston did not start"; cat "$work/weston1.log
 export WAYLAND_DISPLAY=zer0-csd-w1
 
 f=$work/w_map.txt
-probe_bg "$f" 2500 --vulkan --title "zer0 — Café Größe"
+ZER0_THEME=light probe_bg "$f" 2500 --vulkan --title "zer0 — Café Größe"
 sleep 1.3
 (cd "$work" && timeout 5 weston-screenshooter >/dev/null 2>&1)
 finish_bg

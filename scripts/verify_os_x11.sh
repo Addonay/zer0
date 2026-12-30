@@ -123,6 +123,7 @@ probe "$TMP/corelock.log" 1500 --lock locked
 xdotool mousemove_relative 10 5
 finish
 unset ZER0_X11_XINPUT2
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/zer0-no-bus # not the real desktop's
 check "core pointer fallback (no XInput2): motion, clicks, wheel, leave" bash -c "grep -q 'event pointer_motion 100.0,100.0' $TMP/core.log && grep -q 'clicks 2 at 100.0,100.0' $TMP/core.log && test \$(grep -c 'event scroll' $TMP/core.log) -eq 2 && grep -q 'event pointer_leave' $TMP/core.log && test \$(grep -c 'event pointer_enter' $TMP/core.log) -eq 1"
 check "core pointer fallback: locked pointer gives relative motion" bash -c "grep -q 'lock locked true' $TMP/corelock.log && grep -q 'event relative_motion' $TMP/corelock.log && ! grep -q 'event pointer_motion' $TMP/corelock.log"
 

@@ -33,7 +33,8 @@ work=$(mktemp -d /tmp/zer0-verify-wayland.XXXXXX)
 export XDG_RUNTIME_DIR="$work/run"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 export LANG=C.UTF-8
-unset WAYLAND_DISPLAY DISPLAY
+unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$work/no-bus" # not the real desktop's
 sway_pid=
 cleanup() {
     [ -n "$sway_pid" ] && kill "$sway_pid" 2>/dev/null && wait "$sway_pid" 2>/dev/null
@@ -48,7 +49,8 @@ zig build-exe -lc --dep wl -Mroot=scripts/wayland_inject.zig -Mwl=src/os/linux/w
 probe=./zig-out/bin/zer0-os-probe
 inject=$work/inject
 
-printf 'output HEADLESS-1 resolution 1280x800\nseat seat0 fallback true\n' >"$work/sway.conf"
+# A fixed border: a title bar is as tall as whatever font sway finds.
+printf 'output HEADLESS-1 resolution 1280x800\nseat seat0 fallback true\ndefault_border pixel 2\n' >"$work/sway.conf"
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
     sway -c "$work/sway.conf" >"$work/sway.log" 2>&1 &
 sway_pid=$!
@@ -59,7 +61,7 @@ for _ in $(seq 50); do
     sleep 0.1
 done
 [ -n "${sock:-}" ] || { echo "sway did not start"; cat "$work/sway.log"; exit 2; }
-export WAYLAND_DISPLAY=$(basename "$sock") SWAYSOCK=$ipc
+export WAYLAND_DISPLAY=$(basename "$sock") SWAYSOCK="$ipc"
 
 # run_probe OUT MS [probe args...]: start the probe in the background.
 run_probe() {
@@ -104,7 +106,7 @@ f=$work/pointer.txt
 run_probe "$f" 3500 --vulkan
 "$inject" pointer move 300 300 move 320 310 click dclick right wheel 1 finger 12.5
 finish_probe "$f"
-check "pointer enter and motion" "$f" '^event pointer_enter' '^event pointer_motion 318.0,285.0'
+check "pointer enter and motion" "$f" '^event pointer_enter' '^event pointer_motion 318.0,308.0'
 check "click counts 1, 2, 3" "$f" 'left down clicks 1 ' 'left down clicks 2 ' 'left down clicks 3 '
 check "right button" "$f" '^event pointer_button right down'
 check "wheel notch: steps and pixels" "$f" '^event scroll dx 0.00 dy 15.00 steps 0.00,1.00 wheel update'
@@ -213,7 +215,7 @@ swaymsg move workspace to output "$new" >/dev/null
 sleep 0.5
 swaymsg output "$new" unplug >/dev/null
 finish_probe "$f"
-check "display added, window moves, display removed" "$f" '^event display_added' '^event resized 1916x1053' '^event display_removed' '^exit 0$'
+check "display added, window moves, display removed" "$f" '^event display_added' '^event resized 1916x1076' '^event display_removed' '^exit 0$'
 
 leaky=$(grep -l "leaked" "$work"/*.txt "$work"/*.err 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
 if [ -z "$leaky" ]; then pass "no leaks in any probe run"; else fail "no leaks in any probe run ($leaky)"; fi

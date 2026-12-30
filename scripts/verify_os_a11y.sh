@@ -80,7 +80,9 @@ else
     fail "zig build test-lib" "see $DIR/unit.log"
 fi
 if zig build install >"$DIR/build.log" 2>&1 && [ -x "$PROBE" ]; then pass "build examples and a11y-probe"; else fail "build" "see $DIR/build.log"; exit 1; fi
-if gcc -O1 -o "$CLIENT" scripts/verify_os_a11y_client.c /usr/lib/x86_64-linux-gnu/libatspi.so.0 -lglib-2.0 -lgobject-2.0 2>"$DIR/cc.log"; then
+# The runtime library is enough; no -dev package needed.
+LIBATSPI=$(ls /usr/lib/x86_64-linux-gnu/libatspi.so.0 /usr/lib64/libatspi.so.0 /usr/lib/libatspi.so.0 2>/dev/null | head -1)
+if gcc -O1 -o "$CLIENT" scripts/verify_os_a11y_client.c "$LIBATSPI" -lglib-2.0 -lgobject-2.0 2>"$DIR/cc.log"; then
     pass "build libatspi client"
 else
     fail "build libatspi client" "see $DIR/cc.log"
@@ -105,6 +107,8 @@ PIDS+=($!)
 wait_for "$DIR/address" "unix:" 5 || { fail "dbus-daemon"; exit 1; }
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$DIR/bus"
 LAUNCHER=$(ls /usr/libexec/at-spi-bus-launcher /usr/lib/at-spi2-core/at-spi-bus-launcher 2>/dev/null | head -1)
+# dbus-broker needs systemd on this private bus; the reference daemon does not.
+export ATSPI_DBUS_IMPLEMENTATION=dbus-daemon
 "$LAUNCHER" --launch-immediately >"$DIR/launcher.log" 2>&1 &
 PIDS+=($!)
 for ((i = 0; i < 50; i++)); do
@@ -113,6 +117,14 @@ for ((i = 0; i < 50; i++)); do
     sleep 0.1
 done
 if [ -n "$A11Y" ]; then pass "accessibility bus at $A11Y"; else fail "accessibility bus"; exit 1; fi
+# Bus activation of the registry is refused under SELinux; start it ourselves.
+REGISTRY=$(ls /usr/libexec/at-spi2-registryd /usr/lib/at-spi2-core/at-spi2-registryd 2>/dev/null | head -1)
+"$REGISTRY" >"$DIR/registry.log" 2>&1 &
+PIDS+=($!)
+for ((i = 0; i < 50; i++)); do
+    gdbus call --address "$A11Y" -d org.freedesktop.DBus -o /org/freedesktop/DBus -m org.freedesktop.DBus.NameHasOwner org.a11y.atspi.Registry 2>/dev/null | grep -q true && break
+    sleep 0.1
+done
 
 echo "== counter: tree through the registry"
 if start_app zer0-counter "$DIR/counter.log" --trace; then pass "counter registered with the registry"; else fail "counter registered" "see $DIR/counter.log $DIR/wait.log"; exit 1; fi
@@ -158,19 +170,19 @@ echo "== counter: libatspi (the library Orca uses)"
 if [ -n "$CLIENT" ]; then
     timeout 20 "$CLIENT" do Decrement 1000 >"$DIR/libatspi.log" 2>&1
     check "libatspi walks the tree" "$DIR/libatspi.log" '^ok tree 12'
-    check "libatspi sees roles and names" "$DIR/libatspi.log" '^node 5 push button "Increment" enabled focusable action=click'
+    check "libatspi sees roles and names" "$DIR/libatspi.log" '^node 5 (push )?button "Increment" enabled focusable action=click'
     check "libatspi finds parents and indices consistent" "$DIR/libatspi.log" '^node 5 label "1"'
     check_not "libatspi: no consistency failures" "$DIR/libatspi.log" 'check-fail|^fail|WARNING'
     check "libatspi DoAction" "$DIR/libatspi.log" '^ok do "Decrement" -> 1'
     check "libatspi gets the name-change event" "$DIR/libatspi.log" '^event object:property-change:accessible-name 0 label "0"'
     check "libatspi cache follows events: label reads 0" "$DIR/libatspi.log" '^node 5 label "0" enabled text="0"'
-    check "libatspi cache follows events: reset disabled again" "$DIR/libatspi.log" '^node 5 push button "Reset counter" action=click'
+    check "libatspi cache follows events: reset disabled again" "$DIR/libatspi.log" '^node 5 (push )?button "Reset counter" action=click'
     timeout 20 "$CLIENT" listen 2500 >"$DIR/libatspi-listen.log" 2>&1 &
     PIDS+=($!)
     wait_for "$DIR/libatspi-listen.log" '^listening' 5
     xdotool key Tab
     wait_for "$DIR/libatspi-listen.log" '^ok listen' 6
-    check "libatspi gets focus after Tab" "$DIR/libatspi-listen.log" '^event object:state-changed:focused 1 push button "Increment"'
+    check "libatspi gets focus after Tab" "$DIR/libatspi-listen.log" '^event object:state-changed:focused 1 (push )?button "Increment"'
 fi
 stop_app
 
@@ -211,7 +223,8 @@ if [ -n "$CLIENT" ]; then
         sleep 0.05
     done
     "$PROBE" tree >"$DIR/qtree3.log" 2>&1
-    sed -n '/^listening/,$p' "$DIR/qretree.log" | sed -n 's/^node \([0-9]*\) \([a-z ]*\) "\([^"]*\)".*/\1 \2 "\3"/p' >"$DIR/qcached.txt"
+    # libatspi 2.56 and later call a push button "button".
+    sed -n '/^listening/,$p' "$DIR/qretree.log" | sed -n 's/^node \([0-9]*\) \([a-z ]*\) "\([^"]*\)".*/\1 \2 "\3"/p' | sed 's/^\([0-9]*\) button /\1 push button /' >"$DIR/qcached.txt"
     sed -n 's/^obj \([0-9]*\) [^ ]* \([a-z ]*\) "\([^"]*\)" states=.*/\1 \2 "\3"/p' "$DIR/qtree3.log" >"$DIR/qfresh.txt"
     check "libatspi saw rows change" "$DIR/qretree.log" '^event object:children-changed'
     if [ -s "$DIR/qfresh.txt" ] && cmp -s "$DIR/qcached.txt" "$DIR/qfresh.txt"; then
