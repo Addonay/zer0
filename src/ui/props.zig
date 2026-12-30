@@ -48,7 +48,7 @@ pub const TextOverflow = enum(u8) { clip, ellipsis };
 pub const ScrollDirection = enum(u8) { vertical, horizontal, both };
 pub const DividerAxis = enum(u8) { horizontal, vertical };
 pub const ImageFit = enum(u8) { contain, cover, fill, none, scale_down };
-pub const GradientKind = enum(u8) { linear, radial, mesh };
+pub const GradientKind = enum(u8) { linear, radial, mesh, conic };
 /// The pointer over a node. Same names as `os.Cursor`.
 pub const CursorShape = enum(u8) {
     default,
@@ -291,6 +291,37 @@ pub const PropTag = enum(ids.PropId) {
     image_align = 451,
     /// Low bits of the image's cache key, so a new source repaints and re-measures.
     image_key = 452,
+    /// Up to eight gradient stops: colours, then positions in two groups of four.
+    gradient_stop_0 = 460,
+    gradient_stop_1 = 461,
+    gradient_stop_2 = 462,
+    gradient_stop_3 = 463,
+    gradient_stop_4 = 464,
+    gradient_stop_5 = 465,
+    gradient_stop_6 = 466,
+    gradient_stop_7 = 467,
+    gradient_stop_pos_a = 468,
+    gradient_stop_pos_b = 469,
+    gradient_stop_count = 470,
+    /// Up to four shadows: colours, `(dx, dy, blur, spread)`, and
+    /// `count | inset bits << 4`.
+    shadow_color_0 = 472,
+    shadow_color_1 = 473,
+    shadow_color_2 = 474,
+    shadow_color_3 = 475,
+    shadow_geom_0 = 476,
+    shadow_geom_1 = 477,
+    shadow_geom_2 = 478,
+    shadow_geom_3 = 479,
+    shadow_flags = 480,
+    /// Squircle corners instead of circular arcs.
+    continuous_corners = 481,
+    /// Tilt about the horizontal and vertical axes, and the viewing distance.
+    rotation_x = 482,
+    rotation_y = 483,
+    perspective = 484,
+    /// A custom shader material registered with the application.
+    material_id = 485,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -358,8 +389,39 @@ pub const PropTag = enum(ids.PropId) {
             .particles_color_b,
             .image_placeholder,
             .image_align,
+            .gradient_stop_0,
+            .gradient_stop_1,
+            .gradient_stop_2,
+            .gradient_stop_3,
+            .gradient_stop_4,
+            .gradient_stop_5,
+            .gradient_stop_6,
+            .gradient_stop_7,
+            .gradient_stop_pos_a,
+            .gradient_stop_pos_b,
+            .gradient_stop_count,
+            .continuous_corners,
+            .material_id,
             => {
                 mask.insert(.paint);
+            },
+            .shadow_color_0,
+            .shadow_color_1,
+            .shadow_color_2,
+            .shadow_color_3,
+            .shadow_geom_0,
+            .shadow_geom_1,
+            .shadow_geom_2,
+            .shadow_geom_3,
+            .shadow_flags,
+            => {
+                mask.insert(.composite);
+                mask.insert(.paint);
+            },
+            .rotation_x, .rotation_y, .perspective => {
+                mask.insert(.composite);
+                mask.insert(.hit);
+                mask.insert(.semantics);
             },
             .image_key => {
                 mask.insert(.measure);

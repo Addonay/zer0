@@ -70,3 +70,86 @@ test "golden: image fit modes, rounded corners, alpha and the error placeholder"
     try h.frame();
     try goldens.expectGolden(&h, "images");
 }
+
+const Fills = struct {
+    pub const Action = union(enum) { none };
+
+    pub fn init(_: *zer0.Graph) !Fills {
+        return .{};
+    }
+
+    const rainbow = [_]zer0.ui.view.GradientStop{
+        .{ .position = 0, .color = .val(.rgbHex(0xff595e, 1)) },
+        .{ .position = 0.25, .color = .val(.rgbHex(0xffca3a, 1)) },
+        .{ .position = 0.5, .color = .val(.rgbHex(0x8ac926, 1)) },
+        .{ .position = 0.75, .color = .val(.rgbHex(0x1982c4, 1)) },
+        .{ .position = 1, .color = .val(.rgbHex(0x6a4c93, 1)) },
+    };
+    const hard = [_]zer0.ui.view.GradientStop{
+        .{ .position = 0, .color = .val(.rgbHex(0xffffff, 1)) },
+        .{ .position = 0.5, .color = .val(.rgbHex(0xffffff, 1)) },
+        .{ .position = 0.5, .color = .val(.rgbHex(0x222222, 1)) },
+        .{ .position = 1, .color = .val(.rgbHex(0x222222, 0.2)) },
+    };
+
+    pub fn view(_: *Fills, v: *zer0.View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(16), .gap = 20, .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .background = .val(.rgbHex(0xe9edf2, 1)) });
+        var gr = try root.row(.grads, .{ .gap = 16 });
+        const box = zer0.ui.props.Length{ .px = 80 };
+        _ = try gr.column(.linear, .{ .width = .{ .px = 140 }, .height = box, .corner_radius = 12, .gradient = .{ .stops = &rainbow } });
+        _ = try gr.column(.radial, .{ .width = box, .height = box, .corner_radius = 40, .gradient = .{ .kind = .radial, .stops = &rainbow, .axis = .{ 0.5, 0.5, 0.5, 0 } } });
+        _ = try gr.column(.conic, .{ .width = box, .height = box, .corner_radius = 40, .gradient = .{ .kind = .conic, .stops = &rainbow, .axis = .{ 0.5, 0.5, -std.math.pi / 2.0, 0 } } });
+        _ = try gr.column(.hard, .{ .width = box, .height = box, .background = .val(.rgbHex(0xff0000, 1)), .gradient = .{ .stops = &hard, .axis = .{ 0, 0, 1, 1 } } });
+
+        var sh = try root.row(.shadows, .{ .gap = 28, .padding = .all(8) });
+        _ = try sh.column(.offset, .{ .width = box, .height = box, .corner_radius = 12, .background = .val(.rgbHex(0xffffff, 1)), .shadows = &.{.{ .offset_x = 6, .offset_y = 8, .blur = 6, .color = .val(.rgbHex(0x203040, 0.45)) }} });
+        _ = try sh.column(.multi, .{ .width = box, .height = box, .corner_radius = 12, .background = .val(.rgbHex(0xffffff, 1)), .shadows = &.{
+            .{ .offset_y = 1, .blur = 1.5, .color = .val(.rgbHex(0x000000, 0.3)) },
+            .{ .offset_y = 10, .blur = 12, .spread = -4, .color = .val(.rgbHex(0x3a86ff, 0.6)) },
+        } });
+        _ = try sh.column(.spread, .{ .width = box, .height = box, .corner_radius = 12, .background = .val(.rgbHex(0xffffff, 1)), .shadows = &.{.{ .offset_y = 0, .blur = 0, .spread = 6, .color = .val(.rgbHex(0xff006e, 0.8)) }} });
+        _ = try sh.column(.inset, .{ .width = box, .height = box, .corner_radius = 12, .background = .val(.rgbHex(0xdde3ea, 1)), .shadows = &.{.{ .offset_x = 4, .offset_y = 6, .blur = 6, .inset = true, .color = .val(.rgbHex(0x000000, 0.5)) }} });
+        _ = try sh.column(.squircle, .{ .width = box, .height = box, .corner_radius = 22, .continuous_corners = true, .background = .val(.rgbHex(0x1b998b, 1)), .border_width = 3, .border_color = .val(.rgbHex(0x0b3954, 1)) });
+        _ = try sh.column(.circle, .{ .width = box, .height = box, .corner_radius = 22, .background = .val(.rgbHex(0x1b998b, 1)), .border_width = 3, .border_color = .val(.rgbHex(0x0b3954, 1)) });
+    }
+
+    pub fn onAction(_: *Fills, _: Action) !void {}
+};
+
+test "golden: multi-stop, radial, conic and hard-edged gradients; offset, layered, spread and inset shadows; squircle corners" {
+    const a = std.testing.allocator;
+    var g = try goldens.Gpu.init(a);
+    defer g.deinit(a);
+    var h = try zer0.testing.Harness(Fills).initOn(a, std.testing.io, g.dev, .init(620, 250), {});
+    defer h.deinit();
+    try h.frame();
+    try goldens.expectGolden(&h, "fills");
+}
+
+const Tilt = struct {
+    pub const Action = union(enum) { none };
+
+    pub fn init(_: *zer0.Graph) !Tilt {
+        return .{};
+    }
+
+    pub fn view(_: *Tilt, v: *zer0.View(Action)) !void {
+        var root = try v.row(.root, .{ .padding = .all(30), .gap = 40, .align_items = .center, .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .background = .val(.rgbHex(0x14161c, 1)) });
+        var card = try root.column(.card, .{ .width = .{ .px = 120 }, .height = .{ .px = 150 }, .corner_radius = 16, .clip = .rounded, .background = .val(.rgbHex(0x3a86ff, 1)), .rotation_y = .val(0.7), .perspective = 300, .padding = .all(10), .gap = 8 });
+        _ = try card.column(.band, .{ .width = .{ .px = 140 }, .height = .{ .px = 30 }, .background = .val(.rgbHex(0xffbe0b, 1)) });
+        _ = try card.column(.dot, .{ .width = .{ .px = 40 }, .height = .{ .px = 40 }, .corner_radius = 20, .background = .val(.rgbHex(0xffffff, 1)) });
+        _ = try root.column(.leaning, .{ .width = .{ .px = 120 }, .height = .{ .px = 150 }, .corner_radius = 16, .background = .val(.rgbHex(0xfb5607, 1)), .border_width = 4, .border_color = .val(.rgbHex(0xffffff, 1)), .rotation_x = .val(0.6), .perspective = 300 });
+    }
+
+    pub fn onAction(_: *Tilt, _: Action) !void {}
+};
+
+test "golden: cards tilted in perspective, with a clipped child" {
+    const a = std.testing.allocator;
+    var g = try goldens.Gpu.init(a);
+    defer g.deinit(a);
+    var h = try zer0.testing.Harness(Tilt).initOn(a, std.testing.io, g.dev, .init(380, 230), {});
+    defer h.deinit();
+    try h.frame();
+    try goldens.expectGolden(&h, "tilt");
+}

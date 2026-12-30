@@ -826,6 +826,59 @@ pub fn emitGlyph(
     }
 }
 
+const ShadowPaint = struct {
+    tx: scene.ids.TransformId,
+    clip: scene.ids.ClipId,
+    eff: scene.ids.EffectId,
+    box: scene.geometry.Rect,
+    radii: scene.geometry.CornerRadii,
+    continuous: bool,
+    color: LinearPremul,
+    /// `(dx, dy, blur, spread)` in logical pixels.
+    geom: [4]f32,
+    inset: bool,
+    mount: ui.ids.MountId,
+};
+
+/// One shadow of `ContainerOptions.shadows`. Outside, the box is moved and
+/// grown by `spread`; inside, moved and shrunk, so the edge it falls from
+/// matches what CSS draws for the same numbers.
+fn emitShadow(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, sp: ShadowPaint) !void {
+    if (sp.color.a <= 0) return;
+    const dx = sp.geom[0];
+    const dy = sp.geom[1];
+    const blur = @max(sp.geom[2], 0);
+    const spread = if (sp.inset) -sp.geom[3] else sp.geom[3];
+    const b = sp.box;
+    const w = @max(b.size.width + spread * 2, 0);
+    const h = @max(b.size.height + spread * 2, 0);
+    const shape = scene.geometry.Rect.init(b.origin.x + dx - spread, b.origin.y + dy - spread, w, h);
+    const grow = struct {
+        fn r(v: f32, by: f32) f32 {
+            return if (v > 0) @max(v + by, 0) else 0;
+        }
+    }.r;
+    const radii: scene.geometry.CornerRadii = .{ .tl = grow(sp.radii.tl, spread), .tr = grow(sp.radii.tr, spread), .br = grow(sp.radii.br, spread), .bl = grow(sp.radii.bl, spread) };
+    // CSS blur radius is twice the Gaussian's sigma. A sharp shadow still
+    // needs a little blur to be antialiased.
+    const sigma: f64 = @max(blur * 0.5, 0.5);
+    try snap.paint.emit(.{
+        .kind = .shadow,
+        .transform = sp.tx,
+        .clip = sp.clip,
+        .effect = sp.eff,
+        .local_bounds = shape,
+        .ink_bounds = if (sp.inset) scene.geometry.InkBounds.fromRect(b) else scene.geometry.InkBounds.fromRect(shape).expand(scene.geometry.InkBounds.blurHaloPx(sigma, snap.scale_factor)),
+        .radii = radii,
+        .continuous = sp.continuous,
+        .shadow_inset = sp.inset,
+        .shadow_step = true,
+        .color = encodeForTarget(sp.color, ec.target_is_srgb),
+        .blur_sigma = sigma,
+        .mount = sp.mount,
+    });
+}
+
 const ImagePaint = struct {
     mount: ui.ids.MountId,
     tx: scene.ids.TransformId,
@@ -833,6 +886,7 @@ const ImagePaint = struct {
     eff: scene.ids.EffectId,
     box: scene.geometry.Rect,
     radii: scene.geometry.CornerRadii,
+    continuous: bool,
     /// A texture of the app's own; 0 when the picture comes from the cache.
     texture_id: u32,
     fit: ui.props.ImageFit,
@@ -863,7 +917,7 @@ fn emitImage(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, ip: Im
     };
     if (texture == 0) {
         if (ip.placeholder.a > 0) {
-            try snap.paint.emitRoundedRect(ip.tx, ip.clip, ip.eff, .{ .rect = ip.box, .radii = ip.radii }, encodeForTarget(ip.placeholder, ec.target_is_srgb), ip.mount);
+            try snap.paint.emitRoundedRect(ip.tx, ip.clip, ip.eff, .{ .rect = ip.box, .radii = ip.radii, .continuous_corners = ip.continuous }, encodeForTarget(ip.placeholder, ec.target_is_srgb), ip.mount);
         }
         if (failed and ip.show_error) {
             const side = @min(20.0, @min(ip.box.size.width, ip.box.size.height) * 0.5);
@@ -885,6 +939,7 @@ fn emitImage(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, ip: Im
         .local_bounds = placed.dest,
         .ink_bounds = scene.geometry.InkBounds.fromRect(placed.dest),
         .radii = ip.radii,
+        .continuous = ip.continuous,
         .color = encodeForTarget(ip.tint, ec.target_is_srgb),
         .texture_id = texture,
         .source_uv = placed.uv,
@@ -962,6 +1017,16 @@ fn emitTreeWithTheme(
     var grad_extra_a: ?LinearPremul = null;
     var grad_extra_b: ?LinearPremul = null;
     var grad_axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 };
+    var grad_stop_cols: [8]LinearPremul = @splat(LinearPremul.transparent);
+    var grad_stop_pos: [8]f32 = @splat(0);
+    var grad_stop_count: u32 = 0;
+    var shadow_cols: [4]LinearPremul = @splat(LinearPremul.transparent);
+    var shadow_geoms: [4][4]f32 = @splat(@splat(0));
+    var shadow_flags: u32 = 0;
+    var continuous = false;
+    var tilt_x: f32 = 0;
+    var tilt_y: f32 = 0;
+    var persp: f32 = 800;
     var slider_val: f32 = 0.0;
     var slider_min: f32 = 0.0;
     var slider_max: f32 = 1.0;
@@ -1031,6 +1096,23 @@ fn emitTreeWithTheme(
                 .gradient_extra_a => grad_extra_a = palette.color(prop.value),
                 .gradient_extra_b => grad_extra_b = palette.color(prop.value),
                 .gradient_axis => grad_axis = prop.value.f32x4,
+                .gradient_stop_0, .gradient_stop_1, .gradient_stop_2, .gradient_stop_3, .gradient_stop_4, .gradient_stop_5, .gradient_stop_6, .gradient_stop_7 => {
+                    grad_stop_cols[@backingInt(prop.tag) - @backingInt(ui.props.PropTag.gradient_stop_0)] = palette.color(prop.value);
+                },
+                .gradient_stop_pos_a => grad_stop_pos[0..4].* = prop.value.f32x4,
+                .gradient_stop_pos_b => grad_stop_pos[4..8].* = prop.value.f32x4,
+                .gradient_stop_count => grad_stop_count = @min(prop.value.u32_val, 8),
+                .shadow_color_0, .shadow_color_1, .shadow_color_2, .shadow_color_3 => {
+                    shadow_cols[@backingInt(prop.tag) - @backingInt(ui.props.PropTag.shadow_color_0)] = palette.color(prop.value);
+                },
+                .shadow_geom_0, .shadow_geom_1, .shadow_geom_2, .shadow_geom_3 => {
+                    shadow_geoms[@backingInt(prop.tag) - @backingInt(ui.props.PropTag.shadow_geom_0)] = prop.value.f32x4;
+                },
+                .shadow_flags => shadow_flags = prop.value.u32_val,
+                .continuous_corners => continuous = prop.value.bool_val,
+                .rotation_x => tilt_x = prop.value.f32_val,
+                .rotation_y => tilt_y = prop.value.f32_val,
+                .perspective => persp = prop.value.f32_val,
                 .slider_value => slider_val = prop.value.f32_val,
                 .slider_min => slider_min = prop.value.f32_val,
                 .slider_max => slider_max = prop.value.f32_val,
@@ -1074,17 +1156,25 @@ fn emitTreeWithTheme(
         mo = try mh.nodeBegin(ec.tree, snap, mount, hn, parent_t, local_x, local_y, &opacity, &prop_tx, &prop_ty, &prop_scale, &prop_rot);
     };
 
-    if (prop_tx != 0 or prop_ty != 0 or prop_scale != 1.0 or prop_rot != 0.0 or mo.moved()) {
+    const tilted = tilt_x != 0 or tilt_y != 0;
+    if (prop_tx != 0 or prop_ty != 0 or prop_scale != 1.0 or prop_rot != 0.0 or tilted or mo.moved()) {
         local_x += prop_tx + mo.dx;
         local_y += prop_ty + mo.dy;
         // A layout glide or a flight scales from the top-left corner, the
         // node's own scale and rotation from its centre.
         var m = scene.geometry.Mat4.translation(local_x, local_y, 0);
         if (mo.sx != 1 or mo.sy != 1) m = m.mul(scene.geometry.Mat4.scaling(mo.sx, mo.sy, 1.0));
-        if (prop_scale != 1.0 or prop_rot != 0.0) {
+        if (prop_scale != 1.0 or prop_rot != 0.0 or tilted) {
             const pcx: f64 = @as(f64, hn.rect.size.width) * 0.5;
             const pcy: f64 = @as(f64, hn.rect.size.height) * 0.5;
             m = m.mul(scene.geometry.Mat4.translation(pcx, pcy, 0));
+            // Tilt about the centre, seen from `persp` in front of it; the
+            // renderer and picking both go through the resulting homography.
+            if (tilted) {
+                m = m.mul(scene.geometry.Mat4.perspective(@max(persp, 1)));
+                if (tilt_x != 0) m = m.mul(scene.geometry.Mat4.rotationX(tilt_x));
+                if (tilt_y != 0) m = m.mul(scene.geometry.Mat4.rotationY(tilt_y));
+            }
             if (prop_rot != 0.0) m = m.mul(scene.geometry.Mat4.rotationZ(prop_rot));
             if (prop_scale != 1.0) m = m.mul(scene.geometry.Mat4.scaling(prop_scale, prop_scale, 1.0));
             m = m.mul(scene.geometry.Mat4.translation(-pcx, -pcy, 0));
@@ -1247,6 +1337,7 @@ fn emitTreeWithTheme(
         clip_id = try snap.clips.add(parent_c, tx, ckind, .{
             .rect = local_rect,
             .radii = if (ckind == .rounded_rect) eff_radii else .zero,
+            .continuous_corners = continuous and ckind == .rounded_rect,
         });
     }
     var child_tx = tx;
@@ -1300,9 +1391,15 @@ fn emitTreeWithTheme(
         .pointer_transparent = pointer_transparent,
     });
 
+    const shadow_count = @min(shadow_flags & 0xF, 4);
+    for (0..shadow_count) |i| {
+        if (shadow_flags & (@as(u32, 1) << @intCast(4 + i)) != 0) continue;
+        try emitShadow(ec, snap, .{ .tx = tx, .clip = clip_id, .eff = eff_id, .box = local_rect, .radii = radii, .continuous = continuous, .color = shadow_cols[i], .geom = shadow_geoms[i], .inset = false, .mount = mount });
+    }
     if (shadow_sigma > 0) {
         try snap.paint.emit(.{
             .kind = .shadow,
+            .continuous = continuous,
             .transform = tx,
             .clip = clip_id,
             .effect = eff_id,
@@ -1334,35 +1431,54 @@ fn emitTreeWithTheme(
             .mount = mount,
         });
     }
-    if (kind == .gradient) {
-        const c0 = encodeForTarget(grad_start, ec.target_is_srgb);
-        const c1 = encodeForTarget(grad_end, ec.target_is_srgb);
+    if (bg_col.a > 0) {
+        const out_bg = encodeForTarget(bg_col, ec.target_is_srgb);
+        if (!radii.isZero()) {
+            try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
+                .rect = local_rect,
+                .radii = radii,
+                .continuous_corners = continuous,
+            }, out_bg, mount);
+        } else {
+            try snap.paint.emitSolidRect(tx, clip_id, eff_id, local_rect, out_bg, mount);
+        }
+    }
+    // A gradient lies over the plain background, as in CSS.
+    if (kind == .gradient or grad_stop_count > 0) {
+        // Stops the app listed, or the two (start, end) colours of `gradient`.
+        var stops_buf: [8]scene.gradient.Stop = undefined;
+        const n: usize = if (grad_stop_count > 0) grad_stop_count else 2;
+        if (grad_stop_count > 0) {
+            var last: f32 = 0;
+            for (0..n) |i| {
+                // Positions never go back, so the shader sees a valid ramp.
+                last = std.math.clamp(@max(grad_stop_pos[i], last), 0, 1);
+                stops_buf[i] = .{ .position = last, .color = encodeForTarget(grad_stop_cols[i], ec.target_is_srgb) };
+            }
+        } else {
+            stops_buf[0] = .{ .position = 0, .color = encodeForTarget(grad_start, ec.target_is_srgb) };
+            stops_buf[1] = .{ .position = 1, .color = encodeForTarget(grad_end, ec.target_is_srgb) };
+        }
+        const stops = try ec.frame_arena.dupe(scene.gradient.Stop, stops_buf[0..n]);
         const grad_fill: scene.paint_record.GradientFill = switch (grad_kind) {
-            .linear => blk: {
-                const stops = try ec.frame_arena.dupe(scene.gradient.Stop, &.{
-                    .{ .position = 0.0, .color = c0 },
-                    .{ .position = 1.0, .color = c1 },
-                });
-                break :blk .{ .linear = .{
-                    .start = .{ grad_axis[0], grad_axis[1] },
-                    .end = .{ grad_axis[2], grad_axis[3] },
-                    .stops = stops,
-                } };
-            },
-            .radial => blk: {
-                const stops = try ec.frame_arena.dupe(scene.gradient.Stop, &.{
-                    .{ .position = 0.0, .color = c0 },
-                    .{ .position = 1.0, .color = c1 },
-                });
-                break :blk .{ .radial = .{
-                    .center = .{ grad_axis[0], grad_axis[1] },
-                    .radius = @max(grad_axis[2], 1e-3),
-                    .stops = stops,
-                } };
-            },
+            .linear => .{ .linear = .{
+                .start = .{ grad_axis[0], grad_axis[1] },
+                .end = .{ grad_axis[2], grad_axis[3] },
+                .stops = stops,
+            } },
+            .radial => .{ .radial = .{
+                .center = .{ grad_axis[0], grad_axis[1] },
+                .radius = @max(grad_axis[2], 1e-3),
+                .stops = stops,
+            } },
+            .conic => .{ .conic = .{
+                .center = .{ grad_axis[0], grad_axis[1] },
+                .start_angle = grad_axis[2],
+                .stops = stops,
+            } },
             .mesh => .{ .mesh = .{
-                c0,
-                c1,
+                stops[0].color,
+                stops[@min(1, n - 1)].color,
                 encodeForTarget(grad_extra_a orelse grad_end, ec.target_is_srgb),
                 encodeForTarget(grad_extra_b orelse grad_start, ec.target_is_srgb),
             } },
@@ -1375,20 +1491,19 @@ fn emitTreeWithTheme(
             .local_bounds = local_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(1.0),
             .radii = radii,
+            .continuous = continuous,
             .color = LinearPremul.white_opaque,
             .gradient = grad_fill,
             .mount = mount,
         });
     }
-    if (bg_col.a > 0) {
-        const out_bg = encodeForTarget(bg_col, ec.target_is_srgb);
-        if (!radii.isZero()) {
-            try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-                .rect = local_rect,
-                .radii = radii,
-            }, out_bg, mount);
-        } else {
-            try snap.paint.emitSolidRect(tx, clip_id, eff_id, local_rect, out_bg, mount);
+    // Inset shadows sit on the background and under the content, inside a
+    // clip of the box itself.
+    if (shadow_flags >> 4 != 0) {
+        const box_clip = try snap.clips.add(clip_id, tx, if (radii.isZero()) .rect else .rounded_rect, .{ .rect = local_rect, .radii = radii, .continuous_corners = continuous });
+        for (0..shadow_count) |i| {
+            if (shadow_flags & (@as(u32, 1) << @intCast(4 + i)) == 0) continue;
+            try emitShadow(ec, snap, .{ .tx = tx, .clip = box_clip, .eff = eff_id, .box = local_rect, .radii = radii, .continuous = continuous, .color = shadow_cols[i], .geom = shadow_geoms[i], .inset = true, .mount = mount });
         }
     }
     if (mo.props.particles) if (ec.motion) |mh| try mh.paintParticles(ec, snap, mount, tx, clip_id, eff_id, local_rect);
@@ -1400,6 +1515,7 @@ fn emitTreeWithTheme(
             .eff = eff_id,
             .box = local_rect,
             .radii = radii,
+            .continuous = continuous,
             .texture_id = image_id,
             .fit = image_fit,
             .alignment = .{ image_align[0], image_align[1] },
@@ -1657,6 +1773,7 @@ fn emitTreeWithTheme(
             .local_bounds = local_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(1.0),
             .radii = radii,
+            .continuous = continuous,
             .border_width = border_w,
             .color = encodeForTarget(border_col, ec.target_is_srgb),
             .mount = mount,

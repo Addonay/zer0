@@ -5,7 +5,7 @@
 //! Stages:
 //! - `ui_quad_vert`: physical px -> Vulkan flipped-viewport NDC vertex shader
 //! - `ui_solid_frag`: linear premultiplied solid fill + 6 nested rounded clips
-//! - `ui_gradient_frag`: linear/radial/4-corner mesh 8-stop gradient + corner SDF + clips
+//! - `ui_gradient_frag`: linear/radial/conic/4-corner mesh 8-stop gradient + corner SDF + clips
 //! - `ui_shape_frag`: analytic SDF rounded-rect fill, border, & outer shadow + clips
 //! - `ui_textured_frag`: separate Image2D+Sampler textured quad + corner SDF + clips
 //! - `ui_glyph_frag`: R8 alpha-mask glyph + perceptual sRGB luminance compensation + clips
@@ -40,6 +40,8 @@ const ClipSlot = extern struct {
     radii: Vec4 align(16),
     inv_x: Vec4 align(16),
     inv_y: Vec4 align(16),
+    /// Third row of the inverse homography, `(0, 0, 1)` for flat clips.
+    inv_w: Vec4 align(16),
 };
 
 const ClipUbo = extern struct {
@@ -79,6 +81,29 @@ inline fn length2(v: Vec2) f32 {
     return @sqrt(v[0] * v[0] + v[1] * v[1]);
 }
 
+/// atan2 from arithmetic alone (about 1e-5 rad), since the shader target has
+/// no inverse-trigonometry builtin.
+inline fn atan2Approx(y: f32, x: f32) f32 {
+    const ax = @abs(x);
+    const ay = @abs(y);
+    const a = @min(ax, ay) / @max(@max(ax, ay), @as(f32, 1e-20));
+    const sq = a * a;
+    var r = ((-0.0464964749 * sq + 0.15931422) * sq - 0.327622764) * sq * a + a;
+    if (ay > ax) r = 1.57079637 - r;
+    if (x < 0.0) r = 3.14159274 - r;
+    if (y < 0.0) r = -r;
+    return r;
+}
+
+/// erf from exp and sqrt (Abramowitz and Stegun 7.1.26-style, error about
+/// 1e-4), for shadows whose edge is a blurred step as in CSS.
+inline fn erfApprox(x: f32) f32 {
+    const x2 = x * x;
+    const a: f32 = 0.147;
+    const t = @sqrt(1.0 - @exp(-x2 * (1.2732395 + a * x2) / (1.0 + a * x2)));
+    return if (x < 0.0) -t else t;
+}
+
 inline fn cornerRadius(xy: Vec2, rect: Vec4, radii: Vec4) f32 {
     const pos_x = xy[0] > rect[0];
     const pos_y = xy[1] > rect[1];
@@ -87,15 +112,32 @@ inline fn cornerRadius(xy: Vec2, rect: Vec4, radii: Vec4) f32 {
     return if (pos_y) bottom else top;
 }
 
-inline fn roundedRectSdf(xy: Vec2, rect: Vec4, radius: f32) f32 {
+/// Signed distance to a rounded rectangle. A negative `signed_radius` asks
+/// for a continuous (squircle) corner of that size; carrying the flag in the
+/// sign keeps the vertex format and the clip block unchanged.
+inline fn roundedRectSdf(xy: Vec2, rect: Vec4, signed_radius: f32) f32 {
     const center = Vec2{ rect[0], rect[1] };
     const half_sz = Vec2{ rect[2], rect[3] };
     const p = @abs(xy - center);
+    const continuous = signed_radius < 0.0;
+    // A squircle's curve starts further from the corner than a circle of
+    // the same nominal radius, as in Apple's continuous corners.
+    const radius = if (continuous) @min(-signed_radius * 1.528, @min(half_sz[0], half_sz[1])) else signed_radius;
     const q = p - half_sz + @as(Vec2, @splat(radius));
     const q_pos = @max(q, Vec2{ 0.0, 0.0 });
-    const out_d = length2(q_pos);
+    const out_d = if (continuous) superNorm5(q_pos) else length2(q_pos);
     const in_d = @min(@max(q[0], q[1]), @as(f32, 0.0));
     return (out_d + in_d) - radius;
+}
+
+/// `(x^5 + y^5)^(1/5)` for non-negative x, y: the superellipse whose
+/// quarter is a continuous corner.
+inline fn superNorm5(v: Vec2) f32 {
+    const m = @max(@max(v[0], v[1]), @as(f32, 1e-20));
+    const a = v[0] / m;
+    const b = v[1] / m;
+    const sum = a * a * a * a * a + b * b * b * b * b;
+    return m * @exp(@log(sum) * 0.2);
 }
 
 inline fn roundedRectCov(xy: Vec2, rect: Vec4, radius: f32) f32 {
@@ -112,7 +154,9 @@ inline fn applyNestedClips(clip_ubo: *addrspace(.uniform) const ClipUbo, col: Ve
         if (enabled > 0.5) {
             const lx = slot.inv_x[0] * fxy[0] + slot.inv_x[1] * fxy[1] + slot.inv_x[2];
             const ly = slot.inv_y[0] * fxy[0] + slot.inv_y[1] * fxy[1] + slot.inv_y[2];
-            const local = Vec2{ lx, ly };
+            const lw = slot.inv_w[0] * fxy[0] + slot.inv_w[1] * fxy[1] + slot.inv_w[2];
+            const inv_lw = 1.0 / (if (@abs(lw) > 1e-6) lw else @as(f32, 1e-6));
+            const local = Vec2{ lx * inv_lw, ly * inv_lw };
             const r = cornerRadius(local, slot.rect, slot.radii);
             clip_cov *= roundedRectCov(local, slot.rect, r);
         }
@@ -220,7 +264,10 @@ const ui_gradient_frag_stage = struct {
         _ = in_col;
         const uv = in_uv.*;
         const mode = grad_ubo.data[10][0];
-        const t = if (mode > 0.5) length2(uv) else uv[0];
+        // Conic: the turn from the start angle, clockwise on screen (y down).
+        const turn = (atan2Approx(uv[1], uv[0]) - grad_ubo.data[10][1]) * 0.159154943;
+        const conic_t = turn - @floor(turn);
+        const t = if (mode > 2.5) conic_t else if (mode > 0.5) length2(uv) else uv[0];
 
         var result = grad_ubo.data[0];
         var prev = grad_ubo.data[8][0];
@@ -235,7 +282,7 @@ const ui_gradient_frag_stage = struct {
         const top = mix4(grad_ubo.data[0], grad_ubo.data[1], uv[0]);
         const bottom = mix4(grad_ubo.data[3], grad_ubo.data[2], uv[0]);
         const mesh = mix4(top, bottom, uv[1]);
-        const grad_col = if (mode > 1.5) mesh else result;
+        const grad_col = if (mode > 1.5 and mode < 2.5) mesh else result;
 
         const xy = in_local.*;
         const rect = in_rect.*;
@@ -268,7 +315,14 @@ const ui_shape_frag_stage = struct {
         const sdf = roundedRectSdf(fxy, rloc, radius);
         const cov_fill = 1.0 - smoothstep(-0.5, 0.5, sdf);
 
-        const cov: f32 = if (mode > 2.5) blk: {
+        const cov: f32 = if (mode > 3.5) blk: {
+            // A blurred step across the shape's edge: half at the edge, as a
+            // CSS box shadow. Mode 4 is inset (dark outside the moved, shrunk
+            // shape, trimmed by the box's own clip), mode 5 outside.
+            const sigma = @max(border_or_sigma, @as(f32, 0.001));
+            const step = 0.5 + 0.5 * erfApprox(sdf * (0.70710678 / sigma));
+            break :blk if (mode > 4.5) 1.0 - step else step;
+        } else if (mode > 2.5) blk: {
             const sigma = @max(border_or_sigma, @as(f32, 0.001));
             const d_pos = @max(sdf, @as(f32, 0.0));
             break :blk @exp(-(d_pos * d_pos) / (2.0 * sigma * sigma));

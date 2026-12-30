@@ -121,7 +121,51 @@ pub const ContainerOptions = struct {
     loop: ?motion_spec.Loop = null,
     /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
     scroll_motion: ?motion_spec.ScrollMotion = null,
+    /// A gradient over the background, with up to eight stops.
+    gradient: ?Gradient = null,
+    /// Up to four shadows, drawn in order; inset ones fall inside the box.
+    shadows: []const Shadow = &.{},
+    /// Squircle corners: the curve eases into the straight edge instead of
+    /// meeting it at a circle's tangent.
+    continuous_corners: bool = false,
+    /// Tilt about the horizontal axis (top away for positive), in radians.
+    rotation_x: ?Input(f32) = null,
+    /// Tilt about the vertical axis (right side away for positive), in radians.
+    rotation_y: ?Input(f32) = null,
+    /// Distance of the viewer from the plane, in logical pixels, for
+    /// `rotation_x` and `rotation_y`. Smaller is a stronger perspective.
+    perspective: f32 = 800,
 };
+
+pub const GradientStop = struct {
+    /// 0 at the start of the gradient, 1 at the end.
+    position: f32,
+    color: Input(core.color.Rgba),
+};
+
+pub const Gradient = struct {
+    kind: props_mod.GradientKind = .linear,
+    stops: []const GradientStop,
+    /// In 0..1 box units. Linear `(x0, y0, x1, y1)`; radial `(cx, cy, radius,
+    /// 0)`; conic `(cx, cy, start_angle_radians, 0)`, clockwise from the right.
+    axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 },
+};
+
+pub const Shadow = struct {
+    color: Input(core.color.Rgba) = .val(.{ .r = 0, .g = 0, .b = 0, .a = 0.35 }),
+    offset_x: f32 = 0,
+    offset_y: f32 = 2,
+    /// Blur radius in logical pixels, as in CSS: the Gaussian's sigma is half
+    /// of it.
+    blur: f32 = 8,
+    /// Grows (or, negative, shrinks) the shadow's shape before blurring.
+    spread: f32 = 0,
+    /// Inside the box, as if it were pressed in.
+    inset: bool = false,
+};
+
+pub const max_gradient_stops = 8;
+pub const max_shadows = 4;
 
 pub const motion_spec = @import("motion_spec.zig");
 pub const Animate = motion_spec.Animate;
@@ -458,6 +502,8 @@ pub const ImageOptions = struct {
     placeholder: ?Input(core.color.Rgba) = null,
     /// Draw a warning mark over the placeholder when the image failed.
     show_error: bool = true,
+    /// Squircle corners for `corner_radius`.
+    continuous_corners: bool = false,
     accessible_name: ?[]const u8 = null,
     pointer_transparent: bool = false,
     min_width: ?props_mod.Length = null,
@@ -468,12 +514,15 @@ pub const ImageOptions = struct {
 
 pub const GradientOptions = struct {
     kind: props_mod.GradientKind = .linear,
-    start_color: Input(core.color.Rgba),
-    end_color: Input(core.color.Rgba),
+    start_color: Input(core.color.Rgba) = .val(core.color.Rgba.transparent),
+    end_color: Input(core.color.Rgba) = .val(core.color.Rgba.transparent),
+    /// More than two colours; replaces `start_color` and `end_color`.
+    stops: []const GradientStop = &.{},
     /// Optional 3rd & 4th corner colors when `kind == .mesh` (clockwise: start=TL, end=TR, extra_a=BR, extra_b=BL).
     extra_a: ?Input(core.color.Rgba) = null,
     extra_b: ?Input(core.color.Rgba) = null,
-    /// Normalized gradient geometry: linear `(x0, y0, x1, y1)`, radial `(cx, cy, radius, 0)`.
+    /// Normalized gradient geometry: linear `(x0, y0, x1, y1)`, radial `(cx, cy, radius, 0)`,
+    /// conic `(cx, cy, start_angle_radians, 0)`.
     axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 },
     container: ContainerOptions = .{},
 };
@@ -834,11 +883,50 @@ pub fn View(comptime Action: type) type {
             if (opts.translate_y) |value| try self.setProp(node_idx, .translate_y, value);
             if (opts.scale) |value| try self.setProp(node_idx, .scale, value);
             if (opts.rotation) |value| try self.setProp(node_idx, .rotation, value);
+            try self.applyDrawing(node_idx, opts);
             if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             try self.applyStates(node_idx, opts.states, opts.transition_ms);
             try self.applyMotion(node_idx, opts);
             self.staged.nodes.items[node_idx].visible = opts.visible;
+        }
+
+        /// Gradient, shadows, squircle corners and tilt from `ContainerOptions`.
+        fn applyDrawing(self: *Self, idx: u32, opts: ContainerOptions) !void {
+            if (opts.gradient) |g| {
+                try self.staged.addProp(idx, .{ .tag = .gradient_kind, .value = .{ .gradient_kind_val = g.kind } });
+                try self.staged.addProp(idx, .{ .tag = .gradient_axis, .value = .{ .f32x4 = g.axis } });
+                try self.stageGradientStops(idx, g.stops);
+            }
+            if (opts.shadows.len > max_shadows) return error.TooManyShadows;
+            if (opts.shadows.len > 0) {
+                var flags: u32 = @intCast(opts.shadows.len);
+                for (opts.shadows, 0..) |sh, i| {
+                    try self.setProp(idx, @fromBackingInt(@backingInt(props_mod.PropTag.shadow_color_0) + @as(u16, @intCast(i))), sh.color);
+                    try self.staged.addProp(idx, .{ .tag = @fromBackingInt(@backingInt(props_mod.PropTag.shadow_geom_0) + @as(u16, @intCast(i))), .value = .{ .f32x4 = .{ sh.offset_x, sh.offset_y, @max(sh.blur, 0), sh.spread } } });
+                    if (sh.inset) flags |= @as(u32, 1) << @intCast(4 + i);
+                }
+                try self.staged.addProp(idx, .{ .tag = .shadow_flags, .value = .{ .u32_val = flags } });
+            }
+            if (opts.continuous_corners) try self.staged.addProp(idx, .{ .tag = .continuous_corners, .value = .{ .bool_val = true } });
+            if (opts.rotation_x) |value| try self.setProp(idx, .rotation_x, value);
+            if (opts.rotation_y) |value| try self.setProp(idx, .rotation_y, value);
+            if (opts.rotation_x != null or opts.rotation_y != null) {
+                try self.staged.addProp(idx, .{ .tag = .perspective, .value = .{ .f32_val = @max(opts.perspective, 1) } });
+            }
+        }
+
+        fn stageGradientStops(self: *Self, idx: u32, stops: []const GradientStop) !void {
+            if (stops.len == 0) return error.EmptyGradient;
+            if (stops.len > max_gradient_stops) return error.TooManyGradientStops;
+            var pos: [8]f32 = @splat(1);
+            for (stops, 0..) |st, i| {
+                try self.setProp(idx, @fromBackingInt(@backingInt(props_mod.PropTag.gradient_stop_0) + @as(u16, @intCast(i))), st.color);
+                pos[i] = st.position;
+            }
+            try self.staged.addProp(idx, .{ .tag = .gradient_stop_pos_a, .value = .{ .f32x4 = pos[0..4].* } });
+            try self.staged.addProp(idx, .{ .tag = .gradient_stop_pos_b, .value = .{ .f32x4 = pos[4..8].* } });
+            try self.staged.addProp(idx, .{ .tag = .gradient_stop_count, .value = .{ .u32_val = @intCast(stops.len) } });
         }
 
         /// Enter, exit and the other motion options, for any options struct
@@ -1397,6 +1485,7 @@ pub fn View(comptime Action: type) type {
             try self.staged.addProp(idx, .{ .tag = .source_uv, .value = .{ .rect = opts.source_uv } });
             try self.setProp(idx, .foreground_color, opts.tint);
             if (opts.placeholder) |c| try self.setProp(idx, .image_placeholder, c);
+            if (opts.continuous_corners) try self.staged.addProp(idx, .{ .tag = .continuous_corners, .value = .{ .bool_val = true } });
             try self.applyLayout(idx, opts);
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.corner_radii) |cr| try self.staged.addProp(idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
@@ -1414,6 +1503,7 @@ pub fn View(comptime Action: type) type {
             if (opts.extra_a) |c| try self.setProp(idx, .gradient_extra_a, c);
             if (opts.extra_b) |c| try self.setProp(idx, .gradient_extra_b, c);
             try self.staged.addProp(idx, .{ .tag = .gradient_axis, .value = .{ .f32x4 = opts.axis } });
+            if (opts.stops.len > 0) try self.stageGradientStops(idx, opts.stops);
             return child_w;
         }
 

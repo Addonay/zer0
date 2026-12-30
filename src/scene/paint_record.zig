@@ -32,6 +32,9 @@ pub const GradientFill = union(enum) {
     linear: struct { start: [2]f32, end: [2]f32, stops: []const @import("gradient.zig").Stop },
     radial: struct { center: [2]f32, radius: f32, stops: []const @import("gradient.zig").Stop },
     mesh: [4]color_space.LinearPremul,
+    /// Sweeps once around `center`, clockwise from `start_angle` radians
+    /// (0 points right), measured in the op's own pixel proportions.
+    conic: struct { center: [2]f32, start_angle: f32 = 0, stops: []const @import("gradient.zig").Stop },
 };
 
 pub const Particle = struct {
@@ -53,6 +56,15 @@ pub const PaintOp = struct {
     local_bounds: geometry.Rect,
     ink_bounds: geometry.InkBounds,
     radii: geometry.CornerRadii = .zero,
+    /// Squircle corners for rounded rectangles, borders, shadows, gradients
+    /// and images.
+    continuous: bool = false,
+    /// A `shadow` falling inside `ink_bounds` (the box) from the edge of
+    /// `local_bounds` (the box moved and shrunk), instead of outside it.
+    shadow_inset: bool = false,
+    /// A `shadow` whose edge is a blurred step, half dark at the shape's
+    /// edge (CSS box shadows), rather than fully dark up to it.
+    shadow_step: bool = false,
     border_width: f32 = 0,
     color: color_space.LinearPremul = color_space.LinearPremul.transparent,
     blend_mode: color_space.BlendMode = .source_over,
@@ -147,6 +159,7 @@ pub const PaintRecord = struct {
             .local_bounds = n.rect,
             .ink_bounds = geometry.InkBounds.fromRect(n.rect).expand(1.0),
             .radii = n.radii,
+            .continuous = n.continuous_corners,
             .color = color,
             .pipeline_id = 2,
             .mount = mount,

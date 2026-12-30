@@ -827,6 +827,27 @@ pub const GpuRenderer = struct {
         return first;
     }
 
+    /// Eight stops for the gradient shader: colours in rows 0-7, positions in
+    /// rows 8-9. Fewer stops repeat the last one, which the shader treats as
+    /// a flat run to the end.
+    fn packStops(data: *GradientBlock, stops: []const scene.gradient.Stop) !void {
+        if (stops.len == 0 or stops.len > 8) return error.InvalidGradient;
+        for (0..8) |i| {
+            const stop = stops[@min(i, stops.len - 1)];
+            if (i > 0 and stop.position < data[8 + (i - 1) / 4][(i - 1) % 4]) return error.InvalidGradient;
+            const c = stop.color;
+            data[i] = .{ c.r, c.g, c.b, c.a };
+            data[8 + i / 4][i % 4] = stop.position;
+        }
+    }
+
+    /// Shape-shader mode for a shadow: 3 is the classic falloff of
+    /// `shadow_radius`, 4 an inset and 5 an outer blurred step (`shadows`).
+    fn shadowMode(op: scene.paint_record.PaintOp) f32 {
+        if (op.shadow_inset) return 4;
+        return if (op.shadow_step) 5 else 3;
+    }
+
     fn clipToScissor(logical_clip: scene.geometry.Rect, scale: f32, vp_w: u32, vp_h: u32) ?gpu.Rect {
         const fx0 = @max(0.0, @floor(logical_clip.origin.x * scale));
         const fy0 = @max(0.0, @floor(logical_clip.origin.y * scale));
@@ -969,16 +990,20 @@ pub const GpuRenderer = struct {
             if (!tw.world.isAxisAligned2D() or (node.kind == .rounded_rect and !node.shape.radii.isZero())) {
                 if (count >= ubo.slots.len) return error.UnsupportedClipNesting;
                 const inv = tw.world.inverseHomography2D() orelse return error.UnsupportedClipKind;
-                if (inv[6] != 0 or inv[7] != 0 or inv[8] != 1) return error.UnsupportedClipKind;
                 const rect = node.shape.rect;
                 const hw = rect.size.width * 0.5;
                 const hh = rect.size.height * 0.5;
                 const r = node.shape.radii.normalizeFor(rect.size.width, rect.size.height);
+                // Negative radii select continuous corners in the shader.
+                const rs: f32 = if (node.shape.continuous_corners) -scale else scale;
+                // Rows x and y come out in physical pixels; row w stays
+                // unscaled so the divide keeps them there under perspective.
                 ubo.slots[count] = .{
                     .{ (rect.origin.x + hw) * scale, (rect.origin.y + hh) * scale, hw * scale, hh * scale },
-                    .{ r.tl * scale, r.tr * scale, r.br * scale, r.bl * scale },
+                    .{ r.tl * rs, r.tr * rs, r.br * rs, r.bl * rs },
                     .{ @floatCast(inv[0]), @floatCast(inv[1]), @floatCast(inv[2] * scale), 1 },
                     .{ @floatCast(inv[3]), @floatCast(inv[4]), @floatCast(inv[5] * scale), 0 },
+                    .{ @floatCast(inv[6] / scale), @floatCast(inv[7] / scale), @floatCast(inv[8]), 0 },
                 };
                 count += 1;
             }
@@ -1270,7 +1295,9 @@ pub const GpuRenderer = struct {
             const pl = Placement.init(tw.world, scale, world_px, op.local_bounds);
             const sdf_box = pl.box();
             const corners = op.radii.normalizeFor(sdf_box.size.width / pl.unit, sdf_box.size.height / pl.unit);
-            const radii = [4]f32{ corners.tl * pl.unit, corners.tr * pl.unit, corners.br * pl.unit, corners.bl * pl.unit };
+            // Negative radii select continuous corners in the shaders.
+            const ru: f32 = if (op.continuous) -pl.unit else pl.unit;
+            const radii = [4]f32{ corners.tl * ru, corners.tr * ru, corners.br * ru, corners.bl * ru };
             switch (op.kind) {
                 .rect => {
                     const pipe = if (cached_pipe_shader == self.sh_solid and cached_pipe_blend == op.blend_mode and
@@ -1372,23 +1399,15 @@ pub const GpuRenderer = struct {
                         .linear => 0,
                         .radial => 1,
                         .mesh => 2,
+                        .conic => 3,
                     };
                     switch (fill) {
                         .mesh => |colors| for (colors, 0..) |c, i| {
                             data[i] = .{ c.r, c.g, c.b, c.a };
                         },
-                        inline .linear, .radial => |g| {
-                            if (g.stops.len == 0 or g.stops.len > 8) return error.InvalidGradient;
-                            for (0..8) |i| {
-                                const stop = g.stops[@min(i, g.stops.len - 1)];
-                                if (i > 0 and stop.position < data[8 + (i - 1) / 4][(i - 1) % 4]) return error.InvalidGradient;
-                                const c = stop.color;
-                                data[i] = .{ c.r, c.g, c.b, c.a };
-                                data[8 + i / 4][i % 4] = stop.position;
-                            }
-                        },
+                        inline .linear, .radial, .conic => |g| try packStops(&data, g.stops),
                     }
-                    data[10] = .{ mode, 0, 0, 0 };
+                    data[10] = .{ mode, if (fill == .conic) fill.conic.start_angle else 0, 0, 0 };
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 0, 1, 1), op.color, radii)) orelse {
                         culled += 1;
@@ -1408,6 +1427,9 @@ pub const GpuRenderer = struct {
                                 if (!(g.radius > 0)) return error.InvalidGradient;
                                 vertex.uv = .{ (uv[0] - g.center[0]) / g.radius, (uv[1] - g.center[1]) / g.radius };
                             },
+                            // In the op's own proportions, so a circle's sweep
+                            // stays even on a wide box.
+                            .conic => |g| vertex.uv = .{ (uv[0] - g.center[0]) * op.local_bounds.size.width, (uv[1] - g.center[1]) * op.local_bounds.size.height },
                             .mesh => {},
                         }
                     }
@@ -1460,7 +1482,15 @@ pub const GpuRenderer = struct {
                 .shadow => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const sigma: f32 = @as(f32, @floatCast(@max(op.blur_sigma, 0.5))) * pl.unit;
-                    const first = (try self.placeQuad(pl, @ceil(3.0 * sigma), scene.geometry.Rect.init(sigma, 3, 0, 0), op.color, radii)) orelse {
+                    // An inset shadow covers its whole box (`ink_bounds`); the
+                    // moved, shrunk shape it falls from may sit anywhere inside.
+                    const grow: f32 = if (op.shadow_inset and !op.ink_bounds.unknown) blk: {
+                        const box = op.ink_bounds.rect;
+                        const l = op.local_bounds;
+                        const reach = @max(@max(l.origin.x - box.origin.x, box.right() - l.right()), @max(l.origin.y - box.origin.y, box.bottom() - l.bottom()));
+                        break :blk @ceil(@max(reach, 0) * pl.unit + 1);
+                    } else @ceil(3.0 * sigma);
+                    const first = (try self.placeQuad(pl, grow, scene.geometry.Rect.init(sigma, shadowMode(op), 0, 0), op.color, radii)) orelse {
                         culled += 1;
                         continue;
                     };

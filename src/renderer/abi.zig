@@ -93,9 +93,11 @@ pub const FrameUniforms = extern struct {
 };
 
 /// Fragment-stage nested rounded-clip uniform block (`set=0, binding=1`).
-/// Each clip stores local bounds, corner radii, and two inverse affine rows.
+/// Each clip stores local bounds, corner radii (negative for continuous
+/// corners), and the three rows of its inverse homography.
 pub const ClipUniforms = extern struct {
-    slots: [6][4][4]f32 = @splat(@splat(@splat(0))),
+    /// Per slot: rect, radii, inverse rows x, y and w.
+    slots: [6][5][4]f32 = @splat(@splat(@splat(0))),
 
     pub fn eql(a: ClipUniforms, b: ClipUniforms) bool {
         return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
@@ -142,7 +144,7 @@ comptime {
     spirv.types.assertStd140(BlurKernelUniforms, 48);
     spirv.types.assertStd140(GradientUniforms, 64);
     spirv.types.assertStd140(FrameUniforms, 16);
-    spirv.types.assertStd140(ClipUniforms, 384);
+    spirv.types.assertStd140(ClipUniforms, 480);
     if (@sizeOf(UiVertex) != 80) @compileError("UiVertex ABI size");
     if (@offsetOf(UiVertex, "uv") != 8) @compileError("UiVertex uv offset");
     if (@offsetOf(UiVertex, "color") != 16) @compileError("UiVertex color offset");
