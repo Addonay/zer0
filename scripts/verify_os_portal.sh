@@ -180,9 +180,9 @@ has "inhibit without any service: nothing held" "$DIR/none-inhibit.log" "inhibit
 
 echo "== parent windows and native idle: X11 (Xvfb $XDISPLAY)"
 start_desktop "$DIR/desk3.log"
-Xvfb "$XDISPLAY" -screen 0 1024x768x24 >"$DIR/xvfb.log" 2>&1 &
+Xvfb "$XDISPLAY" -screen 0 1024x768x24 -noreset >"$DIR/xvfb.log" 2>&1 &
 PIDS+=($!)
-sleep 1
+for _ in $(seq 100); do DISPLAY=$XDISPLAY xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
 DISPLAY=$XDISPLAY client "$DIR/x11-parent.log" parent --backend x11
 H=$(sed -n 's/^handle //p' "$DIR/x11-parent.log")
 case "$H" in x11:[0-9a-f]*) pass "X11 handle is x11:<hex> ($H)" ;; *) fail "X11 handle" "$(cat "$DIR/x11-parent.log")" ;; esac

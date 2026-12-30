@@ -29,11 +29,11 @@ gcc -O1 -o "$TMP/client" scripts/verify_os_x11_client.c -lX11 -lXfixes || exit 1
 PROBE=./zig-out/bin/zer0-os-probe
 CLIENT="$TMP/client"
 
-Xvfb "$DPY" -screen 0 1280x800x24 -nolisten tcp >"$TMP/xvfb.log" 2>&1 &
+Xvfb "$DPY" -screen 0 1280x800x24 -noreset -nolisten tcp >"$TMP/xvfb.log" 2>&1 &
 XVFB_PID=$!
 export DISPLAY="$DPY" LC_ALL=C.UTF-8
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/zer0-no-bus # not the real desktop's
-for _ in $(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 100); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
 xrdb -load /dev/null
 # Xvfb starts with its CRTC unconfigured; configure it so RandR reports a monitor.
 xrandr --output screen --auto

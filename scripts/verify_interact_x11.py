@@ -25,6 +25,8 @@ import subprocess
 import tempfile
 import time
 
+import xvfb as private_xvfb
+
 BIN = os.path.abspath("zig-out/bin/zer0-interact")
 LVP_ICD = next((p for p in ("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", "/usr/share/vulkan/icd.d/lvp_icd.json") if os.path.exists(p)), "/usr/share/vulkan/icd.d/lvp_icd.json")
 
@@ -152,23 +154,12 @@ def main():
         if shutil.which(tool) is None:
             raise SystemExit(f"Missing required tool: {tool}")
 
-    display = ":103"
-    for cand in range(103, 140):
-        if not os.path.exists(f"/tmp/.X{cand}-lock"):
-            display = f":{cand}"
-            break
-
     tmpdir = tempfile.mkdtemp(prefix="zer0-interact-x11-")
     log_path = os.path.join(tmpdir, "interact.log")
-    xvfb = subprocess.Popen(
-        ["Xvfb", display, "-screen", "0", "1024x768x24", "-nolisten", "tcp"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    xvfb, display = private_xvfb.start()
     app = None
     log_file = open(log_path, "w", encoding="utf-8")
     try:
-        time.sleep(0.4)
         env = os.environ.copy()
         env.pop("WAYLAND_DISPLAY", None)
         env["DISPLAY"] = display

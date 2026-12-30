@@ -90,10 +90,10 @@ else
 fi
 
 echo "== no accessibility bus"
-Xvfb ":$DISPLAY_NUM" -screen 0 1024x768x24 -nolisten tcp >"$DIR/xvfb.log" 2>&1 &
+Xvfb ":$DISPLAY_NUM" -screen 0 1024x768x24 -noreset -nolisten tcp >"$DIR/xvfb.log" 2>&1 &
 PIDS+=($!)
 export DISPLAY=":$DISPLAY_NUM" VK_ICD_FILENAMES=$LVP_ICD XDG_RUNTIME_DIR=$DIR/run
-sleep 0.5
+for _ in $(seq 100); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
 T0=$(date +%s%N)
 if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none timeout 20 ./zig-out/bin/zer0-counter --smoke >"$DIR/nobus.log" 2>&1; then
     pass "counter runs without a bus ($(( ($(date +%s%N) - T0) / 1000000 )) ms for 3 frames)"

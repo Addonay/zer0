@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+import xvfb as private_xvfb
+
 BIN = os.path.abspath("zig-out/bin/zer0-motion-probe")
 LVP_ICD = next((p for p in ("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", "/usr/share/vulkan/icd.d/lvp_icd.json") if os.path.exists(p)), "/usr/share/vulkan/icd.d/lvp_icd.json")
 
@@ -106,22 +108,12 @@ def wait_first_frame(log_path, timeout=30.0):
 
 
 def probe_case(dy, allow_failure=False):
-    display = ":99"
-    for cand in range(99, 130):
-        if not os.path.exists(f"/tmp/.X{cand}-lock"):
-            display = f":{cand}"
-            break
     tmpdir = tempfile.mkdtemp(prefix=f"zer0-motion-dy{int(dy)}-")
     log_path = os.path.join(tmpdir, "probe.log")
-    xvfb = subprocess.Popen(
-        ["Xvfb", display, "-screen", "0", "1024x768x24", "-nolisten", "tcp"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    xvfb, display = private_xvfb.start()
     app = None
     log_file = open(log_path, "w", encoding="utf-8")
     try:
-        time.sleep(0.4)
         env = os.environ.copy()
         env.pop("WAYLAND_DISPLAY", None)
         env["DISPLAY"] = display

@@ -5,9 +5,10 @@ import sys
 import time
 from pathlib import Path
 
+import xvfb
+
 ROOT = Path(__file__).resolve().parents[1]
-DISPLAY = os.environ.get("ZER0_X11_DISPLAY", ":96")
-ENV = dict(os.environ, DISPLAY=DISPLAY, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/zer0-no-bus")
+ENV = dict(os.environ, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/zer0-no-bus")
 ICD = Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
 if ICD.exists():
     ENV["VK_ICD_FILENAMES"] = str(ICD)
@@ -51,10 +52,9 @@ def ask_close(window):
 
 CLIENT = "/tmp/zer0-windows-client-%d" % os.getpid()
 sp.run(["gcc", "-O1", "-o", CLIENT, ROOT / "scripts/verify_os_x11_client.c", "-lX11", "-lXfixes"], check=True)
-server = sp.Popen(["Xvfb", DISPLAY, "-screen", "0", "1280x800x24", "-nolisten", "tcp"], stderr=sp.DEVNULL)
+server, ENV["DISPLAY"] = xvfb.start("1280x800x24")
 app = None
 try:
-    time.sleep(.7)
     app = sp.Popen([ROOT / "zig-out/bin/zer0-windows"], env=ENV)
     until("the main window opens", lambda: find("^zer0 windows$"))
     main = find("^zer0 windows$")[0]
