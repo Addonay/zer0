@@ -153,6 +153,13 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return @backingInt(abi.StatusCode.ok);
         }
 
+        fn onIndexChange(raw_app: *anyopaque, ptr: [*]const u8, len: usize, value: u32) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
+            deliver(app_ptr, act, value) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
         fn onColorChange(raw_app: *anyopaque, ptr: [*]const u8, len: usize, value: *const [4]f32) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
@@ -171,6 +178,9 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
                 .total_dy = ev.total_dy,
                 .dx = ev.dx,
                 .dy = ev.dy,
+                .velocity_x = ev.velocity_x,
+                .velocity_y = ev.velocity_y,
+                .stop = if (ev.stop >= 0) @intCast(ev.stop) else null,
             };
             app_ptr.onDragEvent(act, typed) catch return @backingInt(abi.StatusCode.err);
             return @backingInt(abi.StatusCode.ok);
@@ -300,6 +310,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             .on_value_change = onValueChange,
             .on_number_change = onNumberChange,
             .on_color_change = onColorChange,
+            .on_index_change = onIndexChange,
             .on_drag_event = if (@hasDecl(App, "onDragEvent")) onDragEvent else null,
             .on_key_event = if (@hasDecl(App, "onKeyEvent")) onKeyEvent else null,
             .on_aux_button = if (@hasDecl(App, "onAuxButton")) onAuxButton else null,

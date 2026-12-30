@@ -429,11 +429,17 @@ pub fn WindowHost(comptime App: type) type {
                         dx = dy;
                         dy = 0;
                     }
-                    if (dx != 0 or dy != 0) try runtime.handlePointer(.{
+                    if (dx != 0 or dy != 0 or s.phase == .stop) try runtime.handlePointer(.{
                         .kind = .wheel,
                         .position = self.pointer_pos,
                         .wheel_dx = dx,
                         .wheel_dy = dy,
+                        .wheel_source = switch (s.source) {
+                            .finger => .finger,
+                            .continuous => .continuous,
+                            else => .wheel,
+                        },
+                        .wheel_stop = s.phase == .stop,
                         .scroll_inverted = s.inverted,
                         .shift = mods.shift,
                         .ctrl = mods.ctrl,

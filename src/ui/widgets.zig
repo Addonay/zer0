@@ -415,6 +415,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             .corner_radius = 8,
             .shadow_radius = 12,
             .enter = .{ .y = -4, .duration_ms = 110 },
+            .exit = .{ .y = -4, .duration_ms = 90 },
         };
 
         /// `opts` on the look every popup shares.
@@ -426,6 +427,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             if (o.corner_radius == 0) o.corner_radius = surface.corner_radius;
             if (o.shadow_radius == 0) o.shadow_radius = surface.shadow_radius;
             if (o.enter == null) o.enter = surface.enter;
+            if (o.exit == null) o.exit = surface.exit;
             return o;
         }
 
@@ -931,6 +933,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         pub fn confirm(self: *Self, key: anytype, opts: ConfirmOptions(Action)) !void {
             var o = onSurface(.{ .width = .{ .px = opts.width }, .padding = .all(20), .gap = 10, .corner_radius = 12, .shadow_radius = 24 });
             o.enter = .{ .scale = 0.97, .duration_ms = 130 };
+            o.exit = .{ .scale = 0.97, .duration_ms = 100 };
             var w = try self.floating(key, o, .{ .flags = .{ .outside_click = false } }, opts.cancel);
             try w.setName(opts.title);
             try w.heading(.title, opts.title, .{ .font_size = 18, .weight = 600, .wrap = .word });
@@ -1306,6 +1309,7 @@ const TestAction = union(enum) {
     day: Date,
     colour: Rgba,
     go,
+    stop: u32,
     back,
 };
 
@@ -1318,6 +1322,19 @@ fn testRow(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
 /// Every widget once, with everything open that `store` says is.
 fn testBuild(v: *view.View(TestAction)) !void {
     var ctx: u8 = 0;
+    var moving = try v.interactive(.moving, .{
+        .animate = .{ .curve = .bouncy, .size = true },
+        .exit = (view.Exit{ .y = 8 }).staggered(1, 3, .{}),
+        .enter = (view.Enter{ .y = 8 }).staggered(1, 3, .{ .origin = .center }),
+        .animate_layout = .snappy,
+        .transition_key = "card",
+        .drag = .{ .axis = .x, .min = 0, .max = 200, .stops = &.{ 0, 100, 200 } },
+        .loop = .{ .channel = .opacity, .from = 0.5, .to = 1, .wave = .sine },
+    }, .{ .accessible_name = "Card", .drag_settled = .to(.stop) });
+    try moving.label(.title, "Card", .{ .animate = .{}, .exit = .{} });
+    try moving.button(.go, .{ .label = "Go", .animate = .{ .curve = .quick }, .enter = .{}, .exit = .{} });
+    var kinetic = try v.scroll(.kinetic, .{ .scroll_motion = .{ .snap = .children } });
+    try kinetic.particles(.sparks, .{ .burst = 12, .rate = 0 });
     var bar = try v.menuBar(.bar, .{});
     if (try bar.menu(.file, .{ .label = "File" })) |menu| {
         var m = menu;

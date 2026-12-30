@@ -20,6 +20,7 @@ pub const widget = @import("widget.zig");
 pub const widgets = @import("widgets.zig");
 pub const Date = widgets.Date;
 pub const view = @import("view.zig");
+pub const motion_spec = @import("motion_spec.zig");
 pub const tree = @import("tree.zig");
 pub const reconcile_keyed = @import("reconcile_keyed.zig");
 pub const staging = @import("staging.zig");

@@ -104,7 +104,33 @@ pub const ContainerOptions = struct {
     transition_ms: f32 = 0,
     /// How it appears when it is first shown.
     enter: ?Enter = null,
+    /// Opacity, offsets, scale, rotation and colours follow a new value with
+    /// a curve instead of jumping.
+    animate: ?motion_spec.Animate = null,
+    /// How it leaves when it is removed or hidden.
+    exit: ?motion_spec.Exit = null,
+    /// Glide to a new place or size within its parent instead of jumping.
+    animate_layout: ?motion_spec.Curve = null,
+    /// A node in the next view with the same key flies from this one's place.
+    transition_key: ?[]const u8 = null,
+    /// Follow the pointer when dragged, and come to rest at a stop.
+    drag: ?motion_spec.Drag = null,
+    /// Keep a value moving while shown.
+    loop: ?motion_spec.Loop = null,
+    /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
+    scroll_motion: ?motion_spec.ScrollMotion = null,
 };
+
+pub const motion_spec = @import("motion_spec.zig");
+pub const Animate = motion_spec.Animate;
+pub const Exit = motion_spec.Exit;
+pub const Curve = motion_spec.Curve;
+pub const Ease = motion_spec.Ease;
+pub const Stagger = motion_spec.Stagger;
+pub const Drag = motion_spec.Drag;
+pub const Loop = motion_spec.Loop;
+pub const ScrollMotion = motion_spec.ScrollMotion;
+pub const Particles = motion_spec.Particles;
 
 /// Colours that replace the usual ones in one interaction state.
 pub const StateStyle = struct {
@@ -139,6 +165,16 @@ pub const Enter = struct {
     y: f32 = 0,
     scale: f32 = 1,
     duration_ms: f32 = 140,
+    /// Wait this long before moving. See `staggered`.
+    delay_ms: f32 = 0,
+
+    /// The same entrance, delayed by its place in a group, so a list comes in
+    /// as a wave.
+    pub fn staggered(self: Enter, index: usize, count: usize, how: motion_spec.Stagger) Enter {
+        var out = self;
+        out.delay_ms += motion_spec.stagger(index, count, how);
+        return out;
+    }
 };
 
 pub const LabelOptions = struct {
@@ -164,6 +200,10 @@ pub const LabelOptions = struct {
     margin: ?core.geometry.Insets = null,
     align_self: ?props_mod.Align = null,
     flex_grow: f32 = 0,
+    /// Its colour follows a new value with a curve.
+    animate: ?motion_spec.Animate = null,
+    enter: ?Enter = null,
+    exit: ?motion_spec.Exit = null,
 };
 
 pub const NumberOptions = struct {
@@ -205,6 +245,9 @@ pub fn ButtonOptions(comptime Action: type) type {
         max_width: ?props_mod.Length = null,
         margin: ?core.geometry.Insets = null,
         align_self: ?props_mod.Align = null,
+        animate: ?motion_spec.Animate = null,
+        enter: ?Enter = null,
+        exit: ?motion_spec.Exit = null,
     };
 }
 
@@ -218,6 +261,8 @@ pub fn InteractiveActions(comptime Action: type) type {
         secondary_activate: ?Action = null,
         hover_enter: ?Action = null,
         hover_leave: ?Action = null,
+        /// Sent with the stop index when a `drag` comes to rest at a stop.
+        drag_settled: ?payload.Handler(Action, u32) = null,
     };
 }
 
@@ -701,11 +746,19 @@ pub fn View(comptime Action: type) type {
             if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             try self.applyStates(node_idx, opts.states, opts.transition_ms);
-            if (opts.enter) |e| {
-                try self.staged.addProp(node_idx, .{ .tag = .enter_from, .value = .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } } });
-                try self.staged.addProp(node_idx, .{ .tag = .enter_ms, .value = .{ .f32_val = e.duration_ms } });
-            }
+            try self.applyMotion(node_idx, opts);
             self.staged.nodes.items[node_idx].visible = opts.visible;
+        }
+
+        /// Enter, exit and the other motion options, for any options struct
+        /// that has some of them.
+        fn applyMotion(self: *Self, idx: u32, opts: anytype) !void {
+            if (opts.enter) |e| {
+                try self.staged.addProp(idx, .{ .tag = .enter_from, .value = .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } } });
+                try self.staged.addProp(idx, .{ .tag = .enter_ms, .value = .{ .f32_val = e.duration_ms } });
+                try motion_spec.stageEnterDelay(self.staged, idx, e.delay_ms);
+            }
+            try motion_spec.stageCommon(self.staged, idx, opts);
         }
 
         fn applyStates(self: *Self, idx: u32, states: StateStyles, transition_ms: f32) !void {
@@ -926,6 +979,7 @@ pub fn View(comptime Action: type) type {
             try self.applyLayout(idx, opts);
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             if (opts.color) |value| try self.setProp(idx, .foreground_color, value);
+            try self.applyMotion(idx, opts);
         }
 
         pub fn heading(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {
@@ -985,6 +1039,7 @@ pub fn View(comptime Action: type) type {
             if (opts.draggable) try self.staged.addProp(idx, .{ .tag = .draggable, .value = .{ .bool_val = true } });
             if (opts.offset_x) |value| try self.setProp(idx, .translate_x, value);
             if (opts.offset_y) |value| try self.setProp(idx, .translate_y, value);
+            try self.applyMotion(idx, opts);
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
             if (opts.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
             if (opts.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
@@ -1008,6 +1063,7 @@ pub fn View(comptime Action: type) type {
             if (actions.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
             if (actions.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
             if (actions.hover_leave) |act| try self.recordAction(idx, .pointer_leave, act);
+            if (actions.drag_settled) |h| try self.recordAction(idx, .value_change, h.action);
             return child_w;
         }
 
@@ -1504,6 +1560,18 @@ pub fn View(comptime Action: type) type {
             node.selected = selected;
             node.enabled = enabled;
             if (activate) |act| try self.recordAction(idx, .activate, act);
+        }
+
+        /// Dots that burst or stream from a point of this box. Decorative:
+        /// screen readers skip it, and reduced motion stops new dots.
+        pub fn particles(self: *Self, key: anytype, opts: motion_spec.Particles) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .layer, .none);
+            self.staged.nodes.items[idx].role = .none;
+            try self.staged.addProp(idx, .{ .tag = .width, .value = .{ .length = opts.width } });
+            try self.staged.addProp(idx, .{ .tag = .height, .value = .{ .length = opts.height } });
+            try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+            try motion_spec.stageParticles(self.staged, idx, opts);
         }
 
         pub fn canvas(self: *Self, key: anytype, accessible_name: []const u8) !void {
