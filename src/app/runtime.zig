@@ -819,6 +819,7 @@ pub fn UiRuntime(comptime App: type) type {
                                 layer.width,
                                 layer.height,
                             );
+                            widgets_mod.widenForAnchor(self, rec, &oe.bounds);
                             break;
                         }
                     }
@@ -1117,7 +1118,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// apply reveal requests by stable index/identity without snapping back on
         /// ordinary wheel scroll, and flip `HotNode.flag_selected` narrowly with
         /// zero parent-scope rebuild or unchanged-row text reshape!
-        fn syncVirtualLists(self: *Self) !void {
+        pub fn syncVirtualLists(self: *Self) !void {
             var i: usize = 0;
             while (i < self.virtual_host.lists.items.len) : (i += 1) {
                 var vl = &self.virtual_host.lists.items[i];
@@ -1407,11 +1408,18 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn isMountVisibleInScrollAncestors(self: *const Self, target: ui.ids.MountId) bool {
+            // A row of a list that builds only what is in sight goes by its index.
+            if (widgets_mod.rowInView(self, target)) |r| {
+                return r.visible and self.scroll.isMountVisibleInScrollAncestors(&self.host.tree, &self.motions, r.list);
+            }
             return self.scroll.isMountVisibleInScrollAncestors(&self.host.tree, &self.motions, target);
         }
 
         pub fn revealMount(self: *Self, target: ui.ids.MountId) !bool {
-            const moved = try self.scroll.revealMount(&self.host.tree, &self.motions, target);
+            // A row of a list that builds only what is in sight goes by its index.
+            const in_list = try widgets_mod.revealInList(self, target);
+            const outer = if (in_list) |l| l.list else target;
+            const moved = try self.scroll.revealMount(&self.host.tree, &self.motions, outer) or (in_list != null and in_list.?.moved);
             self.stats.scroll_events = self.scroll.scroll_events;
             if (moved) self.needs_paint = true;
             return moved;
@@ -2535,6 +2543,10 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);
             }
+            // A row of a list that builds what is in sight is scrolled to before
+            // the list builds, so this frame already shows it where it ends up.
+            if (self.pending_reveal_focus and self.host.focus.current().isValid()) _ = try widgets_mod.revealInList(self, self.host.focus.current());
+            if (self.pending_reveal.isValid()) _ = try widgets_mod.revealInList(self, self.pending_reveal);
             try self.syncVirtualLists();
             try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
             self.stats.text_reshapes = self.labels.text_reshapes;

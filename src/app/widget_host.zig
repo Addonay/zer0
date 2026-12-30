@@ -664,6 +664,10 @@ pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !boo
         else => {},
     };
 
+    if (tree.resolveConst(box.mount).?.kindId() == .virtual_list) {
+        if (try listKey(rt, box.mount, focused, code)) return true;
+    }
+
     const step: isize = switch (code) {
         .arrow_up => if (box.nav == .horizontal) return false else -1,
         .arrow_down => if (box.nav == .horizontal) return false else 1,
@@ -695,6 +699,123 @@ pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !boo
         ];
     focusByKey(rt, target);
     return true;
+}
+
+/// Up, Down, Home, End and the page keys in a list that builds only the rows
+/// in sight: the row wanted may not exist yet, so scroll to it, build it, then
+/// focus it. False for keys it does not handle.
+fn listKey(rt: anytype, list: MountId, focused: MountId, code: ui.input_router.KeyCode) !bool {
+    const tree = &rt.host.tree;
+    const vl = for (rt.virtual_host.lists.items) |*e| {
+        if (e.mount.eql(list)) break e;
+    } else return false;
+    if (vl.item_count == 0) return false;
+    // The row holding focus is the list's child at that place among the built ones.
+    var row = focused;
+    while (tree.resolveConst(row)) |hn| {
+        if (hn.parent == list.slot) break;
+        if (hn.parent == none_slot) return false;
+        row = MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+    } else return false;
+    const at = vl.last_start + (childIndex(tree, list, row) orelse return false);
+    const view_h = tree.resolveConst(list).?.rect.size.height;
+    const page: usize = @max(1, @as(usize, @intFromFloat(@floor(view_h / @max(vl.row_height, 1)))) -| 1);
+    const last = vl.item_count - 1;
+    const want: usize = switch (code) {
+        .arrow_up => at -| 1,
+        .arrow_down => @min(at + 1, last),
+        .page_up => at -| page,
+        .page_down => @min(at + page, last),
+        .home => 0,
+        .end => last,
+        else => return false,
+    };
+    if (want < vl.last_start or want >= vl.last_end) {
+        // Put the row at the edge it is coming in from, then build that range now.
+        const top = rowOffset(rt, vl, want);
+        const bottom = rowOffset(rt, vl, want + 1);
+        const y = if (want > at) bottom - view_h else top;
+        _ = try rt.scroll.setOffsetClamped(tree, &rt.motions, list, y);
+        try rt.syncVirtualLists();
+    }
+    if (want < vl.last_start or want >= vl.last_end) return true;
+    const target = childAt(tree, list, want - vl.last_start) orelse return true;
+    focusByKey(rt, rt.findFirstFocusable(target) orelse return true);
+    return true;
+}
+
+/// The row of a list that builds only what is in sight holding `target`, with
+/// its index and where its edges are in the list's content.
+fn listRow(rt: anytype, target: MountId) ?struct { list: MountId, top: f32, bottom: f32 } {
+    const tree = &rt.host.tree;
+    var row = target;
+    while (tree.resolveConst(row)) |hn| {
+        if (hn.parent == none_slot or (hn.flags & HotNode.flag_portal) != 0) return null;
+        const pn = tree.hot.items[hn.parent];
+        const parent = MountId.init(hn.parent, pn.generation);
+        if (pn.kindId() == .virtual_list) {
+            const vl = for (rt.virtual_host.lists.items) |*e| {
+                if (e.mount.eql(parent)) break e;
+            } else return null;
+            const at = vl.last_start + (childIndex(tree, parent, row) orelse return null);
+            const pad = @import("virtual_host.zig").readPaddingInsets(tree, parent).top;
+            return .{ .list = parent, .top = rowOffset(rt, vl, at) + pad, .bottom = rowOffset(rt, vl, at + 1) + pad };
+        }
+        row = parent;
+    }
+    return null;
+}
+
+/// Whether the row holding `target` is within its list's view; null when
+/// `target` is in no list that builds only what is in sight.
+pub fn rowInView(rt: anytype, target: MountId) ?struct { list: MountId, visible: bool } {
+    const r = listRow(rt, target) orelse return null;
+    const view_h = rt.host.tree.resolveConst(r.list).?.rect.size.height;
+    const now = rt.scroll.getOffset(r.list);
+    return .{ .list = r.list, .visible = r.bottom > now + 0.5 and r.top < now + view_h - 0.5 };
+}
+
+/// Scroll a list that builds only the rows in sight so that the row holding
+/// `target` shows. Its rows are laid out from the first one built, so the
+/// general reveal, which goes by layout, would aim at the wrong place.
+/// Returns the list, for revealing it in turn, and whether it scrolled; null
+/// when `target` is in no such list.
+pub fn revealInList(rt: anytype, target: MountId) !?struct { list: MountId, moved: bool } {
+    const r = listRow(rt, target) orelse return null;
+    const view_h = rt.host.tree.resolveConst(r.list).?.rect.size.height;
+    const now = rt.scroll.getOffset(r.list);
+    const want = if (r.top < now) r.top else if (r.bottom > now + view_h) r.bottom - view_h else now;
+    const moved = @abs(want - now) >= 0.01;
+    if (moved) {
+        _ = try rt.scroll.setOffsetClamped(&rt.host.tree, &rt.motions, r.list, want);
+        rt.needs_paint = true;
+    }
+    return .{ .list = r.list, .moved = moved };
+}
+
+fn rowOffset(rt: anytype, vl: anytype, index: usize) f32 {
+    if (vl.has_variable_heights) if (rt.virtual_host.fenwicks.getPtr(vl.mount)) |fh| return @floatCast(fh.prefixSum(index));
+    return @as(f32, @floatFromInt(index)) * vl.row_height;
+}
+
+fn childIndex(tree: *const ui.MountTree, parent: MountId, child: MountId) ?usize {
+    var slot = (tree.resolveConst(parent) orelse return null).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) : (i += 1) {
+        if (slot == child.slot) return i;
+        slot = tree.hot.items[slot].next_sibling;
+    }
+    return null;
+}
+
+fn childAt(tree: *const ui.MountTree, parent: MountId, index: usize) ?MountId {
+    var slot = (tree.resolveConst(parent) orelse return null).first_child;
+    var i: usize = 0;
+    while (slot != none_slot) : (i += 1) {
+        if (i == index) return MountId.init(slot, tree.hot.items[slot].generation);
+        slot = tree.hot.items[slot].next_sibling;
+    }
+    return null;
 }
 
 fn nearestInRow(rt: anytype, items: []const MountId, from: MountId, dir: isize) ?MountId {
@@ -996,6 +1117,41 @@ pub fn buildToasts(rt: anytype, v: anytype) !void {
     }
 }
 
+/// A closed context menu has no node to find by its key. The container it
+/// belongs to holds the reaction that opens it, aimed at the menu's path.
+fn openContextMenu(rt: anytype, key: ui.Key) !void {
+    const tree = &rt.host.tree;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        const m = MountId.init(@intCast(slot), hn.generation);
+        const v = tree.propOf(m, .on_secondary) orelse continue;
+        if (v.intent.op != .open_here) continue;
+        const np = tree.getPropsConst(m) orelse continue;
+        if (v.intent.target != ui.widget.childPath(np.path, key)) continue;
+        // Opened from the keyboard or by the app: in the middle of what it is for.
+        const r = windowRect(rt, m) orelse return;
+        const s = try rt.widgets.ptr(v.intent.target);
+        s.x = r.origin.x + r.size.width * 0.5;
+        s.y = r.origin.y + r.size.height * 0.5;
+        s.open = true;
+        rt.widgets.changed = true;
+        return;
+    }
+}
+
+/// A list that hangs from a field and leaves focus in it counts the field as
+/// part of itself: a press there moves the caret instead of closing the list.
+pub fn widenForAnchor(rt: anytype, rec: PortalRecord, bounds: *Rect) void {
+    if (rec.config.flags.takes_focus or rec.config.anchor != .previous) return;
+    const at = anchorOf(&rt.host.tree, rec.mount, .previous) orelse return;
+    const r = windowRect(rt, at) orelse return;
+    const x0 = @min(bounds.origin.x, r.origin.x);
+    const y0 = @min(bounds.origin.y, r.origin.y);
+    const x1 = @max(bounds.right(), r.right());
+    const y1 = @max(bounds.bottom(), r.bottom());
+    bounds.* = Rect.init(x0, y0, x1 - x0, y1 - y0);
+}
+
 // ---- calls from the app ----
 
 /// Carry out what the app asked for through its `zer0.Ui`.
@@ -1067,7 +1223,7 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .announce => |a| try rt.queueAnnouncement(a.text, a.urgent),
         .open => |o| if (find(rt, o.key)) |m| {
             if (tree.getPropsConst(m)) |np| try rt.widgets.setOpen(np.path, o.open);
-        },
+        } else if (o.open) try openContextMenu(rt, o.key),
         .close_menus => try closeMenus(rt),
         .repaint => {},
     }
