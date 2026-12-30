@@ -519,6 +519,9 @@ const Counter = struct {
     pub fn init(graph: *zer0.Graph) !Counter {
         return .{ .history = try .init(graph, 0, .{}) };
     }
+    pub fn deinit(self: *Counter) void {
+        self.history.deinit();
+    }
     pub fn onStart(self: *Counter, handle: zer0.Ui(Action)) !void {
         self.ui = handle;
     }
