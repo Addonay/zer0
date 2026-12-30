@@ -40,14 +40,14 @@ machine and day.
 
 | Whole frame | v0.8.0 | after |
 |---|---:|---:|
-| Repaint, nothing changed | 545 | 417 |
-| Pointer moves over things | 524 | 446 |
-| Scroll | 634 | 527 |
-| Type a character | 1,776 | 1,061 |
-| Change the theme | 2,383 | 1,009 |
-| Repaint after many rebuilds | 1,017 | 444 |
-| Drag a divider | 2,729 | 1,124 |
-| Resize the window | 1,327 | 794 |
+| Repaint, nothing changed | 545 | 361 |
+| Pointer moves over things | 524 | 398 |
+| Scroll | 634 | 473 |
+| Type a character | 1,776 | 1,011 |
+| Change the theme | 2,383 | 956 |
+| Repaint after many rebuilds | 1,017 | 398 |
+| Drag a divider | 2,729 | 1,087 |
+| Resize the window | 1,327 | 709 |
 
 What made the difference:
 
@@ -57,3 +57,5 @@ What made the difference:
 - Rebuilding a page threw away the cells of its virtual grids and made them
   again, which also forced a layout.
 - Colour conversions are remembered instead of calling `pow` for every node.
+- Preparing a frame for the GPU copied 480 bytes of clip data for every painted
+  operation; now only when a new draw starts.

@@ -9,7 +9,7 @@
 
 ### Faster
 - Rebuilding a page and changing the theme: about half the time on the widgets page. Every repaint: about
-  a fifth less. `zig build bench-widgets` measures it; the results are in `docs/benchmarks.md`.
+  a third less. `zig build bench-widgets` measures it; the results are in `docs/benchmarks.md`.
 
 ## 0.8.0
 

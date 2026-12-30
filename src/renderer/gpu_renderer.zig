@@ -912,7 +912,7 @@ pub const GpuRenderer = struct {
 
     /// Shape-shader mode for a shadow: 3 is the classic falloff of
     /// `shadow_radius`, 4 an inset and 5 an outer blurred step (`shadows`).
-    fn shadowMode(op: scene.paint_record.PaintOp) f32 {
+    fn shadowMode(op: *const scene.paint_record.PaintOp) f32 {
         if (op.shadow_inset) return 4;
         return if (op.shadow_step) 5 else 3;
     }
@@ -1142,7 +1142,7 @@ pub const GpuRenderer = struct {
         pipe: gpu.Pipeline,
         scissor: gpu.Rect,
         clip_id: scene.ids.ClipId,
-        clip_ubo: abi.ClipUniforms,
+        clip_ubo: *const abi.ClipUniforms,
         first_v: u32,
         count: u32,
         binding: ?TextureBinding,
@@ -1156,7 +1156,7 @@ pub const GpuRenderer = struct {
         pipe: gpu.Pipeline,
         scissor: gpu.Rect,
         clip_id: scene.ids.ClipId,
-        clip_ubo: abi.ClipUniforms,
+        clip_ubo: *const abi.ClipUniforms,
         foil_ubo: ?abi.FoilParams,
         first_v: u32,
         count: u32,
@@ -1169,7 +1169,7 @@ pub const GpuRenderer = struct {
             const same_scissor = last.scissor.x == scissor.x and last.scissor.y == scissor.y and
                 last.scissor.width == scissor.width and last.scissor.height == scissor.height;
             if (last.custom == null and last.gradient == null and last.blur == null and foil_ubo == null and last.foil_ubo == null and last.pipeline == pipe and same_scissor and same_bind and last.first_vertex + last.vertex_count == first_v and
-                ((clip_id.isValid() and last.clip_id.eql(clip_id)) or last.clip_ubo.eql(clip_ubo)))
+                ((clip_id.isValid() and last.clip_id.eql(clip_id)) or last.clip_ubo.eql(clip_ubo.*)))
             {
                 last.vertex_count += count;
                 return;
@@ -1179,7 +1179,7 @@ pub const GpuRenderer = struct {
             .pipeline = pipe,
             .scissor = scissor,
             .clip_id = clip_id,
-            .clip_ubo = clip_ubo,
+            .clip_ubo = clip_ubo.*,
             .foil_ubo = foil_ubo,
             .first_vertex = first_v,
             .vertex_count = count,
@@ -1274,7 +1274,7 @@ pub const GpuRenderer = struct {
         var cached_pipe_sig: TargetSignature = .{ .color_format = .none, .depth_format = .none, .sample_count = 0 };
         var cached_pipe: gpu.Pipeline = .invalid;
 
-        for (snap.paint.ops.items) |op| {
+        for (snap.paint.ops.items) |*op| {
             recorded += 1;
             if (op.kind == .group_push) {
                 const surf_idx = next_surface_idx;
@@ -1309,7 +1309,7 @@ pub const GpuRenderer = struct {
                 if (clip_res.empty) continue;
                 const eff_clip = clip_res.scissor.intersect(vp_logical) orelse continue;
                 const scissor = clipToScissor(eff_clip, scale, viewport_w, viewport_h) orelse continue;
-                const clip_ubo = try resolveRoundedClips(snap, grp.clip, scale);
+                const clip_ubo = &try resolveRoundedClips(snap, grp.clip, scale);
 
                 const uv = scene.geometry.Rect.init(
                     clamped_bounds.origin.x / vp_w_f,
@@ -1342,7 +1342,7 @@ pub const GpuRenderer = struct {
                             .blur = v.kernel,
                             .pipeline = pipe,
                             .scissor = scissor,
-                            .clip_ubo = clip_ubo,
+                            .clip_ubo = clip_ubo.*,
                             .first_vertex = first,
                             .vertex_count = 6,
                             .binding = v.binding,
@@ -1394,7 +1394,7 @@ pub const GpuRenderer = struct {
             }
             const scissor = cached_scissor;
             const sc_rect = cached_sc_rect;
-            const clip_ubo = cached_clip_ubo;
+            const clip_ubo = &cached_clip_ubo;
 
             const world_px = mapWorldRect(tw.world, op.local_bounds, scale) orelse {
                 culled += 1;
@@ -1463,7 +1463,7 @@ pub const GpuRenderer = struct {
                     const captured_bind = TextureBinding{ .view = captured_view, .sampler = self.sampler_linear };
                     const copy_pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, .source_over, .ui_quad);
                     const copy = try self.appendQuad(vp_full_px, scene.geometry.Rect.init(0, 0, 1, 1), .white_opaque, @splat(0), .{ vp_w_f / 2, vp_h_f / 2, vp_w_f / 2, vp_h_f / 2 });
-                    try self.pushOrMergePacket(&active_pb.packets, copy_pipe, .{ .width = @intCast(viewport_w), .height = @intCast(viewport_h) }, scene.ids.ClipId.invalid(), .{}, copy, 6, captured_bind);
+                    try self.pushOrMergePacket(&active_pb.packets, copy_pipe, .{ .width = @intCast(viewport_w), .height = @intCast(viewport_h) }, scene.ids.ClipId.invalid(), &.{}, copy, 6, captured_bind);
 
                     const blur_res = try self.prepareBlur(captured_view, viewport_w, viewport_h, sigma, world_px, group_sig);
                     const uv = scene.geometry.Rect.init(world_px.origin.x / vp_w_f, world_px.origin.y / vp_h_f, world_px.size.width / vp_w_f, world_px.size.height / vp_h_f);
@@ -1480,7 +1480,7 @@ pub const GpuRenderer = struct {
                                 .blur = v.kernel,
                                 .pipeline = pipe,
                                 .scissor = scissor,
-                                .clip_ubo = clip_ubo,
+                                .clip_ubo = clip_ubo.*,
                                 .first_vertex = first,
                                 .vertex_count = 6,
                                 .binding = v.binding,
@@ -1497,12 +1497,12 @@ pub const GpuRenderer = struct {
                 .path_fill, .path_stroke => {
                     const path = op.path orelse return error.MissingPath;
                     const start: u32 = @intCast(self.vertices.items.len);
-                    try self.appendPath(path, op, pl, draw_rect_px.intersect(sc_rect).?);
+                    try self.appendPath(path, op.*, pl, draw_rect_px.intersect(sc_rect).?);
                     const count: u32 = @intCast(self.vertices.items.len - start);
                     if (count != 0) {
                         if (op.gradient) |fill| {
                             const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
-                            try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = try gradientBlock(fill), .scissor = scissor, .clip_ubo = clip_ubo, .first_vertex = start, .vertex_count = count, .binding = null });
+                            try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = try gradientBlock(fill), .scissor = scissor, .clip_ubo = clip_ubo.*, .first_vertex = start, .vertex_count = count, .binding = null });
                         } else {
                             const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_solid, active_pb.target_sig, op.blend_mode, .ui_quad);
                             try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, start, count, null);
@@ -1534,7 +1534,7 @@ pub const GpuRenderer = struct {
                         continue;
                     };
                     for (self.vertices.items[first..]) |*vertex| vertex.uv = try gradientCoord(fill, vertex.uv, op.local_bounds.size);
-                    try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = data, .scissor = scissor, .clip_ubo = clip_ubo, .first_vertex = first, .vertex_count = 6, .binding = null });
+                    try active_pb.packets.append(self.allocator, .{ .pipeline = pipe, .gradient = data, .scissor = scissor, .clip_ubo = clip_ubo.*, .first_vertex = first, .vertex_count = 6, .binding = null });
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .rounded_rect => {
@@ -1656,7 +1656,7 @@ pub const GpuRenderer = struct {
                 },
                 .material => {
                     if (self.custom_materials) |resolver| {
-                        if (try resolver.resolve(resolver.ctx, op, active_pb.target_sig)) |custom| {
+                        if (try resolver.resolve(resolver.ctx, op.*, active_pb.target_sig)) |custom| {
                             if (custom.views.len > gpu.max_views or custom.samplers.len > gpu.max_samplers or custom.uniforms.len > 6 or custom.pipeline == .invalid) return error.InvalidMaterial;
                             const first = (try self.placeQuad(pl, 0, op.source_uv, op.color, radii)) orelse {
                                 culled += 1;
@@ -1666,7 +1666,7 @@ pub const GpuRenderer = struct {
                                 .pipeline = custom.pipeline,
                                 .custom = custom,
                                 .scissor = scissor,
-                                .clip_ubo = clip_ubo,
+                                .clip_ubo = clip_ubo.*,
                                 .first_vertex = first,
                                 .vertex_count = 6,
                                 .binding = null,
