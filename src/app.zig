@@ -6,7 +6,8 @@
 //! - `input.zig`: Drag lifecycle and scroll/focus-reveal controllers.
 //! - `scene_prep.zig`: OOM-safe label cache and scene snapshot emission.
 //! - `runtime.zig`: `UiRuntime(App)` orchestrating the retained frame loop.
-//! - `platform.zig`: Native `zer0.os` + Vulkan window host (`runWindow`).
+//! - `platform.zig`: `runWindow` and input translation for `zer0.os`.
+//! - `application.zig`: `Application`, the native `zer0.os` + Vulkan window host.
 const std = @import("std");
 const core = @import("core/root.zig");
 const reactive = @import("reactive/root.zig");
@@ -36,6 +37,8 @@ pub const light_theme = runtime.light_theme;
 pub const UiRuntime = runtime.UiRuntime;
 pub const runWindow = platform.runWindow;
 pub const runWindowWith = platform.runWindowWith;
+pub const Application = @import("app/application.zig").Application;
+pub const AppWindow = @import("app/application.zig").AppWindow;
 
 test "UiRuntime reactive controls, semantic values, and failed rebuild rollback preserve actions" {
     const TestApp = struct {

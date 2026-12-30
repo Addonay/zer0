@@ -84,7 +84,7 @@ pub fn build(b: *std.Build) !void {
         .cpu_model = .{ .explicit = &std.Target.spirv.cpu.vulkan_v1_2 },
     });
     const spv_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
-    const examples = b.step("examples", "Build and install all six standalone examples");
+    const examples = b.step("examples", "Build and install the standalone examples");
     for ([_]struct { name: []const u8, shader: bool }{
         .{ .name = "liquid-glass", .shader = true },
         .{ .name = "animations", .shader = true },
@@ -92,6 +92,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "titlebar", .shader = false },
         .{ .name = "editor", .shader = false },
         .{ .name = "node-editor", .shader = false },
+        .{ .name = "windows", .shader = false },
     }) |spec| {
         // Every example is one self-contained file. Shader examples compile it
         // twice: once for the window and once for each SPIR-V fragment stage.

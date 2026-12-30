@@ -1679,6 +1679,25 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
+        /// The user asked to close the window. `App.onCloseRequested` returns
+        /// false to keep it open, for instance to ask about unsaved work.
+        pub fn handleCloseRequested(self: *Self) !bool {
+            if (!@hasDecl(App, "onCloseRequested")) return true;
+            const close = try self.app.onCloseRequested();
+            _ = try self.graph.flushBindings();
+            self.needs_paint = true;
+            return close;
+        }
+
+        /// A drag out of the window ended, see `os.Window.startDrag`.
+        pub fn handleDragFinished(self: *Self, action: os.DragAction) !void {
+            if (@hasDecl(App, "onDragFinished")) {
+                try self.app.onDragFinished(action);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
         pub fn handleTouch(self: *Self, ev: TouchEvent) !void {
             if (@hasDecl(App, "onTouchEvent")) {
                 try self.app.onTouchEvent(ev);

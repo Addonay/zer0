@@ -4,6 +4,7 @@ const core = @import("../core/root.zig");
 const motion = @import("../motion/root.zig");
 const scene = @import("../scene/root.zig");
 const ids = @import("../ui/ids.zig");
+const os = @import("../os/types.zig");
 
 pub const DragPhase = enum(u8) {
     begin,
@@ -77,6 +78,13 @@ pub const WindowOptions = struct {
     always_on_top: bool = false,
     opacity: f32 = 1.0,
     accept_drops: bool = true,
+    mode: os.WindowMode = .normal,
+    /// False opens the window hidden; `window.setVisible(true)` shows it.
+    visible: bool = true,
+    /// The window this one belongs to, for dialogs and tool windows.
+    parent: os.WindowId = .none,
+    /// See `os.Window.setIcon`.
+    icon: []const os.Image = &.{},
     frame_limit: ?usize = null,
     trace: bool = false,
     /// Reduce motion even when the desktop does not ask for it. When it does,
