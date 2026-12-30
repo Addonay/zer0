@@ -472,7 +472,7 @@ pub const Window = struct {
         visible: bool = false,
         focused: bool = false,
         display: DisplayId = .none,
-        /// True when zer0 must draw the window frame itself.
+        /// True when the application must draw the window frame itself.
         client_decorated: bool = false,
         pointer: ?LogicalPoint = null,
     };
@@ -538,8 +538,11 @@ pub const Window = struct {
         return self.state.display;
     }
 
-    /// True when the compositor will not draw a frame for this window, so the
-    /// application must (zer0's runtime does this automatically).
+    /// True when the application must draw the window frame: the window has
+    /// `Decorations.none`, or neither the system nor zer0.os can frame it
+    /// (a Wayland compositor without server-side decorations, subsurfaces or
+    /// shared memory). zer0.os's own Wayland frame counts as a system frame,
+    /// so under it this is false.
     pub fn clientDecorated(self: *const Window) bool {
         return self.state.client_decorated;
     }

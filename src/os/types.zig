@@ -57,10 +57,16 @@ pub const LogicalRect = struct {
 pub const WindowMode = enum(u8) { normal, maximized, fullscreen, minimized };
 
 /// Who draws the window frame.
-/// - `system`: the window manager or compositor. On a Wayland compositor that
-///   offers no server-side decorations (GNOME), the window reports
-///   `Window.clientDecorated() == true` and zer0 draws its own title bar.
-/// - `none`: no frame; the application draws chrome and calls `startMove`.
+/// - `system`: not the application. The window manager or compositor draws
+///   the frame when it will; on Wayland compositors that decline server-side
+///   decorations (GNOME's mutter, weston) zer0.os draws its own instead: a
+///   title bar with the title and close, maximize/restore and minimize
+///   buttons, a 1-point border, and invisible resize margins. Either way the
+///   window's logical size is the content inside the frame and
+///   `Window.clientDecorated()` is false.
+/// - `none`: no frame; the application draws its chrome and calls
+///   `startMove`, `startResize` and `showWindowMenu`.
+///   `Window.clientDecorated()` is true.
 pub const Decorations = enum(u8) { system, none };
 
 pub const ResizeEdge = enum(u8) { top, bottom, left, right, top_left, top_right, bottom_left, bottom_right };
@@ -374,7 +380,8 @@ pub const Event = struct {
         mode: WindowMode,
         /// The compositor is ready for a new frame (after `requestFrame`).
         frame,
-        /// The window's decoration mode changed; see `Window.clientDecorated`.
+        /// Whether the application must draw the window frame changed; the
+        /// value is `Window.clientDecorated()`.
         decorations: bool,
 
         pointer_enter: LogicalPoint,

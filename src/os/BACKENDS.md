@@ -98,6 +98,45 @@ pub fn setParent(self: *Window, parent: ?*os.Window) void
 
 `win.id` is the `WindowId` to put on events; `win.state` is the live state.
 
+## Decorations
+
+`.decorations` carries `Window.clientDecorated()`: `true` only when the
+application has to draw its own frame, that is for `Decorations.none` or when
+no frame can be had at all. A backend reports it once the window is mapped and
+again whenever it changes.
+
+- **X11.** The window manager frames `Decorations.system` windows; `none`
+  clears the frame through `_MOTIF_WM_HINTS`.
+- **Wayland.** `Decorations.system` asks for server-side decorations through
+  xdg-decoration. When the compositor has no decoration manager or answers
+  `client_side`, the backend draws zer0's own frame (`linux/wl_frame.zig`)
+  and still reports `false`:
+  - Four synchronized `wl_subsurface`s around the content surface (top,
+    left, right, bottom), each with double-buffered `wl_shm` buffers
+    rasterized on the CPU at the window's scale, through a `wp_viewport`
+    per subsurface for fractional scales. The application's surface stays
+    the content; the swapchain never sees the frame.
+  - A 36-point title bar (title in a built-in vector font; close,
+    maximize/restore, minimize), a 1-point border, rounded top corners and
+    an 8-point shadow margin that resizes the window. Maximized: title bar
+    only. Tiled: no margin. Fullscreen: no frame. Light and dark follow
+    `Platform.theme()`; the bar dims when the window is unfocused.
+  - `xdg_surface.set_window_geometry` covers title bar and border, never the
+    margin, so the logical size the application sees is the content size.
+    Configure sizes, bounds and `set_min_size`/`set_max_size` are window
+    geometry: the frame is subtracted from the first two and added to the
+    limits.
+  - Pointer input on the frame never reaches the application. The bar
+    moves the window on press, toggles maximize on double click and opens
+    the compositor's window menu on right click; buttons act on release;
+    margins and border set resize cursors and start `xdg_toplevel.resize`
+    with the edge under the pointer, diagonal within 20 points of a corner.
+    Touch on the frame moves, resizes or presses a button.
+  - Parts re-render only when their pixels change (size, scale, focus,
+    hover or press, title, theme, mode). A new size reaches the screen with
+    the application's next frame, so frame and content change together;
+    other changes commit the content surface themselves.
+
 ## Input expectations
 
 - **Keyboard.** `Event.KeyEvent.physical = keymap.fromEvdev(evdev_code)` and
