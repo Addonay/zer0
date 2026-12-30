@@ -99,6 +99,15 @@ xdotool windowfocus "$WIN" mousemove --window "$WIN" 100 100 mousedown 1; sleep 
 xdotool mousemove 700 400; sleep 0.05; xdotool key Escape; sleep 0.05; xdotool mouseup 1
 finish
 check "Escape cancels a drag" bash -c "grep -q '^event drag_finished none' $TMP/dragesc.log && ! grep -q 'key escape' $TMP/dragesc.log"
+# The cancelling Escape's release goes to another window (focus moved while
+# it was held); the next Escape must still reach the app.
+probe "$TMP/dragesc2.log" 2500 --drag-source
+xdotool windowfocus --sync "$WIN" mousemove --window "$WIN" 100 100 mousedown 1; sleep 0.1
+xdotool mousemove 700 400; sleep 0.05; xdotool keydown Escape; sleep 0.05; xdotool mouseup 1
+xdotool windowfocus --sync "$(xwininfo -root | awk '/Window id:/ {print $4}')"; xdotool keyup Escape; sleep 0.05
+xdotool windowfocus --sync "$WIN"; sleep 0.1; xdotool key Escape
+finish
+check "Escape after a cancelled drag whose release went elsewhere reaches the app" bash -c "grep -q '^event drag_finished none' $TMP/dragesc2.log && grep -q 'key escape' $TMP/dragesc2.log"
 "$PROBE" --backend x11 --ms 1500 --clip-lazy >"$TMP/lazy.log" 2>&1 & sleep 0.6
 xclip -selection clipboard -o >"$TMP/lazy1.txt"; xclip -selection clipboard -o >"$TMP/lazy2.txt"
 xclip -selection clipboard -o -t application/x-zer0 >"$TMP/lazy3.txt"

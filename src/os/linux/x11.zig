@@ -1076,6 +1076,8 @@ pub const Window = struct {
         if (focused == self.focused) return;
         self.focused = focused;
         p.held = .empty;
+        // Keys held across a focus change release elsewhere.
+        p.eat_escape = false;
         if (focused) {
             p.focus = self;
             if (self.ic) |ic| if (self.text_input) p.x.XSetICFocus(ic);
@@ -1114,10 +1116,13 @@ pub const Window = struct {
                 p.eat_escape = true;
                 return;
             }
-            if (p.eat_escape) {
-                p.eat_escape = down;
+            if (!down and p.eat_escape) {
+                p.eat_escape = false;
                 return;
             }
+            // A new press means the cancelling key's release went elsewhere
+            // (focus moved while it was held): this press is the app's.
+            if (down) p.eat_escape = false;
         }
         const physical = keymap.fromEvdev(e.detail -| 8);
         var mods = modsFromState(e.state);
