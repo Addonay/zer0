@@ -94,6 +94,15 @@ pub const StagedImage = struct {
     key: u64,
 };
 
+/// A node drawn through a custom material, recorded by `v.material(...)`.
+/// Uniform bytes and texture sources live in `StagedTree.text_arena`.
+pub const StagedMaterial = struct {
+    node_index: u32,
+    id: u16,
+    uniforms: []const u8,
+    textures: []const image_source.Source,
+};
+
 pub const StagedVirtualList = struct {
     node_index: u32,
     item_count: usize,
@@ -183,6 +192,8 @@ pub const StagedTree = struct {
     canvases: std.ArrayList(StagedCanvas) = .empty,
     /// Image sources registered during this build epoch.
     images: std.ArrayList(StagedImage) = .empty,
+    /// Material nodes registered during this build epoch.
+    materials: std.ArrayList(StagedMaterial) = .empty,
     /// Active read-collection target (0 = root `reads`, >0 = index+1 into `scopes`).
     active_scope_target: usize = 0,
     /// Whether this build called a live `read(...)` creating structural dependencies.
@@ -213,6 +224,7 @@ pub const StagedTree = struct {
         self.virtual_lists.deinit(self.allocator);
         self.canvases.deinit(self.allocator);
         self.images.deinit(self.allocator);
+        self.materials.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -230,6 +242,7 @@ pub const StagedTree = struct {
         self.virtual_lists.clearRetainingCapacity();
         self.canvases.clearRetainingCapacity();
         self.images.clearRetainingCapacity();
+        self.materials.clearRetainingCapacity();
         self.active_scope_target = 0;
         self.structural_reads = 0;
 

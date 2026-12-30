@@ -10,6 +10,7 @@ const gpu = @import("gpu");
 const renderer_mod = @import("../renderer/root.zig");
 const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
+const materials_mod = @import("materials.zig");
 const platform = @import("platform.zig");
 const services = @import("services.zig");
 const printTrace = platform.printTrace;
@@ -21,6 +22,8 @@ pub const Application = struct {
     io: std.Io,
     platform: *os.Platform,
     windows: std.ArrayList(*AppWindow) = .empty,
+    /// Custom shader materials every window compiles, by `MaterialId`.
+    materials: std.ArrayList(materials_mod.MaterialDesc) = .empty,
 
     pub const Options = struct {
         /// Desktop-file id, for windows that do not name one.
@@ -39,6 +42,7 @@ pub const Application = struct {
     pub fn deinit(self: *Application) void {
         while (self.windows.pop()) |w| w.vtable.destroy(w);
         self.windows.deinit(self.allocator);
+        self.materials.deinit(self.allocator);
         self.platform.deinit();
         self.allocator.destroy(self);
     }
@@ -56,6 +60,17 @@ pub const Application = struct {
         }
         if (@hasDecl(App, "onWindowOpen")) try host.runtime.app.onWindowOpen(&host.handle);
         return &host.handle;
+    }
+
+    /// A custom shader material for `View.material` in every window, open
+    /// now or later. `desc.fragment` must outlive the application.
+    pub fn registerMaterial(self: *Application, desc: materials_mod.MaterialDesc) !materials_mod.MaterialId {
+        if (self.materials.items.len >= materials_mod.window_ids_start) return error.TooManyMaterials;
+        const id: materials_mod.MaterialId = @fromBackingInt(@as(u16, @intCast(self.materials.items.len)));
+        try self.materials.append(self.allocator, desc);
+        errdefer _ = self.materials.pop();
+        for (self.windows.items) |w| try w.vtable.register_material(w, id, desc);
+        return id;
     }
 
     pub fn find(self: *const Application, id: os.WindowId) ?*AppWindow {
@@ -135,6 +150,7 @@ pub const AppWindow = struct {
         tick: *const fn (*AppWindow) anyerror!?u64,
         repaint: *const fn (*AppWindow) void,
         destroy: *const fn (*AppWindow) void,
+        register_material: *const fn (*AppWindow, materials_mod.MaterialId, materials_mod.MaterialDesc) anyerror!void,
     };
 
     /// Close without asking `App.onCloseRequested`. The window goes away once
@@ -213,7 +229,12 @@ pub fn WindowHost(comptime App: type) type {
         start: std.Io.Timestamp,
         last: std.Io.Timestamp,
 
-        const vtable: AppWindow.VTable = .{ .handle = handleEvent, .tick = tick, .repaint = repaint, .destroy = destroyHandle };
+        const vtable: AppWindow.VTable = .{ .handle = handleEvent, .tick = tick, .repaint = repaint, .destroy = destroyHandle, .register_material = registerMaterial };
+
+        fn registerMaterial(handle: *AppWindow, id: materials_mod.MaterialId, desc: materials_mod.MaterialDesc) anyerror!void {
+            const self: *Self = @alignCast(@fieldParentPtr("handle", handle));
+            try self.runtime.registerMaterialAt(id, desc);
+        }
 
         fn create(application: *Application, init_ctx: anytype, options: runtime_mod.WindowOptions) !*Self {
             if (options.width == 0 or options.height == 0) return error.InvalidSize;
@@ -291,6 +312,7 @@ pub fn WindowHost(comptime App: type) type {
             const runtime = try RuntimeT.createWith(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx);
             self.runtime = runtime;
             errdefer runtime.destroy();
+            for (application.materials.items, 0..) |desc, i| try runtime.registerMaterialAt(@fromBackingInt(@as(u16, @intCast(i))), desc);
             if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
             runtime.fields.set_clip_ctx = &self.clip_bridge;
             runtime.fields.set_clip_fn = ClipboardBridge.setText;

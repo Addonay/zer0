@@ -243,3 +243,59 @@ test "golden: canvas paths, fill rules, gradient paints, joins, caps, dashes, tr
     try h.frame();
     try goldens.expectGolden(&h, "canvas");
 }
+
+const Foil = struct {
+    pub const Action = union(enum) { none };
+    material: ?zer0.MaterialId = null,
+    card: []const u8 = "",
+
+    pub fn init(_: *zer0.Graph) !Foil {
+        return .{};
+    }
+
+    pub fn view(self: *Foil, v: *zer0.View(Action)) !void {
+        var root = try v.row(.root, .{ .padding = .all(20), .gap = 20, .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .background = .val(.rgbHex(0x101318, 1)) });
+        const id = self.material orelse return;
+        const params: zer0.renderer.abi.FoilParams = .{
+            .pointer_tilt = .{ 0.3, 0.4, 0, 0.5 },
+            .size_strength_phase = .{ 120, 160, 1, 0 },
+            .tint_opacity = .{ 1, 0.85, 0.4, 1 },
+        };
+        const textures = [_]zer0.ImageSource{ .{ .static_bytes = self.card }, .{ .texture = 9001 } };
+        var card = try root.material(.foil, id, std.mem.asBytes(&params), &textures, .{ .container = .{ .width = .{ .px = 120 }, .height = .{ .px = 160 }, .corner_radius = 14, .padding = .all(10) } });
+        _ = try card.column(.chip, .{ .width = .{ .px = 30 }, .height = .{ .px = 22 }, .corner_radius = 4, .background = .val(.rgbHex(0xd4af37, 1)) });
+        // The same material, tilted, through the same pipeline.
+        _ = try root.material(.tilted, id, std.mem.asBytes(&params), &textures, .{ .container = .{ .width = .{ .px = 120 }, .height = .{ .px = 160 }, .corner_radius = 14, .rotation_y = .val(-0.5), .perspective = 400 } });
+    }
+
+    pub fn onAction(_: *Foil, _: Action) !void {}
+};
+
+test "golden: a custom shader material (the two-texture foil) drawn through View.material" {
+    const a = std.testing.allocator;
+    var g = try goldens.Gpu.init(a);
+    defer g.deinit(a);
+    const card = try zer0.app.image_cache.testCard(a, 64, 64);
+    defer a.free(card);
+    var h = try zer0.testing.Harness(Foil).initOn(a, std.testing.io, g.dev, .init(320, 200), {});
+    defer h.deinit();
+    // The mask: bright on the left, dark on the right.
+    var mask: [16 * 16 * 4]u8 = undefined;
+    for (0..16) |y| for (0..16) |x| {
+        const v: u8 = @intCast(255 - x * 16);
+        mask[(y * 16 + x) * 4 ..][0..4].* = .{ v, v, v, 255 };
+    };
+    try h.rt.createRgbaTexture(9001, 16, 16, &mask);
+    h.app().material = try h.rt.registerMaterial(.{
+        .fragment = &zer0.renderer.shaders.ui_material_foil_frag,
+        .uniform_size = @sizeOf(zer0.renderer.abi.FoilParams),
+        .texture_count = 2,
+        .label = "foil",
+    });
+    h.app().card = card;
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    h.rt.awaitImages();
+    try h.frame();
+    try goldens.expectGolden(&h, "material_foil");
+}

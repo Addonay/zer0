@@ -1030,6 +1030,7 @@ fn emitTreeWithTheme(
     var tilt_x: f32 = 0;
     var tilt_y: f32 = 0;
     var persp: f32 = 800;
+    var material_id: ?u32 = null;
     var slider_val: f32 = 0.0;
     var slider_min: f32 = 0.0;
     var slider_max: f32 = 1.0;
@@ -1116,6 +1117,7 @@ fn emitTreeWithTheme(
                 .rotation_x => tilt_x = prop.value.f32_val,
                 .rotation_y => tilt_y = prop.value.f32_val,
                 .perspective => persp = prop.value.f32_val,
+                .material_id => material_id = prop.value.u32_val,
                 .slider_value => slider_val = prop.value.f32_val,
                 .slider_min => slider_min = prop.value.f32_val,
                 .slider_max => slider_max = prop.value.f32_val,
@@ -1497,6 +1499,22 @@ fn emitTreeWithTheme(
             .continuous = continuous,
             .color = LinearPremul.white_opaque,
             .gradient = grad_fill,
+            .mount = mount,
+        });
+    }
+    // A material draws over the background and gradient, under the content.
+    // The renderer asks the runtime for its shader, uniforms and textures.
+    if (material_id != null) {
+        try snap.paint.emit(.{
+            .kind = .material,
+            .transform = tx,
+            .clip = clip_id,
+            .effect = eff_id,
+            .local_bounds = local_rect,
+            .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect),
+            .radii = radii,
+            .continuous = continuous,
+            .color = encodeForTarget(if (has_explicit_fg) fg_col else LinearPremul.white_opaque, ec.target_is_srgb),
             .mount = mount,
         });
     }

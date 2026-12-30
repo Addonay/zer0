@@ -27,6 +27,7 @@ const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 const image_cache_mod = @import("image_cache.zig");
 const canvas_host_mod = @import("canvas_host.zig");
+const materials_mod = @import("materials.zig");
 
 const types = @import("types.zig");
 pub const MotionRequest = types.MotionRequest;
@@ -125,6 +126,10 @@ pub fn UiRuntime(comptime App: type) type {
         images: image_cache_mod.ImageCache,
         /// Which cached image each live image node shows.
         image_bindings: std.AutoHashMapUnmanaged(ui.ids.MountId, u64) = .empty,
+        /// Custom shader materials compiled for this window's device.
+        materials: materials_mod.MaterialTable,
+        /// What each live material node draws with.
+        material_bindings: std.AutoHashMapUnmanaged(ui.ids.MountId, materials_mod.Binding) = .empty,
         frame_arena: std.heap.ArenaAllocator,
         active_slider: ui.ids.MountId = ui.ids.MountId.invalid(),
         actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty,
@@ -253,6 +258,11 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.images.deinit();
             self.image_bindings = .empty;
             errdefer self.image_bindings.deinit(self.allocator);
+            self.materials = materials_mod.MaterialTable.init(allocator);
+            errdefer self.materials.deinit();
+            self.material_bindings = .empty;
+            errdefer self.deinitMaterialBindings();
+            self.renderer.custom_materials = .{ .ctx = self, .resolve = resolveMaterial };
             self.frame_arena = std.heap.ArenaAllocator.init(allocator);
             errdefer self.frame_arena.deinit();
             self.active_slider = ui.ids.MountId.invalid();
@@ -380,6 +390,8 @@ pub fn UiRuntime(comptime App: type) type {
             // Before the textures: the cache releases its own through them.
             self.images.deinit();
             self.image_bindings.deinit(self.allocator);
+            self.deinitMaterialBindings();
+            self.materials.deinit();
             self.deinitOwnedTextures();
             self.user_textures.deinit(self.allocator);
             self.themes.deinit();
@@ -653,6 +665,17 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Cancel decodes and release textures no live node shows any more.
         fn sweepImages(self: *Self) void {
+            var dead_m: ?ui.ids.MountId = null;
+            while (true) {
+                dead_m = null;
+                var mit = self.material_bindings.keyIterator();
+                while (mit.next()) |m| if (!self.host.tree.isAlive(m.*)) {
+                    dead_m = m.*;
+                    break;
+                };
+                const m = dead_m orelse break;
+                self.allocator.free(self.material_bindings.fetchRemove(m).?.value.uniforms);
+            }
             var dead: ?ui.ids.MountId = null;
             while (true) : (_ = self.image_bindings.remove(dead.?)) {
                 dead = null;
@@ -666,12 +689,73 @@ pub fn UiRuntime(comptime App: type) type {
             const Fn = struct {
                 fn shown(rt: *Self, key: u64) bool {
                     if (rt.canvas_host.isShown(key, rt.host.frame_number)) return true;
+                    var mit = rt.material_bindings.valueIterator();
+                    while (mit.next()) |b| for (b.textures) |t| if (t == .cached and t.cached == key) return true;
                     var it = rt.image_bindings.valueIterator();
                     while (it.next()) |k| if (k.* == key) return true;
                     return false;
                 }
             };
             self.images.sweep(self, Fn.shown);
+        }
+
+        fn deinitMaterialBindings(self: *Self) void {
+            var it = self.material_bindings.valueIterator();
+            while (it.next()) |b| self.allocator.free(b.uniforms);
+            self.material_bindings.deinit(self.allocator);
+        }
+
+        /// Compile a custom shader material for this window. Nodes use it
+        /// through `View.material` with the id returned.
+        pub fn registerMaterial(self: *Self, desc: materials_mod.MaterialDesc) !materials_mod.MaterialId {
+            return self.materials.add(&self.renderer, desc);
+        }
+
+        /// Compile `desc` under an id chosen elsewhere (`Application`'s).
+        pub fn registerMaterialAt(self: *Self, id: materials_mod.MaterialId, desc: materials_mod.MaterialDesc) !void {
+            try self.materials.put(&self.renderer, @backingInt(id), desc);
+            self.needs_paint = true;
+        }
+
+        pub fn unregisterMaterial(self: *Self, id: materials_mod.MaterialId) void {
+            self.materials.remove(&self.renderer, @backingInt(id));
+            self.needs_paint = true;
+        }
+
+        /// The renderer's hook for `material` ops: this node's material,
+        /// uniform bytes and textures, or null to skip it this frame (an
+        /// unknown material, wrong uniform size, or a texture not loaded).
+        fn resolveMaterial(raw: ?*anyopaque, op: scene.paint_record.PaintOp, sig: renderer_mod.gpu_renderer.TargetSignature) anyerror!?renderer_mod.gpu_renderer.CustomMaterial {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            const b = self.material_bindings.get(op.mount) orelse return null;
+            const e = self.materials.get(b.id) orelse return null;
+            if (b.uniforms.len != e.uniform_size) return null;
+            const a = self.frame_arena.allocator();
+            const views = try a.alloc(gpu.View, e.texture_count);
+            const samplers = try a.alloc(gpu.Sampler, e.texture_count);
+            const res = self.combinedTextureResolver();
+            for (0..e.texture_count) |i| {
+                const tex_id: u32 = switch (b.textures[i]) {
+                    .none => return null,
+                    .texture => |id| id,
+                    .cached => |key| blk: {
+                        const ce = self.images.get(key) orelse return null;
+                        if (ce.state != .ready) return null;
+                        break :blk ce.texture_id;
+                    },
+                };
+                const bind = res.resolve_fn(res.ctx, tex_id) orelse return null;
+                views[i] = bind.view;
+                samplers[i] = bind.sampler;
+            }
+            const uniforms = try a.alloc([]const u8, if (e.uniform_size > 0) 1 else 0);
+            if (e.uniform_size > 0) uniforms[0] = b.uniforms;
+            return .{
+                .pipeline = try self.renderer.cache.getOrCreatePipeline(self.dev, e.shader, sig, op.blend_mode, .ui_quad),
+                .views = views,
+                .samplers = samplers,
+                .uniforms = uniforms,
+            };
         }
 
         /// The cached image a node shows, if it shows one through the cache.
@@ -808,6 +892,29 @@ pub fn UiRuntime(comptime App: type) type {
             if (staged.images.items.len > 0) {
                 try self.image_bindings.ensureUnusedCapacity(self.allocator, @intCast(staged.images.items.len));
             }
+            // Material bindings are built (allocated) before anything changes,
+            // and swapped in at the infallible point below.
+            var pending_materials: std.ArrayList(struct { mount: ui.ids.MountId, binding: materials_mod.Binding }) = .empty;
+            var materials_committed = false;
+            defer {
+                if (!materials_committed) for (pending_materials.items) |pm| self.allocator.free(pm.binding.uniforms);
+                pending_materials.deinit(self.allocator);
+            }
+            for (staged.materials.items) |sm| {
+                const mm = self.staged_to_mount.get(sm.node_index) orelse continue;
+                try pending_materials.ensureUnusedCapacity(self.allocator, 1);
+                var binding: materials_mod.Binding = .{ .id = sm.id, .uniforms = try self.allocator.dupe(u8, sm.uniforms) };
+                pending_materials.appendAssumeCapacity(.{ .mount = mm, .binding = binding });
+                for (sm.textures, 0..) |t, i| {
+                    binding.textures[i] = switch (t) {
+                        .texture => |id| .{ .texture = id },
+                        else => .{ .cached = ui.image_source.keyOf(t) },
+                    };
+                    if (t != .texture) try self.images.request(ui.image_source.keyOf(t), t);
+                }
+                pending_materials.items[pending_materials.items.len - 1].binding = binding;
+            }
+            try self.material_bindings.ensureUnusedCapacity(self.allocator, @intCast(pending_materials.items.len));
             // Starting a decode early is harmless if the commit fails: the
             // next sweep cancels what no node shows.
             for (staged.images.items) |si| {
@@ -914,6 +1021,22 @@ pub fn UiRuntime(comptime App: type) type {
                 const im = self.staged_to_mount.get(si.node_index) orelse continue;
                 self.image_bindings.putAssumeCapacity(im, si.key);
             }
+            // Rebuilt nodes lose their old material bindings, then get the new ones.
+            {
+                var stale: ?ui.ids.MountId = null;
+                while (true) {
+                    stale = null;
+                    var it = self.material_bindings.keyIterator();
+                    while (it.next()) |m| if (owner_scope_mount == null or self.isDescendantOf(m.*, owner_scope_mount.?)) {
+                        stale = m.*;
+                        break;
+                    };
+                    const m = stale orelse break;
+                    self.allocator.free(self.material_bindings.fetchRemove(m).?.value.uniforms);
+                }
+            }
+            for (pending_materials.items) |pm| self.material_bindings.putAssumeCapacity(pm.mount, pm.binding);
+            materials_committed = true;
         }
 
         pub fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
@@ -1157,7 +1280,6 @@ pub fn UiRuntime(comptime App: type) type {
             self.drag = .{};
             self.active_slider = ui.ids.MountId.invalid();
             self.external_textures = null;
-            self.renderer.custom_materials = null;
         }
 
         /// Re-attach root structural scope and reconcile the newly loaded guest's

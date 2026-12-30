@@ -225,3 +225,67 @@ test "a canvas answers the pointer by its painted shape, or by its own callback"
     try std.testing.expect(scene.picking.hitTestSnapshot(snap2, 10, 80).?.eql(m));
     try std.testing.expect(!scene.picking.hitTestSnapshot(snap2, 60, 50).?.eql(m));
 }
+
+const MaterialApp = struct {
+    pub const Action = union(enum) { none };
+    material: ?ui.view.MaterialId = null,
+    uniforms: []const u8 = &.{},
+    art: []const u8 = "",
+
+    pub fn init(_: *reactive.Graph) !MaterialApp {
+        return .{};
+    }
+
+    pub fn view(self: *MaterialApp, v: *ui.View(Action)) !void {
+        var root = try v.column(.root, .{});
+        const id = self.material orelse return;
+        _ = try root.material(.mat, id, self.uniforms, &.{ .{ .bytes = self.art }, .{ .texture = 4242 } }, .{ .container = .{ .width = .{ .px = 40 }, .height = .{ .px = 40 } } });
+    }
+
+    pub fn onAction(_: *MaterialApp, _: Action) !void {}
+};
+
+test "a material node is drawn once its textures are ready and its uniforms fit" {
+    const a = std.testing.allocator;
+    const renderer_mod = @import("../renderer/root.zig");
+    const image_cache = @import("../app/image_cache.zig");
+    var h = try testing.Harness(MaterialApp).init(a, std.testing.io, .init(100, 100));
+    defer h.deinit();
+    const art = try image_cache.testPng(a, 4, 4);
+    defer a.free(art);
+    const params = std.mem.zeroes(renderer_mod.abi.FoilParams);
+    const id = try h.rt.registerMaterial(.{ .fragment = &renderer_mod.shaders.ui_material_foil_frag, .uniform_size = @sizeOf(renderer_mod.abi.FoilParams), .texture_count = 2 });
+    h.app().material = id;
+    h.app().uniforms = std.mem.asBytes(&params);
+    h.app().art = art;
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    const m = try h.find(.mat);
+    var op: ?scene.paint_record.PaintOp = null;
+    for (h.rt.displayed_snap.?.paint.ops.items) |o| if (o.kind == .material and o.mount.eql(m)) {
+        op = o;
+    };
+    const sig: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
+    const resolver = h.rt.renderer.custom_materials.?;
+    // Texture 4242 is not registered yet: nothing to draw.
+    h.rt.awaitImages();
+    try std.testing.expect((try resolver.resolve(resolver.ctx, op.?, sig)) == null);
+    const px: [4]u8 = .{ 255, 255, 255, 255 };
+    try h.rt.createRgbaTexture(4242, 1, 1, &px);
+    const cm = (try resolver.resolve(resolver.ctx, op.?, sig)).?;
+    try std.testing.expectEqual(@as(usize, 2), cm.views.len);
+    try std.testing.expectEqual(@as(usize, 1), cm.uniforms.len);
+    try std.testing.expectEqual(@as(usize, 48), cm.uniforms[0].len);
+    // Uniforms of the wrong size are refused rather than read past.
+    h.app().uniforms = std.mem.asBytes(&params)[0..16];
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    try std.testing.expect((try resolver.resolve(resolver.ctx, op.?, sig)) == null);
+    // Gone with its node: the binding is dropped.
+    h.app().material = null;
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    try std.testing.expectEqual(@as(usize, 0), h.rt.material_bindings.count());
+    h.rt.unregisterMaterial(id);
+    try std.testing.expect(h.rt.materials.get(@backingInt(id)) == null);
+}

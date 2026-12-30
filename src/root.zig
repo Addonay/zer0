@@ -37,6 +37,13 @@ pub const Size = core.geometry.Size;
 pub const Rect = core.geometry.Rect;
 pub const Insets = core.geometry.Insets;
 pub const CornerRadii = core.geometry.CornerRadii;
+// Drawing
+pub const ImageSource = ui.view.ImageSource;
+pub const Gradient = ui.view.Gradient;
+pub const GradientStop = ui.view.GradientStop;
+pub const Shadow = ui.view.Shadow;
+pub const MaterialId = ui.view.MaterialId;
+pub const MaterialDesc = app.materials.MaterialDesc;
 
 // Holding state
 pub const Graph = reactive.Graph;

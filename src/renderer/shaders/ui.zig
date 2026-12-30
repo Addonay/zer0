@@ -12,6 +12,9 @@
 //! - `ui_blur_frag`: 17-tap (9 bilinear fetch) 1D Gaussian blur + corner SDF + clips
 //! - `ui_downsample_frag`: 5-tap Dual-Kawase 2x prefilter downsample + clips
 //! - `ui_foil_frag`: procedural holographic foil card + glare/iridescence/rim + clips
+//! - `ui_material_foil_frag`: the spec/44 two-texture foil written as a
+//!   `View.material` shader (art and mask textures, `FoilParams` at binding 2);
+//!   the reference for writing custom materials
 const std = @import("std");
 const stage_opts = @import("shader_stage");
 
@@ -533,6 +536,63 @@ const ui_foil_frag_stage = struct {
     }
 };
 
+inline fn fwidth(x: f32) f32 {
+    return asm volatile (
+        \\%ret = OpFwidth %F32 %x
+        : [ret] "" (-> f32),
+        : [F32] "t" (f32),
+          [x] "" (x),
+    );
+}
+
+/// A custom material, as `View.material` runs it. Inputs are the UI quad's:
+/// uv over the node (location 0), premultiplied tint (1), corner radii (2),
+/// the SDF box (3) and the local point (4). Uniform blocks: frame at set 0
+/// binding 0, clips at binding 1, the material's own at binding 2. Texture
+/// `i` is at set 1, image binding `2i` and sampler binding `2i + 1`.
+const ui_material_foil_frag_stage = struct {
+    const clip_ubo = @extern(*addrspace(.uniform) const ClipUbo, .{
+        .name = "clipUbo",
+        .decoration = .{ .descriptor = .{ .set = 0, .binding = 1 } },
+    });
+    const foil_ubo = @extern(*addrspace(.uniform) const FoilUbo, .{
+        .name = "foilUbo",
+        .decoration = .{ .descriptor = .{ .set = 0, .binding = 2 } },
+    });
+    const art_tex = @extern(*addrspace(.constant) const Image2D, .{ .name = "artTex", .decoration = .{ .descriptor = .{ .set = 1, .binding = 0 } } });
+    const art_smp = @extern(*addrspace(.constant) const Sampler, .{ .name = "artSmp", .decoration = .{ .descriptor = .{ .set = 1, .binding = 1 } } });
+    const mask_tex = @extern(*addrspace(.constant) const Image2D, .{ .name = "maskTex", .decoration = .{ .descriptor = .{ .set = 1, .binding = 2 } } });
+    const mask_smp = @extern(*addrspace(.constant) const Sampler, .{ .name = "maskSmp", .decoration = .{ .descriptor = .{ .set = 1, .binding = 3 } } });
+    const in_uv = @extern(*addrspace(.input) const Vec2, .{ .name = "inUv", .decoration = .{ .location = 0 } });
+    const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
+    const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
+    const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
+    const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
+
+    fn main() callconv(.{ .spirv_fragment = .{} }) void {
+        const uv = in_uv.*;
+        const base = sampleSeparate2D(art_tex, art_smp, uv);
+        const mask_r = sampleSeparate2D(mask_tex, mask_smp, uv)[0];
+        const pt_tilt = foil_ubo.pointer_tilt;
+        const sz_str = foil_ubo.size_strength_phase;
+        const tint_op = foil_ubo.tint_opacity;
+        // A bright band across the card, moved by the pointer and tilt.
+        const delta = uv - Vec2{ pt_tilt[0], pt_tilt[1] };
+        const stripe = delta[0] * 0.8 + delta[1] * 0.6 + pt_tilt[3] * 0.2;
+        const width = @max(fwidth(stripe), @as(f32, 0.001));
+        const glow = 1.0 - smoothstep(0.0, 0.12 + width, @abs(stripe));
+        const amount = clamp01(mask_r * glow * sz_str[2]);
+        const base_a = base[3];
+        const premul_tint = Vec4{ tint_op[0] * base_a, tint_op[1] * base_a, tint_op[2] * base_a, base_a };
+        const lit = mix4(base, premul_tint, amount) * @as(Vec4, @splat(clamp01(tint_op[3])));
+        const xy = in_local.*;
+        const rect = in_rect.*;
+        const cov = roundedRectCov(xy, rect, cornerRadius(xy, rect, in_params.*));
+        out_col.* = applyNestedClips(clip_ubo, lit * in_col.* * @as(Vec4, @splat(cov)));
+    }
+};
+
 comptime {
     if (std.mem.eql(u8, stage_opts.stage, "ui_quad_vert")) {
         @export(&ui_quad_vert_stage.main, .{ .name = "main" });
@@ -552,6 +612,8 @@ comptime {
         @export(&ui_downsample_frag_stage.main, .{ .name = "main" });
     } else if (std.mem.eql(u8, stage_opts.stage, "ui_foil_frag")) {
         @export(&ui_foil_frag_stage.main, .{ .name = "main" });
+    } else if (std.mem.eql(u8, stage_opts.stage, "ui_material_foil_frag")) {
+        @export(&ui_material_foil_frag_stage.main, .{ .name = "main" });
     } else {
         @compileError("unknown zer0 ui shader stage: " ++ stage_opts.stage);
     }

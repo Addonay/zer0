@@ -296,6 +296,7 @@ pub const abi_hash: u64 = blk: {
     hashStructLayout(ui_descriptor.StagedScope, &h);
     hashStructLayout(ui_descriptor.StagedCanvas, &h);
     hashStructLayout(ui_descriptor.StagedImage, &h);
+    hashStructLayout(ui_descriptor.StagedMaterial, &h);
     hashStructLayout(ui_descriptor.StagedVirtualList, &h);
     hashStructLayout(reactive.Graph, &h);
     hashStructLayout(reactive.graph.NodeRecord, &h);

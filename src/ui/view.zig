@@ -164,6 +164,17 @@ pub const Shadow = struct {
     inset: bool = false,
 };
 
+/// A custom shader material, from `Application.registerMaterial` or
+/// `UiRuntime.registerMaterial`.
+pub const MaterialId = enum(u16) { _ };
+pub const max_material_textures = 4;
+
+pub const MaterialOptions = struct {
+    /// Multiplies the material's output (premultiplied), white for none.
+    tint: core.color.Rgba = core.color.Rgba.white,
+    container: ContainerOptions = .{},
+};
+
 pub const max_gradient_stops = 8;
 pub const max_shadows = 4;
 
@@ -1495,6 +1506,33 @@ pub fn View(comptime Action: type) type {
             if (opts.corner_radius > 0) try self.staged.addProp(idx, .{ .tag = .corner_radius, .value = .{ .f32_val = opts.corner_radius } });
             if (opts.corner_radii) |cr| try self.staged.addProp(idx, .{ .tag = .corner_radii, .value = .{ .radii = cr } });
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+        }
+
+        /// A container whose background is drawn by custom shader material
+        /// `id`, with `uniforms` (exactly the material's uniform size) and
+        /// up to four `textures` (registered textures or images, which load
+        /// through the window's cache; until they do the material is not
+        /// drawn). Children are drawn on top.
+        pub fn material(self: *Self, key: anytype, id: MaterialId, uniforms: []const u8, textures: []const ImageSource, opts: MaterialOptions) !Self {
+            if (textures.len > max_material_textures) return error.TooManyMaterialTextures;
+            const child_w = try self.emitContainer(.column, key, opts.container, .none);
+            const idx = child_w.parent_index;
+            const a = self.staged.text_arena.allocator();
+            const kept = try a.alloc(ImageSource, textures.len);
+            for (textures, kept) |t, *k| k.* = switch (t) {
+                .path => |p| .{ .path = try a.dupe(u8, p) },
+                .bytes => |b| .{ .bytes = try a.dupe(u8, b) },
+                else => t,
+            };
+            try self.staged.materials.append(self.staged.allocator, .{
+                .node_index = idx,
+                .id = @backingInt(id),
+                .uniforms = try a.dupe(u8, uniforms),
+                .textures = kept,
+            });
+            try self.staged.addProp(idx, .{ .tag = .material_id, .value = .{ .u32_val = @backingInt(id) } });
+            try self.staged.addProp(idx, .{ .tag = .foreground_color, .value = .{ .color = opts.tint } });
+            return child_w;
         }
 
         /// Container surface painted with a GPU linear, radial, or 4-corner mesh gradient
