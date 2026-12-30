@@ -90,6 +90,7 @@ test {
     _ = @import("tests/motion.zig");
     _ = @import("tests/accessibility.zig");
     _ = @import("tests/tooling.zig");
+    _ = @import("tests/faults.zig");
     _ = os;
     _ = testing;
 }
