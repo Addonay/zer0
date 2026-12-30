@@ -496,8 +496,8 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
             rt.updateImeFocusFlag();
             try w.setOpen(in.target, false);
         },
-        // Only by dragging, see `dragTo`.
-        .resize_x, .resize_y => {},
+        // Only by dragging and keys, see `dragTo` and `navKey`.
+        .resize_x, .resize_y, .thumb, .range_track => {},
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
@@ -537,17 +537,149 @@ pub const Drag = struct {
     size: f32 = 0,
 };
 
-/// A press on a divider starts resizing. True when it did.
-pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) bool {
+/// A press on a divider starts resizing, one on a range slider moves a
+/// thumb. True when it did.
+pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) !bool {
     const v = rt.host.tree.propOf(mount, .on_drag) orelse return false;
+    switch (v.intent.op) {
+        .thumb, .range_track => {
+            const thumb = if (v.intent.op == .thumb) mount else nearestThumb(rt, mount, at) orelse return false;
+            rt.divider = .{ .mount = thumb, .start = at };
+            try moveThumb(rt, thumb, at);
+            return true;
+        },
+        else => {},
+    }
     rt.divider = .{ .mount = mount, .start = at, .size = sizeBefore(rt, mount, v.intent.op) orelse return false };
     return true;
 }
 
 pub fn dragTo(rt: anytype, at: core.geometry.Point) !void {
     const v = rt.host.tree.propOf(rt.divider.mount, .on_drag) orelse return;
+    if (v.intent.op == .thumb) return moveThumb(rt, rt.divider.mount, at);
     const moved = if (v.intent.op == .resize_x) at.x - rt.divider.start.x else at.y - rt.divider.start.y;
     try resizeTo(rt, rt.divider.mount, v.intent, rt.divider.size + moved);
+}
+
+// ---- range sliders ----
+
+const Limits = struct { value: f32 = 0, min: f32 = 0, max: f32 = 1, step: f32 = 0 };
+
+fn limitsOf(tree: *const ui.MountTree, m: MountId) Limits {
+    var l: Limits = .{};
+    if (tree.propOf(m, .slider_value)) |v| l.value = v.f32_val;
+    if (tree.propOf(m, .slider_min)) |v| l.min = v.f32_val;
+    if (tree.propOf(m, .slider_max)) |v| l.max = v.f32_val;
+    if (tree.propOf(m, .slider_step)) |v| l.step = v.f32_val;
+    return l;
+}
+
+fn parentOf(tree: *const ui.MountTree, m: MountId) ?MountId {
+    const hn = tree.resolveConst(m) orelse return null;
+    if (hn.parent == none_slot) return null;
+    return MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+}
+
+/// The other thumb of the range slider `thumb` is on.
+fn otherThumb(tree: *const ui.MountTree, thumb: MountId) ?MountId {
+    const box = parentOf(tree, thumb) orelse return null;
+    var slot = tree.resolveConst(box).?.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        const m = MountId.init(slot, n.generation);
+        if (!m.eql(thumb)) if (tree.propOf(m, .on_drag)) |v| if (v.intent.op == .thumb) return m;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+/// The thumb whose middle is nearer to where the track was pressed.
+fn nearestThumb(rt: anytype, box: MountId, at: core.geometry.Point) ?MountId {
+    const tree = &rt.host.tree;
+    var best: ?MountId = null;
+    var best_d: f32 = std.math.inf(f32);
+    // The thumbs are in the row inside the slider.
+    const line = (tree.resolveConst(box) orelse return null).first_child;
+    if (line == none_slot) return null;
+    var slot = tree.hot.items[line].first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        const m = MountId.init(slot, n.generation);
+        if (tree.propOf(m, .on_drag)) |v| if (v.intent.op == .thumb) {
+            const r = windowRect(rt, m) orelse continue;
+            const d = @abs(r.origin.x + r.size.width * 0.5 - at.x);
+            // Thumbs at the same place: the pointer's side of them decides.
+            if (d < best_d or (d == best_d and at.x > r.origin.x + r.size.width * 0.5)) {
+                best_d = d;
+                best = m;
+            }
+        };
+        slot = n.next_sibling;
+    }
+    return best;
+}
+
+/// Put a range slider's thumb where the pointer is along its track.
+fn moveThumb(rt: anytype, thumb: MountId, at: core.geometry.Point) !void {
+    const tree = &rt.host.tree;
+    if (!(tree.resolveConst(thumb) orelse return).isEnabled()) return;
+    const box = parentOf(tree, thumb) orelse return;
+    const r = windowRect(rt, box) orelse return;
+    const which: f32 = @floatFromInt((tree.propOf(thumb, .on_drag) orelse return).intent.arg);
+    const size = ui.widgets.thumb_size;
+    const whole = limitsOf(tree, box);
+    // Each thumb moves along the width the two of them leave.
+    const room = @max(r.size.width - size * 2, 1);
+    const t = std.math.clamp((at.x - r.origin.x - size * 0.5 - size * which) / room, 0, 1);
+    try setThumb(rt, thumb, whole.min + t * (whole.max - whole.min));
+}
+
+/// Move a thumb to `want`, kept on its step and inside what the other thumb
+/// leaves it, and send both ends to the app.
+fn setThumb(rt: anytype, thumb: MountId, want: f32) !void {
+    const tree = &rt.host.tree;
+    const box = parentOf(tree, thumb) orelse return;
+    const whole = limitsOf(tree, box);
+    const own = limitsOf(tree, thumb);
+    var v = want;
+    if (whole.step > 0 and std.math.isFinite(whole.step)) v = whole.min + @round((v - whole.min) / whole.step) * whole.step;
+    v = std.math.clamp(v, own.min, own.max);
+    if (@abs(v - own.value) < 1e-6) return;
+    // Keep the new value until the app's next build, so moves before it
+    // compare against where the thumb now is.
+    if (tree.getProps(thumb)) |np| for (np.items.items) |*p| if (p.tag == .slider_value) {
+        p.value = .{ .f32_val = v };
+    };
+    ui.invalidation.markDirty(tree, thumb, ui.props.PropTag.slider_value.dirtyMask());
+    rt.needs_paint = true;
+    const act = rt.actions.get(.{ .mount = thumb, .event = .value_change }) orelse return;
+    const other = if (otherThumb(tree, thumb)) |o| limitsOf(tree, o).value else v;
+    const low = tree.propOf(thumb, .on_drag).?.intent.arg == 0;
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.Range{ .low = if (low) v else other, .high = if (low) other else v });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+}
+
+/// Arrow, page, Home and End keys on a range slider's thumb.
+fn thumbKey(rt: anytype, thumb: MountId, code: ui.input_router.KeyCode) !bool {
+    const tree = &rt.host.tree;
+    const box = parentOf(tree, thumb) orelse return false;
+    const whole = limitsOf(tree, box);
+    const own = limitsOf(tree, thumb);
+    const step = if (whole.step > 0) whole.step else (whole.max - whole.min) * 0.05;
+    const want = switch (code) {
+        .arrow_left, .arrow_down => own.value - step,
+        .arrow_right, .arrow_up => own.value + step,
+        .page_down => own.value - step * 10,
+        .page_up => own.value + step * 10,
+        .home => own.min,
+        .end => own.max,
+        else => return false,
+    };
+    rt.keyboard_focus_visible = true;
+    try setThumb(rt, thumb, want);
+    return true;
 }
 
 fn sizeBefore(rt: anytype, divider: MountId, op: Intent.Op) ?f32 {
@@ -618,6 +750,8 @@ fn focusByKey(rt: anytype, m: MountId) void {
 pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !bool {
     const tree = &rt.host.tree;
     if (tree.propOf(focused, .on_drag)) |v| {
+        if (v.intent.op == .thumb) return thumbKey(rt, focused, code);
+        if (v.intent.op == .range_track) return false;
         const across = v.intent.op == .resize_x;
         const by: f32 = switch (code) {
             .arrow_left => if (across) -16 else return false,

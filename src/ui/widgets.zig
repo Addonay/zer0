@@ -503,6 +503,38 @@ pub fn StepperOptions(comptime Action: type) type {
     };
 }
 
+/// Two ends of a range, as a range slider sends them.
+pub const Range = extern struct { low: f32, high: f32 };
+
+/// The value structs widgets send inside actions. Hot reload carries them
+/// across as bytes, so they hold no pointers.
+pub const struct_payloads = .{Range};
+
+pub fn RangeSliderOptions(comptime Action: type) type {
+    return struct {
+        low: f32,
+        high: f32,
+        min: f32 = 0,
+        max: f32 = 1,
+        step: f32 = 0.01,
+        /// Least distance the two thumbs keep.
+        min_gap: f32 = 0,
+        accessible_name: []const u8 = "Range",
+        low_name: []const u8 = "Minimum",
+        high_name: []const u8 = "Maximum",
+        enabled: bool = true,
+        width: ?props.Length = .{ .px = 240 },
+        flex_grow: f32 = 0,
+        margin: ?Insets = null,
+        /// Sends both ends whenever either thumb moves.
+        change: ?Handler(Action, Range) = null,
+    };
+}
+
+/// Size of a range slider's thumbs, which the runtime needs to turn a
+/// pointer position into a value.
+pub const thumb_size: f32 = 18;
+
 pub const ProgressRingOptions = struct {
     /// 0 to 1. Null for work whose length is not known: the ring turns.
     value: ?f32 = null,
@@ -1729,6 +1761,74 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }
         }
 
+        /// A slider with two thumbs, for a range such as a price from and to.
+        /// Each thumb is a slider of its own for the keyboard and screen readers.
+        pub fn rangeSlider(self: *Self, key: anytype, opts: RangeSliderOptions(Action)) !void {
+            const span = @max(opts.max - opts.min, 1e-6);
+            const lo = std.math.clamp(@min(opts.low, opts.high), opts.min, opts.max);
+            const hi = std.math.clamp(@max(opts.low, opts.high), opts.min, opts.max);
+            const lo_t = (lo - opts.min) / span;
+            const hi_t = (hi - opts.min) / span;
+            var outer = try self.interactive(key, .{
+                .width = opts.width,
+                .flex_grow = opts.flex_grow,
+                .margin = opts.margin,
+                .height = .{ .px = 28 },
+                // Something painted, so a press on the bare track finds it.
+                .background = .val(.transparent),
+            }, .{ .accessible_name = opts.accessible_name, .focusable = false, .enabled = .val(opts.enabled) });
+            outer.setRole(.group);
+            const target = pathOf(self, outer.parent_index);
+            try react(self, outer.parent_index, .on_drag, .range_track, target, 0);
+            // The thumbs' row holds the whole range, which the runtime reads
+            // to turn a pointer position into a value.
+            var box = try outer.row(.line, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .align_items = .center, .pointer_transparent = true });
+            box.setRole(.none);
+            inline for (.{ .slider_min, .slider_max, .slider_step }, .{ opts.min, opts.max, opts.step }) |tag, v| {
+                try box.addLateProp(box.parent_index, .{ .tag = tag, .value = .{ .f32_val = v } });
+            }
+            const half = thumb_size * 0.5;
+            const on = opts.enabled;
+            // The whole track, behind the thumbs.
+            _ = try box.panel(.track, .{
+                .position = .absolute,
+                .inset = .{ .left = half, .right = half, .top = 12 },
+                .height = .{ .px = 4 },
+                .corner_radius = 2,
+                .background = .theme(.track),
+                .pointer_transparent = true,
+            });
+            // Segments grow in proportion to the values, so each thumb sits at
+            // its value along what the two thumbs leave of the width.
+            _ = try box.panel(.before, .{ .flex_grow = lo_t, .flex_basis = .{ .px = 0 }, .flex_shrink = 1, .pointer_transparent = true });
+            try rangeThumb(&box, 0, target, lo, opts.min, hi - opts.min_gap, opts, on);
+            _ = try box.panel(.fill, .{ .flex_grow = hi_t - lo_t, .flex_basis = .{ .px = 0 }, .flex_shrink = 1, .height = .{ .px = 4 }, .background = .theme(if (on) .accent else .disabled), .pointer_transparent = true });
+            try rangeThumb(&box, 1, target, hi, lo + opts.min_gap, opts.max, opts, on);
+            _ = try box.panel(.after, .{ .flex_grow = 1 - hi_t, .flex_basis = .{ .px = 0 }, .flex_shrink = 1, .pointer_transparent = true });
+        }
+
+        fn rangeThumb(box: *Self, comptime which: u1, target: widget.PathId, value: f32, least: f32, most: f32, opts: RangeSliderOptions(Action), on: bool) !void {
+            const w = try box.interactive(@as([]const u8, if (which == 0) "low" else "high"), .{
+                .width = .{ .px = thumb_size },
+                .height = .{ .px = thumb_size },
+                .flex_shrink = 0,
+                .corner_radius = thumb_size * 0.5,
+                .border_width = 2,
+                .border_color = .theme(if (on) .accent else .disabled),
+                .background = .theme(.surface),
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .focused = .{ .border = .theme(.focus_ring) }, .pressed = .{ .background = .theme(.accent) } },
+                .cursor = .grab,
+                .transition_ms = 90,
+            }, .{ .accessible_name = if (which == 0) opts.low_name else opts.high_name, .enabled = .val(on) });
+            const idx = w.parent_index;
+            nodeOf(box, idx).role = .slider;
+            inline for (.{ .slider_value, .slider_min, .slider_max, .slider_step }, .{ value, least, @max(least, most), opts.step }) |tag, v| {
+                try box.addLateProp(idx, .{ .tag = tag, .value = .{ .f32_val = v } });
+            }
+            try react(box, idx, .on_drag, .thumb, target, which);
+            if (opts.change) |h| try box.recordAction(idx, .value_change, h.action);
+        }
+
         /// A ring that fills as work gets done, or turns while nobody knows how long.
         pub fn progressRing(self: *Self, key: anytype, opts: ProgressRingOptions) !void {
             try self.icon(key, 0, .{
@@ -1852,6 +1952,7 @@ const TestAction = union(enum) {
     number: f64,
     day: Date,
     colour: Rgba,
+    span: Range,
     go,
     stop: u32,
     back,
@@ -1949,6 +2050,7 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.pagination(.pages, .{ .page = 4, .count = 20, .change = .to(.pick) });
     try v.stepper(.steps, .{ .steps = &.{ "Cart", "Address", "Pay" }, .current = 1, .change = .to(.pick) });
     try v.stepper(.steps_down, .{ .steps = &.{ "One", "Two" }, .axis = .vertical });
+    try v.rangeSlider(.price, .{ .low = 0.2, .high = 0.8, .min_gap = 0.1, .change = .to(.span) });
     try v.progressRing(.ring, .{ .value = 0.4 });
     try v.progressRing(.ring_busy, .{});
     var side = try v.sheet(.details_sheet, .{ .side = .right, .accessible_name = "Details", .dismiss = .back, .initial_focus = "done" });

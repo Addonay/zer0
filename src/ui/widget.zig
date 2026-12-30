@@ -102,6 +102,11 @@ pub const Intent = struct {
         resize_y,
         /// Open the address in the node's tooltip with the desktop (`link`).
         open_url,
+        /// Drag or step thumb `arg` (0 low, 1 high) of the range slider at
+        /// `target`.
+        thumb,
+        /// A press on a range slider's track moves the nearer thumb there.
+        range_track,
     };
 
     pub fn eql(a: Intent, b: Intent) bool {

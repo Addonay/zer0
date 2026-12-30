@@ -303,3 +303,83 @@ test "W9 card, avatar, ring and empty state" {
     try h.click(.{ .empty, .act });
     try expect(h.app().last.? == .add);
 }
+
+// ---- range slider ----
+
+const Prices = struct {
+    pub const Action = union(enum) { span: ui.widgets.Range };
+    low: f32 = 20,
+    high: f32 = 80,
+    sent: usize = 0,
+    dirty: bool = false,
+
+    pub fn consumeNeedsRebuild(self: *Prices) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Prices {
+        return .{};
+    }
+
+    pub fn view(self: *Prices, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(20) });
+        try root.rangeSlider(.price, .{ .low = self.low, .high = self.high, .min = 0, .max = 100, .step = 1, .min_gap = 10, .width = .{ .px = 236 }, .change = .to(.span) });
+    }
+
+    pub fn onAction(self: *Prices, act: Action) !void {
+        self.dirty = true;
+        self.sent += 1;
+        self.low = act.span.low;
+        self.high = act.span.high;
+    }
+};
+
+test "W9 a range slider's thumbs sit at their values and move with the keys, never crossing" {
+    var h = try testing.Harness(Prices).init(a, io, .init(400, 200));
+    defer h.deinit();
+    // 236 wide: each thumb moves along 236 - 2 * 18 = 200 pixels.
+    const box = try h.rectOf(.price);
+    const lo = try h.rectOf(.{ .price, .line, "low" });
+    const hi = try h.rectOf(.{ .price, .line, "high" });
+    try std.testing.expectApproxEqAbs(box.origin.x + 40, lo.origin.x, 0.5);
+    try std.testing.expectApproxEqAbs(box.origin.x + 18 + 160, hi.origin.x, 0.5);
+    const node = try h.accessOf(.{ .price, .line, "low" });
+    try expectEqual(@import("../os/root.zig").AccessRole.slider, node.role);
+
+    try h.click(.{ .price, .line, "low" });
+    try h.key(.arrow_right, .{});
+    try expectEqual(@as(f32, 21), h.app().low);
+    try expectEqual(@as(f32, 80), h.app().high);
+    try h.key(.page_up, .{});
+    try expectEqual(@as(f32, 31), h.app().low);
+    // End stops short of the other thumb by the gap.
+    try h.key(.end, .{});
+    try expectEqual(@as(f32, 70), h.app().low);
+    try h.key(.tab, .{});
+    try h.expectFocused(.{ .price, .line, "high" });
+    try h.key(.home, .{});
+    try expectEqual(@as(f32, 80), h.app().high);
+    try h.key(.end, .{});
+    try expectEqual(@as(f32, 100), h.app().high);
+}
+
+test "W9 dragging a range slider's thumb, and pressing its track, move the nearer end" {
+    var h = try testing.Harness(Prices).init(a, io, .init(400, 200));
+    defer h.deinit();
+    const box = try h.rectOf(.price);
+    const y = box.origin.y + box.size.height * 0.5;
+    // Drag the low thumb to 50 (centre at 9 + 100).
+    try h.drag(.{ .price, "low" }, @import("../core/root.zig").geometry.Point.init(box.origin.x + 9 + 100, y));
+    try expectEqual(@as(f32, 50), h.app().low);
+    try expectEqual(@as(f32, 80), h.app().high);
+    // It stops at the gap, however far the pointer goes.
+    try h.drag(.{ .price, "low" }, @import("../core/root.zig").geometry.Point.init(box.origin.x + 230, y));
+    try expectEqual(@as(f32, 70), h.app().low);
+    // A press near the right end of the track takes the high thumb there.
+    try h.moveTo(.init(box.origin.x + 18 + 9 + 190, y));
+    try h.press(0, .{});
+    try h.release(0, .{});
+    try expectEqual(@as(f32, 95), h.app().high);
+    try expectEqual(@as(f32, 70), h.app().low);
+}

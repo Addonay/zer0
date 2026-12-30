@@ -1586,7 +1586,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Deliver a control's new value inside its action. The HMR host only
         /// holds opaque guest actions, so it forwards the value to the guest.
-        fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
+        pub fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
             if (comptime @hasDecl(App, "forwardPayload")) return self.app.forwardPayload(act, value);
             try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
@@ -2067,7 +2067,7 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
-                        if (widgets_mod.dragStart(self, out.captured_target, ev.position)) {
+                        if (try widgets_mod.dragStart(self, out.captured_target, ev.position)) {
                             self.drag = .{};
                         } else if (cap_kind == .input) {
                             _ = try self.fields.handlePointerDownAt(&self.host.tree, out.captured_target, out.local_point.x, out.local_point.y, ev.shift, out.clicks);
