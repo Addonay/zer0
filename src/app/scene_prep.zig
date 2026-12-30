@@ -10,6 +10,8 @@ const gpu = @import("gpu");
 const renderer_mod = @import("../renderer/root.zig");
 const editing_mod = @import("editing.zig");
 const input_mod = @import("input.zig");
+const scrollbars = @import("scrollbars.zig");
+const input_host_mod = @import("input_host.zig");
 
 const LinearPremul = scene.color_space.LinearPremul;
 
@@ -678,6 +680,8 @@ pub const EmitContext = struct {
     label_selection: ?*const @import("text_select.zig").Selection = null,
     /// Motion options and `Ui` animations; null draws every value as given.
     motion: ?*motion_host_mod.MotionHost = null,
+    /// How scroll bars look under the pointer and over time; null draws them thin.
+    bars: ?*input_host_mod.InputHost = null,
 };
 
 /// Colours on their way to a new interaction state, and nodes on their way in.
@@ -1771,39 +1775,10 @@ fn emitTreeWithTheme(
 
     if (ec.motion) |mh| try mh.paintLeavingUnder(snap, mount);
 
-    if (is_scroll and scroll_max > 0 and hn.rect.size.height > 8) {
-        const vh = hn.rect.size.height;
-        const total_h = vh + scroll_max;
-        const thumb_h = @max(24.0, vh * (vh / total_h));
-        const thumb_y = (scroll_y / scroll_max) * (vh - thumb_h);
-        const track_x = @max(0.0, hn.rect.size.width - 7.0);
-        const track_rect = scene.geometry.Rect.init(track_x, 2.0, 4.0, @max(0.0, vh - 4.0));
-        const thumb_rect = scene.geometry.Rect.init(track_x, thumb_y, 4.0, thumb_h);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = track_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), mount);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = thumb_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb), mount);
-    }
-    if (is_scroll and !is_virtual and scroll_max_x > 0 and hn.rect.size.width > 8) {
-        const vw = hn.rect.size.width;
-        const total_w = vw + scroll_max_x;
-        const thumb_w = @max(24.0, vw * (vw / total_w));
-        const thumb_x = (scroll_x / scroll_max_x) * (vw - thumb_w);
-        const track_y = @max(0.0, hn.rect.size.height - 7.0);
-        const track_rect = scene.geometry.Rect.init(2.0, track_y, @max(0.0, vw - 4.0), 4.0);
-        const thumb_rect = scene.geometry.Rect.init(thumb_x, track_y, thumb_w, 4.0);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = track_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), mount);
-        try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-            .rect = thumb_rect,
-            .radii = scene.geometry.CornerRadii.uniform(2.0),
-        }, encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb), mount);
+    if (is_scroll) {
+        const mode = scrollbars.modeOf(ec.tree, mount);
+        const look: scrollbars.Look = if (ec.bars) |b| b.barLook(mount, mode, scroll_x, scroll_y) else if (mode == .hidden) .{ .alpha = 0 } else .{};
+        try scrollbars.paint(snap, tx, clip_id, eff_id, mount, hn.rect.size, scroll_max, scroll_y, if (is_virtual) 0 else scroll_max_x, scroll_x, look, encodeForTarget(palette.scrollbar_track, ec.target_is_srgb), encodeForTarget(palette.scrollbar_thumb, ec.target_is_srgb));
     }
 
     if (has_group) {

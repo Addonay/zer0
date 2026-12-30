@@ -119,6 +119,29 @@ pub const OptionalInsets = struct {
     }
 };
 
+/// How a scroll area shows its bars.
+pub const ScrollbarMode = enum(u8) {
+    always,
+    /// Shown while scrolling or pointed at, faded out after a rest.
+    auto_hide,
+    /// Never shown; the area still scrolls by wheel, keys and touch.
+    hidden,
+
+    pub fn fromBits(b: u32) ScrollbarMode {
+        if (b & scrollbar_hidden != 0) return .hidden;
+        if (b & scrollbar_auto_hide != 0) return .auto_hide;
+        return .always;
+    }
+
+    pub fn toBits(self: ScrollbarMode) u32 {
+        return switch (self) {
+            .always => 0,
+            .auto_hide => scrollbar_auto_hide,
+            .hidden => scrollbar_hidden,
+        };
+    }
+};
+
 /// Bits of the `scrollbars` property.
 /// The bars fade out while the area is not scrolled or pointed at.
 pub const scrollbar_auto_hide: u32 = 1;

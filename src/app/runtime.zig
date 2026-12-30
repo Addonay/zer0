@@ -25,6 +25,7 @@ const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
+const input_host_mod = @import("input_host.zig");
 
 const types = @import("types.zig");
 pub const MotionRequest = types.MotionRequest;
@@ -177,6 +178,8 @@ pub fn UiRuntime(comptime App: type) type {
         window_focused: bool = true,
         /// The selection in a selectable label, at most one per window.
         label_selection: text_select.Selection = .{},
+        /// Scroll bars, scrolling keys, wheel glides, touch scrolling.
+        input_host: input_host_mod.InputHost,
 
         pub fn create(
             allocator: std.mem.Allocator,
@@ -316,6 +319,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.caret_blink = .{};
             self.window_focused = true;
             self.label_selection = .{};
+            self.input_host = input_host_mod.InputHost.init(allocator);
+            errdefer self.input_host.deinit();
+            if (@hasDecl(App, "smooth_wheel")) self.input_host.smooth_default = App.smooth_wheel;
 
             self.loadDefaultFonts();
             self.app = if (@hasDecl(App, "initWith"))
@@ -373,6 +379,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.labels.deinit();
             self.text.deinit();
             self.renderer.deinit();
+            self.input_host.deinit();
             self.motion_host.deinit();
             self.motions.deinit();
             self.scheduler.deinit(&self.graph);
@@ -2006,6 +2013,8 @@ pub fn UiRuntime(comptime App: type) type {
                 resolved = null;
             };
             if (resolved) |hit| resolved = self.controlAround(hit, ev.position);
+            // Scroll bars and finger scrolling come before anything under them.
+            if (try self.input_host.pointerFirst(self, ev, if (resolved) |r| r.mount.id else ui.ids.MountId.invalid())) return;
             const cap_local: ?core.geometry.Point = if (self.host.input.captured.isValid()) blk: {
                 const pt = scene.picking.screenToMountLocal(&self.displayed_snap.?, self.host.input.captured, ev.position.x, ev.position.y) orelse break :blk null;
                 break :blk core.geometry.Point.init(pt.x, pt.y);
@@ -2239,6 +2248,7 @@ pub fn UiRuntime(comptime App: type) type {
                         self.needs_paint = true;
                         return;
                     }
+                    if (try self.input_host.smoothWheel(self, out.hit, ev)) return;
                     var consumed_y: f32 = 0;
                     if (ev.wheel_dy != 0) {
                         consumed_y = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
@@ -2382,7 +2392,11 @@ pub fn UiRuntime(comptime App: type) type {
                 return;
             }
             const focused = self.host.focus.current();
-            if (!focused.isValid()) return;
+            if (!focused.isValid()) {
+                // With nothing focused, keys scroll the area under the pointer.
+                _ = try self.input_host.key(self, focused, ev);
+                return;
+            }
             if (self.host.tree.resolveConst(focused)) |fhn| {
                 if (fhn.isEnabled() and fhn.kindId() == .slider) {
                     const cfg = self.readSliderConfig(focused);
@@ -2428,22 +2442,7 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                 }
             }
-            if (input_mod.ScrollController.nearestScrollAncestor(&self.host.tree, focused)) |sm| {
-                const delta: ?f32 = switch (ev.code) {
-                    .arrow_down => 40.0,
-                    .arrow_up => -40.0,
-                    .page_down => 120.0,
-                    .page_up => -120.0,
-                    .home => -self.scroll.getOffset(sm),
-                    .end => self.scroll.maxScrollFor(&self.host.tree, &self.motions, sm) - self.scroll.getOffset(sm),
-                    else => null,
-                };
-                if (delta) |d| {
-                    _ = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, sm, d);
-                    self.stats.scroll_events = self.scroll.scroll_events;
-                    self.needs_paint = true;
-                }
-            }
+            _ = try self.input_host.key(self, focused, ev);
         }
 
         /// The published semantic snapshot as `zer0.os` accessibility nodes,
@@ -2659,6 +2658,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.pending_reveal_focus and self.host.focus.current().isValid()) _ = try widgets_mod.revealInList(self, self.host.focus.current());
             if (self.pending_reveal.isValid()) _ = try widgets_mod.revealInList(self, self.pending_reveal);
             try self.motion_host.beginFrame(self, now.ns, self.motions.prefs.reduce_motion);
+            try self.input_host.tick(self, now.ns);
             try self.syncVirtualLists();
             try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
             self.stats.text_reshapes = self.labels.text_reshapes;
@@ -2755,6 +2755,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .reduce_motion = self.motions.prefs.reduce_motion,
                 .label_selection = &self.label_selection,
                 .motion = &self.motion_host,
+                .bars = &self.input_host,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);
@@ -2776,6 +2777,8 @@ pub fn UiRuntime(comptime App: type) type {
                 try scene_prep.emitTree(&ec, &snap, pm, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, true);
             }
             try widgets_mod.paintTip(self, &ec, &snap);
+            // A fading bar, a wheel glide or held paging draws the next frame too.
+            if (self.input_host.animating) self.looks.moving = true;
 
             if (self.motions.tracks.items.len > 0 or self.motions.settled_poses.count() > 0) {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);

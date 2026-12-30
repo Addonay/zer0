@@ -128,6 +128,12 @@ pub const ContainerOptions = struct {
     row_span: u16 = 1,
     /// Which way its rows and text run. `inherit` takes the parent's.
     direction: props_mod.Direction = .inherit,
+    /// For a scroll area: whether its bars always show, hide at rest, or never show.
+    scrollbars: props_mod.ScrollbarMode = .always,
+    /// For a scroll area: whether a notched wheel glides (true) or jumps
+    /// (false). Null follows the app (`pub const smooth_wheel` on it), which
+    /// jumps unless it says otherwise.
+    smooth_wheel: ?bool = null,
 };
 
 pub const grid_mod = @import("grid.zig");
@@ -858,6 +864,8 @@ pub fn View(comptime Action: type) type {
             const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
             if (!at.isDefault()) try self.staged.addProp(node_idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
             if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
+            if (opts.scrollbars != .always) try self.staged.addProp(node_idx, .{ .tag = .scrollbars, .value = .{ .u32_val = opts.scrollbars.toBits() } });
+            if (opts.smooth_wheel) |on| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (on) 1 else 2 } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
         }
 
