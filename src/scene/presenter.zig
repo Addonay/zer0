@@ -242,7 +242,7 @@ pub const PresenterMachine = struct {
     }
 
     fn scheduleNext(self: *PresenterMachine, effects: *std.ArrayList(Effect)) !void {
-        const attempt: ids.WakeAttempt = @enumFromInt(self.next_attempt);
+        const attempt: ids.WakeAttempt = @fromBackingInt(@intCast(self.next_attempt));
         self.next_attempt += 1;
         self.live_attempt = attempt;
         self.state = .{ .scheduled = .{ .base = self.latest_snapshot, .wake = attempt, .due_ns = 0 } };
@@ -266,7 +266,7 @@ test "presenter state machine drops late timers after close yet still releases s
     try pm.handle(.attach, &fx);
     try pm.handle(.{ .snapshot = .{
         .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 },
-        .snapshot_id = @enumFromInt(10),
+        .snapshot_id = @fromBackingInt(@intCast(10)),
     } }, &fx);
     const live_wake = pm.live_attempt;
 
@@ -283,7 +283,7 @@ test "presenter state machine drops late timers after close yet still releases s
     } }, &fx);
     try std.testing.expectEqual(@as(u64, 2), pm.snapshot_requests);
 
-    try pm.handle(.{ .submit = .{ .serial = @enumFromInt(7), .snapshot_id = @enumFromInt(10), .more_work = false } }, &fx);
+    try pm.handle(.{ .submit = .{ .serial = @fromBackingInt(@intCast(7)), .snapshot_id = @fromBackingInt(@intCast(10)), .more_work = false } }, &fx);
     try std.testing.expectEqual(@as(usize, 1), pm.livePinCount());
 
     try pm.handle(.close, &fx);
@@ -294,7 +294,7 @@ test "presenter state machine drops late timers after close yet still releases s
 
     // Late completion after close STILL releases pin!
     fx.clearRetainingCapacity();
-    try pm.handle(.{ .completion = .{ .device_epoch = 1, .serial = @enumFromInt(7) } }, &fx);
+    try pm.handle(.{ .completion = .{ .device_epoch = 1, .serial = @fromBackingInt(@intCast(7)) } }, &fx);
     try std.testing.expectEqual(@as(usize, 0), pm.livePinCount());
     try std.testing.expectEqual(@as(u64, 1), pm.pins_released);
 }

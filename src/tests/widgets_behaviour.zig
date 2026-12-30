@@ -505,7 +505,6 @@ test "C.6 a field with value follows the app, but leaves \"1.\" alone on the way
     try expectEqualStrings("ADA", try h.textOf(.name));
 }
 
-
 // ---- tables ----
 
 const Table = struct {
@@ -596,8 +595,6 @@ test "table headers sort, and keep the column's alignment" {
     const size_text = try h.rectOf(.{ .rows, 0, 1, .text });
     try expect(size_cell.right() - size_text.right() < 16);
 }
-
-
 
 // ---- choosing ----
 
@@ -1075,7 +1072,6 @@ test "E.2 background work that ends after the window closed is dropped safely" {
     try expectEqual(@as(usize, 1), h.app().dones);
 }
 
-
 // ---- structure ----
 
 const Structure = struct {
@@ -1296,7 +1292,6 @@ test "colour picker: a swatch and the code field set the colour" {
     try h.key(.end, .{});
     try expect(h.app().colour.b > 0.99);
 }
-
 
 // ---- small pieces ----
 

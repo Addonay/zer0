@@ -79,7 +79,7 @@ pub const MotionTrace = struct {
                 .{
                     r.frame_number,
                     r.presentation_time_s,
-                    @intFromEnum(r.key.channel),
+                    @backingInt(r.key.channel),
                     r.value,
                     r.velocity,
                     r.target,

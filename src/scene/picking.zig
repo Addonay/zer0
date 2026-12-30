@@ -191,9 +191,9 @@ test "hit history matches spec/42 worked example and skips discarded frames" {
     var hh = try HitHistory.init(std.testing.allocator, 8);
     defer hh.deinit();
 
-    hh.recordSubmit(.{ .sequence = 1, .snapshot_id = @enumFromInt(10), .surface_epoch = 1, .submit_time_ns = 0, .predicted_visible_ns = 10, .confirmed_visible_ns = 10 });
-    hh.recordSubmit(.{ .sequence = 2, .snapshot_id = @enumFromInt(20), .surface_epoch = 1, .submit_time_ns = 12, .predicted_visible_ns = 20 });
-    hh.recordSubmit(.{ .sequence = 3, .snapshot_id = @enumFromInt(30), .surface_epoch = 1, .submit_time_ns = 19, .predicted_visible_ns = 28 });
+    hh.recordSubmit(.{ .sequence = 1, .snapshot_id = @fromBackingInt(@intCast(10)), .surface_epoch = 1, .submit_time_ns = 0, .predicted_visible_ns = 10, .confirmed_visible_ns = 10 });
+    hh.recordSubmit(.{ .sequence = 2, .snapshot_id = @fromBackingInt(@intCast(20)), .surface_epoch = 1, .submit_time_ns = 12, .predicted_visible_ns = 20 });
+    hh.recordSubmit(.{ .sequence = 3, .snapshot_id = @fromBackingInt(@intCast(30)), .surface_epoch = 1, .submit_time_ns = 19, .predicted_visible_ns = 28 });
 
     // Click stamped 18 delivered at 31 -> picks A (seq 1).
     const r1 = hh.selectForEvent(1, 18);

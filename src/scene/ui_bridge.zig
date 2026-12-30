@@ -11,7 +11,7 @@ const paint_record = @import("paint_record.zig");
 pub const BuildOptions = struct {
     viewport: geometry.Rect,
     scale_factor: f64 = 1.0,
-    snapshot_id: ids.SnapshotId = @enumFromInt(1),
+    snapshot_id: ids.SnapshotId = @fromBackingInt(@intCast(1)),
     version: ids.SceneVersion = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 },
 };
 

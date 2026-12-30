@@ -584,7 +584,7 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
         // Only by dragging and keys, see `dragTo` and `navKey`.
         .resize_x, .resize_y, .thumb, .range_track, .resize_column => {},
         .select => try sendSelect(rt, mount, @intCast(@max(in.arg, 0)), if (rt.w9.shift) .extend else if (rt.w9.ctrl) .toggle else .replace),
-        .window => windowDo(rt, @enumFromInt(@as(u8, @intCast(std.math.clamp(in.arg, 0, 255))))),
+        .window => windowDo(rt, @fromBackingInt(@intCast(@as(u8, @intCast(std.math.clamp(in.arg, 0, 255)))))),
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),

@@ -70,7 +70,7 @@ pub fn InlineVec(comptime T: type, comptime inline_capacity: usize) type {
         pub fn orderedRemove(self: *Self, index: usize) T {
             std.debug.assert(index < self.len);
             const value = self.storage[index];
-            std.mem.copyForwards(T, self.storage[index..self.len - 1], self.storage[index + 1 .. self.len]);
+            std.mem.copyForwards(T, self.storage[index .. self.len - 1], self.storage[index + 1 .. self.len]);
             self.len -= 1;
             return value;
         }

@@ -425,8 +425,8 @@ pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.Scene
                     .path = sp.path,
                     .border_width = spc.style.width,
                     .stroke = .{
-                        .cap = @enumFromInt(@intFromEnum(spc.style.cap)),
-                        .join = @enumFromInt(@intFromEnum(spc.style.join)),
+                        .cap = @fromBackingInt(@intCast(@backingInt(spc.style.cap))),
+                        .join = @fromBackingInt(@intCast(@backingInt(spc.style.join))),
                         .miter_limit = spc.style.miter_limit,
                         .dash = try arena.dupe(f32, spc.style.dash),
                         .dash_offset = spc.style.dash_offset,

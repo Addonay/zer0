@@ -1019,7 +1019,7 @@ pub fn View(comptime Action: type) type {
             try self.applyMotion(node_idx, opts);
             const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
             if (!at.isDefault()) try self.staged.addProp(node_idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
-            if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
+            if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @backingInt(opts.direction) } });
             if (opts.sticky) try self.staged.addProp(node_idx, .{ .tag = .sticky, .value = .{ .u32_val = 1 } });
             if (opts.scrollbars != .always) try self.staged.addProp(node_idx, .{ .tag = .scrollbars, .value = .{ .u32_val = opts.scrollbars.toBits() } });
             if (opts.smooth_wheel) |glide| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (glide) 1 else 2 } });
@@ -1071,7 +1071,7 @@ pub fn View(comptime Action: type) type {
                 try self.staged.addProp(idx, .{ .tag = .enter_from, .value = .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } } });
                 try self.staged.addProp(idx, .{ .tag = .enter_ms, .value = .{ .f32_val = e.duration_ms } });
                 try motion_spec.stageEnterDelay(self.staged, idx, e.delay_ms);
-                if (e.ease != .out_cubic) try self.staged.addProp(idx, .{ .tag = .enter_ease, .value = .{ .u32_val = @intFromEnum(e.ease) } });
+                if (e.ease != .out_cubic) try self.staged.addProp(idx, .{ .tag = .enter_ease, .value = .{ .u32_val = @backingInt(e.ease) } });
                 try motion_spec.stageFrames(self.staged, idx, .enter_frame_0, e.frames);
             }
             try motion_spec.stageCommon(self.staged, idx, opts);
@@ -1262,7 +1262,7 @@ pub fn View(comptime Action: type) type {
         pub fn liveRegion(self: *Self, live: semantics_mod.Live) !void {
             try self.ensureEpoch();
             const idx = self.lastIndex() orelse return;
-            try self.addLateProp(idx, .{ .tag = .a11y_live, .value = .{ .u32_val = @intFromEnum(live) } });
+            try self.addLateProp(idx, .{ .tag = .a11y_live, .value = .{ .u32_val = @backingInt(live) } });
         }
 
         /// Make this container tie its parts together for screen readers:
@@ -1278,7 +1278,7 @@ pub fn View(comptime Action: type) type {
         pub fn accessiblePart(self: *Self, part: semantics_mod.Part) !void {
             try self.ensureEpoch();
             const idx = self.lastIndex() orelse return;
-            try self.addLateProp(idx, .{ .tag = .a11y_part, .value = .{ .u32_val = @intFromEnum(part) } });
+            try self.addLateProp(idx, .{ .tag = .a11y_part, .value = .{ .u32_val = @backingInt(part) } });
         }
 
         /// Give the widget added last a built-in reaction.

@@ -42,7 +42,7 @@ pub fn apply(buffer: []u8, source: []const u8, edit: Edit) Error![]u8 {
     @memcpy(buffer[0..edit.range.start], source[0..edit.range.start]);
     @memcpy(buffer[edit.range.start..][0..edit.inserted()], edit.replacement);
     const suffix = source[edit.range.end..];
-    @memcpy(buffer[edit.range.start + edit.inserted()..][0..suffix.len], suffix);
+    @memcpy(buffer[edit.range.start + edit.inserted() ..][0..suffix.len], suffix);
     return buffer[0..new_len];
 }
 

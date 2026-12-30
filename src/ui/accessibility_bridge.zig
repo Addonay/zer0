@@ -209,7 +209,7 @@ pub const AccessibilityBridge = struct {
                             set_size = prop.value.u32_val;
                         },
                         .a11y_live => if (prop.value == .u32_val) {
-                            live = @enumFromInt(@min(prop.value.u32_val, 2));
+                            live = @fromBackingInt(@intCast(@min(prop.value.u32_val, 2)));
                         },
                         else => {},
                     }
@@ -271,7 +271,7 @@ pub const AccessibilityBridge = struct {
         const own = if (child_parent.eql(mount)) first - 1 else first;
         if (tree.propOf(mount, .a11y_part)) |v| if (v == .u32_val and self.scopes.items.len > 0 and own < self.next_snapshot.items.len) {
             const scope = &self.scopes.items[self.scopes.items.len - 1];
-            switch (@as(semantics.Part, @enumFromInt(@min(v.u32_val, 3)))) {
+            switch (@as(semantics.Part, @fromBackingInt(@intCast(@min(v.u32_val, 3))))) {
                 .none => {},
                 .label => scope.label = self.next_snapshot.items[own].mount,
                 .description => scope.description = self.next_snapshot.items[own].mount,

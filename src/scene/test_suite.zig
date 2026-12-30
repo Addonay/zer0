@@ -49,28 +49,28 @@ test "spec/42 presenter event permutations across two generations always leave z
     const seqs = [_][]const presenter.Event{
         &.{
             .attach,
-            .{ .snapshot = .{ .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, .snapshot_id = @enumFromInt(1) } },
-            .{ .submit = .{ .serial = @enumFromInt(1), .snapshot_id = @enumFromInt(1), .more_work = false } },
+            .{ .snapshot = .{ .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, .snapshot_id = @fromBackingInt(@intCast(1)) } },
+            .{ .submit = .{ .serial = @fromBackingInt(@intCast(1)), .snapshot_id = @fromBackingInt(@intCast(1)), .more_work = false } },
             .{ .hidden = .occluded },
             .resume_visible,
             .{ .resize = .{ .new_geometry_epoch = 2 } },
-            .{ .completion = .{ .device_epoch = 1, .serial = @enumFromInt(1) } },
+            .{ .completion = .{ .device_epoch = 1, .serial = @fromBackingInt(@intCast(1)) } },
             .close,
         },
         &.{
             .attach,
-            .{ .snapshot = .{ .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, .snapshot_id = @enumFromInt(1) } },
-            .{ .submit = .{ .serial = @enumFromInt(10), .snapshot_id = @enumFromInt(1), .more_work = true } },
+            .{ .snapshot = .{ .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, .snapshot_id = @fromBackingInt(@intCast(1)) } },
+            .{ .submit = .{ .serial = @fromBackingInt(@intCast(10)), .snapshot_id = @fromBackingInt(@intCast(1)), .more_work = true } },
             .device_lost, // auto-releases epoch 1 pins
-            .{ .completion = .{ .device_epoch = 1, .serial = @enumFromInt(10) } }, // stale completion dropped
+            .{ .completion = .{ .device_epoch = 1, .serial = @fromBackingInt(@intCast(10)) } }, // stale completion dropped
             .close,
         },
         &.{
             .attach,
-            .{ .snapshot = .{ .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, .snapshot_id = @enumFromInt(5) } },
-            .{ .submit = .{ .serial = @enumFromInt(20), .snapshot_id = @enumFromInt(5), .more_work = false } },
+            .{ .snapshot = .{ .version = .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, .snapshot_id = @fromBackingInt(@intCast(5)) } },
+            .{ .submit = .{ .serial = @fromBackingInt(@intCast(20)), .snapshot_id = @fromBackingInt(@intCast(5)), .more_work = false } },
             .close,
-            .{ .completion = .{ .device_epoch = 1, .serial = @enumFromInt(20) } }, // post-close completion still frees pin
+            .{ .completion = .{ .device_epoch = 1, .serial = @fromBackingInt(@intCast(20)) } }, // post-close completion still frees pin
         },
     };
     for (seqs) |events| {

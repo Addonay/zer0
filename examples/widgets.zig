@@ -240,7 +240,7 @@ pub const Gallery = struct {
             .chose => |e| try self.chosen.apply(self.allocator, e, files.len),
             .density => |d| {
                 self.density = d;
-                if (self.handle) |h| h.setDensity(@enumFromInt(d));
+                if (self.handle) |h| h.setDensity(@fromBackingInt(@intCast(d)));
             },
         }
         try self.version.set(try self.version.get() +% 1);

@@ -104,8 +104,8 @@ pub const TypeId = struct {
     fn hashType(comptime T: type, lo: *u64, hi: *u64, comptime depth: u8) void {
         @setEvalBranchQuota(50_000);
         const info = @typeInfo(T);
-        mixInt(lo, fnv_prime_a, @as(u64, @intFromEnum(info)));
-        mixInt(hi, fnv_prime_b, @as(u64, @intFromEnum(info)) ^ 0x5a);
+        mixInt(lo, fnv_prime_a, @as(u64, @backingInt(info)));
+        mixInt(hi, fnv_prime_b, @as(u64, @backingInt(info)) ^ 0x5a);
         if (depth >= 8) {
             mixBytes(lo, fnv_prime_a, @typeName(T));
             mixBytes(hi, fnv_prime_b, @typeName(T));
@@ -114,9 +114,9 @@ pub const TypeId = struct {
         switch (info) {
             .void, .bool, .null, .undefined, .noreturn, .comptime_int, .comptime_float, .type, .enum_literal => {},
             .int => |i| {
-                mixInt(lo, fnv_prime_a, @intFromEnum(i.signedness));
+                mixInt(lo, fnv_prime_a, @backingInt(i.signedness));
                 mixInt(lo, fnv_prime_a, i.bits);
-                mixInt(hi, fnv_prime_b, (@as(u64, i.bits) << 2) | @intFromEnum(i.signedness));
+                mixInt(hi, fnv_prime_b, (@as(u64, i.bits) << 2) | @backingInt(i.signedness));
             },
             .float => |f| {
                 mixInt(lo, fnv_prime_a, f.bits);
@@ -134,9 +134,9 @@ pub const TypeId = struct {
                 hashType(v.child, lo, hi, depth + 1);
             },
             .pointer => |p| {
-                mixInt(lo, fnv_prime_a, @intFromEnum(p.size));
+                mixInt(lo, fnv_prime_a, @backingInt(p.size));
                 mixInt(lo, fnv_prime_a, @intFromBool(p.attrs.@"const"));
-                mixInt(hi, fnv_prime_b, (@as(u64, @intFromEnum(p.size)) << 1) | @intFromBool(p.attrs.@"const"));
+                mixInt(hi, fnv_prime_b, (@as(u64, @backingInt(p.size)) << 1) | @intFromBool(p.attrs.@"const"));
                 if (p.size == .one) {
                     // A reference, not part of the value's own layout. Following it
                     // would fingerprint everything reachable, e.g. a Cell's Graph.
@@ -149,7 +149,7 @@ pub const TypeId = struct {
             .@"struct" => |s| {
                 mixInt(lo, fnv_prime_a, @sizeOf(T));
                 mixInt(lo, fnv_prime_a, @alignOf(T));
-                mixInt(lo, fnv_prime_a, @intFromEnum(s.layout));
+                mixInt(lo, fnv_prime_a, @backingInt(s.layout));
                 mixInt(hi, fnv_prime_b, s.field_names.len);
                 // Type name distinguishes phantom-tagged structs (e.g. CellId vs MemoId)
                 // while remaining identical across host & guest modules sharing `src/`.

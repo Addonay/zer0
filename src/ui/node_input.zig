@@ -65,14 +65,14 @@ pub const KeyFilter = struct {
     pub fn encode(keys: []const KeyCode) error{TooManyKeys}![4]f32 {
         if (keys.len > max_filter_keys) return error.TooManyKeys;
         var lanes: [4]u32 = @splat(0);
-        for (keys, 0..) |k, i| lanes[i / 3] |= (@as(u32, @intFromEnum(k)) + 1) << @intCast((i % 3) * 8);
+        for (keys, 0..) |k, i| lanes[i / 3] |= (@as(u32, @backingInt(k)) + 1) << @intCast((i % 3) * 8);
         var out: [4]f32 = undefined;
         for (&out, lanes) |*o, l| o.* = @floatFromInt(l);
         return out;
     }
 
     pub fn contains(raw: [4]f32, key: KeyCode) bool {
-        const want: u32 = @as(u32, @intFromEnum(key)) + 1;
+        const want: u32 = @as(u32, @backingInt(key)) + 1;
         for (raw) |f| {
             const lane: u32 = @intFromFloat(f);
             inline for (0..3) |i| if ((lane >> (i * 8)) & 0xff == want) return true;

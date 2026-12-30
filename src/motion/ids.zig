@@ -48,7 +48,7 @@ pub const ChannelId = enum(u32) {
     _,
 
     pub fn fromCustom(offset: u32) ChannelId {
-        return @enumFromInt(@intFromEnum(ChannelId.custom_base) +| offset);
+        return @fromBackingInt(@intCast(@backingInt(ChannelId.custom_base) +| offset));
     }
 
     pub fn isSpatial(self: ChannelId) bool {
@@ -87,7 +87,7 @@ pub const TrackKey = struct {
 
     pub fn hash(self: TrackKey) u64 {
         var h: u64 = 14695981039346656037;
-        inline for (.{ self.mount.slot, self.mount.generation, @intFromEnum(self.channel) }) |v| {
+        inline for (.{ self.mount.slot, self.mount.generation, @backingInt(self.channel) }) |v| {
             h ^= v;
             h *%= 1099511628211;
         }
@@ -132,7 +132,7 @@ pub const SourcePriority = enum(u8) {
     direct_manipulation = 5,
 
     pub fn outranks(self: SourcePriority, other: SourcePriority) bool {
-        return @intFromEnum(self) >= @intFromEnum(other);
+        return @backingInt(self) >= @backingInt(other);
     }
 };
 

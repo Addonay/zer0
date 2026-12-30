@@ -200,8 +200,8 @@ pub fn encode(spec: Spec, out: []u8) EncodeError![]const u8 {
     try encodeTemplate(&w, spec.rows);
     try encodeTracks(&w, spec.auto_columns);
     try encodeTracks(&w, spec.auto_rows);
-    try w.byte(@intFromEnum(spec.flow));
-    try w.byte(@intFromEnum(spec.justify_items));
+    try w.byte(@backingInt(spec.flow));
+    try w.byte(@backingInt(spec.justify_items));
     try w.float(spec.column_gap orelse spec.gap);
     try w.float(spec.row_gap orelse spec.gap);
     return out[0..w.len];
@@ -229,7 +229,7 @@ const Writer = struct {
 };
 
 fn encodeSize(w: *Writer, s: Size) EncodeError!void {
-    try w.byte(@intFromEnum(std.meta.activeTag(s)));
+    try w.byte(@backingInt(std.meta.activeTag(s)));
     try w.float(switch (s) {
         .px => |v| v,
         .percent => |v| v,

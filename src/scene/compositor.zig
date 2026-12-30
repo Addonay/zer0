@@ -184,7 +184,7 @@ test "compositor drives snapshot, batching, render graph, lease submit, and hit 
 
     var snap = try snapshot_mod.SceneSnapshot.init(
         std.testing.allocator,
-        @enumFromInt(1),
+        @fromBackingInt(@intCast(1)),
         .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 },
         geometry.Rect.init(0, 0, 800, 600),
         1.0,

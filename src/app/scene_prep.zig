@@ -1232,7 +1232,7 @@ fn emitTreeWithTheme(
                 .enter_ms => enter_ms = prop.value.f32_val,
                 .enter_delay => enter_delay_ms = prop.value.f32_val,
                 .enter_ease => enter_ease = motion_spec.easeFrom(@floatFromInt(prop.value.u32_val)),
-                .enter_frame_0, .enter_frame_1, .enter_frame_2, .enter_frame_3 => enter_frames[@intFromEnum(prop.tag) - @intFromEnum(ui.props.PropTag.enter_frame_0)] = prop.value.f32x4,
+                .enter_frame_0, .enter_frame_1, .enter_frame_2, .enter_frame_3 => enter_frames[@backingInt(prop.tag) - @backingInt(ui.props.PropTag.enter_frame_0)] = prop.value.f32x4,
                 .scroll_link_a => link_a = prop.value.f32x4,
                 .scroll_link_b => link_b = prop.value.f32x4,
                 .canvas_measure => {},

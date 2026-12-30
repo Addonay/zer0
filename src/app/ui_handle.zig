@@ -671,7 +671,7 @@ pub fn Ui(comptime Action: type) type {
         /// }, .{ .done = .intro_done });
         /// ```
         pub fn play(self: Self, steps: []const Step, opts: PlayOptions) TimelineId {
-            const id: TimelineId = @enumFromInt(@backingInt(self.core.newTimer()));
+            const id: TimelineId = @fromBackingInt(@intCast(@backingInt(self.core.newTimer())));
             self.core.push(self.playCommand(id, steps, opts));
             return id;
         }

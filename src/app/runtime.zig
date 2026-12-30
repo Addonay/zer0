@@ -3132,7 +3132,7 @@ pub fn UiRuntime(comptime App: type) type {
                     },
                     .labelled_by = if (sn.labelled_by.isValid()) accessId(sn.labelled_by) else 0,
                     .described_by = if (sn.described_by.isValid()) accessId(sn.described_by) else 0,
-                    .live = @enumFromInt(@intFromEnum(sn.live)),
+                    .live = @fromBackingInt(@intCast(@backingInt(sn.live))),
                     .level = sn.heading_level,
                     .pos_in_set = sn.pos_in_set,
                     .set_size = sn.set_size,

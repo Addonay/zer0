@@ -23,7 +23,7 @@ pub const Scratch = struct {
         offset: usize,
     };
 
-    pub const Error = error{OutOfMemory, AlignmentTooLarge};
+    pub const Error = error{ OutOfMemory, AlignmentTooLarge };
 
     pub fn init(backing: std.mem.Allocator) Scratch {
         return .{ .backing = backing };

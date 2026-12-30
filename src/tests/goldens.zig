@@ -177,7 +177,6 @@ test "golden: a table" {
     try expectGolden(&h, "table");
 }
 
-
 test {
     _ = @import("drawing_goldens.zig");
 }

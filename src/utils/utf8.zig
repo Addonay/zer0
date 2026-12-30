@@ -98,7 +98,7 @@ test "decoding multibyte text" {
     try std.testing.expectEqual(@as(u21, 0xE9), accented.codepoint);
     try std.testing.expectEqual(@as(u3, 2), accented.len);
     try std.testing.expectError(error.Truncated, decodeAt("h\xc3", 1));
-    try std.testing.expectError(error.InvalidUtf8, decodeAt(&.{ 0xFF }, 0));
+    try std.testing.expectError(error.InvalidUtf8, decodeAt(&.{0xFF}, 0));
 }
 
 test "boundaries and truncation" {

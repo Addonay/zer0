@@ -20,7 +20,7 @@ pub const Axis = enum(u1) {
     y,
 
     pub fn index(self: Axis) usize {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 };
 

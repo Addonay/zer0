@@ -104,7 +104,7 @@ pub const ScenePatch = struct {
 test "scene patch coalesces redundant props, keeps transition_start, and rejects gaps or stale generations" {
     var snap = try snapshot_mod.SceneSnapshot.init(
         std.testing.allocator,
-        @enumFromInt(1),
+        @fromBackingInt(@intCast(1)),
         .{ .device = 1, .surface = 1, .scene = 90, .sequence = 0 },
         @import("geometry.zig").Rect.init(0, 0, 800, 600),
         1.0,

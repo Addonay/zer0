@@ -29,13 +29,13 @@ pub const Profile = struct {
 
     /// Count the time since `since` (from `now`) towards `phase`.
     pub fn add(self: *Profile, phase: Phase, since: i64) void {
-        self.ns[@intFromEnum(phase)] += @intCast(@max(0, self.now() - since));
+        self.ns[@backingInt(phase)] += @intCast(@max(0, self.now() - since));
     }
 
     /// The frame's line, then start the next frame from zero.
     pub fn finish(self: *Profile, out: *std.Io.Writer, frame: u64, nodes: usize) void {
         out.print("PROFILE frame={d}", .{frame}) catch {};
-        for (std.enums.values(Phase)) |p| out.print(" {s}={d:.3}ms", .{ @tagName(p), @as(f64, @floatFromInt(self.ns[@intFromEnum(p)])) / std.time.ns_per_ms }) catch {};
+        for (std.enums.values(Phase)) |p| out.print(" {s}={d:.3}ms", .{ @tagName(p), @as(f64, @floatFromInt(self.ns[@backingInt(p)])) / std.time.ns_per_ms }) catch {};
         out.print(" layouts={d} nodes={d} batches={d}\n", .{ self.layouts, nodes, self.batches }) catch {};
         out.flush() catch {};
         self.* = .{ .io = self.io };
@@ -63,5 +63,5 @@ test "a frame's line names every phase and resets" {
     const line = w.buffered();
     try std.testing.expect(std.mem.startsWith(u8, line, "PROFILE frame=3 events=0.000ms build=0.000ms layout=2."));
     try std.testing.expect(std.mem.endsWith(u8, line, " layouts=1 nodes=40 batches=9\n"));
-    try std.testing.expectEqual(@as(u64, 0), prof.ns[@intFromEnum(Phase.layout)]);
+    try std.testing.expectEqual(@as(u64, 0), prof.ns[@backingInt(Phase.layout)]);
 }

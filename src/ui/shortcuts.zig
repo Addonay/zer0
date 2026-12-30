@@ -96,8 +96,8 @@ pub const KeyCode = enum(u16) {
     bracket_right,
 
     pub fn isPrintable(self: KeyCode) bool {
-        const v = @intFromEnum(self);
-        return (v >= @intFromEnum(KeyCode.a) and v <= @intFromEnum(KeyCode.d9)) or
+        const v = @backingInt(self);
+        return (v >= @backingInt(KeyCode.a) and v <= @backingInt(KeyCode.d9)) or
             self == .space or self == .slash or self == .comma or
             self == .period or self == .minus or self == .equal or
             self == .bracket_left or self == .bracket_right;
@@ -113,7 +113,7 @@ pub const Stroke = struct {
     }
 
     pub fn hash(self: Stroke) u64 {
-        const raw: u64 = (@as(u64, @intFromEnum(self.key)) << 8) | @as(u8, @bitCast(self.mods));
+        const raw: u64 = (@as(u64, @backingInt(self.key)) << 8) | @as(u8, @bitCast(self.mods));
         return raw *% 0x9e3779b97f4a7c15;
     }
 
@@ -145,8 +145,8 @@ pub const Stroke = struct {
 fn parseKeyName(name: []const u8) ?KeyCode {
     if (name.len == 1) {
         const ch = std.ascii.toLower(name[0]);
-        if (ch >= 'a' and ch <= 'z') return @enumFromInt(@intFromEnum(KeyCode.a) + (ch - 'a'));
-        if (ch >= '0' and ch <= '9') return @enumFromInt(@intFromEnum(KeyCode.d0) + (ch - '0'));
+        if (ch >= 'a' and ch <= 'z') return @fromBackingInt(@intCast(@backingInt(KeyCode.a) + (ch - 'a')));
+        if (ch >= '0' and ch <= '9') return @fromBackingInt(@intCast(@backingInt(KeyCode.d0) + (ch - '0')));
         return switch (ch) {
             '/' => .slash,
             ',' => .comma,

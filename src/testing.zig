@@ -603,5 +603,3 @@ test {
     _ = png;
     _ = golden;
 }
-
-

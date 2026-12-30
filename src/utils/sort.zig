@@ -54,8 +54,14 @@ fn mergeSort(
             left += 1;
         }
     }
-    while (left < mid) : ({ left += 1; out += 1; }) scratch[out] = items[left];
-    while (right < items.len) : ({ right += 1; out += 1; }) scratch[out] = items[right];
+    while (left < mid) : ({
+        left += 1;
+        out += 1;
+    }) scratch[out] = items[left];
+    while (right < items.len) : ({
+        right += 1;
+        out += 1;
+    }) scratch[out] = items[right];
     @memcpy(items, scratch[0..items.len]);
 }
 

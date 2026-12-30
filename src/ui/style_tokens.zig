@@ -163,7 +163,7 @@ pub const ThemeColor = enum(ids.StyleTokenId) {
 
     /// An app's own colour, by the name it was defined with (`tokenId`).
     pub fn named(comptime name: []const u8) ThemeColor {
-        return @enumFromInt(tokenId(name));
+        return @fromBackingInt(@intCast(tokenId(name)));
     }
 };
 
@@ -376,46 +376,46 @@ pub const ThemeRegistry = struct {
 };
 
 const dark_palette = [_]TokenDef{
-            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0x0b1120ff) } },
-            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0x1e293bff) } },
-            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
-            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
-            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
-            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x64748bff) } },
-            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
-            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x3b82f6ff) } },
-            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
-            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
-            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x38bdf8ff) } },
-            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
-            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x16a34aff) } },
-            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xd97706ff) } },
-            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
-            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
-            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0x162033ff) } },
-            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
-        };
+    .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0x0b1120ff) } },
+    .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0x1e293bff) } },
+    .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+    .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
+    .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
+    .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x64748bff) } },
+    .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
+    .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x3b82f6ff) } },
+    .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
+    .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
+    .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x38bdf8ff) } },
+    .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
+    .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x16a34aff) } },
+    .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xd97706ff) } },
+    .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
+    .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+    .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0x162033ff) } },
+    .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+};
 
 const light_palette = [_]TokenDef{
-            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0xf8fafcff) } },
-            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
-            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0xe2e8f0ff) } },
-            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
-            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
-            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
-            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
-            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
-            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1e40afff) } },
-            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
-            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x0284c7ff) } },
-            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
-            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x15803dff) } },
-            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xb45309ff) } },
-            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0xffffffff) } },
-            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
-            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0xeaeff5ff) } },
-            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
-        };
+    .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0xf8fafcff) } },
+    .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
+    .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0xe2e8f0ff) } },
+    .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
+    .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
+    .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
+    .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
+    .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
+    .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1e40afff) } },
+    .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+    .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x0284c7ff) } },
+    .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
+    .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x15803dff) } },
+    .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xb45309ff) } },
+    .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0xffffffff) } },
+    .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+    .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0xeaeff5ff) } },
+    .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+};
 
 fn hex(v: u32) core.color.Rgba {
     return core.color.Rgba.fromHex(v);

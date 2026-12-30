@@ -133,7 +133,7 @@ pub fn stepFrame(
     var snap = try scene.ui_bridge.buildFromMountTree(allocator, &host.tree, .{
         .viewport = vp,
         .scale_factor = scale_factor,
-        .snapshot_id = @enumFromInt(host.frame_number),
+        .snapshot_id = @fromBackingInt(@intCast(host.frame_number)),
         .version = .{ .device = 1, .surface = 1, .scene = host.frame_number, .sequence = 0 },
     });
     defer snap.deinit();

@@ -34,7 +34,7 @@ pub const Manifest = struct {
         h.write(self.package);
         h.writeInt(self.version);
         h.write(self.entry);
-        h.writeInt(@intFromEnum(self.domain));
+        h.writeInt(@backingInt(self.domain));
         h.writeInt(self.uniform_size);
         h.writeInt(self.uniform_align);
         h.writeInt(self.texture_count);
@@ -43,7 +43,7 @@ pub const Manifest = struct {
 
     pub fn artifactKey(self: Manifest, variant: Variant, spirv_bytes: []const u8) u64 {
         var h = utils.hash.Hasher.init(self.schemaHash());
-        h.writeInt(@intFromEnum(variant));
+        h.writeInt(@backingInt(variant));
         h.write(spirv_bytes);
         return h.final();
     }

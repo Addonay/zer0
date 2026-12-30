@@ -50,11 +50,11 @@ pub const PipelineKey = struct {
     pub fn hash(self: PipelineKey) u64 {
         var h = utils.hash.Hasher.init(utils.hash.default_seed);
         h.writeInt(self.shader_id);
-        h.writeInt(@intFromEnum(self.target.color_format));
-        h.writeInt(@intFromEnum(self.target.depth_format));
+        h.writeInt(@backingInt(self.target.color_format));
+        h.writeInt(@backingInt(self.target.depth_format));
         h.writeInt(self.target.sample_count);
-        h.writeInt(@intFromEnum(self.blend_mode));
-        h.writeInt(@intFromEnum(self.layout));
+        h.writeInt(@backingInt(self.blend_mode));
+        h.writeInt(@backingInt(self.layout));
         return h.final();
     }
 };
@@ -118,7 +118,7 @@ pub const PipelineCache = struct {
     /// (`ctx.wait_idle()`) on active Vulkan swapchains before calling.
     pub fn evictShader(self: *PipelineCache, dev: *gpu.Device, old_shader: gpu.Shader) void {
         if (old_shader == .invalid) return;
-        const sid: u64 = @intFromEnum(old_shader);
+        const sid: u64 = @backingInt(old_shader);
         while (true) {
             var victim_key: ?u64 = null;
             var it = self.pipelines.iterator();
@@ -199,7 +199,7 @@ pub const PipelineCache = struct {
         blend_mode: scene.color_space.BlendMode,
         layout: LayoutKind,
     ) !gpu.Pipeline {
-        const sid: u64 = @intFromEnum(shader);
+        const sid: u64 = @backingInt(shader);
         const key = (PipelineKey{
             .shader_id = sid,
             .target = target,

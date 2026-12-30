@@ -59,7 +59,7 @@ pub fn sineOut(t: f32) f32 {
 }
 
 pub fn sineInOut(t: f32) f32 {
-    return -( @cos(std.math.pi * t) - 1) / 2;
+    return -(@cos(std.math.pi * t) - 1) / 2;
 }
 
 pub fn expoIn(t: f32) f32 {
@@ -168,9 +168,10 @@ pub const CubicBezier = struct {
 
 test "easing endpoints" {
     const functions = [_]*const fn (f32) f32{
-        linear, quadIn, quadOut, quadInOut, cubicIn, cubicOut, cubicInOut,
-        quartIn, quartOut, quintIn, quintOut, sineIn, sineOut, sineInOut,
-        expoIn, expoOut, circIn, circOut, backIn, backOut, elasticOut, bounceOut,
+        linear,    quadIn,   quadOut, quadInOut, cubicIn, cubicOut, cubicInOut,
+        quartIn,   quartOut, quintIn, quintOut,  sineIn,  sineOut,  sineInOut,
+        expoIn,    expoOut,  circIn,  circOut,   backIn,  backOut,  elasticOut,
+        bounceOut,
     };
     for (functions) |function| {
         try std.testing.expect(@abs(function(0)) < 1e-5);

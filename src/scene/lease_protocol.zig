@@ -67,7 +67,7 @@ pub const LeaseProtocol = struct {
     /// Submit acquired frame and return completion serial tying deferred destructions.
     pub fn submit(self: *LeaseProtocol) ?ids.CompletionSerial {
         if (self.phase != .acquired_must_submit) return null;
-        const serial: ids.CompletionSerial = @enumFromInt(self.next_serial);
+        const serial: ids.CompletionSerial = @fromBackingInt(@intCast(self.next_serial));
         self.next_serial += 1;
         self.phase = .idle;
         return serial;
@@ -92,7 +92,7 @@ pub const LeaseProtocol = struct {
         var i: usize = 0;
         while (i < self.pending_destroys.items.len) {
             const d = self.pending_destroys.items[i];
-            if (d.device_epoch == epoch and @intFromEnum(d.serial) <= @intFromEnum(serial)) {
+            if (d.device_epoch == epoch and @backingInt(d.serial) <= @backingInt(serial)) {
                 _ = self.pending_destroys.orderedRemove(i);
                 freed += 1;
                 self.destroyed_count += 1;
@@ -133,7 +133,7 @@ test "lease protocol forbids post-acquire cancel and drops fences from old devic
     try std.testing.expectEqual(@as(usize, 1), lp.onComplete(1, s1));
 
     // Device loss increments epoch cleanly.
-    const s2: ids.CompletionSerial = @enumFromInt(2);
+    const s2: ids.CompletionSerial = @fromBackingInt(@intCast(2));
     try lp.deferDestroy(100, s2);
     lp.onDeviceLost();
     try std.testing.expectEqual(@as(ids.DeviceEpoch, 2), lp.device_epoch);

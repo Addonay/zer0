@@ -50,7 +50,7 @@ pub fn int(value: anytype) u64 {
         else
             @as(u64, value),
         .comptime_int => @intCast(value),
-        .@"enum" => return int(@intFromEnum(value)),
+        .@"enum" => return int(@backingInt(value)),
         else => @compileError("cannot hash " ++ @typeName(T) ++ " as an integer"),
     };
     return mix64(raw);

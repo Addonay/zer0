@@ -60,11 +60,11 @@ pub const ComponentKindId = enum(u32) {
     _,
 
     pub fn fromCustom(id: u32) ComponentKindId {
-        return @enumFromInt(@intFromEnum(ComponentKindId.custom_base) +| id);
+        return @fromBackingInt(@intCast(@backingInt(ComponentKindId.custom_base) +| id));
     }
 
     pub fn isBuiltIn(self: ComponentKindId) bool {
-        return @intFromEnum(self) < @intFromEnum(ComponentKindId.custom_base);
+        return @backingInt(self) < @backingInt(ComponentKindId.custom_base);
     }
 
     pub fn eql(a: ComponentKindId, b: ComponentKindId) bool {
@@ -76,7 +76,7 @@ pub const ComponentKindId = enum(u32) {
         const name = @typeName(T);
         const h = @import("../utils/hash.zig").fnv1a64(name);
         const low: u32 = @truncate(h);
-        return @enumFromInt(@intFromEnum(ComponentKindId.custom_base) | (low & 0x7fff_ffff));
+        return @fromBackingInt(@intCast(@backingInt(ComponentKindId.custom_base) | (low & 0x7fff_ffff)));
     }
 };
 

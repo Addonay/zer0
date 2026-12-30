@@ -449,7 +449,7 @@ pub const MountTree = struct {
             generation = n.generation;
             n.* = .{
                 .generation = generation,
-                .kind = @intCast(@intFromEnum(kind)),
+                .kind = @intCast(@backingInt(kind)),
                 .flags = hot_node.HotNode.flag_alive | hot_node.HotNode.flag_visible | hot_node.HotNode.flag_enabled,
                 .version = self.version,
             };
@@ -458,7 +458,7 @@ pub const MountTree = struct {
             slot = @intCast(self.hot.items.len);
             try self.hot.append(self.allocator, .{
                 .generation = 1,
-                .kind = @intCast(@intFromEnum(kind)),
+                .kind = @intCast(@backingInt(kind)),
                 .flags = hot_node.HotNode.flag_alive | hot_node.HotNode.flag_visible | hot_node.HotNode.flag_enabled,
                 .version = self.version,
             });

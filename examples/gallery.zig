@@ -56,7 +56,7 @@ pub fn makeItems(out: []Item) void {
         it.* = .{
             .name = name,
             .name_len = @intCast(text.len),
-            .shape = @enumFromInt(@as(u8, @intCast((r >> 8) % 4))),
+            .shape = @fromBackingInt(@intCast(@as(u8, @intCast((r >> 8) % 4)))),
             .hue = @as(f32, @floatFromInt((r >> 12) % 360)) / 360.0,
             .kb = @intCast(200 + (r >> 20) % 9000),
             .day = @intCast((r >> 7) % 2000),
@@ -133,7 +133,7 @@ pub const Gallery = struct {
         self.shown.clearRetainingCapacity();
         const q = self.query[0..self.query_len];
         for (self.items, 0..) |*it, i| {
-            if (self.shape > 0 and @intFromEnum(it.shape) != self.shape - 1) continue;
+            if (self.shape > 0 and @backingInt(it.shape) != self.shape - 1) continue;
             if (q.len > 0 and std.ascii.findIgnoreCase(it.title(), q) == null) continue;
             try self.shown.append(self.allocator, @intCast(i));
         }
@@ -170,7 +170,7 @@ pub const Gallery = struct {
             _ = try frame.panel(.picture, .{ .height = .{ .px = @min(h, 104) }, .aspect_ratio = it.aspect(), .max_width = .{ .percent = 0.92 }, .corner_radius = 4, .background = .val(color(it, 0.78)), .pointer_transparent = true });
             try card.label(.name, it.title(), .{ .font_size = 13, .weight = 600, .overflow = .ellipsis, .pointer_transparent = true });
             var detail: [48]u8 = undefined;
-            try card.label(.detail, std.fmt.bufPrint(&detail, "{s} · {d}.{d} MB", .{ shape_names[@intFromEnum(it.shape) + 1], it.kb / 1000, it.kb % 1000 / 100 }) catch "", .{ .font_size = 12, .color = .theme(.muted), .overflow = .ellipsis, .pointer_transparent = true });
+            try card.label(.detail, std.fmt.bufPrint(&detail, "{s} · {d}.{d} MB", .{ shape_names[@backingInt(it.shape) + 1], it.kb / 1000, it.kb % 1000 / 100 }) catch "", .{ .font_size = 12, .color = .theme(.muted), .overflow = .ellipsis, .pointer_transparent = true });
         }
     }
 
@@ -188,7 +188,7 @@ pub const Gallery = struct {
         if (chosen > 0) try top.button(.none, .{ .label = "Clear choice", .variant = .quiet, .height = .{ .px = 32 }, .font_size = 13, .activate = .select_none });
         try top.searchField(.search, .{ .placeholder = "Search pictures", .value = self.query[0..self.query_len], .change = .to(.query), .cancel = .clear });
         try top.segmented(.shape, .{ .options = &shape_names, .selected = self.shape, .accessible_name = "Shape", .change = .to(.shape) });
-        try top.segmented(.density, .{ .options = &.{ "Compact", "Cosy", "Roomy" }, .selected = @intFromEnum(self.density), .accessible_name = "Density", .change = .to(.density) });
+        try top.segmented(.density, .{ .options = &.{ "Compact", "Cosy", "Roomy" }, .selected = @backingInt(self.density), .accessible_name = "Density", .change = .to(.density) });
 
         if (self.shown.items.len == 0) {
             try page.emptyState(.nothing, .{ .title = "No pictures match", .body = "Try another word, or show every shape.", .glyph = .search, .action_label = "Show all", .action = .clear });
@@ -211,7 +211,7 @@ pub const Gallery = struct {
         const date = widgets.Date.fromDays((widgets.Date{ .year = 2020, .month = 1, .day = 1 }).toDays() + it.day);
         var buf: [3][48]u8 = undefined;
         const facts = [_][2][]const u8{
-            .{ "Shape", shape_names[@intFromEnum(it.shape) + 1] },
+            .{ "Shape", shape_names[@backingInt(it.shape) + 1] },
             .{ "Size", std.fmt.bufPrint(&buf[0], "{d}.{d} MB", .{ it.kb / 1000, it.kb % 1000 / 100 }) catch "" },
             .{ "Taken", std.fmt.bufPrint(&buf[1], "{f}", .{date}) catch "" },
             .{ "Number", std.fmt.bufPrint(&buf[2], "{d} of {d}", .{ id + 1, item_count }) catch "" },
@@ -253,7 +253,7 @@ pub const Gallery = struct {
                 if (next >= 0 and next < self.shown.items.len) self.open = self.shown.items[@intCast(next)];
             },
             .density => |d| {
-                self.density = @enumFromInt(d);
+                self.density = @fromBackingInt(@intCast(d));
                 if (self.handle) |h| h.setDensity(self.density);
             },
             .select_none => self.chosen.clear(),

@@ -132,7 +132,7 @@ pub const SceneSnapshot = struct {
 test "scene snapshot manages generational layers and physical extents" {
     var snap = try SceneSnapshot.init(
         std.testing.allocator,
-        @enumFromInt(1),
+        @fromBackingInt(@intCast(1)),
         .{ .scene = 10, .sequence = 1 },
         geometry.Rect.init(0, 0, 1440, 900),
         2.0,

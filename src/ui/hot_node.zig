@@ -71,7 +71,7 @@ pub const HotNode = struct {
     }
 
     pub fn kindId(self: HotNode) ids.ComponentKindId {
-        return @enumFromInt(self.kind);
+        return @fromBackingInt(@intCast(self.kind));
     }
 
     pub fn dirtySet(self: HotNode) core.flags.DirtySet {

@@ -26,7 +26,7 @@ pub const Source = union(enum) {
 /// The cache identity of `src`. Two nodes with the same source share one
 /// decode and one texture. Never 0, which stands for "no cached image".
 pub fn keyOf(src: Source) u64 {
-    var h = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(src)));
+    var h = std.hash.Wyhash.init(@backingInt(std.meta.activeTag(src)));
     switch (src) {
         .path => |p| h.update(p),
         .bytes => |b| {

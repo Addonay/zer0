@@ -59,7 +59,7 @@ const Slot = enum(u8) {
     border_a,
 
     fn key(self: Slot, mount: MountId) TrackKey {
-        const i = @intFromEnum(self);
+        const i = @backingInt(self);
         return switch (self) {
             .opacity => .init(mount, .opacity, 0),
             .translate_x => .init(mount, .translate_x, 0),
@@ -68,9 +68,9 @@ const Slot = enum(u8) {
             .rotation => .init(mount, .rotation, 0),
             .width => .init(mount, .width, 0),
             .height => .init(mount, .height, 0),
-            .bg_r, .bg_g, .bg_b, .bg_a => .init(mount, .background_color, i - @intFromEnum(Slot.bg_r)),
-            .fg_r, .fg_g, .fg_b, .fg_a => .init(mount, .foreground_color, i - @intFromEnum(Slot.fg_r)),
-            .border_r, .border_g, .border_b, .border_a => .init(mount, .border_color, i - @intFromEnum(Slot.border_r)),
+            .bg_r, .bg_g, .bg_b, .bg_a => .init(mount, .background_color, i - @backingInt(Slot.bg_r)),
+            .fg_r, .fg_g, .fg_b, .fg_a => .init(mount, .foreground_color, i - @backingInt(Slot.fg_r)),
+            .border_r, .border_g, .border_b, .border_a => .init(mount, .border_color, i - @backingInt(Slot.border_r)),
         };
     }
 
@@ -106,7 +106,7 @@ pub const MotionProps = struct {
     animate: ?spec.Curve = null,
     mask: u32 = 0,
     exit_to: ?[4]f32 = null,
-    exit_timing: [4]f32 = .{ 140, 0, @floatFromInt(@intFromEnum(spec.Ease.in_cubic)), 0 },
+    exit_timing: [4]f32 = .{ 140, 0, @floatFromInt(@backingInt(spec.Ease.in_cubic)), 0 },
     exit_frames: [spec.Pose.max]?[4]f32 = @splat(null),
     layout: ?spec.Curve = null,
     transition_key: ?i64 = null,
@@ -128,7 +128,7 @@ pub const MotionProps = struct {
             .animate_channels => m.mask = p.value.u32_val,
             .exit_to => m.exit_to = p.value.f32x4,
             .exit_timing => m.exit_timing = p.value.f32x4,
-            .exit_frame_0, .exit_frame_1, .exit_frame_2, .exit_frame_3 => m.exit_frames[@intFromEnum(p.tag) - @intFromEnum(ui.props.PropTag.exit_frame_0)] = p.value.f32x4,
+            .exit_frame_0, .exit_frame_1, .exit_frame_2, .exit_frame_3 => m.exit_frames[@backingInt(p.tag) - @backingInt(ui.props.PropTag.exit_frame_0)] = p.value.f32x4,
             .animate_layout => m.layout = spec.Curve.decode(p.value.f32x4),
             .transition_key => m.transition_key = p.value.int_val,
             .drag_axis => m.drag_axis = p.value.f32x4,
@@ -192,7 +192,7 @@ pub fn springOf(c: spec.Curve) motion.SpringParams {
 }
 
 pub fn easeOf(e: spec.Ease) motion.easing.EasingSpec {
-    return .{ .named = @enumFromInt(@intFromEnum(e)) };
+    return .{ .named = @fromBackingInt(@intCast(@backingInt(e))) };
 }
 
 // ---- state kept per node ----
@@ -651,8 +651,8 @@ pub const MotionHost = struct {
         const e = try self.nodes.getOrPut(self.allocator, mount);
         if (!e.found_existing) e.value_ptr.* = .{};
         const n = e.value_ptr;
-        const bit = @as(u32, 1) << @intCast(@intFromEnum(slot));
-        const i = @intFromEnum(slot);
+        const bit = @as(u32, 1) << @intCast(@backingInt(slot));
+        const i = @backingInt(slot);
         if (n.known & bit == 0) {
             // First sight: nothing to animate from.
             n.known |= bit;
@@ -686,8 +686,8 @@ pub const MotionHost = struct {
         }
         const shown_before = blk: {
             if (self.nodes.get(mount)) |n| {
-                const bit = @as(u32, 1) << @intCast(@intFromEnum(slot));
-                if (n.known & bit != 0) break :blk n.targets[@intFromEnum(slot)];
+                const bit = @as(u32, 1) << @intCast(@backingInt(slot));
+                if (n.known & bit != 0) break :blk n.targets[@backingInt(slot)];
             }
             break :blk authored;
         };
@@ -698,7 +698,7 @@ pub const MotionHost = struct {
             }
             if (self.current(key)) |v| return v;
             // Back at the view's value: the node is its own again.
-            if (self.nodes.getPtr(mount)) |n| n.targets[@intFromEnum(slot)] = authored;
+            if (self.nodes.getPtr(mount)) |n| n.targets[@backingInt(slot)] = authored;
             _ = self.overrides.remove(key);
             return authored;
         }
@@ -715,7 +715,7 @@ pub const MotionHost = struct {
         const first = Slot.first(channel);
         const n: usize = if (channel.isColor()) 4 else 1;
         for (0..n) |i| {
-            const key = @as(Slot, @enumFromInt(@intFromEnum(first) + i)).key(mount);
+            const key = @as(Slot, @fromBackingInt(@intCast(@backingInt(first) + i))).key(mount);
             const e = try self.overrides.getOrPut(self.allocator, key);
             if (e.found_existing) freeKeyframes(self.allocator, e.value_ptr);
             e.value_ptr.* = .{ .target = to[i], .curve = curve, .from = if (i == 0) from else null };
@@ -744,7 +744,7 @@ pub const MotionHost = struct {
         const first = Slot.first(channel);
         const n: usize = if (channel.isColor()) 4 else 1;
         for (0..n) |i| {
-            const key = @as(Slot, @enumFromInt(@intFromEnum(first) + i)).key(mount);
+            const key = @as(Slot, @fromBackingInt(@intCast(@backingInt(first) + i))).key(mount);
             if (self.overrides.getPtr(key)) |ov| {
                 freeKeyframes(self.allocator, ov);
                 ov.release = true;
@@ -907,7 +907,7 @@ pub const MotionHost = struct {
             const c = cols[ci];
             const parts = [4]f32{ c.r, c.g, c.b, c.a };
             var shown: [4]f32 = undefined;
-            for (0..4) |i| shown[i] = try self.sample(mount, @enumFromInt(@intFromEnum(first) + i), parts[i], &mo.props);
+            for (0..4) |i| shown[i] = try self.sample(mount, @fromBackingInt(@intCast(@backingInt(first) + i)), parts[i], &mo.props);
             cols[ci] = .{ .r = shown[0], .g = shown[1], .b = shown[2], .a = std.math.clamp(shown[3], 0, 1) };
         }
     }
@@ -2018,7 +2018,7 @@ test "remembered paint replays at the same place, inside the same clips, in a la
     var host = MotionHost.init(a);
     defer host.deinit();
     const vp = Rect.init(0, 0, 400, 300);
-    var snap = try scene.snapshot.SceneSnapshot.init(a, @enumFromInt(1), .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, vp, 1);
+    var snap = try scene.snapshot.SceneSnapshot.init(a, @fromBackingInt(@intCast(1)), .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, vp, 1);
     defer snap.deinit();
     const parent = try snap.transforms.add(snap.transforms.root_id, Mat4.translation(30, 40, 0));
     const clip = try snap.clips.add(snap.clips.root_id, parent, .rect, .{ .rect = .init(0, 0, 50, 50) });
@@ -2045,7 +2045,7 @@ test "remembered paint replays at the same place, inside the same clips, in a la
     try std.testing.expectEqual(@as(usize, 1), cap.ops.items.len);
     try std.testing.expectEqual(@as(usize, 1), cap.clips.items.len);
 
-    var next = try scene.snapshot.SceneSnapshot.init(a, @enumFromInt(2), .{ .device = 1, .surface = 1, .scene = 2, .sequence = 0 }, vp, 1);
+    var next = try scene.snapshot.SceneSnapshot.init(a, @fromBackingInt(@intCast(2)), .{ .device = 1, .surface = 1, .scene = 2, .sequence = 0 }, vp, 1);
     defer next.deinit();
     try host.replay(&next, &cap, Mat4.translation(0, 10, 0), 0.5);
     // A group carries the opacity around the copied op.

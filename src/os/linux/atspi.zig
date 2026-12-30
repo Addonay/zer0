@@ -296,7 +296,7 @@ pub const Bridge = struct {
     pub fn announce(self: *Bridge, id: types.WindowId, text: []const u8, politeness: types.Politeness) void {
         const win = self.findWin(id) orelse return;
         var p: PathBuf = undefined;
-        self.emit(win.path(&p), event_object, "Announcement", "", @intFromEnum(politeness), 0, .{ .str = text });
+        self.emit(win.path(&p), event_object, "Announcement", "", @backingInt(politeness), 0, .{ .str = text });
     }
 
     /// Mark in `scratch_reordered` the parents (by new index + 1; 0 is the
@@ -1152,7 +1152,7 @@ pub const Bridge = struct {
                 const word: u32 = @bitCast(try states.int32());
                 if (k < 2) rule.states |= @as(u64, word) << (@as(u6, k) * 32);
             }
-            rule.state_match = @enumFromInt(try s.int32());
+            rule.state_match = @fromBackingInt(@intCast(try s.int32()));
             var attrs = try s.array();
             while (attrs.more()) {
                 var e = try attrs.dictEntry();
@@ -1163,14 +1163,14 @@ pub const Bridge = struct {
                     rule.attr_len += 1;
                 }
             }
-            rule.attr_match = @enumFromInt(try s.int32());
+            rule.attr_match = @fromBackingInt(@intCast(try s.int32()));
             var roles = try s.array();
             var ri: usize = 0;
             while (roles.more()) : (ri += 1) {
                 const word: u32 = @bitCast(try roles.int32());
                 if (ri < rule.roles.len) rule.roles[ri] = word;
             }
-            rule.role_match = @enumFromInt(try s.int32());
+            rule.role_match = @fromBackingInt(@intCast(try s.int32()));
             var ifaces = try s.array();
             while (ifaces.more()) {
                 const name = try ifaces.string();
@@ -1179,7 +1179,7 @@ pub const Bridge = struct {
                     rule.iface_len += 1;
                 }
             }
-            rule.iface_match = @enumFromInt(try s.int32());
+            rule.iface_match = @fromBackingInt(@intCast(try s.int32()));
             rule.invert = try s.boolean();
             return rule;
         }

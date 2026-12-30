@@ -67,7 +67,7 @@ pub const Curve = union(enum) {
     pub fn encode(self: Curve) [4]f32 {
         return switch (self) {
             .spring => |s| .{ 0, s.response_ms, s.bounce, 0 },
-            .tween => |t| .{ 1, t.duration_ms, @floatFromInt(@intFromEnum(t.ease)), 0 },
+            .tween => |t| .{ 1, t.duration_ms, @floatFromInt(@backingInt(t.ease)), 0 },
         };
     }
 
@@ -83,7 +83,7 @@ pub const Curve = union(enum) {
 pub fn easeFrom(raw: f32) Ease {
     const max: f32 = @floatFromInt(@typeInfo(Ease).@"enum".field_names.len - 1);
     if (!(raw >= 0) or raw > max) return .out_cubic;
-    return @enumFromInt(@as(u8, @intFromFloat(raw)));
+    return @fromBackingInt(@intCast(@as(u8, @intFromFloat(raw))));
 }
 
 /// Which visual properties follow their new value with a curve instead of
@@ -424,7 +424,7 @@ pub fn stageAnimate(staged: *descriptor.StagedTree, idx: u32, a: Animate) !void 
 
 pub fn stageExit(staged: *descriptor.StagedTree, idx: u32, e: Exit) !void {
     try add(staged, idx, .exit_to, .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } });
-    try add(staged, idx, .exit_timing, .{ .f32x4 = .{ e.duration_ms, e.delay_ms, @floatFromInt(@intFromEnum(e.ease)), 0 } });
+    try add(staged, idx, .exit_timing, .{ .f32x4 = .{ e.duration_ms, e.delay_ms, @floatFromInt(@backingInt(e.ease)), 0 } });
     try stageFrames(staged, idx, .exit_frame_0, e.frames);
 }
 
@@ -432,23 +432,23 @@ pub fn stageExit(staged: *descriptor.StagedTree, idx: u32, e: Exit) !void {
 pub fn stageFrames(staged: *descriptor.StagedTree, idx: u32, first: props_mod.PropTag, frames: []const Pose) !void {
     if (frames.len > Pose.max) return error.CapacityExceeded;
     for (frames, 0..) |f, i| {
-        try add(staged, idx, @enumFromInt(@intFromEnum(first) + @as(@typeInfo(props_mod.PropTag).@"enum".tag_type, @intCast(i))), .{ .f32x4 = f.encode() });
+        try add(staged, idx, @fromBackingInt(@intCast(@backingInt(first) + @as(@typeInfo(props_mod.PropTag).@"enum".tag_type, @intCast(i)))), .{ .f32x4 = f.encode() });
     }
 }
 
 pub fn stageScrollLink(staged: *descriptor.StagedTree, idx: u32, l: ScrollLink) !void {
     const flags: f32 = @floatFromInt(@as(u8, @intFromBool(l.horizontal)) + @as(u8, 2) * @intFromBool(l.decorative));
-    try add(staged, idx, .scroll_link_a, .{ .f32x4 = .{ @floatFromInt(@intFromEnum(l.channel)), l.from, l.to, @floatFromInt(@intFromEnum(l.range)) } });
-    try add(staged, idx, .scroll_link_b, .{ .f32x4 = .{ l.start, l.end, @floatFromInt(@intFromEnum(l.ease)), flags } });
+    try add(staged, idx, .scroll_link_a, .{ .f32x4 = .{ @floatFromInt(@backingInt(l.channel)), l.from, l.to, @floatFromInt(@backingInt(l.range)) } });
+    try add(staged, idx, .scroll_link_b, .{ .f32x4 = .{ l.start, l.end, @floatFromInt(@backingInt(l.ease)), flags } });
 }
 
 pub fn decodeScrollLink(a: [4]f32, b: [4]f32) ScrollLink {
     const flags: u8 = @intFromFloat(std.math.clamp(b[3], 0, 3));
     return .{
-        .channel = @enumFromInt(@as(u8, @intFromFloat(std.math.clamp(a[0], 0, 4)))),
+        .channel = @fromBackingInt(@intCast(@as(u8, @intFromFloat(std.math.clamp(a[0], 0, 4))))),
         .from = a[1],
         .to = a[2],
-        .range = @enumFromInt(@as(u8, @intFromFloat(std.math.clamp(a[3], 0, 3)))),
+        .range = @fromBackingInt(@intCast(@as(u8, @intFromFloat(std.math.clamp(a[3], 0, 3))))),
         .start = b[0],
         .end = b[1],
         .ease = easeFrom(b[2]),
@@ -477,7 +477,7 @@ pub fn stageTransitionKey(staged: *descriptor.StagedTree, idx: u32, key: []const
 pub fn stageDrag(staged: *descriptor.StagedTree, idx: u32, d: Drag) !void {
     if (d.stops.len > Drag.max_stops) return error.TooManyDragStops;
     const stop: f32 = if (d.stop) |s| @floatFromInt(s) else -1;
-    try add(staged, idx, .drag_axis, .{ .f32x4 = .{ @floatFromInt(@intFromEnum(d.axis)), d.rubber_band, d.decay_per_s, stop } });
+    try add(staged, idx, .drag_axis, .{ .f32x4 = .{ @floatFromInt(@backingInt(d.axis)), d.rubber_band, d.decay_per_s, stop } });
     try add(staged, idx, .drag_bounds, .{ .f32x4 = .{ nanOr(d.min), nanOr(d.max), nanOr(d.cross_min), nanOr(d.cross_max) } });
     if (d.stops.len > 0) {
         var raw: [8]f32 = @splat(std.math.nan(f32));
@@ -489,8 +489,8 @@ pub fn stageDrag(staged: *descriptor.StagedTree, idx: u32, d: Drag) !void {
 }
 
 pub fn stageLoop(staged: *descriptor.StagedTree, idx: u32, l: Loop) !void {
-    try add(staged, idx, .loop_a, .{ .f32x4 = .{ @floatFromInt(@intFromEnum(l.channel)), l.from, l.to, @max(l.period_ms, 1) } });
-    try add(staged, idx, .loop_b, .{ .f32x4 = .{ @floatFromInt(@intFromEnum(l.wave)), l.offset, 0, 0 } });
+    try add(staged, idx, .loop_a, .{ .f32x4 = .{ @floatFromInt(@backingInt(l.channel)), l.from, l.to, @max(l.period_ms, 1) } });
+    try add(staged, idx, .loop_b, .{ .f32x4 = .{ @floatFromInt(@backingInt(l.wave)), l.offset, 0, 0 } });
 }
 
 pub fn stageScrollMotion(staged: *descriptor.StagedTree, idx: u32, s: ScrollMotion) !void {
@@ -638,7 +638,7 @@ test "poses survive staging, and a path passes through each of them" {
 
 test "a scroll link covers its range and survives staging" {
     const l: ScrollLink = .{ .channel = .opacity, .from = 0, .to = 1, .range = .entry, .ease = .out_quad, .horizontal = true, .decorative = false };
-    const d = decodeScrollLink(.{ 0, l.from, l.to, 1 }, .{ l.start, l.end, @floatFromInt(@intFromEnum(l.ease)), 1 });
+    const d = decodeScrollLink(.{ 0, l.from, l.to, 1 }, .{ l.start, l.end, @floatFromInt(@backingInt(l.ease)), 1 });
     try std.testing.expectEqual(l, d);
     // A 50 long node at 300 in a view 200 long comes in from 100 to 150.
     try std.testing.expectEqual(@as(f32, 0), l.progress(300, 50, 200, 100));
