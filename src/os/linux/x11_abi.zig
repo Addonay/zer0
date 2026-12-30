@@ -559,6 +559,7 @@ pub const X11 = struct {
     XQueryPointer: *const fn (D, Window, *Window, *Window, *c_int, *c_int, *c_int, *c_int, *c_uint) callconv(.c) Bool,
     XWarpPointer: *const fn (D, Window, Window, c_int, c_int, c_uint, c_uint, c_int, c_int) callconv(.c) c_int,
     XGrabPointer: *const fn (D, Window, Bool, c_uint, c_int, c_int, Window, Cursor, Time) callconv(.c) c_int,
+    XChangeActivePointerGrab: *const fn (D, c_uint, Cursor, Time) callconv(.c) c_int,
     XUngrabPointer: *const fn (D, Time) callconv(.c) c_int,
     XDefineCursor: *const fn (D, Window, Cursor) callconv(.c) c_int,
     XFreeCursor: *const fn (D, Cursor) callconv(.c) c_int,

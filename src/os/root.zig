@@ -29,6 +29,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const types = @import("types.zig");
+const payload = @import("payload.zig");
 pub const queue = @import("queue.zig");
 pub const keymap = @import("linux/keymap.zig");
 /// zer0's own D-Bus client, for portals, accessibility and input methods.
@@ -53,6 +54,11 @@ pub const Decorations = types.Decorations;
 pub const ResizeEdge = types.ResizeEdge;
 pub const Cursor = types.Cursor;
 pub const CursorImage = types.CursorImage;
+pub const DataProvider = types.DataProvider;
+pub const DragAction = types.DragAction;
+pub const DragActions = types.DragActions;
+pub const DragOptions = types.DragOptions;
+pub const uriList = payload.uriList;
 pub const Image = types.Image;
 pub const PointerLock = types.PointerLock;
 pub const MouseButton = types.MouseButton;
@@ -127,7 +133,7 @@ pub const Platform = struct {
     /// Modifier state as of the last key or modifier event.
     mods: Modifiers = .{},
     /// Clipboard contents set on the headless backend.
-    headless_clipboard: [2]std.ArrayList(u8) = .{ .empty, .empty },
+    headless_clipboard: [2]?payload.Payload = .{ null, null },
     a11y: ?*Accessibility = null,
     a11y_tried: bool = false,
 
@@ -187,7 +193,7 @@ pub const Platform = struct {
             inline else => |p| p.deinit(),
         }
         self.system.deinit();
-        for (&self.headless_clipboard) |*c| c.deinit(self.allocator);
+        for (&self.headless_clipboard) |*c| if (c.*) |*held| held.deinit();
         self.watched.deinit(self.allocator);
         self.poll_scratch.deinit(self.allocator);
         self.waker.deinit();
@@ -342,6 +348,7 @@ pub const Platform = struct {
             .x11 => |p| win.impl = .{ .x11 = try x11.Window.create(p, win, options) },
         }
         // The backend window cannot fail from here on.
+        win.storeTitle(options.title) catch {};
         if (options.icon.len > 0) win.setIcon(options.icon) catch {};
         return win;
     }
@@ -402,28 +409,30 @@ pub const Platform = struct {
     // ---- clipboard -------------------------------------------------------
 
     /// Offer `items` (one per MIME type) on `target`. The bytes are copied.
+    /// Plain text is offered under every name other clients ask for.
     pub fn setClipboard(self: *Platform, target: ClipboardTarget, items: []const ClipboardItem) !void {
+        return self.setClipboardLazy(target, items, null);
+    }
+
+    /// `setClipboard` where items without bytes are made by `provider` when
+    /// another client pastes them.
+    pub fn setClipboardLazy(self: *Platform, target: ClipboardTarget, items: []const ClipboardItem, provider: ?DataProvider) !void {
+        var fresh: payload.Payload = try .init(self.allocator, items, provider);
         switch (self.impl) {
             .headless => {
-                const buf = &self.headless_clipboard[@backingInt(target)];
-                buf.clearRetainingCapacity();
-                for (items) |it| if (isTextMime(it.mime)) {
-                    try buf.appendSlice(self.allocator, it.bytes);
-                    break;
-                };
+                const held = &self.headless_clipboard[@backingInt(target)];
+                if (held.*) |*old| old.deinit();
+                held.* = fresh;
             },
-            inline else => |p| try p.setClipboard(target, items),
+            inline else => |p| {
+                errdefer fresh.deinit();
+                try p.setClipboard(target, &fresh);
+            },
         }
     }
 
     pub fn setClipboardText(self: *Platform, target: ClipboardTarget, text: []const u8) !void {
-        return self.setClipboard(target, &.{
-            .{ .mime = text_mime, .bytes = text },
-            .{ .mime = "text/plain", .bytes = text },
-            .{ .mime = "UTF8_STRING", .bytes = text },
-            .{ .mime = "STRING", .bytes = text },
-            .{ .mime = "TEXT", .bytes = text },
-        });
+        return self.setClipboard(target, &.{.{ .mime = text_mime, .bytes = text }});
     }
 
     /// Ask for `target`'s contents as `mime`. The answer arrives later as a
@@ -434,8 +443,8 @@ pub const Platform = struct {
         if (self.next_request == 0) self.next_request = 1;
         switch (self.impl) {
             .headless => {
-                const buf = self.headless_clipboard[@backingInt(target)].items;
-                const bytes: ?[]const u8 = if (isTextMime(mime)) self.events.dupe(buf) else null;
+                const held = &self.headless_clipboard[@backingInt(target)];
+                const bytes: ?[]const u8 = if (held.*) |*h| if (h.get(mime)) |b| self.events.dupe(b) else null else null;
                 self.push(.{ .data = .{ .clipboard_data = .{ .request = req, .target = target, .mime = mime, .bytes = bytes } } });
             },
             inline else => |p| p.readClipboard(target, mime, req),
@@ -451,7 +460,7 @@ pub const Platform = struct {
     /// `pump`.
     pub fn clipboardMimes(self: *Platform, target: ClipboardTarget) []const []const u8 {
         return switch (self.impl) {
-            .headless => if (self.headless_clipboard[@backingInt(target)].items.len > 0) &.{text_mime} else &.{},
+            .headless => if (self.headless_clipboard[@backingInt(target)]) |*h| h.mimes.items else &.{},
             inline else => |p| p.clipboardMimes(target),
         };
     }
@@ -496,12 +505,7 @@ pub fn desktopBounds(list: []const Display) LogicalRect {
     return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
 }
 
-pub fn isTextMime(mime: []const u8) bool {
-    return std.mem.startsWith(u8, mime, "text/plain") or
-        std.mem.eql(u8, mime, "UTF8_STRING") or
-        std.mem.eql(u8, mime, "STRING") or
-        std.mem.eql(u8, mime, "TEXT");
-}
+pub const isTextMime = payload.isText;
 
 const headless_displays = [_]Display{.{
     .id = @fromBackingInt(@intCast(1)),
@@ -519,6 +523,10 @@ pub const Window = struct {
     id: WindowId,
     impl: BackendUnion(wayland.Window, x11.Window),
     state: State,
+    title_text: std.ArrayList(u8) = .empty,
+    drop_types: std.ArrayList([]u8) = .empty,
+    /// What the window answers the drag over it.
+    drop_action: DragAction = .copy,
 
     /// Live window state. Backends keep it current; `Platform.push` also
     /// folds every event in, so it is always consistent with the queue.
@@ -566,6 +574,9 @@ pub const Window = struct {
             _ = plat.windows.swapRemove(i);
             break;
         };
+        self.clearDropTypes();
+        self.drop_types.deinit(plat.allocator);
+        self.title_text.deinit(plat.allocator);
         plat.allocator.destroy(self);
     }
 
@@ -621,8 +632,20 @@ pub const Window = struct {
         }
     }
 
-    pub fn setTitle(self: *Window, title: []const u8) void {
-        self.call("setTitle", .{title});
+    pub fn title(self: *const Window) []const u8 {
+        return self.title_text.items;
+    }
+
+    pub fn setTitle(self: *Window, text: []const u8) void {
+        self.storeTitle(text) catch {};
+        self.call("setTitle", .{text});
+        if (self.platform.a11y) |b| b.setTitle(self.id, text) catch {};
+    }
+
+    fn storeTitle(self: *Window, text: []const u8) !void {
+        try self.title_text.ensureTotalCapacity(self.platform.allocator, text.len);
+        self.title_text.clearRetainingCapacity();
+        self.title_text.appendSliceAssumeCapacity(text);
     }
 
     pub fn setSize(self: *Window, size: LogicalSize) void {
@@ -755,6 +778,62 @@ pub const Window = struct {
         self.call("setTextInput", .{state});
     }
 
+    /// Drag data out of the window, to this or any other application. Call it
+    /// while the pointer button that started the drag is down. The window
+    /// gets `.pointer_leave` instead of the button's release, and
+    /// `.drag_finished` at the end; Escape cancels. `error.DragRefused` when
+    /// the system would not start one.
+    pub fn startDrag(self: *Window, options: DragOptions) error{ InvalidImage, OutOfMemory, DragRefused }!void {
+        var copy = options;
+        copy.provider = null;
+        if (options.image) |img| img.check() catch |err| {
+            if (options.provider) |p| if (p.release) |release| release(p.context);
+            return err;
+        };
+        var data: payload.Payload = try .init(self.platform.allocator, options.items, options.provider);
+        errdefer data.deinit();
+        switch (self.impl) {
+            .headless => {
+                data.deinit();
+                self.platform.push(.{ .window = self.id, .data = .{ .drag_finished = .none } });
+            },
+            inline else => |w| try w.startDrag(copy, &data),
+        }
+    }
+
+    /// Types of the application's own that dropped data may come in, most
+    /// wanted first. Files and plain text are always accepted, after these.
+    pub fn setDropTypes(self: *Window, mimes: []const []const u8) !void {
+        const gpa = self.platform.allocator;
+        self.clearDropTypes();
+        try self.drop_types.ensureTotalCapacity(gpa, mimes.len);
+        for (mimes) |m| self.drop_types.appendAssumeCapacity(try gpa.dupe(u8, m));
+    }
+
+    fn clearDropTypes(self: *Window) void {
+        for (self.drop_types.items) |m| self.platform.allocator.free(m);
+        self.drop_types.clearRetainingCapacity();
+    }
+
+    /// Answer the drag over the window: what a drop at this place would do,
+    /// or `none` to refuse it. Each new drag starts out as `copy`.
+    pub fn setDropAction(self: *Window, action: DragAction) void {
+        if (self.drop_action == action) return;
+        self.drop_action = action;
+        self.call("setDropAction", .{action});
+    }
+
+    /// The offered type a drop on this window is read as.
+    pub fn pickDropType(self: *const Window, offered: []const []const u8) ?usize {
+        for (self.drop_types.items) |want| for (offered, 0..) |m, i| {
+            if (std.mem.eql(u8, m, want)) return i;
+        };
+        for ([_][]const u8{types.uri_list_mime} ++ payload.text_aliases) |want| for (offered, 0..) |m, i| {
+            if (std.mem.eql(u8, m, want)) return i;
+        };
+        return null;
+    }
+
     /// Ask for one `.frame` event when the compositor wants the next frame.
     /// Pace animation by drawing on `.frame`.
     pub fn requestFrame(self: *Window) void {
@@ -772,6 +851,8 @@ pub const Window = struct {
 
 test {
     _ = types;
+    _ = payload;
+    _ = @import("image.zig");
     _ = queue;
     _ = keymap;
     _ = sys;

@@ -105,6 +105,13 @@ pub const EventQueue = struct {
         return self.arena.allocator().dupe(u8, bytes) catch null;
     }
 
+    /// Copy a list of strings; short when memory runs out.
+    pub fn dupeList(self: *EventQueue, list: []const []const u8) []const []const u8 {
+        const out = self.arena.allocator().alloc([]const u8, list.len) catch return &.{};
+        for (out, list, 0..) |*dst, s, i| dst.* = self.dupe(s) orelse return out[0..i];
+        return out;
+    }
+
     pub fn payloadAllocator(self: *EventQueue) std.mem.Allocator {
         return self.arena.allocator();
     }

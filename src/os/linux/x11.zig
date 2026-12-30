@@ -7,10 +7,12 @@
 const std = @import("std");
 const os = @import("../root.zig");
 const types = @import("../types.zig");
+const Payload = @import("../payload.zig").Payload;
 const sys = @import("sys.zig");
 const keymap = @import("keymap.zig");
 const abi = @import("x11_abi.zig");
 const clip = @import("x11_clip.zig");
+const drag = @import("x11_drag.zig");
 const x11_display = @import("x11_display.zig");
 
 const Atom = abi.Atom;
@@ -69,6 +71,9 @@ const Atoms = extern struct {
     XdndSelection: Atom,
     XdndTypeList: Atom,
     XdndActionCopy: Atom,
+    XdndActionMove: Atom,
+    XdndActionLink: Atom,
+    XdndProxy: Atom,
     @"Abs Pressure": Atom,
     @"Abs Tilt X": Atom,
     @"Abs Tilt Y": Atom,
@@ -173,6 +178,9 @@ pub const Platform = struct {
     cursors: [@typeInfo(types.Cursor).@"enum".field_names.len]abi.Cursor = @splat(0),
     blank_cursor: abi.Cursor = 0,
     sel: clip.Selections = .{},
+    /// The drag we are the source of.
+    drag: ?drag.Source = null,
+    eat_escape: bool = false,
     monitors: x11_display.Displays,
     pollfds: std.ArrayList(sys.pollfd) = .empty,
 
@@ -310,6 +318,7 @@ pub const Platform = struct {
 
     pub fn deinit(self: *Platform) void {
         const a = self.alloc;
+        drag.cancel(self);
         self.sel.deinit(a);
         for (self.cursors) |c| if (c != 0) {
             _ = self.x.XFreeCursor(self.dpy, c);
@@ -453,7 +462,7 @@ pub const Platform = struct {
         return null;
     }
 
-    fn loadCursor(self: *Platform, c: types.Cursor) abi.Cursor {
+    pub fn loadCursor(self: *Platform, c: types.Cursor) abi.Cursor {
         const slot = &self.cursors[@backingInt(c)];
         if (slot.* != 0) return slot.*;
         if (self.xcursor) |xc| {
@@ -464,6 +473,19 @@ pub const Platform = struct {
         }
         if (slot.* == 0) slot.* = self.x.XCreateFontCursor(self.dpy, fontCursor(c));
         return slot.*;
+    }
+
+    pub fn makeCursor(self: *Platform, cursor: types.CursorImage) error{ OutOfMemory, Unsupported }!abi.Cursor {
+        const xc = self.xcursor orelse return error.Unsupported;
+        const r = try cursor.render(self.alloc, self.scale, 1);
+        defer self.alloc.free(r.pixels);
+        const img = xc.XcursorImageCreate(@intCast(r.width), @intCast(r.height)) orelse return error.OutOfMemory;
+        defer xc.XcursorImageDestroy(img);
+        img.xhot = r.hot_x;
+        img.yhot = r.hot_y;
+        @memcpy(img.pixels[0..r.pixels.len], r.pixels);
+        const made = xc.XcursorImageLoadCursor(self.dpy, img);
+        return if (made == 0) error.Unsupported else made;
     }
 
     fn blankCursor(self: *Platform) abi.Cursor {
@@ -509,6 +531,9 @@ pub const Platform = struct {
         if (self.x.XPending(self.dpy) > 0 or self.framesOwed()) timeout = 0;
         var deadline = self.sel.nextDeadline();
         if (self.finger_stop) |f| deadline = @min(deadline orelse f.deadline, f.deadline);
+        if (self.drag) |d| if (d.deadline) |t| {
+            deadline = @min(deadline orelse t, t);
+        };
         if (deadline) |d| timeout = @min(timeout orelse std.math.maxInt(u64), d -| now);
         self.pollfds.clearRetainingCapacity();
         self.pollfds.append(self.alloc, .{ .fd = self.fd, .events = sys.POLL.IN, .revents = 0 }) catch {};
@@ -526,6 +551,7 @@ pub const Platform = struct {
         }
         const t = sys.nowNs();
         clip.expire(self, t);
+        drag.expire(self, t);
         if (self.finger_stop) |f| if (t >= f.deadline) {
             self.finger_stop = null;
             self.core.push(.{ .window = f.window, .data = .{ .scroll = .{ .source = .finger, .phase = .stop } } });
@@ -546,8 +572,8 @@ pub const Platform = struct {
         return self.monitors.list;
     }
 
-    pub fn setClipboard(self: *Platform, target: types.ClipboardTarget, items: []const types.ClipboardItem) !void {
-        try clip.set(self, target, items);
+    pub fn setClipboard(self: *Platform, target: types.ClipboardTarget, data: *Payload) !void {
+        try clip.set(self, target, data);
         _ = self.x.XFlush(self.dpy);
     }
 
@@ -563,6 +589,7 @@ pub const Platform = struct {
 
     fn dispatch(self: *Platform, ev: *abi.XEvent) void {
         const t = ev.type;
+        if (drag.onEvent(self, ev)) return;
         if (t == abi.GenericEvent) {
             if (ev.cookie.extension == self.xi_opcode and self.x.XGetEventData(self.dpy, &ev.cookie) != 0) {
                 defer self.x.XFreeEventData(self.dpy, &ev.cookie);
@@ -882,6 +909,7 @@ pub const Window = struct {
 
     pub fn destroy(self: *Window) void {
         const p = self.plat;
+        if (p.drag) |d| if (d.window == self.win.id) drag.cancel(p);
         if (self.lock != .none) _ = self.setPointerLock(.none);
         if (self.ic) |ic| p.x.XDestroyIC(ic);
         _ = p.x.XDestroyWindow(p.dpy, self.xwin);
@@ -1045,6 +1073,18 @@ pub const Window = struct {
         const group: c_int = @intCast((e.state >> 13) & 3);
         var sym = p.x.XkbKeycodeToKeysym(p.dpy, code, group, 0);
         if (sym == 0 and group != 0) sym = p.x.XkbKeycodeToKeysym(p.dpy, code, 0, 0);
+        if (sym == 0xff1b) {
+            // Escape ends a drag; the application sees neither half of the key.
+            if (p.drag != null and down) {
+                drag.cancel(p);
+                p.eat_escape = true;
+                return;
+            }
+            if (p.eat_escape) {
+                p.eat_escape = down;
+                return;
+            }
+        }
         const physical = keymap.fromEvdev(e.detail -| 8);
         var mods = modsFromState(e.state);
         applyModifierKey(&mods, sym, down);
@@ -1572,16 +1612,7 @@ pub const Window = struct {
     fn renderCursor(self: *Window) error{ OutOfMemory, Unsupported }!void {
         const p = self.plat;
         const cursor = self.cursor_image orelse return;
-        const xc = p.xcursor orelse return error.Unsupported;
-        const r = try cursor.render(p.alloc, p.scale, 1);
-        defer p.alloc.free(r.pixels);
-        const img = xc.XcursorImageCreate(@intCast(r.width), @intCast(r.height)) orelse return error.OutOfMemory;
-        defer xc.XcursorImageDestroy(img);
-        img.xhot = r.hot_x;
-        img.yhot = r.hot_y;
-        @memcpy(img.pixels[0..r.pixels.len], r.pixels);
-        const made = xc.XcursorImageLoadCursor(p.dpy, img);
-        if (made == 0) return error.Unsupported;
+        const made = try p.makeCursor(cursor);
         if (self.custom_cursor != 0) _ = p.x.XFreeCursor(p.dpy, self.custom_cursor);
         self.custom_cursor = made;
     }
@@ -1699,6 +1730,14 @@ pub const Window = struct {
         defer _ = p.x.XFree(list);
         _ = p.x.XSetICValues(c, "preeditAttributes", list, end);
         if (self.focused) p.x.XSetICFocus(c);
+    }
+
+    pub fn startDrag(self: *Window, options: types.DragOptions, data: *Payload) error{ OutOfMemory, DragRefused }!void {
+        try drag.start(self.plat, self, options, data);
+    }
+
+    pub fn setDropAction(self: *Window, _: types.DragAction) void {
+        clip.sendStatus(self.plat, self);
     }
 
     pub fn requestFrame(self: *Window) void {

@@ -162,14 +162,7 @@ pub const Bridge = struct {
             break :blk .{ w, true };
         };
         win.snapshot = snapshot;
-        if (!std.mem.eql(u8, win.title.items, title)) {
-            win.title.clearRetainingCapacity();
-            try win.title.appendSlice(self.allocator, title);
-            if (!is_new) {
-                var p: PathBuf = undefined;
-                self.emit(win.path(&p), event_object, "PropertyChange", "accessible-name", 0, 0, .{ .str = title });
-            }
-        }
+        if (is_new) try win.title.appendSlice(self.allocator, title) else try self.setTitle(window.id, title);
         try win.spare.build(nodes);
         if (!is_new) try self.findReordered(&win.cur, &win.spare);
         std.mem.swap(Tree, &win.cur, &win.spare);
@@ -179,6 +172,16 @@ pub const Bridge = struct {
             self.emit(win.path(&p), "org.a11y.atspi.Event.Window", "Create", "", 0, 0, .{ .str = title });
             if (window.state.focused) self.windowFocus(window.id, true);
         } else self.emitChanges(win, &win.spare, &win.cur);
+    }
+
+    /// Rename a published window.
+    pub fn setTitle(self: *Bridge, id: types.WindowId, title: []const u8) !void {
+        const win = self.findWin(id) orelse return;
+        if (std.mem.eql(u8, win.title.items, title)) return;
+        win.title.clearRetainingCapacity();
+        try win.title.appendSlice(self.allocator, title);
+        var p: PathBuf = undefined;
+        self.emit(win.path(&p), event_object, "PropertyChange", "accessible-name", 0, 0, .{ .str = title });
     }
 
     /// Report the focused window as active (Window:Activate and

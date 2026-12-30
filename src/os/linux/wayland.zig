@@ -11,10 +11,12 @@
 const std = @import("std");
 const os = @import("../root.zig");
 const types = @import("../types.zig");
+const Payload = @import("../payload.zig").Payload;
 const sys = @import("sys.zig");
 const keymap = @import("keymap.zig");
 const wl = @import("wl_proto.zig");
 const xcursor = @import("wl_cursor.zig");
+const uris = @import("uri_list.zig");
 const wf = @import("wl_frame.zig");
 
 const Event = types.Event;
@@ -113,6 +115,8 @@ pub const Platform = struct {
     xkb_ctx: *wl.XkbContext,
     compose_table: ?*wl.XkbComposeTable = null,
     selections: [2]Selection = .{ .{}, .{} },
+    /// The drag we are the source of.
+    drag: ?DragSource = null,
     reads: std.ArrayList(Read) = .empty,
     writes: std.ArrayList(Write) = .empty,
     cursors: std.ArrayList(CachedCursor) = .empty,
@@ -173,7 +177,8 @@ pub const Platform = struct {
         self.reads.deinit(a);
         for (self.writes.items) |*w| w.deinit(a);
         self.writes.deinit(a);
-        for (&self.selections) |*s| s.clear(self);
+        self.endDrag(.none);
+        for (&self.selections) |*s| s.clear();
         for (self.cursors.items) |cc| wl.destroy(cc.buffer, .destroy);
         self.cursors.deinit(a);
         while (self.seats.pop()) |s| s.destroy();
@@ -364,43 +369,33 @@ pub const Platform = struct {
 
     // ---- clipboard -------------------------------------------------------
 
-    pub fn setClipboard(self: *Platform, target: types.ClipboardTarget, items: []const types.ClipboardItem) !void {
-        const a = self.gpa();
+    /// Takes `data` over.
+    pub fn setClipboard(self: *Platform, target: types.ClipboardTarget, data: *Payload) !void {
         var fresh: Selection = .{};
-        errdefer fresh.clear(self);
-        try fresh.items.ensureTotalCapacity(a, items.len);
-        try fresh.mimes.ensureTotalCapacity(a, items.len);
-        for (items) |it| {
-            const mime = try a.dupeSentinel(u8, it.mime, 0);
-            const bytes = a.dupe(u8, it.bytes) catch |err| {
-                a.free(mime);
-                return err;
-            };
-            fresh.items.appendAssumeCapacity(.{ .mime = mime, .bytes = bytes });
-            fresh.mimes.appendAssumeCapacity(mime);
-        }
-        fresh.owned = items.len > 0;
-        if (fresh.owned) switch (target) {
-            .clipboard => if (self.g.data_devices) |m| if (wl.create(m, .create_data_source, .{})) |src| {
-                fresh.source = .{ .data = src };
-                self.offerAll(src, &fresh);
-            },
-            .primary => if (self.g.primary) |m| if (wl.create(m, .create_source, .{})) |src| {
-                fresh.source = .{ .primary = src };
-                self.offerAll(src, &fresh);
-            },
-        };
+        if (data.mimes.items.len > 0) {
+            fresh.payload = data.*;
+            switch (target) {
+                .clipboard => if (self.g.data_devices) |m| if (wl.create(m, .create_data_source, .{})) |src| {
+                    fresh.source = .{ .data = src };
+                    self.offerAll(src, data);
+                },
+                .primary => if (self.g.primary) |m| if (wl.create(m, .create_source, .{})) |src| {
+                    fresh.source = .{ .primary = src };
+                    self.offerAll(src, data);
+                },
+            }
+        } else data.deinit();
         // Hand over before freeing the old source so the selection never lapses.
         const sel = &self.selections[@backingInt(target)];
         var old = sel.*;
         sel.* = fresh;
         self.bindSelection(target);
-        old.clear(self);
+        old.clear();
     }
 
-    fn offerAll(self: *Platform, src: anytype, sel: *const Selection) void {
+    fn offerAll(self: *Platform, src: anytype, data: *const Payload) void {
         wl.listen(src, self, onSource);
-        for (sel.mimes.items) |mime| wl.call(src, .offer, .{z(mime)});
+        for (data.mimes.items) |mime| wl.call(src, .offer, .{z(mime)});
     }
 
     fn bindSelection(self: *Platform, target: types.ClipboardTarget) void {
@@ -418,19 +413,43 @@ pub const Platform = struct {
     }
 
     fn onSource(self: *Platform, src: anytype, ev: anytype, a: [*]Arg) void {
+        if (@TypeOf(src) == *wl.wl_data_source.Object) if (self.drag) |*d| if (d.source == src) return self.onDragSource(d, ev, a);
         const target: types.ClipboardTarget = if (@TypeOf(src) == *wl.wl_data_source.Object) .clipboard else .primary;
         const sel = &self.selections[@backingInt(target)];
         const current = sel.source != null and wl.proxy(src) == sel.source.?.proxy();
         if (ev == .send) {
             const fd = a[1].h;
-            const item = sel.find(wl.str(a[0])) orelse return sys.closeFd(fd);
             if (!current) return sys.closeFd(fd);
-            self.serve(fd, item.bytes);
+            self.serve(fd, sel.payload.?.get(wl.str(a[0])) orelse return sys.closeFd(fd));
         } else if (ev == .cancelled and current) {
-            sel.clear(self);
+            sel.clear();
             sel.cancel_reported = true;
             self.core.push(.{ .data = .{ .clipboard_changed = target } });
         }
+    }
+
+    fn onDragSource(self: *Platform, d: *DragSource, ev: wl.wl_data_source.Ev, a: [*]Arg) void {
+        switch (ev) {
+            .send => self.serve(a[1].h, d.payload.get(wl.str(a[0])) orelse return sys.closeFd(a[1].h)),
+            .action => d.action = switch (a[0].u) {
+                1 => .copy,
+                2 => .move,
+                else => .none,
+            },
+            .cancelled => self.endDrag(.none),
+            .dnd_finished => self.endDrag(d.action),
+            .target, .dnd_drop_performed => {},
+        }
+    }
+
+    fn endDrag(self: *Platform, action: types.DragAction) void {
+        var d = self.drag orelse return;
+        self.drag = null;
+        d.payload.deinit();
+        wl.destroy(d.source, .destroy);
+        if (d.icon) |s| wl.destroy(s, .destroy);
+        if (d.icon_buffer) |b| wl.destroy(b, .destroy);
+        self.core.push(.{ .window = d.window, .data = .{ .drag_finished = action } });
     }
 
     /// Write a selection to a receiving client without ever blocking: what
@@ -451,19 +470,19 @@ pub const Platform = struct {
         if (self.readFromOffer(target, mime, request)) return;
         const sel = &self.selections[@backingInt(target)];
         const ev = &self.core.events;
-        const item = if (sel.owned) sel.find(mime) else null;
+        const bytes = if (sel.payload) |*held| held.get(mime) else null;
         self.core.push(.{ .data = .{ .clipboard_data = .{
             .request = request,
             .target = target,
             .mime = ev.dupe(mime) orelse "",
-            .bytes = if (item) |it| ev.dupe(it.bytes) else null,
+            .bytes = if (bytes) |b| ev.dupe(b) else null,
         } } });
     }
 
     /// Start reading another client's selection; false when it must be
     /// answered at once (our own selection, nothing offered, no such type).
     fn readFromOffer(self: *Platform, target: types.ClipboardTarget, mime: []const u8, request: u32) bool {
-        if (self.selections[@backingInt(target)].owned) return false;
+        if (self.selections[@backingInt(target)].payload != null) return false;
         const seat = self.activeSeat() orelse return false;
         const offer = seat.selection[@backingInt(target)] orelse return false;
         const have = offer.match(mime) orelse return false;
@@ -490,7 +509,7 @@ pub const Platform = struct {
 
     pub fn clipboardMimes(self: *Platform, target: types.ClipboardTarget) []const []const u8 {
         const sel = &self.selections[@backingInt(target)];
-        if (sel.owned) return sel.mimes.items;
+        if (sel.payload) |*held| return held.mimes.items;
         const seat = self.activeSeat() orelse return &.{};
         const offer = seat.selection[@backingInt(target)] orelse return &.{};
         return offer.mimes.items;
@@ -571,10 +590,9 @@ fn writeNoSigpipe(fd: sys.fd_t, bytes: []const u8) isize {
     return @intCast(off);
 }
 
+/// A selection we own.
 const Selection = struct {
-    owned: bool = false,
-    items: std.ArrayList(types.ClipboardItem) = .empty,
-    mimes: std.ArrayList([]const u8) = .empty,
+    payload: ?Payload = null,
     source: ?Source = null,
     /// No serial yet: set the selection on the next input event.
     pending_bind: bool = false,
@@ -592,25 +610,24 @@ const Selection = struct {
         }
     };
 
-    fn find(self: *const Selection, mime: []const u8) ?types.ClipboardItem {
-        for (self.items.items) |it| if (std.mem.eql(u8, it.mime, mime)) return it;
-        if (os.isTextMime(mime)) for (self.items.items) |it| if (os.isTextMime(it.mime)) return it;
-        return null;
-    }
-
-    fn clear(self: *Selection, plat: *Platform) void {
-        const a = plat.gpa();
+    fn clear(self: *Selection) void {
         if (self.source) |s| switch (s) {
             inline else => |o| drop(o),
         };
-        for (self.items.items) |it| {
-            freeZ(a, it.mime);
-            a.free(it.bytes);
-        }
-        self.items.deinit(a);
-        self.mimes.deinit(a);
+        if (self.payload) |*held| held.deinit();
         self.* = .{};
     }
+};
+
+/// A drag from one of our windows. The compositor moves the icon and picks
+/// the action; we answer `send`.
+const DragSource = struct {
+    window: types.WindowId,
+    payload: Payload,
+    source: *wl.wl_data_source.Object,
+    icon: ?*wl.wl_surface.Object = null,
+    icon_buffer: ?*wl.wl_buffer.Object = null,
+    action: types.DragAction = .none,
 };
 
 /// A selection or drag offered by another client, or our own echoed back.
@@ -621,6 +638,8 @@ const Offer = struct {
         primary: *wl.zwp_primary_selection_offer_v1.Object,
     },
     mimes: std.ArrayList([]const u8) = .empty,
+    /// The drag action the compositor settled on.
+    action: types.DragAction = .none,
 
     fn create(plat: *Platform, obj: anytype) ?*Offer {
         const o = plat.gpa().create(Offer) catch {
@@ -633,6 +652,10 @@ const Offer = struct {
     }
 
     fn onOffer(self: *Offer, _: anytype, ev: anytype, a: [*]Arg) void {
+        if (@TypeOf(ev) == wl.wl_data_offer.Ev and ev == .action) {
+            self.action = if (a[0].u == 2) .move else if (a[0].u == 1) .copy else .none;
+            return;
+        }
         if (ev != .offer) return;
         const copy = self.plat.gpa().dupeSentinel(u8, wl.str(a[0]), 0) catch return;
         self.mimes.append(self.plat.gpa(), copy) catch self.plat.gpa().free(copy);
@@ -677,7 +700,7 @@ const Read = struct {
 
     const Kind = union(enum) {
         clip: struct { request: u32, target: types.ClipboardTarget, mime: []u8 },
-        drop: struct { window: types.WindowId, offer: *Offer, x: f32, y: f32, uris: bool },
+        drop: struct { window: types.WindowId, offer: *Offer, x: f32, y: f32, mime: []const u8 },
     };
 
     /// Returns true once the read is over and its event pushed.
@@ -693,10 +716,16 @@ const Read = struct {
                 .bytes = if (ready) ev.dupe(self.data.items) else null,
             } } }),
             .drop => |d| {
-                var drop_ev: types.DropEvent = .{ .phase = .drop, .x = d.x, .y = d.y };
-                if (ready and d.uris) {
-                    drop_ev.paths = uriListToPaths(ev.payloadAllocator(), self.data.items);
-                } else if (ready) drop_ev.text = ev.dupe(self.data.items);
+                var drop_ev: types.DropEvent = .{ .phase = .drop, .x = d.x, .y = d.y, .mime = ev.dupe(d.mime) orelse "" };
+                if (ready) {
+                    drop_ev.action = d.offer.action;
+                    drop_ev.bytes = ev.dupe(self.data.items);
+                    if (std.mem.eql(u8, d.mime, types.uri_list_mime)) {
+                        const list = uris.parse(ev.payloadAllocator(), self.data.items) catch uris.List{};
+                        drop_ev.paths = list.paths;
+                        drop_ev.text = list.text;
+                    } else if (os.isTextMime(d.mime)) drop_ev.text = drop_ev.bytes;
+                }
                 plat.core.push(.{ .window = d.window, .data = .{ .drop = drop_ev } });
                 if (ready) switch (d.offer.obj) {
                     .data => |o| if (wl.version(o) >= 3) wl.call(o, .finish, .{}),
@@ -737,37 +766,6 @@ const Write = struct {
         a.free(self.bytes);
     }
 };
-
-/// Decode a text/uri-list into local paths, in the event arena.
-fn uriListToPaths(arena: std.mem.Allocator, list: []const u8) []const []const u8 {
-    var paths: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, list, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0 or line[0] == '#' or !std.mem.startsWith(u8, line, "file://")) continue;
-        const rest = line["file://".len..];
-        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse continue;
-        const buf = arena.alloc(u8, rest.len - slash) catch break;
-        paths.append(arena, percentDecode(buf, rest[slash..])) catch break;
-    }
-    return paths.items;
-}
-
-fn percentDecode(out: []u8, s: []const u8) []u8 {
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        out[n] = s[i];
-        if (s[i] == '%' and i + 2 < s.len) {
-            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |b| {
-                out[n] = b;
-                i += 2;
-            } else |_| {}
-        }
-        n += 1;
-    }
-    return out[0..n];
-}
 
 const Output = struct {
     plat: *Platform,
@@ -972,7 +970,7 @@ const Seat = struct {
 
     fresh_offer: ?*Offer = null,
     selection: [2]?*Offer = .{ null, null },
-    dnd: struct { offer: ?*Offer = null, win: ?*Window = null, x: f32 = 0, y: f32 = 0, mime: ?[:0]const u8 = null } = .{},
+    dnd: struct { offer: ?*Offer = null, win: ?*Window = null, x: f32 = 0, y: f32 = 0, mime: ?[:0]const u8 = null, serial: u32 = 0 } = .{},
 
     tools: std.ArrayList(*Tool) = .empty,
     next_pen: u32 = 1,
@@ -1596,13 +1594,15 @@ const Seat = struct {
                 const serial = a[0].u;
                 self.dnd = .{ .offer = self.claim(a[4].o), .win = self.plat.windowFor(a[1].o), .x = wl.fixed(a[2]), .y = wl.fixed(a[3]) };
                 const offer = self.dnd.offer orelse return;
+                self.dnd.serial = serial;
                 const o = offer.obj.data;
                 const w = self.dnd.win orelse return wl.call(o, .accept, .{ serial, null });
-                const mime = if (!w.accept_drops) null else offer.has(types.uri_list_mime) orelse offer.match(types.text_mime);
-                self.dnd.mime = mime;
-                wl.call(o, .accept, .{ serial, mime });
-                if (wl.version(o) >= 3) wl.call(o, .set_actions, .{ @intFromBool(mime != null), 1 });
-                if (mime != null) w.push(.{ .drop = .{ .phase = .enter, .x = self.dnd.x, .y = self.dnd.y } });
+                if (w.accept_drops) if (w.win.pickDropType(offer.mimes.items)) |i| {
+                    self.dnd.mime = z(offer.mimes.items[i]);
+                };
+                w.win.drop_action = .copy;
+                self.answerDrag(.copy);
+                if (self.dnd.mime != null) w.push(.{ .drop = .{ .phase = .enter, .x = self.dnd.x, .y = self.dnd.y, .mimes = self.plat.core.events.dupeList(offer.mimes.items) } });
             },
             .motion => {
                 self.dnd.x = wl.fixed(a[1]);
@@ -1617,14 +1617,29 @@ const Seat = struct {
                 const offer = self.dnd.offer orelse return;
                 const w = self.dnd.win orelse return;
                 const mime = self.dnd.mime orelse return;
-                const uris = std.mem.eql(u8, mime, types.uri_list_mime);
                 // The read owns the offer now; the `leave` that follows is no cancel.
-                if (self.plat.startRead(offer, mime, .{ .drop = .{ .window = w.win.id, .offer = offer, .x = self.dnd.x, .y = self.dnd.y, .uris = uris } })) {
+                if (self.plat.startRead(offer, mime, .{ .drop = .{ .window = w.win.id, .offer = offer, .x = self.dnd.x, .y = self.dnd.y, .mime = mime } })) {
                     self.dnd = .{};
                 } else self.endDrag();
             },
             else => {},
         }
+    }
+
+    /// Tell the source what a drop here would do.
+    fn answerDrag(self: *Seat, action: types.DragAction) void {
+        const offer = self.dnd.offer orelse return;
+        const o = offer.obj.data;
+        const mime = if (action == .none) null else self.dnd.mime;
+        wl.call(o, .accept, .{ self.dnd.serial, mime });
+        if (wl.version(o) < 3) {
+            offer.action = if (mime == null) .none else .copy;
+            return;
+        }
+        // Prefer the action asked for, but let the source fall back to a copy.
+        if (mime == null) return wl.call(o, .set_actions, .{ 0, 0 });
+        if (action == .move) return wl.call(o, .set_actions, .{ 1 | 2, 2 });
+        wl.call(o, .set_actions, .{ 1, 1 });
     }
 
     fn endDrag(self: *Seat) void {
@@ -1982,6 +1997,7 @@ pub const Window = struct {
 
     pub fn destroy(self: *Window) void {
         const plat = self.plat;
+        if (plat.drag) |d| if (d.window == self.win.id) plat.endDrag(.none);
         for (plat.seats.items) |s| {
             if (s.ti_focus == self and s.ti_enabled) s.sendTextInput(null);
             s.forget(self);
@@ -2646,6 +2662,45 @@ pub const Window = struct {
         for (self.plat.seats.items) |s| if (s.ti_focus == self) s.sendTextInput(self.text_input);
     }
 
+    pub fn startDrag(self: *Window, options: types.DragOptions, data: *Payload) error{ OutOfMemory, DragRefused }!void {
+        const plat = self.plat;
+        const m = plat.g.data_devices orelse return error.DragRefused;
+        const seat = plat.activeSeat() orelse return error.DragRefused;
+        const dev = seat.data_device orelse return error.DragRefused;
+        plat.endDrag(.none);
+        var image: ?types.CursorImage.Rendered = null;
+        const scale_int = self.cursorScale();
+        if (options.image) |img| image = try img.render(plat.gpa(), @floatFromInt(scale_int), scale_int);
+        defer if (image) |r| plat.gpa().free(r.pixels);
+        const source = wl.create(m, .create_data_source, .{}) orelse return error.DragRefused;
+        plat.offerAll(source, data);
+        // The protocol has no link action.
+        if (wl.version(source) >= 3) wl.call(source, .set_actions, .{@as(u32, @intFromBool(options.actions.copy)) | @as(u32, @intFromBool(options.actions.move)) << 1});
+        plat.drag = .{ .window = self.win.id, .payload = data.*, .source = source };
+        const d = &plat.drag.?;
+        if (image) |r| {
+            d.icon_buffer = plat.pixelBuffer(r.pixels, r.width, r.height);
+            if (d.icon_buffer != null) d.icon = wl.create(plat.g.compositor.?, .create_surface, .{});
+        }
+        wl.call(dev, .start_drag, .{ source, self.surface, d.icon, plat.serial });
+        if (d.icon) |surf| {
+            const r = image.?;
+            const dx = -@as(i32, @intCast(r.hot_x / scale_int));
+            const dy = -@as(i32, @intCast(r.hot_y / scale_int));
+            const old = wl.version(surf) < 5;
+            wl.call(surf, .set_buffer_scale, .{scale_int});
+            wl.call(surf, .attach, .{ d.icon_buffer, if (old) dx else 0, if (old) dy else 0 });
+            if (!old) wl.call(surf, .offset, .{ dx, dy });
+            wl.call(surf, .damage, .{ 0, 0, std.math.maxInt(i32), std.math.maxInt(i32) });
+            wl.call(surf, .commit, .{});
+        }
+        _ = wl.c.wl_display_flush(plat.display);
+    }
+
+    pub fn setDropAction(self: *Window, action: types.DragAction) void {
+        for (self.plat.seats.items) |s| if (s.dnd.win == self) s.answerDrag(action);
+    }
+
     pub fn setParent(self: *Window, parent: ?*os.Window) void {
         self.parent = if (parent) |pw| switch (pw.impl) {
             .wayland => |w| w,
@@ -2663,15 +2718,6 @@ test {
     _ = wl;
     _ = xcursor;
     _ = wf;
-}
-
-test "uri lists decode to local paths" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const paths = uriListToPaths(arena.allocator(), "# comment\r\nfile:///home/me/My%20File.txt\r\nhttps://x.org/a\r\nfile://localhost/tmp/a%2Fb%zz\r\n");
-    try std.testing.expectEqual(@as(usize, 2), paths.len);
-    try std.testing.expectEqualStrings("/home/me/My File.txt", paths[0]);
-    try std.testing.expectEqualStrings("/tmp/a/b%zz", paths[1]);
 }
 
 test "cursor shapes follow the protocol order" {

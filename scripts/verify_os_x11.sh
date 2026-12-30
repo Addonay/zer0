@@ -67,6 +67,46 @@ probe "$TMP/hide.log" 1400 --hide-show
 finish
 check "setVisible hides and shows the window again" bash -c "grep '^event visible' $TMP/hide.log | tr '\n' ' ' | grep -q 'visible true event visible false event visible true'"
 
+# ---- dragging out of the window ----------------------------------------------
+# drag_out LOG TARGET-ACTION PROBE-ARGS...: press in the probe, move over a
+# foreign drop target at 600,0, release.
+drag_out() {
+    local log="$1" answer="$2"; shift 2
+    "$CLIENT" target "$answer" >"$log.target" &
+    local target=$!
+    probe "$log" 2500 --drag-source "$@"
+    xdotool mousemove --window "$WIN" 100 100 mousedown 1; sleep 0.15
+    xdotool mousemove 500 100; sleep 0.05; xdotool mousemove 650 50; sleep 0.05; xdotool mousemove 660 60; sleep 0.15
+    "$CLIENT" cursor "$WIN" >"$log.cursor"
+    xdotool mouseup 1
+    wait $target
+    finish
+}
+drag_out "$TMP/dragout.log" copy
+check "drag out: a foreign window gets the types, the position and the data" bash -c "grep -q '^enter v5 more=1 first=text/uri-list' $TMP/dragout.log.target && grep -q '^position 660,60 XdndActionCopy' $TMP/dragout.log.target && grep -q '^data file:///tmp/zer0%20drag.txt' $TMP/dragout.log.target"
+check "drag out: finished with the action, provider released, image shown" bash -c "grep -q '^event drag_finished copy' $TMP/dragout.log && grep -q '^release' $TMP/dragout.log && ! grep -q '^provide' $TMP/dragout.log && grep -q 'cursor 16x16 hot 4,4 pixel ffff0000' $TMP/dragout.log.cursor"
+drag_out "$TMP/dragmove.log" move --drag-move
+check "drag out: move" bash -c "grep -q '^position 660,60 XdndActionMove' $TMP/dragmove.log.target && grep -q '^event drag_finished move' $TMP/dragmove.log"
+drag_out "$TMP/dragno.log" none
+check "drag out: refused" bash -c "grep -q '^leave' $TMP/dragno.log.target && grep -q '^event drag_finished none' $TMP/dragno.log"
+probe "$TMP/dragself.log" 1800 --drag-source --drop-custom --drop-action move --drag-move
+xdotool mousemove --window "$WIN" 100 100 mousedown 1; sleep 0.1
+xdotool mousemove --window "$WIN" 200 150; sleep 0.1; xdotool mousemove --window "$WIN" 210 160; sleep 0.1; xdotool mouseup 1
+finish
+check "drag inside the window: own type, made on request, moved" bash -c "grep -q '^event drop drop 210.0,160.0 as application/x-zer0 23 bytes action move' $TMP/dragself.log && grep -q '^event drag_finished move' $TMP/dragself.log && test \$(grep -c '^provide' $TMP/dragself.log) -eq 1"
+probe "$TMP/dragesc.log" 1500 --drag-source
+xdotool windowfocus "$WIN" mousemove --window "$WIN" 100 100 mousedown 1; sleep 0.1
+xdotool mousemove 700 400; sleep 0.05; xdotool key Escape; sleep 0.05; xdotool mouseup 1
+finish
+check "Escape cancels a drag" bash -c "grep -q '^event drag_finished none' $TMP/dragesc.log && ! grep -q 'key escape' $TMP/dragesc.log"
+"$PROBE" --backend x11 --ms 1500 --clip-lazy >"$TMP/lazy.log" 2>&1 & sleep 0.6
+xclip -selection clipboard -o >"$TMP/lazy1.txt"; xclip -selection clipboard -o >"$TMP/lazy2.txt"
+xclip -selection clipboard -o -t application/x-zer0 >"$TMP/lazy3.txt"
+echo other | xclip -selection clipboard -i
+wait $!
+finish
+check "lazy clipboard: made once per type, released when replaced" bash -c "grep -qx 'made text/plain;charset=utf-8' $TMP/lazy1.txt && cmp $TMP/lazy1.txt $TMP/lazy2.txt && grep -qx 'made application/x-zer0' $TMP/lazy3.txt && test \$(grep -c '^provide' $TMP/lazy.log) -eq 2 && grep -A1 -B3 '^release' $TMP/lazy.log | grep -q 'clipboard_changed'"
+
 probe "$TMP/wm.log" 1500
 xdotool windowsize --sync "$WIN" 600 400
 xdotool windowmove --sync "$WIN" 100 50

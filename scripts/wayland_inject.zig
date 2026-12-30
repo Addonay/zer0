@@ -2,7 +2,7 @@
 //! wire layer: a wlr virtual pointer, a text-input-v3 input method and a
 //! drag source, which a headless compositor otherwise lacks.
 //!
-//!   wayland_inject pointer CMD...       move X Y | rel DX DY | click | dclick | right | wheel N | finger DY
+//!   wayland_inject pointer CMD...       move X Y | rel DX DY | click | dclick | right | down | up | wheel N | finger DY
 //!   wayland_inject ime PREEDIT COMMIT   answer the first activation, then exit
 //!   wayland_inject drag URI X Y         open a window, drag URI from it and drop at X Y
 //!   wayland_inject stall MS             own the clipboard for MS but never answer reads
@@ -146,6 +146,9 @@ pub fn main(init: std.process.Init) !void {
                     _ = wl.c.wl_display_flush(d);
                     sleepMs(30);
                 }
+            } else if (std.mem.eql(u8, cmd, "down") or std.mem.eql(u8, cmd, "up")) {
+                wl.call(vp, .button, .{ t, 0x110, @intFromBool(cmd[0] == 'd') });
+                wl.call(vp, .frame, .{});
             } else if (std.mem.eql(u8, cmd, "wheel")) {
                 const n = try int(&args, i32);
                 wl.call(vp, .axis_source, .{0});

@@ -5,8 +5,10 @@
 const std = @import("std");
 const types = @import("../types.zig");
 const os = @import("../root.zig");
+const Payload = @import("../payload.zig").Payload;
 const sys = @import("sys.zig");
 const abi = @import("x11_abi.zig");
+const uris = @import("uri_list.zig");
 const x11 = @import("x11.zig");
 
 const Atom = abi.Atom;
@@ -16,40 +18,29 @@ const timeout_ns = 2 * std.time.ns_per_s;
 /// Selection slots: the two clipboard targets and the XDND selection.
 pub const Slot = enum(u2) { clipboard, primary, dnd };
 
-const Offer = struct { atom: Atom, mime: []const u8, blob: usize };
-
+/// A selection we own. `atoms[i]` names `payload.mimes[i]`.
 const Owned = struct {
-    offers: std.ArrayList(Offer) = .empty,
-    blobs: std.ArrayList([]u8) = .empty,
-    mimes: std.ArrayList([]const u8) = .empty,
+    payload: ?Payload = null,
+    atoms: std.ArrayList(Atom) = .empty,
     time: abi.Time = 0,
-    active: bool = false,
 
-    fn clear(o: *Owned, a: std.mem.Allocator) void {
-        for (o.offers.items) |f| a.free(f.mime);
-        for (o.blobs.items) |b| a.free(b);
-        o.offers.clearRetainingCapacity();
-        o.blobs.clearRetainingCapacity();
-        o.mimes.clearRetainingCapacity();
-        o.active = false;
+    fn clear(o: *Owned) void {
+        if (o.payload) |*held| held.deinit();
+        o.payload = null;
+        o.atoms.clearRetainingCapacity();
     }
 
-    fn deinit(o: *Owned, a: std.mem.Allocator) void {
-        o.clear(a);
-        o.offers.deinit(a);
-        o.blobs.deinit(a);
-        o.mimes.deinit(a);
+    fn take(o: *Owned, p: *x11.Platform, data: *Payload) !void {
+        try o.atoms.ensureTotalCapacity(p.alloc, data.mimes.items.len);
+        o.clear();
+        for (data.mimes.items) |m| o.atoms.appendAssumeCapacity(p.intern(m));
+        o.payload = data.*;
+        o.time = p.last_time;
     }
 
-    fn byAtom(o: *const Owned, atom: Atom) ?[]const u8 {
-        for (o.offers.items) |f| if (f.atom == atom) return o.blobs.items[f.blob];
-        return null;
-    }
-
-    fn byMime(o: *const Owned, mime: []const u8) ?[]const u8 {
-        for (o.offers.items) |f| if (std.mem.eql(u8, f.mime, mime)) return o.blobs.items[f.blob];
-        if (os.isTextMime(mime)) for (o.offers.items) |f| if (os.isTextMime(f.mime)) return o.blobs.items[f.blob];
-        return null;
+    fn byAtom(o: *Owned, atom: Atom) ?[]const u8 {
+        const i = std.mem.indexOfScalar(Atom, o.atoms.items, atom) orelse return null;
+        return o.payload.?.bytes(i);
     }
 };
 
@@ -68,7 +59,10 @@ const Read = struct {
 /// An outgoing INCR transfer to another client.
 const Send = struct { requestor: XWindow, property: Atom, type: Atom, bytes: []u8, offset: usize = 0, deadline: u64 };
 
+/// A drag from another client over one of our windows.
 const Drag = struct {
+    /// The offered types and their atoms.
+    mimes: std.ArrayList([]const u8) = .empty,
     source: XWindow = 0,
     window: types.WindowId = .none,
     xwin: XWindow = 0,
@@ -78,10 +72,16 @@ const Drag = struct {
     x: f32 = 0,
     y: f32 = 0,
     entered: bool = false,
+
+    fn clear(d: *Drag, a: std.mem.Allocator) void {
+        freeNames(a, &d.mimes);
+        d.* = .{ .mimes = d.mimes };
+    }
 };
 
 pub const Selections = struct {
-    owned: [2]Owned = .{ .{}, .{} },
+    /// Indexed by `Slot`; the last one is our own drag.
+    owned: [3]Owned = .{ .{}, .{}, .{} },
     /// TARGETS of the current foreign owner, as MIME names.
     foreign: [2]std.ArrayList([]const u8) = .{ .empty, .empty },
     reads: std.ArrayList(Read) = .empty,
@@ -91,7 +91,12 @@ pub const Selections = struct {
     chunk: usize = 64 * 1024,
 
     pub fn deinit(self: *Selections, a: std.mem.Allocator) void {
-        for (&self.owned) |*o| o.deinit(a);
+        for (&self.owned) |*o| {
+            o.clear();
+            o.atoms.deinit(a);
+        }
+        self.drag.clear(a);
+        self.drag.mimes.deinit(a);
         for (&self.foreign) |*f| {
             freeNames(a, f);
             f.deinit(a);
@@ -157,40 +162,26 @@ fn readAtom(p: *x11.Platform, mime: []const u8) Atom {
 
 // ---- owning ----------------------------------------------------------------
 
-const text_aliases = [_][]const u8{ types.text_mime, "text/plain", "UTF8_STRING", "STRING", "TEXT" };
-
-pub fn set(p: *x11.Platform, target: types.ClipboardTarget, items: []const types.ClipboardItem) !void {
-    const a = p.alloc;
-    const o = &p.sel.owned[@backingInt(target)];
-    o.clear(a);
-    errdefer o.clear(a);
-    var text_blob: ?usize = null;
-    for (items, 0..) |it, i| {
-        // Items that share one buffer (text aliases) share one copy.
-        const blob = for (items[0..i], 0..) |prev, j| {
-            if (prev.bytes.ptr == it.bytes.ptr and prev.bytes.len == it.bytes.len) break o.offers.items[j].blob;
-        } else blk: {
-            try o.blobs.append(a, try a.dupe(u8, it.bytes));
-            break :blk o.blobs.items.len - 1;
-        };
-        try addOffer(p, o, it.mime, blob);
-        if (text_blob == null and os.isTextMime(it.mime)) text_blob = blob;
-    }
-    if (text_blob) |b| for (text_aliases) |m| {
-        if (o.byAtom(p.intern(m)) == null) try addOffer(p, o, m, b);
-    };
-    o.time = p.last_time;
+/// Takes `data` over on success.
+pub fn set(p: *x11.Platform, target: types.ClipboardTarget, data: *Payload) !void {
     const sel = selAtom(p, slotFor(target));
-    _ = p.x.XSetSelectionOwner(p.dpy, sel, p.helper, o.time);
+    _ = p.x.XSetSelectionOwner(p.dpy, sel, p.helper, p.last_time);
     if (p.x.XGetSelectionOwner(p.dpy, sel) != p.helper) return error.ClipboardRefused;
-    o.active = true;
+    try p.sel.owned[@backingInt(target)].take(p, data);
 }
 
-fn addOffer(p: *x11.Platform, o: *Owned, mime: []const u8, blob: usize) !void {
-    const m = try p.alloc.dupe(u8, mime);
-    errdefer p.alloc.free(m);
-    try o.offers.append(p.alloc, .{ .atom = p.intern(mime), .mime = m, .blob = blob });
-    try o.mimes.append(p.alloc, m);
+/// Own the drag selection and list its types. Takes `data` over on success.
+pub fn offerDrag(p: *x11.Platform, data: *Payload) !void {
+    _ = p.x.XSetSelectionOwner(p.dpy, p.atoms.XdndSelection, p.helper, p.last_time);
+    if (p.x.XGetSelectionOwner(p.dpy, p.atoms.XdndSelection) != p.helper) return error.DragRefused;
+    const o = &p.sel.owned[@backingInt(Slot.dnd)];
+    try o.take(p, data);
+    p.setProp32(p.helper, p.atoms.XdndTypeList, abi.XA.ATOM, o.atoms.items);
+}
+
+pub fn endDrag(p: *x11.Platform) void {
+    p.sel.owned[@backingInt(Slot.dnd)].clear();
+    _ = p.x.XDeleteProperty(p.dpy, p.helper, p.atoms.XdndTypeList);
 }
 
 pub fn onRequest(p: *x11.Platform, req: *const abi.SelectionRequestEvent) void {
@@ -203,22 +194,21 @@ pub fn onRequest(p: *x11.Platform, req: *const abi.SelectionRequestEvent) void {
         .time = req.time,
     } };
     const slot = slotOf(p, req.selection) orelse return;
-    if (slot == .dnd) return;
     const o = &p.sel.owned[@backingInt(slot)];
-    if (o.active and (req.time == abi.CurrentTime or req.time >= o.time)) {
+    if (o.payload != null and (req.time == abi.CurrentTime or req.time >= o.time)) {
         const prop = if (req.property == abi.None) req.target else req.property;
         if (serve(p, o, req.requestor, req.target, prop, true)) reply.selection.property = prop;
     }
     _ = p.x.XSendEvent(p.dpy, req.requestor, 0, 0, &reply);
 }
 
-fn serve(p: *x11.Platform, o: *const Owned, requestor: XWindow, target: Atom, prop: Atom, allow_multiple: bool) bool {
+fn serve(p: *x11.Platform, o: *Owned, requestor: XWindow, target: Atom, prop: Atom, allow_multiple: bool) bool {
     const at = &p.atoms;
     if (target == at.TARGETS) {
         var list: std.ArrayList(c_ulong) = .empty;
         defer list.deinit(p.alloc);
         list.appendSlice(p.alloc, &.{ at.TARGETS, at.TIMESTAMP, at.MULTIPLE }) catch return false;
-        for (o.offers.items) |f| list.append(p.alloc, f.atom) catch return false;
+        list.appendSlice(p.alloc, o.atoms.items) catch return false;
         p.setProp32(requestor, prop, abi.XA.ATOM, list.items);
     } else if (target == at.TIMESTAMP) {
         p.setProp32(requestor, prop, abi.XA.INTEGER, &.{o.time});
@@ -270,7 +260,7 @@ pub fn onRequestorProperty(p: *x11.Platform, ev: *const abi.PropertyEvent) void 
 pub fn onClear(p: *x11.Platform, selection: Atom) void {
     const slot = slotOf(p, selection) orelse return;
     if (slot == .dnd) return;
-    p.sel.owned[@backingInt(slot)].clear(p.alloc);
+    p.sel.owned[@backingInt(slot)].clear();
     if (p.fixes == null) changed(p, slot);
 }
 
@@ -278,7 +268,7 @@ pub fn onClear(p: *x11.Platform, selection: Atom) void {
 pub fn onOwnerChange(p: *x11.Platform, ev: *const abi.XFixesSelectionEvent) void {
     const slot = slotOf(p, ev.selection) orelse return;
     if (slot == .dnd or ev.owner == p.helper) return;
-    p.sel.owned[@backingInt(slot)].clear(p.alloc);
+    p.sel.owned[@backingInt(slot)].clear();
     changed(p, slot);
 }
 
@@ -298,7 +288,7 @@ pub fn probe(p: *x11.Platform, slot: Slot) void {
 
 pub fn mimes(p: *x11.Platform, target: types.ClipboardTarget) []const []const u8 {
     const i = @backingInt(target);
-    if (p.sel.owned[i].active) return p.sel.owned[i].mimes.items;
+    if (p.sel.owned[i].payload) |*held| return held.mimes.items;
     return p.sel.foreign[i].items;
 }
 
@@ -306,7 +296,7 @@ pub fn mimes(p: *x11.Platform, target: types.ClipboardTarget) []const []const u8
 
 pub fn read(p: *x11.Platform, target: types.ClipboardTarget, mime: []const u8, request: u32) void {
     const o = &p.sel.owned[@backingInt(target)];
-    if (o.active) return answer(p, target, mime, request, o.byMime(mime));
+    if (o.payload) |*held| return answer(p, target, mime, request, held.get(mime));
     const slot = slotFor(target);
     if (p.x.XGetSelectionOwner(p.dpy, selAtom(p, slot)) == abi.None) return answer(p, target, mime, request, null);
     const m = p.alloc.dupe(u8, mime) catch return answer(p, target, mime, request, null);
@@ -423,12 +413,18 @@ fn complete(p: *x11.Platform, i: usize, ok: bool, type_atom: Atom) void {
 
 fn storeTargets(p: *x11.Platform, slot: Slot, data: []const u8) void {
     const list = &p.sel.foreign[@backingInt(slot)];
+    appendNames(p, list, std.mem.bytesAsSlice(c_ulong, data[0 .. data.len - data.len % @sizeOf(c_ulong)]));
+}
+
+/// Replace `list` with the names of `offered`, leaving out ICCCM's own
+/// targets.
+fn appendNames(p: *x11.Platform, list: *std.ArrayList([]const u8), offered: []align(1) const c_ulong) void {
     freeNames(p.alloc, list);
     var atoms: [256]Atom = undefined;
     var n: usize = 0;
-    for (std.mem.bytesAsSlice(c_ulong, data[0 .. data.len - data.len % @sizeOf(c_ulong)])) |atom| {
+    for (offered) |atom| {
         const at = &p.atoms;
-        if (atom == at.TARGETS or atom == at.TIMESTAMP or atom == at.MULTIPLE or atom == at.SAVE_TARGETS or n == atoms.len) continue;
+        if (atom == at.TARGETS or atom == at.TIMESTAMP or atom == at.MULTIPLE or atom == at.SAVE_TARGETS or atom == abi.None or n == atoms.len) continue;
         atoms[n] = atom;
         n += 1;
     }
@@ -487,7 +483,30 @@ fn latin1ToUtf8(a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
 
 // ---- XDND drop target ------------------------------------------------------
 
-const drop_types = [_][]const u8{ types.uri_list_mime, types.text_mime, "UTF8_STRING", "text/plain", "STRING", "TEXT" };
+pub fn actionAtom(p: *const x11.Platform, action: types.DragAction) Atom {
+    return switch (action) {
+        .none => abi.None,
+        .copy => p.atoms.XdndActionCopy,
+        .move => p.atoms.XdndActionMove,
+        .link => p.atoms.XdndActionLink,
+    };
+}
+
+/// Unknown actions count as copies, as the protocol asks.
+pub fn atomAction(p: *const x11.Platform, atom: Atom) types.DragAction {
+    if (atom == p.atoms.XdndActionMove) return .move;
+    if (atom == p.atoms.XdndActionLink) return .link;
+    return if (atom == abi.None) .none else .copy;
+}
+
+/// Tell the source what a drop would do now.
+pub fn sendStatus(p: *x11.Platform, w: *x11.Window) void {
+    const d = &p.sel.drag;
+    if (d.source == 0 or d.xwin != w.xwin) return;
+    const action: types.DragAction = if (d.type == abi.None) .none else w.win.drop_action;
+    // Bit 1 asks for a position message on every move.
+    sendTo(p, d.source, p.atoms.XdndStatus, .{ @bitCast(w.xwin), if (action != .none) 3 else 2, 0, 0, @bitCast(actionAtom(p, action)) });
+}
 
 /// Handle an Xdnd client message for `w`. Returns false for other messages.
 pub fn onXdnd(p: *x11.Platform, w: *x11.Window, ev: *const abi.ClientMessageEvent) bool {
@@ -496,15 +515,20 @@ pub fn onXdnd(p: *x11.Platform, w: *x11.Window, ev: *const abi.ClientMessageEven
     const t = ev.message_type;
     const source: XWindow = @bitCast(ev.l[0]);
     if (t == at.XdndEnter) {
-        d.* = .{ .source = source, .window = w.win.id, .xwin = w.xwin, .version = ev.l[1] >> 24 };
+        d.clear(p.alloc);
+        d.source = source;
+        d.window = w.win.id;
+        d.xwin = w.xwin;
+        d.version = ev.l[1] >> 24;
+        w.win.drop_action = .copy;
         if (ev.l[1] & 1 != 0) {
             if (p.getProp(source, at.XdndTypeList, abi.XA.ATOM, false)) |list| {
                 defer list.deinit(p);
-                d.type = pickType(p, list.longs());
+                pickType(p, w, list.longs());
             }
         } else {
             const offered = [3]c_ulong{ @bitCast(ev.l[2]), @bitCast(ev.l[3]), @bitCast(ev.l[4]) };
-            d.type = pickType(p, &offered);
+            pickType(p, w, &offered);
         }
     } else if (t == at.XdndPosition) {
         if (source != d.source) return true;
@@ -515,22 +539,22 @@ pub fn onXdnd(p: *x11.Platform, w: *x11.Window, ev: *const abi.ClientMessageEven
         _ = p.x.XTranslateCoordinates(p.dpy, p.root, w.xwin, @intCast(packed_xy >> 16 & 0xffff), @intCast(packed_xy & 0xffff), &wx, &wy, &child);
         d.x = @as(f32, @floatFromInt(wx)) / p.scale;
         d.y = @as(f32, @floatFromInt(wy)) / p.scale;
-        const accept = d.type != abi.None;
-        // Bit 1 asks for a position message on every move.
-        sendTo(p, source, at.XdndStatus, .{ @bitCast(w.xwin), if (accept) 3 else 2, 0, 0, if (accept) @bitCast(at.XdndActionCopy) else 0 });
-        if (accept) {
-            p.core.push(.{ .window = w.win.id, .data = .{ .drop = .{ .phase = if (d.entered) .motion else .enter, .x = d.x, .y = d.y } } });
+        sendStatus(p, w);
+        if (d.type != abi.None) {
+            const mimes_now = if (d.entered) &.{} else p.core.events.dupeList(d.mimes.items);
+            p.core.push(.{ .window = w.win.id, .data = .{ .drop = .{ .phase = if (d.entered) .motion else .enter, .x = d.x, .y = d.y, .mimes = mimes_now } } });
             d.entered = true;
         }
     } else if (t == at.XdndLeave) {
         if (source != d.source) return true;
         if (d.entered) p.core.push(.{ .window = w.win.id, .data = .{ .drop = .{ .phase = .leave, .x = d.x, .y = d.y } } });
-        d.* = .{};
+        d.clear(p.alloc);
     } else if (t == at.XdndDrop) {
         if (source != d.source) return true;
-        if (d.type == abi.None) {
+        if (d.type == abi.None or w.win.drop_action == .none) {
             sendTo(p, source, at.XdndFinished, .{ @bitCast(w.xwin), 0, 0, 0, 0 });
-            d.* = .{};
+            if (d.entered) p.core.push(.{ .window = w.win.id, .data = .{ .drop = .{ .phase = .leave, .x = d.x, .y = d.y } } });
+            d.clear(p.alloc);
             return true;
         }
         d.time = if (d.version >= 1) @bitCast(ev.l[2]) else abi.CurrentTime;
@@ -543,12 +567,14 @@ pub fn onXdnd(p: *x11.Platform, w: *x11.Window, ev: *const abi.ClientMessageEven
     return true;
 }
 
-fn pickType(p: *x11.Platform, offered: []const c_ulong) Atom {
-    for (drop_types) |name| {
-        const atom = p.intern(name);
-        for (offered) |o| if (o == atom) return atom;
-    }
-    return abi.None;
+/// Remember the offered types and choose the one to read.
+fn pickType(p: *x11.Platform, w: *x11.Window, offered: []const c_ulong) void {
+    const d = &p.sel.drag;
+    appendNames(p, &d.mimes, offered);
+    const i = w.win.pickDropType(d.mimes.items) orelse return;
+    d.type = readAtom(p, d.mimes.items[i]);
+    // The canonical text type may stand in for UTF8_STRING or be offered itself.
+    if (std.mem.indexOfScalar(c_ulong, offered, d.type) == null) d.type = p.intern(d.mimes.items[i]);
 }
 
 fn sendTo(p: *x11.Platform, dest: XWindow, message: Atom, l: [5]c_long) void {
@@ -563,81 +589,34 @@ fn sendTo(p: *x11.Platform, dest: XWindow, message: Atom, l: [5]c_long) void {
 }
 
 fn deliverDrop(p: *x11.Platform, data: ?[]const u8) void {
-    const d = p.sel.drag;
-    defer p.sel.drag = .{};
-    const ok = data != null;
-    if (data) |bytes| {
+    const d = &p.sel.drag;
+    defer d.clear(p.alloc);
+    const q = &p.core.events;
+    var action: types.DragAction = .none;
+    if (p.findWindowById(d.window)) |w| {
         var ev: types.DropEvent = .{ .phase = .drop, .x = d.x, .y = d.y };
-        if (d.type == p.intern(types.uri_list_mime)) {
-            const parsed = parseUriList(p.core.events.payloadAllocator(), bytes) catch UriList{};
-            ev.paths = parsed.paths;
-            ev.text = parsed.text;
-        } else {
-            ev.text = p.core.events.dupe(bytes);
+        if (w.win.pickDropType(d.mimes.items)) |i| ev.mime = q.dupe(d.mimes.items[i]) orelse "";
+        if (data) |bytes| {
+            action = w.win.drop_action;
+            ev.action = action;
+            ev.bytes = q.dupe(bytes);
+            if (std.mem.eql(u8, ev.mime, types.uri_list_mime)) {
+                const parsed = uris.parse(q.payloadAllocator(), bytes) catch uris.List{};
+                ev.paths = parsed.paths;
+                ev.text = parsed.text;
+            } else if (os.isTextMime(ev.mime)) ev.text = ev.bytes;
         }
-        if (p.findWindowById(d.window) != null) p.core.push(.{ .window = d.window, .data = .{ .drop = ev } });
+        p.core.push(.{ .window = d.window, .data = .{ .drop = ev } });
     }
-    sendTo(p, d.source, p.atoms.XdndFinished, .{ @bitCast(d.xwin), if (ok) 1 else 0, if (ok) @bitCast(p.atoms.XdndActionCopy) else 0, 0, 0 });
-}
-
-pub const UriList = struct { paths: []const []const u8 = &.{}, text: ?[]const u8 = null };
-
-/// Split a text/uri-list into decoded local paths and any other URIs (one
-/// per line, as text).
-pub fn parseUriList(a: std.mem.Allocator, data: []const u8) !UriList {
-    var paths: std.ArrayList([]const u8) = .empty;
-    var other: std.ArrayList(u8) = .empty;
-    var lines = std.mem.tokenizeAny(u8, data, "\r\n");
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\x00");
-        if (line.len == 0 or line[0] == '#') continue;
-        if (std.mem.startsWith(u8, line, "file:")) {
-            var rest = line["file:".len..];
-            if (std.mem.startsWith(u8, rest, "//")) {
-                rest = rest[2..];
-                rest = rest[(std.mem.indexOfScalar(u8, rest, '/') orelse continue)..];
-            }
-            try paths.append(a, try percentDecode(a, rest));
-        } else {
-            if (other.items.len > 0) try other.append(a, '\n');
-            try other.appendSlice(a, line);
-        }
-    }
-    return .{ .paths = paths.items, .text = if (other.items.len > 0) other.items else null };
-}
-
-fn percentDecode(a: std.mem.Allocator, s: []const u8) ![]const u8 {
-    const out = try a.alloc(u8, s.len);
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) : (i += 1) {
-        if (s[i] == '%' and i + 2 < s.len) {
-            if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |b| {
-                out[n] = b;
-                n += 1;
-                i += 2;
-                continue;
-            } else |_| {}
-        }
-        out[n] = s[i];
-        n += 1;
-    }
-    return out[0..n];
-}
-
-test "uri list parsing decodes local paths and keeps other uris" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const r = try parseUriList(arena.allocator(), "# comment\r\nfile:///tmp/a%20b.txt\r\nfile://host/etc/x%2\r\nhttps://zer0.dev/\r\nfile:/rel%C3%A9\n");
-    try std.testing.expectEqual(@as(usize, 3), r.paths.len);
-    try std.testing.expectEqualStrings("/tmp/a b.txt", r.paths[0]);
-    try std.testing.expectEqualStrings("/etc/x%2", r.paths[1]);
-    try std.testing.expectEqualStrings("/relé", r.paths[2]);
-    try std.testing.expectEqualStrings("https://zer0.dev/", r.text.?);
+    sendTo(p, d.source, p.atoms.XdndFinished, .{ @bitCast(d.xwin), @intFromBool(action != .none), @bitCast(actionAtom(p, action)), 0, 0 });
 }
 
 test "latin-1 to utf-8" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("café", try latin1ToUtf8(arena.allocator(), "caf\xe9"));
+}
+
+test {
+    _ = uris;
 }

@@ -24,6 +24,13 @@
 //!   --cursor-image                   a 16x16 red pointer image with hot spot 3,5
 //!   --hide-show                      hide the window after 400 ms, show it 400 ms later
 //!   --hidden                         create the window hidden, show it after 400 ms
+//!   --clip-lazy                      own the clipboard with text and an application
+//!                                    type that are made when asked for
+//!   --drag-source                    left press drags a file URI, text and an
+//!                                    application type, made when asked for
+//!   --drag-move                      with --drag-source, allow and prefer a move
+//!   --drop-custom                    prefer application/x-zer0 in drops
+//!   --drop-action ACTION             answer drags with none|copy|move
 //!   --clip-file PATH                 own the clipboard with a file's bytes
 //!   --press-actions                  left press: startMove, right: startResize,
 //!                                    middle: showWindowMenu, requestAttention, activate
@@ -99,6 +106,11 @@ pub fn main(init: std.process.Init) !void {
     var clip_file: ?[]const u8 = null;
     var press_actions = false;
     var icon = false;
+    var clip_lazy = false;
+    var drag_source = false;
+    var drag_move = false;
+    var drop_custom = false;
+    var drop_action: ?os.DragAction = null;
     var cursor: ?os.Cursor = null;
     var cursor_image = false;
     var hidden = false;
@@ -145,6 +157,16 @@ pub fn main(init: std.process.Init) !void {
             clip_file = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--press-actions")) {
             press_actions = true;
+        } else if (std.mem.eql(u8, a, "--clip-lazy")) {
+            clip_lazy = true;
+        } else if (std.mem.eql(u8, a, "--drag-source")) {
+            drag_source = true;
+        } else if (std.mem.eql(u8, a, "--drag-move")) {
+            drag_move = true;
+        } else if (std.mem.eql(u8, a, "--drop-custom")) {
+            drop_custom = true;
+        } else if (std.mem.eql(u8, a, "--drop-action")) {
+            drop_action = std.meta.stringToEnum(os.DragAction, args.next() orelse return error.MissingValue) orelse return error.BadAction;
         } else if (std.mem.eql(u8, a, "--icon")) {
             icon = true;
         } else if (std.mem.eql(u8, a, "--cursor")) {
@@ -184,6 +206,9 @@ pub fn main(init: std.process.Init) !void {
     if (presenter) |p| try out.print("vulkan swapchain {s}\n", .{if (p.swapchain.composite_alpha == 1) "opaque" else "alpha"});
     if (text_input) win.setTextInput(.{ .area = .{ .x = 10, .y = 10, .width = 200, .height = 24 }, .caret = .{ .x = 12, .y = 12, .width = 1, .height = 20 } });
 
+    var maker: Maker = .{ .out = out };
+    if (clip_lazy) try plat.setClipboardLazy(target, &.{ .{ .mime = "application/x-zer0" }, .{ .mime = os.text_mime } }, maker.provider());
+    if (drop_custom) try win.setDropTypes(&.{"application/x-zer0"});
     const red: [32 * 16][4]u8 = @splat(.{ 255, 0, 0, 255 });
     const pixels = std.mem.sliceAsBytes(&red);
     if (icon) try win.setIcon(&.{
@@ -258,7 +283,15 @@ pub fn main(init: std.process.Init) !void {
                     try out.print("lock {s} {}\n", .{ @tagName(lock), win.setPointerLock(lock) });
                     lock = .none;
                 },
-                .pointer_button => |b| if (press_actions and b.down) switch (b.button) {
+                .drop => |d| if (d.phase == .enter) if (drop_action) |act| win.setDropAction(act),
+                .pointer_button => |b| if (drag_source) {
+                    if (b.down and b.button == .left) try win.startDrag(.{
+                        .items = &.{ .{ .mime = os.types.uri_list_mime, .bytes = "file:///tmp/zer0%20drag.txt\r\n" }, .{ .mime = os.text_mime }, .{ .mime = "application/x-zer0" } },
+                        .provider = maker.provider(),
+                        .actions = .{ .copy = !drag_move, .move = drag_move },
+                        .image = .{ .image = .{ .width = 16, .height = 16, .rgba = pixels[0 .. 16 * 16 * 4] }, .hot_x = 4, .hot_y = 4 },
+                    });
+                } else if (press_actions and b.down) switch (b.button) {
                     .left => win.startMove(),
                     .right => win.startResize(.bottom_right),
                     .middle => {
@@ -284,6 +317,27 @@ pub fn main(init: std.process.Init) !void {
     try out.flush();
 }
 
+/// Makes clipboard and drag data on request, and says so.
+const Maker = struct {
+    out: *std.Io.Writer,
+
+    fn provider(self: *Maker) os.DataProvider {
+        return .{ .context = self, .provide = provide, .release = release };
+    }
+
+    fn provide(ctx: ?*anyopaque, gpa: std.mem.Allocator, mime: []const u8) ?[]const u8 {
+        const self: *Maker = @ptrCast(@alignCast(ctx.?));
+        self.out.print("provide {s}\n", .{mime}) catch {};
+        return std.fmt.allocPrint(gpa, "made {s}", .{mime}) catch null;
+    }
+
+    fn release(ctx: ?*anyopaque) void {
+        const self: *Maker = @ptrCast(@alignCast(ctx.?));
+        self.out.writeAll("release\n") catch {};
+        self.out.flush() catch {};
+    }
+};
+
 fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
     try out.print("event {s}", .{@tagName(ev.data)});
     switch (ev.data) {
@@ -302,12 +356,15 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .clipboard_data => |c| if (c.bytes) |b| try out.print(" {s} \"{s}\"", .{ c.mime, b }) else try out.print(" {s} (none)", .{c.mime}),
         .clipboard_changed => |t| try out.print(" {s}", .{@tagName(t)}),
         .display_added, .display_removed, .display_changed, .window_display => |d| try out.print(" {d}", .{@backingInt(d)}),
+        .drag_finished => |a| try out.print(" {s}", .{@tagName(a)}),
         .theme_changed => |t| try out.print(" {s}", .{@tagName(t)}),
         .touch => |t| try out.print(" {d} {s} {d:.1},{d:.1}", .{ t.id, @tagName(t.phase), t.x, t.y }),
         .drop => |d| {
             try out.print(" {s} {d:.1},{d:.1}", .{ @tagName(d.phase), d.x, d.y });
             for (d.paths) |p| try out.print(" path:{s}", .{p});
             if (d.text) |t| try out.print(" text:\"{s}\"", .{t});
+            if (d.phase == .enter) for (d.mimes) |m| try out.print(" {s}", .{m});
+            if (d.phase == .drop) try out.print(" as {s} {d} bytes action {s}", .{ d.mime, if (d.bytes) |b| b.len else 0, @tagName(d.action) });
         },
         else => {},
     }

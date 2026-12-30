@@ -240,6 +240,37 @@ f=$work/hidden.txt
 "$probe" --backend wayland --ms 1200 --vulkan --hidden >"$f" 2>&1
 check "a window created hidden appears later" "$f" '^event visible true' '^event frame'
 
+# 11. Dragging out, to another zer0 window and inside the same one.
+f=$work/dragout.txt
+run_probe "$f" 4500 --vulkan --drag-source --title "drag from"
+from_pid=$probe_pid
+g=$work/dragto.txt
+run_probe "$g" 3800 --vulkan --title "drag to"
+"$inject" pointer move 300 300 down move 400 310 move 900 320 move 910 330 up
+wait "$from_pid"; echo "exit $?" >>"$f"
+finish_probe "$g"
+check "drag out to another window: types, then the file" "$g" '^event drop enter .* text/uri-list' '^event drop drop 26[0-9].* path:/tmp/zer0 drag.txt as text/uri-list 29 bytes action copy'
+check "drag out: finished with the action, provider released" "$f" '^event drag_finished copy' '^release'
+f=$work/dragself.txt
+WAYLAND_DEBUG=1 run_probe "$f" 2500 --vulkan --drag-source --drag-move --drop-custom --drop-action move
+"$inject" pointer move 300 300 down move 400 310 move 410 320 up
+finish_probe "$f"
+check "drag inside the window: own type, made on request, moved" "$f" '^provide application/x-zer0' '^event drop drop 408.0,318.0 as application/x-zer0 23 bytes action move' '^event drag_finished move'
+check "drag image follows the pointer" "$f.err" 'wl_surface[#@][0-9]+\.offset\(-4, -4\)' 'start_drag\(wl_data_source[#@][0-9]+, wl_surface[#@][0-9]+, wl_surface'
+f=$work/dragno.txt
+run_probe "$f" 2500 --vulkan --drag-source --drop-action none
+"$inject" pointer move 300 300 down move 400 310 move 410 320 up
+finish_probe "$f"
+check "refused drop: finished with none" "$f" '^event drag_finished none' '^release'
+f=$work/lazy.txt
+run_probe "$f" 2500 --vulkan --clip-lazy
+"$inject" pointer move 400 400 click
+got=$(timeout 3 wl-paste -n 2>/dev/null)
+got2=$(timeout 3 wl-paste -n -t application/x-zer0 2>/dev/null)
+printf 'other' | wl-copy 2>/dev/null
+finish_probe "$f"
+if [ "$got/$got2" = "made text/plain;charset=utf-8/made application/x-zer0" ] && [ "$(grep -c '^provide' "$f")" -eq 2 ] && grep -q '^release' "$f"; then pass "lazy clipboard: made once per type, released when replaced"; else fail "lazy clipboard (got '$got' '$got2')"; fi
+
 leaky=$(grep -l "leaked" "$work"/*.txt "$work"/*.err 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
 if [ -z "$leaky" ]; then pass "no leaks in any probe run"; else fail "no leaks in any probe run ($leaky)"; fi
 

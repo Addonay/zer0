@@ -260,7 +260,45 @@ pub const ClipboardTarget = enum(u8) {
 
 pub const ClipboardItem = struct {
     mime: []const u8,
-    bytes: []const u8,
+    /// Null leaves the bytes to the `DataProvider` given with the items.
+    bytes: ?[]const u8 = null,
+};
+
+/// Makes clipboard or drag data when another client asks for it, for data
+/// that is large or comes in many formats.
+pub const DataProvider = struct {
+    context: ?*anyopaque = null,
+    /// Called at most once per item, from `Platform.pump`. Returns bytes
+    /// allocated with `gpa`, which zer0.os frees, or null when there are none.
+    provide: *const fn (context: ?*anyopaque, gpa: std.mem.Allocator, mime: []const u8) ?[]const u8,
+    /// Called exactly once, when nothing will be asked for any more: another
+    /// client took the selection, the drag is over, or the call failed.
+    release: ?*const fn (context: ?*anyopaque) void = null,
+};
+
+pub const DragAction = enum(u8) { none, copy, move, link };
+
+/// What the receiver of a drag may do with the data.
+pub const DragActions = packed struct(u8) {
+    copy: bool = true,
+    move: bool = false,
+    link: bool = false,
+    _: u5 = 0,
+
+    pub fn first(self: DragActions) DragAction {
+        return if (self.copy) .copy else if (self.move) .move else if (self.link) .link else .none;
+    }
+};
+
+/// A drag from a window to any other, see `Window.startDrag`.
+pub const DragOptions = struct {
+    /// The data, one item per MIME type. `os.uriList` makes the
+    /// `uri_list_mime` bytes for files.
+    items: []const ClipboardItem,
+    provider: ?DataProvider = null,
+    actions: DragActions = .{},
+    /// Shown at the pointer; the hot spot is the pointer's place in it.
+    image: ?CursorImage = null,
 };
 
 pub const text_mime = "text/plain;charset=utf-8";
@@ -278,13 +316,21 @@ pub const ClipboardData = struct {
 pub const DropPhase = enum(u8) { enter, motion, leave, drop };
 
 /// One OS drag-and-drop step. On `drop`, `paths` holds local files and `text`
-/// any plain text offered. Both live until the next `pump`.
+/// any plain text offered. Slices live until the next `pump`.
 pub const DropEvent = struct {
     phase: DropPhase,
     x: f32 = 0,
     y: f32 = 0,
+    /// On `enter`: every type the drag offers.
+    mimes: []const []const u8 = &.{},
     paths: []const []const u8 = &.{},
     text: ?[]const u8 = null,
+    /// On `drop`: the type that was read and its bytes as they came, null
+    /// when the source failed to deliver.
+    mime: []const u8 = "",
+    bytes: ?[]const u8 = null,
+    /// On `drop`: what the source was told happened to the data.
+    action: DragAction = .none,
 };
 
 pub const Theme = enum(u8) { unknown, light, dark };
@@ -426,6 +472,10 @@ pub const Event = struct {
         pen: PenEvent,
         pinch: Pinch,
         drop: DropEvent,
+        /// A drag from `Window.startDrag` ended: what the receiver did with
+        /// the data, `none` when it was refused or cancelled. After `move`
+        /// the application removes its original.
+        drag_finished: DragAction,
 
         clipboard_data: ClipboardData,
         /// Another client took ownership of the selection.

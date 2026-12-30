@@ -50,12 +50,12 @@ pub fn init(core: *os.Platform) !*Platform
 pub fn deinit(self: *Platform) void
 pub fn pump(self: *Platform, timeout_ns: ?u64, extra: []sys.pollfd) void
 pub fn displays(self: *Platform) []const types.Display   // primary first
-pub fn setClipboard(self: *Platform, target: types.ClipboardTarget, items: []const types.ClipboardItem) !void
+pub fn setClipboard(self: *Platform, target: types.ClipboardTarget, data: *Payload) !void
 pub fn readClipboard(self: *Platform, target: types.ClipboardTarget, mime: []const u8, request: u32) void
 pub fn clipboardMimes(self: *Platform, target: types.ClipboardTarget) []const []const u8
 ```
 
-- `setClipboard` copies the items, takes ownership of the selection and
+- `setClipboard` takes `data` (`payload.zig`) over on success, owns the selection and
   serves every listed MIME type to other clients until another client takes
   ownership (then push `.clipboard_changed`). `readClipboard` answers with
   exactly one `.clipboard_data` event carrying `request`, with `bytes = null`
@@ -95,6 +95,8 @@ pub fn requestAttention(self: *Window) void
 pub fn activate(self: *Window) void
 pub fn setTextInput(self: *Window, state: ?types.TextInputState) void
 pub fn requestFrame(self: *Window) void
+pub fn startDrag(self: *Window, options: types.DragOptions, data: *Payload) error{ OutOfMemory, DragRefused }!void
+pub fn setDropAction(self: *Window, action: types.DragAction) void
 pub fn setParent(self: *Window, parent: ?*os.Window) void
 ```
 
@@ -169,5 +171,12 @@ again whenever it changes.
 - **Touch, pen, pinch.** Map native touch, tablet and gesture protocols to
   `.touch`, `.pen` and `.pinch` where the system offers them.
 - **Drag and drop.** For windows with `accept_drops`, accept `text/uri-list`
-  (decoded to local paths, percent-decoding applied) and text. Push
-  `.drop` events `enter`, `motion`, `leave`, `drop`.
+  (decoded to local paths, percent-decoding applied) and text; the window's
+  own types (`setDropTypes`) come first, `win.pickDropType` chooses. Push
+  `.drop` events `enter` (with every offered type), `motion`, `leave`,
+  `drop` (with the raw bytes and the action). Reset `win.drop_action` to
+  `copy` on `enter` and answer with it from then on.
+- **Dragging out.** `startDrag` takes `data` over on success, ends a drag
+  still running, and reports `.pointer_leave` and later exactly one
+  `.drag_finished`. X11 runs the drag itself (`linux/x11_drag.zig`: pointer
+  grab, XDND 5, Escape); on Wayland the compositor does.

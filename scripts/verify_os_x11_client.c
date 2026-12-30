@@ -7,6 +7,10 @@
  *   verify_os_x11_client leave WIN X Y   the same drag, then XdndLeave
  *   verify_os_x11_client close WIN       WM_DELETE_WINDOW
  *   verify_os_x11_client ping  WIN       _NET_WM_PING, wait for the reply
+ *   verify_os_x11_client target ACTION  a 200x200 XDND target at 600,0 that
+ *                                        answers copy, move or none, reads
+ *                                        text/uri-list and exits after one drop
+ *                                        or leave
  *   verify_os_x11_client cursor WIN      print size, hot spot and first pixel
  *                                        of the pointer image on screen
  *   verify_os_x11_client hog   MS        own CLIPBOARD and never answer for MS
@@ -103,6 +107,55 @@ static int drag(Window target, int x, int y, int do_drop) {
     return 0;
 }
 
+static int target(const char *answer) {
+    XSetWindowAttributes at = {.override_redirect = True, .event_mask = PropertyChangeMask};
+    Window w = XCreateWindow(d, DefaultRootWindow(d), 600, 0, 200, 200, 0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect | CWEventMask, &at);
+    long version = 5;
+    XChangeProperty(d, w, atom("XdndAware"), XA_ATOM, 32, PropModeReplace, (unsigned char *)&version, 1);
+    XMapWindow(d, w);
+    XFlush(d);
+    puts("ready");
+    fflush(stdout);
+    Atom action = !strcmp(answer, "none") ? None : atom(!strcmp(answer, "move") ? "XdndActionMove" : "XdndActionCopy");
+    Window src = 0;
+    for (int spins = 0; spins < 1600; spins++) {
+        while (XPending(d)) {
+            XEvent e;
+            XNextEvent(d, &e);
+            if (e.type == SelectionNotify) {
+                Atom type;
+                int format;
+                unsigned long n, after;
+                unsigned char *data = NULL;
+                XGetWindowProperty(d, w, atom("GOT"), 0, 4096, True, AnyPropertyType, &type, &format, &n, &after, &data);
+                printf("data %s\n", data ? (char *)data : "(none)");
+                send_msg(src, src, atom("XdndFinished"), (long)w, 1, (long)action, 0, 0, NoEventMask);
+                return 0;
+            }
+            if (e.type != ClientMessage) continue;
+            long *l = e.xclient.data.l;
+            Atom t = e.xclient.message_type;
+            if (t == atom("XdndEnter")) {
+                src = (Window)l[0];
+                printf("enter v%ld more=%ld first=%s\n", l[1] >> 24, l[1] & 1, XGetAtomName(d, (Atom)l[2]));
+            } else if (t == atom("XdndPosition")) {
+                printf("position %ld,%ld %s\n", l[2] >> 16, l[2] & 0xffff, XGetAtomName(d, (Atom)l[4]));
+                send_msg(src, src, atom("XdndStatus"), (long)w, action != None, 0, 0, (long)action, NoEventMask);
+            } else if (t == atom("XdndLeave")) {
+                puts("leave");
+                return 0;
+            } else if (t == atom("XdndDrop")) {
+                XConvertSelection(d, atom("XdndSelection"), atom("text/uri-list"), atom("GOT"), w, (Time)l[2]);
+            }
+            fflush(stdout);
+        }
+        struct timespec ts = {0, 5000000};
+        nanosleep(&ts, NULL);
+    }
+    puts("timeout");
+    return 1;
+}
+
 static void apply_state(Window w, long action, Atom a, Atom b) {
     Atom list[16], type;
     int n = 0, format;
@@ -166,6 +219,7 @@ int main(int argc, char **argv) {
         printf("cursor %dx%d hot %d,%d pixel %08lx\n", i->width, i->height, i->xhot, i->yhot, i->pixels[0] & 0xffffffff);
         return 0;
     }
+    if (!strcmp(argv[1], "target")) return target(argv[2]);
     if (!strcmp(argv[1], "wm")) return fake_wm(atol(argv[2]));
     if (!strcmp(argv[1], "hog")) {
         Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
