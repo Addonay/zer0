@@ -15,6 +15,7 @@ const payload = @import("payload.zig");
 const style_tokens = @import("style_tokens.zig");
 const widget = @import("widget.zig");
 const widgets = @import("widgets.zig");
+const rich_text = @import("rich_text.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -164,7 +165,43 @@ pub const LabelOptions = struct {
     margin: ?core.geometry.Insets = null,
     align_self: ?props_mod.Align = null,
     flex_grow: f32 = 0,
+    /// OpenType features, such as tabular figures (`tnum`) or ligatures off.
+    features: []const rich_text.Feature = &.{},
+    /// Variable-font axes; `wght`, `ital` and `slnt` reach the font.
+    variations: []const rich_text.Variation = &.{},
+    /// The text can be selected with the pointer (drag, double click for a
+    /// word, triple click for the paragraph) and copied with Ctrl+C.
+    selectable: bool = false,
 };
+
+pub fn RichTextOptions(comptime Action: type) type {
+    return struct {
+        role: props_mod.TextRole = .body,
+        color: ?Input(core.color.Rgba) = null,
+        font_size: ?f32 = null,
+        weight: u16 = 400,
+        italic: bool = false,
+        family: ?[]const u8 = null,
+        accessible_name: ?[]const u8 = null,
+        wrap: props_mod.TextWrap = .word,
+        text_align: props_mod.TextAlign = .left,
+        max_lines: ?usize = null,
+        overflow: props_mod.TextOverflow = .clip,
+        max_width: ?props_mod.Length = null,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        min_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
+        features: []const rich_text.Feature = &.{},
+        variations: []const rich_text.Variation = &.{},
+        selectable: bool = false,
+        /// Sent with a run's `link` text when that run is clicked.
+        /// `.link = .to(.open_url)` sends `.{ .open_url = "https://…" }`.
+        link: ?Handler(Action, []const u8) = null,
+    };
+}
 
 pub const NumberOptions = struct {
     role: props_mod.TextRole = .number,
@@ -963,6 +1000,61 @@ pub fn View(comptime Action: type) type {
             try self.applyLayout(idx, opts);
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             if (opts.color) |value| try self.setProp(idx, .foreground_color, value);
+            if (opts.features.len > 0 or opts.variations.len > 0) try self.stageRich(idx, &.{}, opts.features, opts.variations);
+            if (opts.selectable) try self.makeSelectable(idx);
+        }
+
+        fn stageRich(self: *Self, idx: u32, spans: []const rich_text.Span, features: []const rich_text.Feature, variations: []const rich_text.Variation) !void {
+            var blob: std.ArrayList(u8) = .empty;
+            try rich_text.encode(self.staged.text_arena.allocator(), &blob, spans, features, variations);
+            self.staged.nodes.items[idx].rich_slice = blob.items;
+        }
+
+        /// Selectable text takes presses (so drags reach it) and shows the
+        /// text cursor, but stays out of the Tab order.
+        fn makeSelectable(self: *Self, idx: u32) !void {
+            self.staged.nodes.items[idx].actionable = true;
+            try self.staged.addProp(idx, .{ .tag = .selectable, .value = .{ .bool_val = true } });
+            try self.staged.addProp(idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = .text } });
+        }
+
+        /// A paragraph of styled runs: weight, italic, colour, size, family,
+        /// underline, strike and links. Wraps at its width by default.
+        pub fn richText(self: *Self, key: anytype, spans: []const rich_text.Span, opts: RichTextOptions(Action)) !void {
+            var text: std.ArrayList(u8) = .empty;
+            const arena = self.staged.text_arena.allocator();
+            for (spans) |sp| try text.appendSlice(arena, sp.text);
+            try self.label(key, text.items, .{
+                .role = opts.role,
+                .color = opts.color,
+                .font_size = opts.font_size,
+                .accessible_name = opts.accessible_name,
+                .wrap = opts.wrap,
+                .text_align = opts.text_align,
+                .max_lines = opts.max_lines,
+                .overflow = opts.overflow,
+                .weight = opts.weight,
+                .italic = opts.italic,
+                .max_width = opts.max_width,
+                .family = opts.family,
+                .width = opts.width,
+                .height = opts.height,
+                .min_width = opts.min_width,
+                .margin = opts.margin,
+                .align_self = opts.align_self,
+                .flex_grow = opts.flex_grow,
+                .selectable = opts.selectable,
+            });
+            const idx: u32 = @intCast(self.staged.nodes.items.len - 1);
+            try self.stageRich(idx, spans, opts.features, opts.variations);
+            var has_link = false;
+            for (spans) |sp| has_link = has_link or sp.link != null;
+            if (opts.link) |h| {
+                if (has_link) {
+                    self.staged.nodes.items[idx].actionable = true;
+                    try self.recordAction(idx, .activate, h.action);
+                }
+            }
         }
 
         pub fn heading(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {

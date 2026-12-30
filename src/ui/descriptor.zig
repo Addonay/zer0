@@ -126,6 +126,8 @@ pub const StagedNode = struct {
     /// Tooltip, also the description assistive technology reads.
     tip_slice: ?[]const u8 = null,
     placeholder_slice: ?[]const u8 = null,
+    /// Styled runs and font settings (`rich_text.encode`), for labels.
+    rich_slice: ?[]const u8 = null,
     role: semantics_mod.Role = .none,
     actionable: bool = false,
     visible: bool = true,

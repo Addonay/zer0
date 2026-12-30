@@ -16,6 +16,7 @@ const renderer_mod = @import("../renderer/root.zig");
 const structural_mod = @import("structural.zig");
 const editing_mod = @import("editing.zig");
 const caret_mod = @import("caret.zig");
+const text_select = @import("text_select.zig");
 const input_mod = @import("input.zig");
 const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
@@ -168,6 +169,8 @@ pub fn UiRuntime(comptime App: type) type {
         /// The focused field's caret blink; the window's own focus gates it.
         caret_blink: caret_mod.Blink = .{},
         window_focused: bool = true,
+        /// The selection in a selectable label, at most one per window.
+        label_selection: text_select.Selection = .{},
 
         pub fn create(
             allocator: std.mem.Allocator,
@@ -302,6 +305,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.last_rebuild_error = null;
             self.caret_blink = .{};
             self.window_focused = true;
+            self.label_selection = .{};
 
             self.loadDefaultFonts();
             self.app = if (@hasDecl(App, "initWith"))
@@ -354,6 +358,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.user_textures.deinit(self.allocator);
             self.themes.deinit();
             self.fields.deinit();
+            self.label_selection.deinit(self.allocator);
             self.labels.deinit();
             self.text.deinit();
             self.renderer.deinit();
@@ -1563,6 +1568,16 @@ pub fn UiRuntime(comptime App: type) type {
             try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
 
+        /// Send a rich text's `link` action with the clicked run's link text.
+        pub fn activateLink(self: *Self, mount: ui.ids.MountId, link: []const u8) !void {
+            const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
+            self.stats.actions_dispatched += 1;
+            try self.dispatchPayload(act, link);
+            _ = try self.graph.flushBindings();
+            if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+            self.needs_paint = true;
+        }
+
         pub fn dispatchTextChange(self: *Self, mount: ui.ids.MountId) !void {
             _ = try widgets_mod.react(self, mount, .text_change);
             const act = self.actions.get(.{ .mount = mount, .event = .text_change }) orelse return;
@@ -2020,6 +2035,10 @@ pub fn UiRuntime(comptime App: type) type {
                         return;
                     }
                     self.active_slider = ui.ids.MountId.invalid();
+                    // A press selects in a selectable label, or clears its selection.
+                    if (try text_select.pointerDown(self, if (out.captured) out.captured_target else out.hit, out.local_point, out.clicks, ev.shift)) {
+                        self.drag = .{};
+                    }
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
                         if (widgets_mod.dragStart(self, out.captured_target, ev.position)) {
@@ -2063,6 +2082,7 @@ pub fn UiRuntime(comptime App: type) type {
                     if (self.host.input.captured.isValid() and self.fields.handlePointerMoveAt(self.host.input.captured, out.local_point.x, out.local_point.y)) {
                         self.needs_paint = true;
                     }
+                    _ = text_select.pointerMove(self, out.local_point);
                     if (self.drag.mount.isValid()) {
                         const valid = self.host.input.captured.eql(self.drag.mount) and
                             self.host.tree.isAlive(self.drag.mount) and
@@ -2144,6 +2164,7 @@ pub fn UiRuntime(comptime App: type) type {
                     if (out.captured_target.isValid()) {
                         self.fields.handlePointerUp(out.captured_target);
                     }
+                    text_select.pointerUp(self);
                     var suppress_click = false;
                     if (self.drag.mount.isValid()) {
                         const was_started = self.drag.started;
@@ -2168,7 +2189,10 @@ pub fn UiRuntime(comptime App: type) type {
                             }
                         }
                     }
-                    if (!suppress_click and out.activated.isValid()) {
+                    if (!suppress_click and out.activated.isValid() and text_select.hasLinks(&self.host.tree, out.activated)) {
+                        // In rich text only a link reacts, with its own text.
+                        if (text_select.linkAt(self, out.activated, out.local_point)) |link| try self.activateLink(out.activated, link);
+                    } else if (!suppress_click and out.activated.isValid()) {
                         _ = try self.dispatchAction(out.activated, .activate);
                     }
                 },
@@ -2230,6 +2254,12 @@ pub fn UiRuntime(comptime App: type) type {
                     self.needs_paint = true;
                     return;
                 }
+            }
+
+            // Ctrl+C copies a label selection unless the focused field has one.
+            if (ev.ctrl and ev.code == .key_c) {
+                const field_sel = if (self.fields.getConst(self.host.focus.current())) |e| e.field.hasSelection() else false;
+                if (!field_sel and try text_select.copy(self)) return;
             }
 
             // Active text field gets first crack at editing keys, IME guards,
@@ -2631,6 +2661,7 @@ pub fn UiRuntime(comptime App: type) type {
                     _ = try self.revealMount(self.host.focus.current());
                 }
             }
+            try text_select.refresh(self);
 
             var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {
                 self.recycle_snap = null;
@@ -2677,6 +2708,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .looks = &self.looks,
                 .now_ns = now.ns,
                 .reduce_motion = self.motions.prefs.reduce_motion,
+                .label_selection = &self.label_selection,
             };
             self.looks.moving = false;
             defer self.looks.prune(self.host.frame_number);

@@ -224,6 +224,11 @@ pub const LabelCache = struct {
     last_prune_version: u64 = 0,
     last_sync_version: u64 = 0,
     text_reshapes: u64 = 0,
+    /// Scratch for the styled runs and font settings of the label being
+    /// shaped; `ShapedLabel.update` copies what it keeps.
+    rich_spans: std.ArrayList(renderer_mod.text_system.RichSpan) = .empty,
+    rich_features: std.ArrayList(renderer_mod.text_system.Feature) = .empty,
+    rich_variations: std.ArrayList(renderer_mod.text_system.Variation) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) LabelCache {
         return .{ .allocator = allocator };
@@ -237,7 +242,55 @@ pub const LabelCache = struct {
         self.free_labels.deinit(self.allocator);
         self.stack.deinit(self.allocator);
         self.dead.deinit(self.allocator);
+        self.rich_spans.deinit(self.allocator);
+        self.rich_features.deinit(self.allocator);
+        self.rich_variations.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    /// Point `cfg` at the mount's styled runs and font settings, if it has
+    /// any. Runs carry their 1-based position as the glyph tag, so a hit can
+    /// find the link under the pointer.
+    pub fn applyRich(self: *LabelCache, tree: *const ui.tree.MountTree, mount: ui.ids.MountId, cfg: *renderer_mod.text_system.LabelConfig) !void {
+        const np = tree.getPropsConst(mount) orelse return;
+        if (!np.rich_text.isValid()) return;
+        const bytes = tree.texts.get(np.rich_text) orelse return;
+        var r = ui.rich_text.Reader.init(bytes);
+        self.rich_features.clearRetainingCapacity();
+        self.rich_variations.clearRetainingCapacity();
+        self.rich_spans.clearRetainingCapacity();
+        for (0..r.feature_count) |i| {
+            const f = r.feature(i);
+            try self.rich_features.append(self.allocator, .{ .tag = f.tag, .value = f.value });
+        }
+        for (0..r.variation_count) |i| {
+            const v = r.variation(i);
+            try self.rich_variations.append(self.allocator, .{ .tag = v.tag, .value = v.value });
+        }
+        cfg.features = self.rich_features.items;
+        cfg.variations = self.rich_variations.items;
+        var tag: usize = 1;
+        while (r.next()) |run| : (tag += 1) {
+            // Runs that do not fit the text (it changed under them) are dropped.
+            if (run.end > cfg.text.len) {
+                self.rich_spans.clearRetainingCapacity();
+                break;
+            }
+            try self.rich_spans.append(self.allocator, .{
+                .text = cfg.text[run.start..run.end],
+                .color = run.color,
+                .weight = run.weight,
+                .style = if (run.italic) |it| (if (it) .italic else .normal) else null,
+                .family = run.family,
+                .size = run.size,
+                .underline = run.underline,
+                .strike = run.strike,
+                .tag = tag,
+            });
+        }
+        var covered: usize = 0;
+        for (self.rich_spans.items) |sp| covered += sp.text.len;
+        if (covered == cfg.text.len) cfg.spans = self.rich_spans.items;
     }
 
     fn acquireLabelFor(self: *LabelCache, cfg: renderer_mod.text_system.LabelConfig) !renderer_mod.ShapedLabel {
@@ -433,7 +486,8 @@ pub const LabelCache = struct {
         var tmp_buf: [64]u8 = undefined;
         const txt = readMountText(tree, mount, &tmp_buf) orelse return core.geometry.Size.zero;
         const constrained_w: ?f32 = if (known_w) |w| (if (w > 0 and std.math.isFinite(w)) w else null) else null;
-        const cfg = labelConfigForMount(tree, mount, txt, default_family, constrained_w, null);
+        var cfg = labelConfigForMount(tree, mount, txt, default_family, constrained_w, null);
+        self.applyRich(tree, mount, &cfg) catch return core.geometry.Size.zero;
         const gop = self.entries.getOrPut(self.allocator, mount) catch return core.geometry.Size.zero;
         if (!gop.found_existing) {
             gop.value_ptr.* = .{
@@ -515,7 +569,8 @@ pub const LabelCache = struct {
                 var tmp_buf: [64]u8 = undefined;
                 if (readMountText(tree, mid, &tmp_buf)) |txt| {
                     const existing_dyn = if (self.entries.get(mid)) |cl| cl.dynamic_max_width else null;
-                    const cfg = labelConfigForMount(tree, mid, txt, family, null, existing_dyn);
+                    var cfg = labelConfigForMount(tree, mid, txt, family, null, existing_dyn);
+                    try self.applyRich(tree, mid, &cfg);
                     const gop = try self.entries.getOrPut(self.allocator, mid);
                     if (!gop.found_existing) {
                         // OOM-safe: remove map entry immediately if ShapedLabel acquisition fails
@@ -616,6 +671,8 @@ pub const EmitContext = struct {
     looks: *Looks,
     now_ns: i64 = 0,
     reduce_motion: bool = false,
+    /// The selection in a selectable label, painted behind its text.
+    label_selection: ?*const @import("text_select.zig").Selection = null,
 };
 
 /// Colours on their way to a new interaction state, and nodes on their way in.
@@ -1579,6 +1636,12 @@ fn emitTreeWithTheme(
         const oy: f32 = switch (kind) {
             .button, .option_row, .tab, .badge, .checkbox, .radio, .toggle_switch => @max(0.0, (hn.rect.size.height - entry.label.measured_height) * 0.5),
             else => 0.0,
+        };
+        if (ec.label_selection) |sel| if (sel.mount.eql(mount) and !sel.isEmpty()) {
+            var rects: std.ArrayList(ui.text_area.Rect) = .empty;
+            const r = sel.range();
+            try sel.layout.selectionRects(ec.frame_arena, r.start, r.end, &rects);
+            for (rects.items) |rr| try snap.paint.emitSolidRect(tx, clip_id, eff_id, .init(ox + rr.x, oy + rr.y, rr.width, rr.height), encodeForTarget(palette.selection_bg, ec.target_is_srgb), mount);
         };
         _ = try entry.label.emitToSnapshotCached(
             ec.text,

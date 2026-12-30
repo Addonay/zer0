@@ -438,3 +438,129 @@ test "caret blinks with timed wakeups, steady under reduced motion, quiet when u
     try std.testing.expect(e.caret_visible);
     try std.testing.expect(rt.nextWake(.fromNs(30 * std.time.ns_per_s + 600 * ms)) == null);
 }
+
+const RichApp = struct {
+    pub const Action = union(enum) { open: []const u8, other };
+    opened_buf: [64]u8 = undefined,
+    opened_len: usize = 0,
+    opens: u32 = 0,
+
+    pub fn init(_: *reactive.Graph) !@This() {
+        return .{};
+    }
+
+    pub fn view(_: *@This(), v: *ui.View(Action)) !void {
+        var root = try v.column(.root, .{ .gap = 10, .padding = core.geometry.Insets.all(12) });
+        try root.richText(.para, &.{
+            .{ .text = "Read " },
+            .{ .text = "the guide", .weight = 700, .underline = true, .color = .{ .r = 0.2, .g = 0.4, .b = 1 }, .link = "guide" },
+            .{ .text = " or ", .italic = true },
+            .{ .text = "BIG", .size = 30, .strike = true },
+        }, .{ .font_size = 14, .link = .to(.open), .width = .{ .px = 400 } });
+        try root.label(.quote, "first words here\nsecond paragraph", .{ .selectable = true, .font_size = 14, .features = &.{.{ .tag = "tnum".* }} });
+        try root.button(.btn, .{ .label = "Elsewhere", .activate = .other });
+    }
+
+    pub fn onAction(self: *@This(), a: Action) !void {
+        switch (a) {
+            .open => |link| {
+                self.opens += 1;
+                self.opened_len = @min(link.len, self.opened_buf.len);
+                @memcpy(self.opened_buf[0..self.opened_len], link[0..self.opened_len]);
+            },
+            .other => {},
+        }
+    }
+};
+
+var test_primary: [64]u8 = undefined;
+var test_primary_len: usize = 0;
+fn recordPrimary(_: ?*anyopaque, text: []const u8) void {
+    test_primary_len = @min(text.len, test_primary.len);
+    @memcpy(test_primary[0..test_primary_len], text[0..test_primary_len]);
+}
+
+test "rich text: runs shape with their styles, and a click on a link sends its text" {
+    var dev = try testDevice();
+    defer dev.deinit();
+    const rt = try app_mod.UiRuntime(RichApp).create(std.testing.allocator, std.testing.io, &dev, 1, core.geometry.Size.init(480, 360));
+    defer rt.destroy();
+    try frame(rt, 0);
+    try frame(rt, 1);
+    const m = (try rt.resolveMountByKey(.para)).?;
+    try std.testing.expectEqualStrings("Read the guide or BIG", rt.host.tree.labelOf(m).?);
+    const label = &rt.labels.getPtr(m).?.label;
+    try std.testing.expect(label.rich);
+    // The 30 px run makes the paragraph taller than one 14 px line.
+    try std.testing.expect(label.measured_height > 30);
+    var it = label.buffer.layoutRuns();
+    const run = it.next().?;
+    try std.testing.expectEqual(2, run.decorations.len);
+
+    // Find the x of "guide" and of "Read" from the shaped glyphs.
+    var guide_x: f32 = 0;
+    var read_x: f32 = 0;
+    for (run.glyphs) |g| {
+        if (g.start == 9) guide_x = g.x + g.w * 0.5;
+        if (g.start == 1) read_x = g.x + g.w * 0.5;
+    }
+    const rect = rt.host.tree.resolveConst(m).?.rect;
+    const y = rect.origin.y + run.line_top + run.line_height * 0.5;
+    try rt.handlePointer(.{ .kind = .down, .position = .init(rect.origin.x + read_x, y) });
+    try rt.handlePointer(.{ .kind = .up, .position = .init(rect.origin.x + read_x, y) });
+    try std.testing.expectEqual(0, rt.app.opens);
+    try rt.handlePointer(.{ .kind = .down, .position = .init(rect.origin.x + guide_x, y) });
+    try rt.handlePointer(.{ .kind = .up, .position = .init(rect.origin.x + guide_x, y) });
+    try std.testing.expectEqual(1, rt.app.opens);
+    try std.testing.expectEqualStrings("guide", rt.app.opened_buf[0..rt.app.opened_len]);
+}
+
+test "selectable label: drag, double and triple click, Ctrl+C and the primary selection" {
+    var dev = try testDevice();
+    defer dev.deinit();
+    const rt = try app_mod.UiRuntime(RichApp).create(std.testing.allocator, std.testing.io, &dev, 1, core.geometry.Size.init(480, 360));
+    defer rt.destroy();
+    var clip_ctx: u8 = 0;
+    rt.fields.set_clip_ctx = &clip_ctx;
+    rt.fields.set_primary_fn = recordPrimary;
+    try frame(rt, 0);
+    try frame(rt, 1);
+    const m = (try rt.resolveMountByKey(.quote)).?;
+    const rect = rt.host.tree.resolveConst(m).?.rect;
+    const label = &rt.labels.getPtr(m).?.label;
+    var it = label.buffer.layoutRuns();
+    const first = it.next().?;
+    const second = it.next().?;
+    const y1 = rect.origin.y + first.line_top + first.line_height * 0.5;
+    const y2 = rect.origin.y + second.line_top + second.line_height * 0.5;
+
+    // Drag from the start of the first line into the second.
+    try rt.handlePointer(.{ .kind = .down, .position = .init(rect.origin.x + 0.5, y1) });
+    try rt.handlePointer(.{ .kind = .move, .position = .init(rect.origin.x + 1000, y2) });
+    try rt.handlePointer(.{ .kind = .up, .position = .init(rect.origin.x + 1000, y2) });
+    try frame(rt, 2);
+    try std.testing.expectEqualStrings("first words here\nsecond paragraph", test_primary[0..test_primary_len]);
+
+    // A double click takes a word, a triple click the paragraph.
+    var words_x: f32 = 0;
+    for (first.glyphs) |g| {
+        if (g.start == 7) words_x = g.x + g.w * 0.5;
+    }
+    try rt.handlePointer(.{ .kind = .down, .position = .init(rect.origin.x + words_x, y1), .clicks = 2 });
+    try rt.handlePointer(.{ .kind = .up, .position = .init(rect.origin.x + words_x, y1), .clicks = 2 });
+    try std.testing.expectEqualStrings("words", test_primary[0..test_primary_len]);
+    try rt.handlePointer(.{ .kind = .down, .position = .init(rect.origin.x + words_x, y2), .clicks = 3 });
+    try rt.handlePointer(.{ .kind = .up, .position = .init(rect.origin.x + words_x, y2), .clicks = 3 });
+    try std.testing.expectEqualStrings("second paragraph", test_primary[0..test_primary_len]);
+
+    // Ctrl+C copies it.
+    try key(rt, .key_c, .{ .ctrl = true });
+    try std.testing.expectEqualStrings("second paragraph", rt.fields.clipboard.items);
+    try frame(rt, 3);
+
+    // A press elsewhere clears it, and Ctrl+C then copies nothing new.
+    const b = rt.host.tree.resolveConst((try rt.resolveMountByKey(.btn)).?).?.rect;
+    try rt.handlePointer(.{ .kind = .down, .position = .init(b.origin.x + 5, b.origin.y + 5) });
+    try rt.handlePointer(.{ .kind = .up, .position = .init(b.origin.x + 5, b.origin.y + 5) });
+    try std.testing.expect(rt.label_selection.isEmpty());
+}

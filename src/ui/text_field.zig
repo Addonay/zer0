@@ -378,29 +378,9 @@ pub const TextField = struct {
     pub fn selectWordAt(self: *TextField, offset: usize) void {
         self.group = .none;
         self.affinity = .downstream;
-        const bytes = self.buffer.items;
-        if (bytes.len == 0) {
-            self.anchor = 0;
-            self.caret = 0;
-            return;
-        }
-        const pos = @min(offset, bytes.len);
-        const probe = if (pos < bytes.len) pos else prevGraphemeBoundary(bytes, pos);
-        const cls = byteClass(bytes[probe]);
-
-        var start = probe;
-        while (start > 0) {
-            const p = prevGraphemeBoundary(bytes, start);
-            if (byteClass(bytes[p]) != cls) break;
-            start = p;
-        }
-        var end = nextGraphemeBoundary(bytes, probe);
-        while (end < bytes.len) {
-            if (byteClass(bytes[end]) != cls) break;
-            end = nextGraphemeBoundary(bytes, end);
-        }
-        self.anchor = start;
-        self.caret = end;
+        const w = wordAt(self.buffer.items, offset);
+        self.anchor = w.start;
+        self.caret = w.end;
     }
 
     pub fn moveWordLeft(self: *TextField, extend: bool) void {
@@ -568,6 +548,27 @@ fn prevGraphemeBoundary(bytes: []const u8, offset: usize) usize {
 fn nextGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset >= bytes.len) return bytes.len;
     return cozmic.unicode.nextGraphemeEnd(bytes, offset);
+}
+
+/// The run of word characters, punctuation or white space around byte
+/// `offset`, whole graphemes, as a double click selects it.
+pub fn wordAt(bytes: []const u8, offset: usize) struct { start: usize, end: usize } {
+    if (bytes.len == 0) return .{ .start = 0, .end = 0 };
+    const pos = @min(offset, bytes.len);
+    const probe = if (pos < bytes.len) pos else prevGraphemeBoundary(bytes, pos);
+    const cls = byteClass(bytes[probe]);
+    var start = probe;
+    while (start > 0) {
+        const p = prevGraphemeBoundary(bytes, start);
+        if (byteClass(bytes[p]) != cls) break;
+        start = p;
+    }
+    var end = nextGraphemeBoundary(bytes, probe);
+    while (end < bytes.len) {
+        if (byteClass(bytes[end]) != cls) break;
+        end = nextGraphemeBoundary(bytes, end);
+    }
+    return .{ .start = start, .end = end };
 }
 
 /// The largest grapheme boundary at or below `limit`.

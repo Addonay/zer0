@@ -1370,6 +1370,8 @@ fn testBuild(v: *view.View(TestAction)) !void {
     var field = try v.formField(.name, .{ .label = "Name", .problem = "Required", .required = true });
     try field.textField(.value, .{});
     try v.keyHint(.key, "Ctrl");
+    try v.richText(.para, &.{ .{ .text = "See " }, .{ .text = "the docs", .weight = 700, .underline = true, .link = "docs" } }, .{ .link = .to(.text), .selectable = true, .features = &.{.{ .tag = "liga".*, .value = 0 }} });
+    try v.label(.figures, "0123", .{ .selectable = true, .features = &.{.{ .tag = "tnum".* }}, .variations = &.{.{ .tag = "wght".*, .value = 450 }} });
     try v.textArea(.notes, .{ .placeholder = "Notes", .rows = 3, .tab_inserts = true, .value = "a\nb", .change = .to(.text), .submit = .go });
     try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back });
 }

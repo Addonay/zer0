@@ -21,6 +21,8 @@ pub const NodeProps = struct {
     font_family_text: ids.TextId = ids.TextId.invalid(),
     tip_text: ids.TextId = ids.TextId.invalid(),
     placeholder_text: ids.TextId = ids.TextId.invalid(),
+    /// Styled runs and font settings of a label (`rich_text`).
+    rich_text: ids.TextId = ids.TextId.invalid(),
     path: u64 = 0,
     role: semantics_mod.Role = .none,
     heading_level: u8 = 0,
@@ -157,12 +159,14 @@ pub const MountTree = struct {
         if (np.font_family_text.isValid()) self.texts.release(np.font_family_text);
         if (np.tip_text.isValid()) self.texts.release(np.tip_text);
         if (np.placeholder_text.isValid()) self.texts.release(np.placeholder_text);
+        if (np.rich_text.isValid()) self.texts.release(np.rich_text);
         if (np.scope_id.isValid()) self.scopes.disposeScope(np.scope_id);
         np.label_text = ids.TextId.invalid();
         np.accessible_name_text = ids.TextId.invalid();
         np.font_family_text = ids.TextId.invalid();
         np.tip_text = ids.TextId.invalid();
         np.placeholder_text = ids.TextId.invalid();
+        np.rich_text = ids.TextId.invalid();
         np.scope_id = ids.ScopeId.invalid();
     }
 
@@ -263,6 +267,25 @@ pub const MountTree = struct {
         if (!np.font_family_text.isValid()) return false;
         self.texts.release(np.font_family_text);
         np.font_family_text = ids.TextId.invalid();
+        node.mergeDirty(mask);
+        self.dirty_summary = self.dirty_summary.unionWith(mask);
+        return true;
+    }
+
+    /// Set or clear a label's styled runs and font settings. Returns whether
+    /// they changed; a change reshapes the text.
+    pub fn setRich(self: *MountTree, id: ids.MountId, bytes: ?[]const u8) !bool {
+        const node = self.resolve(id) orelse return error.StaleMount;
+        const np = self.props_store.get(id) orelse return error.StaleMount;
+        const next = if (bytes) |b| try self.texts.retain(b) else ids.TextId.invalid();
+        const old = np.rich_text;
+        if (old.eql(next)) {
+            if (next.isValid()) self.texts.release(next);
+            return false;
+        }
+        np.rich_text = next;
+        if (old.isValid()) self.texts.release(old);
+        const mask = props_mod.PropTag.text.dirtyMask().unionWith(props_mod.PropTag.font_size.dirtyMask());
         node.mergeDirty(mask);
         self.dirty_summary = self.dirty_summary.unionWith(mask);
         return true;
@@ -442,6 +465,10 @@ pub const MountTree = struct {
             if (pe.value.placeholder_text.isValid()) {
                 self.texts.release(pe.value.placeholder_text);
                 pe.value.placeholder_text = ids.TextId.invalid();
+            }
+            if (pe.value.rich_text.isValid()) {
+                self.texts.release(pe.value.rich_text);
+                pe.value.rich_text = ids.TextId.invalid();
             }
             pe.generation = next_gen;
         }
