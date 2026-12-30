@@ -402,3 +402,39 @@ test "rewrap oracle: the editor's lines equal a cold layout after every edit and
         try std.testing.expectEqual(f.end, l.end);
     }
 }
+
+test "caret blinks with timed wakeups, steady under reduced motion, quiet when unfocused" {
+    var dev = try testDevice();
+    defer dev.deinit();
+    const rt = try makeRuntime(&dev);
+    defer rt.destroy();
+    const ms = std.time.ns_per_ms;
+    const e = try entryOf(rt, .notes);
+    try rt.pump(.fromNs(0));
+    try std.testing.expect(e.caret_visible);
+    try std.testing.expectEqual(530 * ms, rt.nextWake(.fromNs(0)).?);
+    rt.needs_paint = false;
+    try rt.pump(.fromNs(600 * ms));
+    try std.testing.expect(!e.caret_visible);
+    try std.testing.expect(rt.needs_paint);
+    // Typing shows the caret at once.
+    try typeText(rt, "x");
+    try rt.pump(.fromNs(650 * ms));
+    try std.testing.expect(e.caret_visible);
+    // Idle for ten seconds: steady, no more wakeups.
+    try rt.pump(.fromNs(650 * ms + 10 * std.time.ns_per_s));
+    try std.testing.expect(e.caret_visible);
+    try std.testing.expect(rt.nextWake(.fromNs(650 * ms + 10 * std.time.ns_per_s)) == null);
+    // A window without focus does not blink or wake.
+    try key(rt, .arrow_left, .{});
+    rt.handleWindowUnfocused();
+    try rt.pump(.fromNs(20 * std.time.ns_per_s));
+    try std.testing.expect(rt.nextWake(.fromNs(20 * std.time.ns_per_s)) == null);
+    rt.handleWindowFocused();
+    // Reduced motion: the caret never turns off.
+    rt.setReduceMotion(true);
+    try rt.pump(.fromNs(30 * std.time.ns_per_s));
+    try rt.pump(.fromNs(30 * std.time.ns_per_s + 600 * ms));
+    try std.testing.expect(e.caret_visible);
+    try std.testing.expect(rt.nextWake(.fromNs(30 * std.time.ns_per_s + 600 * ms)) == null);
+}

@@ -15,6 +15,7 @@ const os = @import("../os/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const structural_mod = @import("structural.zig");
 const editing_mod = @import("editing.zig");
+const caret_mod = @import("caret.zig");
 const input_mod = @import("input.zig");
 const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
@@ -164,6 +165,9 @@ pub fn UiRuntime(comptime App: type) type {
         last_target_is_srgb: bool = false,
         /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
         last_rebuild_error: ?anyerror = null,
+        /// The focused field's caret blink; the window's own focus gates it.
+        caret_blink: caret_mod.Blink = .{},
+        window_focused: bool = true,
 
         pub fn create(
             allocator: std.mem.Allocator,
@@ -296,6 +300,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.ime_area_dirty = false;
             self.last_target_is_srgb = false;
             self.last_rebuild_error = null;
+            self.caret_blink = .{};
+            self.window_focused = true;
 
             self.loadDefaultFonts();
             self.app = if (@hasDecl(App, "initWith"))
@@ -390,12 +396,39 @@ pub fn UiRuntime(comptime App: type) type {
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
             try self.flushDirtyScopes();
+            self.updateCaretBlink(now.ns);
         }
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
         pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
             if (self.handle_core.pending()) return 0;
-            return widgets_mod.nextWake(self, now.ns);
+            const timers = widgets_mod.nextWake(self, now.ns);
+            const blink = self.caret_blink.nextWake(now.ns);
+            if (timers == null) return blink;
+            if (blink == null) return timers;
+            return @min(timers.?, blink.?);
+        }
+
+        /// Turn the focused field's caret on or off for `now_ns`, asking for
+        /// a frame when that changes.
+        pub fn updateCaretBlink(self: *Self, now_ns: i64) void {
+            const cur = self.host.focus.current();
+            const entry = if (cur.isValid()) self.fields.get(cur) else null;
+            var stamp: u64 = 0;
+            if (entry) |e| {
+                var h = std.hash.Wyhash.init(@as(u64, cur.slot) << 32 | cur.generation);
+                h.update(std.mem.asBytes(&.{ e.field.revision, e.field.caret, e.field.anchor, e.field.preeditText().len }));
+                h.update(std.mem.asBytes(&e.field.composing));
+                stamp = h.final() | 1;
+            }
+            const active = entry != null and self.window_focused and !entry.?.field.read_only;
+            if (self.caret_blink.update(now_ns, stamp, active, self.motions.prefs.reduce_motion)) self.needs_paint = true;
+            if (entry) |e| e.caret_visible = self.caret_blink.visible;
+        }
+
+        pub fn handleWindowFocused(self: *Self) void {
+            self.window_focused = true;
+            self.needs_paint = true;
         }
 
         /// Replace a field's text as one edit the user can undo.
@@ -2455,6 +2488,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleWindowUnfocused(self: *Self) void {
+            self.window_focused = false;
             self.active_slider = ui.ids.MountId.invalid();
             if (self.drag.mount.isValid()) self.cancelActiveDrag() catch {};
             self.fields.cancelAllPreeditExcept(ui.ids.MountId.invalid());
