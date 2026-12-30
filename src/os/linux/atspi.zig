@@ -134,13 +134,30 @@ pub const Bridge = struct {
         return self.bus.wantsWrite();
     }
 
-    /// Flush output and answer every query that has arrived.
+    /// How long to wait for a reader's next question after answering one, and
+    /// for how long in all before the window gets to go on.
+    const next_question_ns = std.time.ns_per_ms;
+    const service_budget_ns = 4 * std.time.ns_per_ms;
+
+    /// Flush output and answer every query that has arrived. A reader asks
+    /// one thing at a time and waits for the answer, so stay a moment for the
+    /// next: a window that keeps drawing would otherwise answer one a frame,
+    /// and a large table would take minutes to read.
     pub fn service(self: *Bridge) void {
+        const until = sys.nowNs() + service_budget_ns;
+        var asked = false;
         while (true) {
             const m = (self.bus.dispatch() catch {
                 self.broken = true;
                 return;
-            }) orelse return;
+            }) orelse {
+                if (!asked or sys.nowNs() >= until) return;
+                asked = false;
+                var fds = [1]sys.pollfd{.{ .fd = self.bus.fd(), .events = sys.POLL.IN, .revents = 0 }};
+                if (sys.pollFds(&fds, next_question_ns) == 0) return;
+                continue;
+            };
+            if (m.kind == .method_call) asked = true;
             self.handle(&m) catch |err| switch (err) {
                 error.Disconnected => {
                     self.broken = true;

@@ -283,3 +283,34 @@ test "a table's rows know their place among rows not built, and layout groups st
     try expectEqual(@as(u32, 3), third.pos_in_set);
     try expect(third.states.selected);
 }
+
+const Nested = struct {
+    pub const Action = union(enum) { none };
+
+    pub fn init(_: *reactive.Graph) !Nested {
+        return .{};
+    }
+
+    pub fn view(_: *Nested, v: *ui.View(Action)) !void {
+        var tree = try v.tree(.files, .{ .accessible_name = "Files" });
+        if (try tree.treeItem(.src, .{ .label = "src", .expandable = true, .initially_open = true })) |u| {
+            var under = u;
+            for (0..3) |i| _ = try under.treeItem(i, .{ .label = "file" });
+        }
+        _ = try tree.treeItem(.readme, .{ .label = "README" });
+    }
+
+    pub fn onAction(_: *Nested, _: Action) !void {}
+};
+
+test "tree items count within their own level" {
+    var h = try testing.Harness(Nested).init(a, io, .init(300, 300));
+    defer h.deinit();
+    const want = [_][2]u32{ .{ 1, 2 }, .{ 1, 3 }, .{ 2, 3 }, .{ 3, 3 }, .{ 2, 2 } };
+    var at: usize = 0;
+    for (try h.accessTree()) |n| if (n.role == .tree_item) {
+        try expectEqual(want[at], [2]u32{ n.pos_in_set, n.set_size });
+        at += 1;
+    };
+    try expectEqual(want.len, at);
+}

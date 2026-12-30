@@ -77,7 +77,7 @@ pub const AccessibilityBridge = struct {
         self.next_snapshot.clearRetainingCapacity();
         self.scopes.clearRetainingCapacity();
         try self.walk(tree, focus, tree.root_id, ids.MountId.invalid(), core.geometry.Point.zero);
-        try self.numberSets();
+        try self.numberSets(tree);
 
         try semantics.diffSnapshotsReusable(
             self.allocator,
@@ -309,7 +309,7 @@ pub const AccessibilityBridge = struct {
     /// position among siblings of the same kind, unless the view gave one.
     /// A member with a position but no size takes the size its nearest
     /// sized ancestor declares (a table that builds only the rows in sight).
-    fn numberSets(self: *AccessibilityBridge) !void {
+    fn numberSets(self: *AccessibilityBridge, tree: *const tree_mod.MountTree) !void {
         const nodes = self.next_snapshot.items;
         const to_fill = std.math.maxInt(u32);
         self.set_counts.clearRetainingCapacity();
@@ -319,7 +319,7 @@ pub const AccessibilityBridge = struct {
                 if (n.set_size == 0) n.set_size = declaredSize(nodes[0..i], n.parent);
                 continue;
             }
-            const gop = try self.set_counts.getOrPut(self.allocator, setKey(n.parent, class));
+            const gop = try self.set_counts.getOrPut(self.allocator, setKey(setParent(tree, n), class));
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
             n.pos_in_set = gop.value_ptr.*;
@@ -327,7 +327,7 @@ pub const AccessibilityBridge = struct {
         }
         for (nodes) |*n| {
             if (n.set_size != to_fill) continue;
-            n.set_size = self.set_counts.get(setKey(n.parent, setClass(n.role).?)) orelse 0;
+            n.set_size = self.set_counts.get(setKey(setParent(tree, n), setClass(n.role).?)) orelse 0;
         }
     }
 
@@ -342,6 +342,16 @@ pub const AccessibilityBridge = struct {
             .table_row => 7,
             else => null,
         };
+    }
+
+    /// What a set's members have in common. The items under a tree item are in
+    /// a plain group, which is not published, so in the snapshot they are
+    /// siblings of the items around it: go by the tree itself for those.
+    fn setParent(tree: *const tree_mod.MountTree, n: *const semantics.SemanticNode) ids.MountId {
+        if (n.role != .tree_item) return n.parent;
+        const hn = tree.resolveConst(n.mount) orelse return n.parent;
+        if (hn.parent == hot_node.none_slot) return n.parent;
+        return ids.MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
     }
 
     fn setKey(parent: ids.MountId, class: u8) u64 {
