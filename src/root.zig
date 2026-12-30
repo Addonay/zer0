@@ -59,6 +59,8 @@ pub const surface = @import("surface/root.zig");
 
 /// Allocation counters for tests and benchmarks.
 pub const metrics = utils.metrics;
+/// Drive an app in a test without a window: `zer0.testing.Harness(App)`.
+pub const testing = @import("testing.zig");
 
 test {
     _ = app;
@@ -80,4 +82,5 @@ test {
     _ = @import("tests/platform_input.zig");
     _ = @import("tests/hmr.zig");
     _ = os;
+    _ = testing;
 }

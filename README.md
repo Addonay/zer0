@@ -185,6 +185,25 @@ pub const main = zer0.entry(Mixer, .{ .title = "Mixer" });
 - **Layout:** every control accepts `width`, `height`, `min_width`, `max_width`, `margin`, `align_self` and `flex_grow`.
 - **Splitting up a view:** `v.scope(key, opts, ctx, build)` rebuilds on its own, and `v.child(key, ChildAction, wrap)` embeds a component with its own action type.
 
+### Testing an app
+
+`zer0.testing.Harness(App)` runs the whole app with no window and a clock the test moves. Targets are the keys from `view`; `.{ .outer, .inner }` names a key used in several places.
+
+```zig
+test "the mixer mutes" {
+    var h = try zer0.testing.Harness(Mixer).init(std.testing.allocator, std.testing.io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.mute);
+    try std.testing.expect(try h.app().muted.get());
+    try h.click(.name);
+    try h.typeText("Drums");
+    try std.testing.expectEqualStrings("Drums", try h.textOf(.name));
+    try h.key(.tab, .{ .shift = true });
+    try h.expectFocused(.mute);
+    try h.advance(500); // timers and tooltips fire, no sleeping
+}
+```
+
 ## Library boundary
 
 The package exports one module, `zer0`, from [src/root.zig](src/root.zig). Its text, layout, image, GPU and windowing dependencies are implementation details and are not re-exported. An app that wants [cozmic](https://github.com/Addonay/cozmic) or another of them directly adds it to its own `build.zig.zon`. `gpu` is also published as a separate module of this package for custom render passes.
