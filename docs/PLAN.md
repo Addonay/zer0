@@ -27,8 +27,11 @@ context should be able to pick the work up from here.
 showed: wrapping text kept its box from shrinking; a list row with a height of 100% was as tall
 as the list; a text area was wrapped at 16 px before its first layout, so the document editor
 stayed black; a split pushed what follows it out of the window; text areas opened at their end.
-Next: rerun the desktop suites (`scripts/verify_*`) on these fixes, look at the document editor
-again, look at the examples not seen yet, then release v0.7.0. In a debug build the 10,000-line
+Also: a theme around a whole page did not fill
+the window, and one-line text had no "…" until its text changed. E.1 (dark, light, scale 1.5
+and 2, a tiny window), E.2 and E.3 are done; only the RandR hotplug check cannot run on this
+machine (no `xrandr`), and it passes in CI. Next: release v0.7.0, then Part F.
+In a debug build the 10,000-line
 document still takes 5 to 10 s to appear: shaping only what is in sight is the first job of Part F.
 
 
