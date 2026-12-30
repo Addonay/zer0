@@ -79,5 +79,6 @@ test {
     _ = @import("tests/bindings.zig");
     _ = @import("tests/platform_input.zig");
     _ = @import("tests/hmr.zig");
+    _ = @import("tests/motion.zig");
     _ = os;
 }

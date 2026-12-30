@@ -1056,6 +1056,8 @@ pub const MotionHost = struct {
 
     fn settleAt(self: *MotionHost, st: *DragNode, target: f64, stop: ?u8) !void {
         st.stop = stop;
+        // Already resting there: nothing to move, no frame to ask for.
+        if (st.main.mode == .idle and @abs(st.main.position() - target) < 1e-6) return;
         if (self.reduce_motion) {
             st.main.spring.position = target;
             st.main.spring.target = target;
