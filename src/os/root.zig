@@ -69,6 +69,7 @@ pub const ClipboardData = types.ClipboardData;
 pub const DropPhase = types.DropPhase;
 pub const DropEvent = types.DropEvent;
 pub const Theme = types.Theme;
+pub const Appearance = types.Appearance;
 pub const PowerState = types.PowerState;
 pub const PowerInfo = types.PowerInfo;
 pub const DisplayOrientation = types.DisplayOrientation;
@@ -231,7 +232,11 @@ pub const Platform = struct {
             if (sys.readable(p)) self.push(.{ .time_ns = t, .data = .{ .fd_ready = p.fd } });
         };
         if (system_at < a11y_at and system_at < extra.len and sys.readable(extra[system_at])) {
-            if (self.system.dispatch()) |new_theme| self.push(.{ .time_ns = t, .data = .{ .theme_changed = new_theme } });
+            const before = self.system.appearance();
+            self.system.dispatch();
+            const after = self.system.appearance();
+            if (after.theme != before.theme) self.push(.{ .time_ns = t, .data = .{ .theme_changed = after.theme } });
+            if (!after.eql(before)) self.push(.{ .time_ns = t, .data = .{ .appearance_changed = after } });
         }
         if (self.a11y) |b| if (a11y_at < extra.len and extra[a11y_at].revents != 0) {
             b.service();
@@ -364,6 +369,12 @@ pub const Platform = struct {
 
     pub fn theme(self: *Platform) Theme {
         return self.system.theme();
+    }
+
+    /// Theme, accent colour, contrast and motion preferences of the desktop.
+    /// Changes arrive as `.appearance_changed`.
+    pub fn appearance(self: *const Platform) Appearance {
+        return self.system.appearance();
     }
 
     pub fn power(_: *Platform) PowerInfo {

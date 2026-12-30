@@ -759,6 +759,18 @@ pub const HmrHostApp = struct {
         _ = cb(self.guest_app, @backingInt(theme));
     }
 
+    pub fn onAppearanceChanged(self: *HmrHostApp, a: os.Appearance) !void {
+        const cb = self.guest.vtable.on_appearance_changed orelse return;
+        const wire: abi.HmrAppearance = .{
+            .theme = @backingInt(a.theme),
+            .has_accent = a.accent != null,
+            .high_contrast = a.high_contrast,
+            .reduce_motion = a.reduce_motion,
+            .accent = a.accent orelse @splat(0),
+        };
+        _ = cb(self.guest_app, &wire);
+    }
+
     pub fn onPenEvent(self: *HmrHostApp, ev: os.PenEvent) !void {
         const cb = self.guest.vtable.on_pen_event orelse return;
         const wire: abi.HmrPenEvent = .{

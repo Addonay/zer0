@@ -953,6 +953,11 @@ const Seat = struct {
     preedit_cursor: [2]i32 = .{ -1, -1 },
     commit: std.ArrayList(u8) = .empty,
     has_commit: bool = false,
+    /// Bytes to delete before and after the selection at the next `done`.
+    delete_around: [2]u32 = .{ 0, 0 },
+    /// The compositor holds surrounding text from us, so an empty field has
+    /// to say so.
+    sent_surrounding: bool = false,
     preedit_shown: bool = false,
 
     touches: [10]TouchPoint = @splat(.{}),
@@ -1470,27 +1475,31 @@ const Seat = struct {
                 self.commit.appendSlice(self.plat.gpa(), wl.str(a[0])) catch {};
                 self.has_commit = true;
             },
-            .delete_surrounding_text => {},
+            .delete_surrounding_text => self.delete_around = .{ a[0].u, a[1].u },
             .done => self.applyIme(),
         }
     }
 
     /// Apply one text-input `done` in protocol order: the old preedit goes,
-    /// committed text lands, then the new preedit shows.
+    /// surrounding text is deleted, committed text lands, then the new
+    /// preedit shows.
     fn applyIme(self: *Seat) void {
         defer {
             self.preedit.clearRetainingCapacity();
             self.preedit_cursor = .{ -1, -1 };
             self.commit.clearRetainingCapacity();
             self.has_commit = false;
+            self.delete_around = .{ 0, 0 };
         }
         const w = self.ti_focus orelse return;
         const ev = &self.plat.core.events;
         const has_preedit = self.preedit.items.len > 0;
-        if (self.preedit_shown and (!has_preedit or self.has_commit)) {
+        const deletes = self.delete_around[0] > 0 or self.delete_around[1] > 0;
+        if (self.preedit_shown and (!has_preedit or self.has_commit or deletes)) {
             w.push(.{ .preedit = .{ .text = "" } });
             self.preedit_shown = false;
         }
+        if (deletes) w.push(.{ .delete_surrounding = .{ .before = self.delete_around[0], .after = self.delete_around[1] } });
         if (self.has_commit and self.commit.items.len > 0) if (ev.dupe(self.commit.items)) |t| w.push(.{ .text = t });
         if (has_preedit) if (ev.dupe(self.preedit.items)) |t| {
             const b = self.preedit_cursor[0];
@@ -1510,9 +1519,13 @@ const Seat = struct {
             self.ti_enabled = false;
             return;
         };
-        if (!self.ti_enabled) wl.call(ti, .enable, .{});
+        if (!self.ti_enabled) {
+            wl.call(ti, .enable, .{}); // resets all state
+            self.sent_surrounding = false;
+        }
         self.ti_enabled = true;
-        if (st.surrounding.len > 0 and st.surrounding.len < 4000) {
+        if ((st.surrounding.len > 0 or self.sent_surrounding) and st.surrounding.len < 4000) {
+            self.sent_surrounding = true;
             var buf: [4000]u8 = undefined;
             const s = cstr(&buf, st.surrounding);
             wl.call(ti, .set_surrounding_text, .{ s, @min(st.cursor, s.len), @min(st.anchor, s.len) });

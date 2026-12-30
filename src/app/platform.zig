@@ -182,6 +182,7 @@ pub fn runWindowWith(
     defer runtime.fields.set_clip_ctx = null;
 
     try runtime.handleSystemThemeChanged(plat.theme());
+    try runtime.handleAppearanceChanged(plat.appearance(), options.reduce_motion);
 
     // Screen readers see the semantic tree through the platform bridge,
     // republished whenever the snapshot or the focused field changes.
@@ -193,7 +194,6 @@ pub fn runWindowWith(
     var ime_enabled = false;
     defer if (ime_enabled) window.setTextInput(null);
 
-    if (options.reduce_motion) runtime.setReduceMotion(true);
     for (options.initial_motions) |req| {
         if (!try runtime.startSpringOn(req)) return error.MotionTargetNotFound;
     }
@@ -393,6 +393,8 @@ pub fn runWindowWith(
                 .display_added, .display_removed, .display_changed, .window_display => try runtime.handleDisplayEvent(event),
                 .clipboard_changed => |target| try runtime.handleClipboardChanged(target),
                 .theme_changed => |theme| try runtime.handleSystemThemeChanged(theme),
+                .appearance_changed => |a| try runtime.handleAppearanceChanged(a, options.reduce_motion),
+                .delete_surrounding => |d| try runtime.handleDeleteSurrounding(d),
                 .accessibility => |req| {
                     const verdict = try runtime.handleAccessibilityRequest(req);
                     if (options.trace) std.debug.print("A11Y {s} node={x} {s}\n", .{ @tagName(req.action), req.node, @tagName(verdict) });

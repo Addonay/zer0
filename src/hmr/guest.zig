@@ -185,6 +185,19 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return @backingInt(abi.StatusCode.ok);
         }
 
+        fn onAppearanceChanged(raw_app: *anyopaque, a: *const abi.HmrAppearance) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            const Appearance = @typeInfo(@TypeOf(App.onAppearanceChanged)).@"fn".param_types[1];
+            const typed: Appearance = .{
+                .theme = @fromBackingInt(@intCast(a.theme)),
+                .accent = if (a.has_accent) a.accent else null,
+                .high_contrast = a.high_contrast,
+                .reduce_motion = a.reduce_motion,
+            };
+            app_ptr.onAppearanceChanged(typed) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
         fn onPenEvent(raw_app: *anyopaque, ev: *const abi.HmrPenEvent) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const PenType = @typeInfo(@TypeOf(App.onPenEvent)).@"fn".param_types[1];
@@ -275,6 +288,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             .on_aux_button = if (@hasDecl(App, "onAuxButton")) onAuxButton else null,
             .on_middle_click = if (@hasDecl(App, "onMiddleClick")) onMiddleClick else null,
             .on_system_theme_changed = if (@hasDecl(App, "onSystemThemeChanged")) onSystemThemeChanged else null,
+            .on_appearance_changed = if (@hasDecl(App, "onAppearanceChanged")) onAppearanceChanged else null,
             .on_pen_event = if (@hasDecl(App, "onPenEvent")) onPenEvent else null,
             .on_drop_event = if (@hasDecl(App, "onDropEvent")) onDropEvent else null,
             .on_touch_event = if (@hasDecl(App, "onTouchEvent")) onTouchEvent else null,

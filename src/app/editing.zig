@@ -51,6 +51,22 @@ pub const FieldEntry = struct {
         return self.placeholder_buf[0..self.placeholder_len];
     }
 
+    /// The text around the caret for the input method, at most `max` bytes
+    /// cut at character boundaries, with caret and anchor as offsets into it.
+    /// Nothing when a selection does not fit; never for passwords.
+    pub fn surroundingText(self: *const FieldEntry, max: usize) struct { text: []const u8 = "", caret: usize = 0, anchor: usize = 0 } {
+        if (self.field.password) return .{};
+        const bytes = self.field.text();
+        const sel = self.field.selectionRange();
+        if (sel.end - sel.start > max) return .{};
+        const spare = (max - (sel.end - sel.start)) / 2;
+        var start = sel.start - @min(spare, sel.start);
+        while (start < sel.start and bytes[start] & 0xc0 == 0x80) start += 1;
+        var end = @min(bytes.len, start + max);
+        while (end > sel.end and end < bytes.len and bytes[end] & 0xc0 == 0x80) end -= 1;
+        return .{ .text = bytes[start..end], .caret = self.field.caret - start, .anchor = self.field.anchor - start };
+    }
+
     /// Rebuild `display_buf` combining committed text (masked if `password`) and
     /// inline IME preedit spliced strictly for rendering — never mutating
     /// committed `field.buffer`.
@@ -325,6 +341,15 @@ pub const FieldRegistry = struct {
         return true;
     }
 
+    pub fn deleteSurrounding(self: *FieldRegistry, tree: *ui.tree.MountTree, mount: ui.ids.MountId, before: usize, after: usize) !bool {
+        const hn = tree.resolveConst(mount) orelse return false;
+        if (!hn.isEnabled() or hn.kindId() != .input) return false;
+        const entry = try self.ensureField(tree, mount);
+        if (!try entry.field.deleteSurrounding(before, after)) return false;
+        _ = try tree.setLabel(mount, entry.field.text());
+        return true;
+    }
+
     pub fn pasteText(self: *FieldRegistry, tree: *ui.tree.MountTree, mount: ui.ids.MountId, text: []const u8) !bool {
         const hn = tree.resolveConst(mount) orelse return false;
         if (!hn.isEnabled() or hn.kindId() != .input) return false;
@@ -573,3 +598,21 @@ pub const FieldRegistry = struct {
         return reshaped;
     }
 };
+
+test "surrounding text is a window of whole characters around the caret" {
+    var e: FieldEntry = .{ .field = .init(std.testing.allocator) };
+    defer e.deinit(std.testing.allocator);
+    try e.field.setText("ääääbbbb");
+    var s = e.surroundingText(100);
+    try std.testing.expectEqualStrings("ääääbbbb", s.text);
+    try std.testing.expectEqual(12, s.caret);
+    e.field.caret = 8;
+    e.field.anchor = 8;
+    s = e.surroundingText(6);
+    try std.testing.expectEqualStrings("äbbbb", s.text);
+    try std.testing.expectEqual(2, s.caret);
+    e.field.anchor = 0;
+    try std.testing.expectEqualStrings("", e.surroundingText(6).text);
+    e.field.password = true;
+    try std.testing.expectEqualStrings("", e.surroundingText(100).text);
+}

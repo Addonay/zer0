@@ -285,6 +285,20 @@ pub const DropEvent = struct {
 
 pub const Theme = enum(u8) { unknown, light, dark };
 
+/// How the user asked the desktop to look and move.
+pub const Appearance = struct {
+    theme: Theme = .unknown,
+    /// Accent colour as sRGB components in 0..1, when the desktop has one.
+    accent: ?[3]f32 = null,
+    high_contrast: bool = false,
+    /// Fewer animations.
+    reduce_motion: bool = false,
+
+    pub fn eql(a: Appearance, b: Appearance) bool {
+        return std.meta.eql(a, b);
+    }
+};
+
 pub const PowerState = enum(u8) { unknown, on_ac, on_battery, charging, charged, no_battery };
 
 pub const PowerInfo = struct {
@@ -398,6 +412,10 @@ pub const Event = struct {
         /// Input-method composition. An empty string ends composition.
         preedit: Preedit,
 
+        /// The input method replaces text around the caret: remove these
+        /// bytes, then apply the `.text` that may follow.
+        delete_surrounding: DeleteSurrounding,
+
         touch: Touch,
         pen: PenEvent,
         pinch: Pinch,
@@ -413,6 +431,9 @@ pub const Event = struct {
         /// The window moved to another display.
         window_display: DisplayId,
         theme_changed: Theme,
+        /// Any part of `Platform.appearance` changed. A theme change is
+        /// reported as `theme_changed` first, then here.
+        appearance_changed: Appearance,
         /// `Platform.wake` was called from another thread.
         wake,
         /// A descriptor added with `Platform.watchFd` became readable.
@@ -480,6 +501,13 @@ pub const Event = struct {
         /// Byte range of the highlighted part of `text`, or null.
         cursor_begin: ?u32 = null,
         cursor_end: ?u32 = null,
+    };
+
+    /// Byte counts relative to `TextInputState.surrounding`, before and after
+    /// the selection (or the caret).
+    pub const DeleteSurrounding = struct {
+        before: u32,
+        after: u32,
     };
 
     pub const Touch = struct {

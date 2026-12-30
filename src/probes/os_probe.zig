@@ -255,6 +255,7 @@ fn printEvent(out: *std.Io.Writer, ev: os.Event) !void {
         .modifiers => |m| try out.print(" ctrl {} shift {} alt {} super {}", .{ m.ctrl, m.shift, m.alt, m.super }),
         .text => |t| try out.print(" \"{s}\"", .{t}),
         .preedit => |p| try out.print(" \"{s}\"", .{p.text}),
+        .delete_surrounding => |d| try out.print(" {d},{d}", .{ d.before, d.after }),
         .mode => |m| try out.print(" {s}", .{@tagName(m)}),
         .clipboard_data => |c| if (c.bytes) |b| try out.print(" {s} \"{s}\"", .{ c.mime, b }) else try out.print(" {s} (none)", .{c.mime}),
         .clipboard_changed => |t| try out.print(" {s}", .{@tagName(t)}),

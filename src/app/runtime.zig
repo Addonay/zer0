@@ -1352,7 +1352,9 @@ pub fn UiRuntime(comptime App: type) type {
 
             var caret_off: f32 = 10.0;
             var purpose: os.TextPurpose = .normal;
+            var around: @typeInfo(@TypeOf(editing_mod.FieldEntry.surroundingText)).@"fn".return_type.? = .{};
             if (self.fields.getConst(cur)) |entry| {
+                around = entry.surroundingText(2000);
                 caret_off = std.math.clamp(entry.pad_x + entry.caret_x - entry.scroll_x, 0.0, @max(1.0, width));
                 if (entry.field.password) purpose = .password;
             }
@@ -1360,6 +1362,9 @@ pub fn UiRuntime(comptime App: type) type {
                 .area = .{ .x = origin_x, .y = origin_y, .width = @max(1, width), .height = @max(1, height) },
                 .caret = .{ .x = origin_x + caret_off, .y = origin_y, .width = 1, .height = @max(1, height) },
                 .purpose = purpose,
+                .surrounding = around.text,
+                .cursor = @intCast(around.caret),
+                .anchor = @intCast(around.anchor),
             };
         }
 
@@ -1641,6 +1646,17 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_paint = true;
         }
 
+        /// The input method asked to remove text around the caret.
+        pub fn handleDeleteSurrounding(self: *Self, ev: os.Event.DeleteSurrounding) !void {
+            const focused = self.host.focus.current();
+            if (!focused.isValid()) return;
+            if (try self.fields.deleteSurrounding(&self.host.tree, focused, ev.before, ev.after)) {
+                try self.dispatchTextChange(focused);
+                self.ime_area_dirty = true;
+                self.needs_paint = true;
+            }
+        }
+
         pub fn handlePasteText(self: *Self, text: []const u8) !void {
             const focused = self.host.focus.current();
             if (!focused.isValid()) return;
@@ -1690,6 +1706,17 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handleSystemThemeChanged(self: *Self, theme: os.Theme) !void {
             if (@hasDecl(App, "onSystemThemeChanged")) {
                 try self.app.onSystemThemeChanged(theme);
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+        }
+
+        /// The desktop's theme, accent colour, contrast or motion preference
+        /// changed. Motion follows the desktop unless `always_reduce` is set.
+        pub fn handleAppearanceChanged(self: *Self, appearance: os.Appearance, always_reduce: bool) !void {
+            self.setReduceMotion(always_reduce or appearance.reduce_motion);
+            if (@hasDecl(App, "onAppearanceChanged")) {
+                try self.app.onAppearanceChanged(appearance);
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }

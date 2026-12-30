@@ -42,13 +42,13 @@ pub const OverlayCmd = enum(u8) {
 
 pub fn makeAction(cmd: OverlayCmd) abi.OpaqueAction {
     var out: abi.OpaqueAction = .{ .len = host_action_sentinel };
-    out.bytes[0] = @intFromEnum(cmd);
+    out.bytes[0] = @backingInt(cmd);
     return out;
 }
 
 pub fn makeNoteAction(note_index: u16) abi.OpaqueAction {
     var out: abi.OpaqueAction = .{ .len = host_action_sentinel };
-    out.bytes[0] = @intFromEnum(OverlayCmd.open_editor_note);
+    out.bytes[0] = @backingInt(OverlayCmd.open_editor_note);
     out.bytes[1] = @truncate(note_index & 0xff);
     out.bytes[2] = @truncate((note_index >> 8) & 0xff);
     return out;
@@ -104,7 +104,7 @@ pub const IconAsset = enum(u8) {
     zer0 = 10,
 
     pub fn texId(self: IconAsset) u32 {
-        return tex_id_icon_base + @intFromEnum(self);
+        return tex_id_icon_base + @backingInt(self);
     }
 
     pub fn pngBytes(self: IconAsset) []const u8 {
@@ -124,7 +124,7 @@ pub const IconAsset = enum(u8) {
     }
 };
 
-const icon_asset_count: usize = @intFromEnum(IconAsset.zer0) + 1;
+const icon_asset_count: usize = @backingInt(IconAsset.zer0) + 1;
 
 pub const SculptedMetrics = struct {
     dialog_w: f32,
@@ -414,7 +414,7 @@ pub const ErrorOverlayState = struct {
     pub fn ensureIconTextures(self: *ErrorOverlayState, runtime: anytype) !void {
         if (self.icons_ready) return;
         for (0..icon_asset_count) |i| {
-            const asset: IconAsset = @enumFromInt(i);
+            const asset: IconAsset = @fromBackingInt(@intCast(i));
             var img = try wuffs.Image.decode(self.allocator, asset.pngBytes(), .rgba8);
             defer img.deinit();
             try runtime.createRgbaTexture(asset.texId(), img.width, img.height, img.pixels);

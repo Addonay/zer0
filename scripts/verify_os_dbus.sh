@@ -106,6 +106,7 @@ if wait_for "$DIR/watch.log" "theme-changed light" 3; then pass "SettingChanged 
 "${SET[@]}" 1 >/dev/null
 if wait_for "$DIR/watch.log" "theme-changed dark" 3; then pass "SettingChanged light -> dark"; else fail "light -> dark" "$(cat "$DIR/watch.log")"; fi
 expect "no event for an unchanged value" test "$(grep theme-changed "$DIR/watch.log" | tr '\n' ' ')" = "theme-changed light theme-changed dark "
+expect "appearance_changed carries every preference" grep -q "^appearance-changed theme light contrast true reduce-motion true" "$DIR/watch.log"
 kill "${PIDS[-1]}" "${PIDS[-2]}" 2>/dev/null
 wait "${PIDS[-1]}" "${PIDS[-2]}" 2>/dev/null
 

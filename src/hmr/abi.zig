@@ -41,7 +41,15 @@ pub const HmrPenEvent = extern struct {
     eraser: bool = false,
 };
 
-pub const ABI_VERSION: u32 = 1;
+pub const HmrAppearance = extern struct {
+    theme: u8 = 0,
+    has_accent: bool = false,
+    high_contrast: bool = false,
+    reduce_motion: bool = false,
+    accent: [3]f32 = @splat(0),
+};
+
+pub const ABI_VERSION: u32 = 2;
 pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
 
 pub const StatusCode = enum(i32) {
@@ -195,6 +203,11 @@ pub const GuestVTable = extern struct {
         theme: u8,
     ) callconv(.c) i32,
 
+    on_appearance_changed: ?*const fn (
+        app: *anyopaque,
+        appearance: *const HmrAppearance,
+    ) callconv(.c) i32,
+
     on_pen_event: ?*const fn (
         app: *anyopaque,
         ev: *const HmrPenEvent,
@@ -262,6 +275,7 @@ pub const abi_hash: u64 = blk: {
     hashStructLayout(ui_input.KeyEvent, &h);
     hashStructLayout(HmrDragEvent, &h);
     hashStructLayout(HmrPenEvent, &h);
+    hashStructLayout(HmrAppearance, &h);
     hashStructLayout(state.StateBag, &h);
     hashStructLayout(GuestVTable, &h);
     break :blk h;

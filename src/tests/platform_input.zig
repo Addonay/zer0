@@ -123,6 +123,7 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
         drops_files: usize = 0,
         drops_texts: usize = 0,
         last_theme: os.Theme = .unknown,
+        last_appearance: os.Appearance = .{},
         clipboard_notifies: usize = 0,
         display_notifies: usize = 0,
 
@@ -184,6 +185,10 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
 
         pub fn onSystemThemeChanged(self: *@This(), theme: os.Theme) !void {
             self.last_theme = theme;
+        }
+
+        pub fn onAppearanceChanged(self: *@This(), a: os.Appearance) !void {
+            self.last_appearance = a;
         }
 
         pub fn onClipboardChanged(self: *@This(), _: os.ClipboardTarget) !void {
@@ -249,6 +254,13 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
     try std.testing.expect(pmock.pasted);
     try std.testing.expectEqualStrings("PASTED", (try rt.fieldTextOf(.editor)).?);
 
+    // The input method sees the text around the caret and may rewrite it.
+    const around = rt.focusedInputImeOptions().?;
+    try std.testing.expectEqualStrings("PASTED", around.surrounding);
+    try std.testing.expectEqual(@as(u32, 6), around.cursor);
+    try rt.handleDeleteSurrounding(.{ .before = 2, .after = 0 });
+    try std.testing.expectEqualStrings("PAST", (try rt.fieldTextOf(.editor)).?);
+
     // 4. Key down, repeat, and key release all reach App.onKeyEvent.
     try rt.handleKey(.{ .code = .f5, .down = true, .repeat = false });
     try rt.handleKey(.{ .code = .f5, .down = true, .repeat = true });
@@ -271,6 +283,7 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
     try rt.handleOsDrop(.{ .text = "dropped" });
     try rt.handleOsDrop(.end);
     try rt.handleSystemThemeChanged(.dark);
+    try rt.handleAppearanceChanged(.{ .theme = .dark, .high_contrast = true, .reduce_motion = true }, false);
     try rt.handleClipboardChanged(.clipboard);
     try rt.handleDisplayEvent(.{ .data = .{ .display_added = @fromBackingInt(@intCast(1)) } });
 
@@ -281,6 +294,8 @@ test "UiRuntime integrates multi-click selection, primary clipboard, IME caret r
     try std.testing.expectEqual(@as(usize, 1), rt.app.drops_files);
     try std.testing.expectEqual(@as(usize, 1), rt.app.drops_texts);
     try std.testing.expectEqual(os.Theme.dark, rt.app.last_theme);
+    try std.testing.expect(rt.app.last_appearance.high_contrast);
+    try std.testing.expect(rt.motions.prefs.reduce_motion);
     try std.testing.expectEqual(@as(usize, 1), rt.app.clipboard_notifies);
     try std.testing.expectEqual(@as(usize, 1), rt.app.display_notifies);
 }

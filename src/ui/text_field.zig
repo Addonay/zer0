@@ -210,6 +210,26 @@ pub const TextField = struct {
         self.revision += 1;
     }
 
+    /// Remove `before` bytes ahead of the selection and `after` bytes behind
+    /// it, as input methods ask when they rewrite text around the caret. The
+    /// selection itself stays. Counts are clamped and widened to whole
+    /// characters. Returns whether anything was removed.
+    pub fn deleteSurrounding(self: *TextField, before: usize, after: usize) !bool {
+        if (self.read_only) return false;
+        const bytes = self.buffer.items;
+        const sel = self.selectionRange();
+        var start = sel.start - @min(before, sel.start);
+        while (start > 0 and bytes[start] & 0xc0 == 0x80) start -= 1;
+        var end = sel.end + @min(after, bytes.len - sel.end);
+        while (end < bytes.len and bytes[end] & 0xc0 == 0x80) end += 1;
+        if (start == sel.start and end == sel.end) return false;
+        const next = try std.mem.concat(self.allocator, u8, &.{ bytes[0..start], bytes[sel.start..sel.end], bytes[end..] });
+        defer self.allocator.free(next);
+        const shift = sel.start - start;
+        try self.prepareUndoAndApply(next, self.caret - shift, self.anchor - shift);
+        return true;
+    }
+
     /// Copy selected bytes (suppressed when `password == true`).
     pub fn copy(self: *const TextField, allocator: std.mem.Allocator) !?[]u8 {
         if (self.password or !self.hasSelection()) return null;
@@ -523,4 +543,25 @@ test "text field deletes whole extended grapheme clusters and stays atomic on OO
         }
     };
     try Base.run();
+}
+
+test "deleteSurrounding keeps the selection and whole characters" {
+    var f = TextField.init(std.testing.allocator);
+    defer f.deinit();
+    try f.setText("héllo wörld");
+    f.caret = 7;
+    f.anchor = 7;
+    // One byte into the two-byte ö takes all of it.
+    f.caret = "héllo wö".len;
+    f.anchor = f.caret;
+    try std.testing.expect(try f.deleteSurrounding(1, 2));
+    try std.testing.expectEqualStrings("héllo wd", f.text());
+    try std.testing.expectEqual("héllo w".len, f.caret);
+    f.anchor = 0;
+    f.caret = 1;
+    try std.testing.expect(try f.deleteSurrounding(5, 100));
+    try std.testing.expectEqualStrings("h", f.text());
+    try std.testing.expect(!try f.deleteSurrounding(5, 5));
+    try std.testing.expect(try f.undo());
+    try std.testing.expectEqualStrings("héllo wd", f.text());
 }

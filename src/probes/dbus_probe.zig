@@ -345,8 +345,8 @@ fn watch(gpa: std.mem.Allocator, ms: u64, max_changes: usize) !void {
     defer plat.deinit();
     const s = &plat.system;
     var accent_buf: [64]u8 = undefined;
-    const accent = if (s.accentColor()) |c| try std.fmt.bufPrint(&accent_buf, "{d:.2},{d:.2},{d:.2}", .{ c[0], c[1], c[2] }) else "none";
-    say("theme {s} accent {s} contrast {} reduce-motion {} bus {} init-us {d}", .{ @tagName(plat.theme()), accent, s.highContrast(), s.reduceMotion(), s.fd() != null, init_us });
+    const accent = if (s.accent) |c| try std.fmt.bufPrint(&accent_buf, "{d:.2},{d:.2},{d:.2}", .{ c[0], c[1], c[2] }) else "none";
+    say("theme {s} accent {s} contrast {} reduce-motion {} bus {} init-us {d}", .{ @tagName(plat.theme()), accent, s.high_contrast, s.reduce_motion, plat.system.fd() != null, init_us });
     var seen: usize = 0;
     const deadline = nowNs() + ms * std.time.ns_per_ms;
     while (seen < max_changes) {
@@ -358,6 +358,7 @@ fn watch(gpa: std.mem.Allocator, ms: u64, max_changes: usize) !void {
                 seen += 1;
                 say("theme-changed {s}", .{@tagName(th)});
             },
+            .appearance_changed => |a| say("appearance-changed theme {s} contrast {} reduce-motion {}", .{ @tagName(a.theme), a.high_contrast, a.reduce_motion }),
             else => {},
         };
     }

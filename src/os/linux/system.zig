@@ -154,10 +154,10 @@ pub const System = struct {
         return if (self.bus) |*b| b.fd() else null;
     }
 
-    /// Process readable input on `fd()`. Returns the new theme when it
-    /// changed; accent, contrast and motion are updated in place.
-    pub fn dispatch(self: *System) ?types.Theme {
-        const b = if (self.bus) |*b| b else return null;
+    /// Process readable input on `fd()`; compare `appearance` before and
+    /// after to see what changed.
+    pub fn dispatch(self: *System) void {
+        const b = if (self.bus) |*b| b else return;
         while (true) {
             const m = b.dispatch() catch {
                 self.dropBus();
@@ -165,27 +165,20 @@ pub const System = struct {
             } orelse break;
             self.handle(&m);
         }
-        const before = self.cached_theme;
         self.cached_theme = self.computeTheme();
-        return if (self.cached_theme != before) self.cached_theme else null;
+    }
+
+    pub fn appearance(self: *const System) types.Appearance {
+        return .{
+            .theme = self.cached_theme,
+            .accent = self.accent,
+            .high_contrast = self.high_contrast,
+            .reduce_motion = self.reduce_motion,
+        };
     }
 
     pub fn theme(self: *const System) types.Theme {
         return self.cached_theme;
-    }
-
-    /// The desktop accent colour as sRGB components in 0..1, if set.
-    pub fn accentColor(self: *const System) ?[3]f32 {
-        return self.accent;
-    }
-
-    pub fn highContrast(self: *const System) bool {
-        return self.high_contrast;
-    }
-
-    /// True when the desktop asks for fewer animations.
-    pub fn reduceMotion(self: *const System) bool {
-        return self.reduce_motion;
     }
 };
 
@@ -353,13 +346,13 @@ test "portal values map to theme, accent, contrast and motion" {
     s.env_theme = .dark;
     try std.testing.expectEqual(types.Theme.dark, s.computeTheme());
     try applyBody(&s, .accent_color, V(struct { f64, f64, f64 }){ .value = .{ 0.2, 0.4, 1.0 } });
-    try std.testing.expectEqual([3]f32{ 0.2, 0.4, 1.0 }, s.accentColor().?);
+    try std.testing.expectEqual([3]f32{ 0.2, 0.4, 1.0 }, s.accent.?);
     try applyBody(&s, .accent_color, V(struct { f64, f64, f64 }){ .value = .{ -1, 0, 0 } });
-    try std.testing.expect(s.accentColor() == null);
+    try std.testing.expect(s.accent == null);
     try applyBody(&s, .contrast, V(u32){ .value = 1 });
-    try std.testing.expect(s.highContrast());
+    try std.testing.expect(s.high_contrast);
     try applyBody(&s, .enable_animations, V(bool){ .value = false });
-    try std.testing.expect(s.reduceMotion());
+    try std.testing.expect(s.appearance().reduce_motion);
     // A value of the wrong type leaves a sane default.
     try applyBody(&s, .color_scheme, V([]const u8){ .value = "dark" });
     try std.testing.expectEqual(@as(u32, 0), s.color_scheme);

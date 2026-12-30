@@ -79,6 +79,8 @@ pub const WindowOptions = struct {
     accept_drops: bool = true,
     frame_limit: ?usize = null,
     trace: bool = false,
+    /// Reduce motion even when the desktop does not ask for it. When it does,
+    /// zer0 follows.
     reduce_motion: bool = false,
     escape_quits: bool = true,
     initial_motions: []const MotionRequest = &.{},
