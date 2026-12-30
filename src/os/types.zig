@@ -3,7 +3,11 @@
 //! units are the library's own: logical points as `f32`, device pixels as
 //! `u32`, monotonic nanoseconds for time.
 const std = @import("std");
+const image = @import("image.zig");
 const keys = @import("../core/keys.zig");
+
+pub const Image = image.Image;
+pub const CursorImage = image.CursorImage;
 
 pub const Key = keys.Key;
 pub const Modifiers = keys.Modifiers;
@@ -372,6 +376,8 @@ pub const WindowOptions = struct {
     accept_drops: bool = true,
     /// Owner window for dialogs and tool windows.
     parent: WindowId = .none,
+    /// See `Window.setIcon`.
+    icon: []const Image = &.{},
 };
 
 /// Everything a backend can report. Text and byte slices live until the next

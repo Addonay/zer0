@@ -47,7 +47,43 @@ pub const ScrollDirection = enum(u8) { vertical, horizontal, both };
 pub const DividerAxis = enum(u8) { horizontal, vertical };
 pub const ImageFit = enum(u8) { contain, cover, fill, none };
 pub const GradientKind = enum(u8) { linear, radial, mesh };
-pub const CursorShape = enum(u8) { default, pointer, text, grab, grabbing, ew_resize, ns_resize, not_allowed, crosshair };
+/// The pointer over a node. Same names as `os.Cursor`.
+pub const CursorShape = enum(u8) {
+    default,
+    pointer,
+    text,
+    grab,
+    grabbing,
+    ew_resize,
+    ns_resize,
+    not_allowed,
+    crosshair,
+    vertical_text,
+    move,
+    wait,
+    progress,
+    help,
+    context_menu,
+    cell,
+    copy,
+    alias,
+    no_drop,
+    zoom_in,
+    zoom_out,
+    all_scroll,
+    nesw_resize,
+    nwse_resize,
+    col_resize,
+    row_resize,
+    n_resize,
+    s_resize,
+    e_resize,
+    w_resize,
+    ne_resize,
+    nw_resize,
+    se_resize,
+    sw_resize,
+};
 
 /// Optional per-edge inset (`NaN` = auto/unset so partial top/right positioning works cleanly).
 pub const OptionalInsets = struct {

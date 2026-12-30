@@ -7,6 +7,8 @@
  *   verify_os_x11_client leave WIN X Y   the same drag, then XdndLeave
  *   verify_os_x11_client close WIN       WM_DELETE_WINDOW
  *   verify_os_x11_client ping  WIN       _NET_WM_PING, wait for the reply
+ *   verify_os_x11_client cursor WIN      print size, hot spot and first pixel
+ *                                        of the pointer image on screen
  *   verify_os_x11_client hog   MS        own CLIPBOARD and never answer for MS
  *                                        milliseconds
  *   verify_os_x11_client wm    MS        a stand-in EWMH window manager for MS
@@ -18,6 +20,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
+#include <X11/extensions/Xfixes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -158,6 +161,11 @@ static int fake_wm(long ms) {
 
 int main(int argc, char **argv) {
     if (argc < 3 || !(d = XOpenDisplay(NULL))) return 2;
+    if (!strcmp(argv[1], "cursor")) {
+        XFixesCursorImage *i = XFixesGetCursorImage(d);
+        printf("cursor %dx%d hot %d,%d pixel %08lx\n", i->width, i->height, i->xhot, i->yhot, i->pixels[0] & 0xffffffff);
+        return 0;
+    }
     if (!strcmp(argv[1], "wm")) return fake_wm(atol(argv[2]));
     if (!strcmp(argv[1], "hog")) {
         Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);

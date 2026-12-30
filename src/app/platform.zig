@@ -16,16 +16,9 @@ const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
 
 pub fn mapCursor(shape: ui.props.CursorShape) os.Cursor {
+    comptime std.debug.assert(@typeInfo(ui.props.CursorShape).@"enum".field_names.len == @typeInfo(os.Cursor).@"enum".field_names.len);
     return switch (shape) {
-        .default => .default,
-        .pointer => .pointer,
-        .text => .text,
-        .grab => .grab,
-        .grabbing => .grabbing,
-        .ew_resize => .ew_resize,
-        .ns_resize => .ns_resize,
-        .not_allowed => .not_allowed,
-        .crosshair => .crosshair,
+        inline else => |s| @field(os.Cursor, @tagName(s)),
     };
 }
 

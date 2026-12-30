@@ -56,6 +56,7 @@ const Globals = struct {
     gestures: ?*wl.zwp_pointer_gestures_v1.Object = null,
     tablet: ?*wl.zwp_tablet_manager_v2.Object = null,
     activation: ?*wl.xdg_activation_v1.Object = null,
+    icons: ?*wl.xdg_toplevel_icon_manager_v1.Object = null,
 };
 
 /// Free an object with its destructor request when the protocol has one.
@@ -497,9 +498,22 @@ pub const Platform = struct {
 
     // ---- cursors ---------------------------------------------------------
 
+    /// An immutable shared-memory buffer of premultiplied ARGB pixels.
+    fn pixelBuffer(self: *Platform, pixels: []const u32, w: u32, h: u32) ?*wl.wl_buffer.Object {
+        const shm = self.g.shm orelse return null;
+        const fd = memfd_create("zer0-pixels", 1);
+        if (fd < 0) return null;
+        defer sys.closeFd(fd);
+        const bytes = std.mem.sliceAsBytes(pixels);
+        if (writeNoSigpipe(fd, bytes) != bytes.len) return null;
+        const pool = wl.create(shm, .create_pool, .{ fd, bytes.len }) orelse return null;
+        defer wl.destroy(pool, .destroy);
+        return wl.create(pool, .create_buffer, .{ 0, w, h, w * 4, 0 });
+    }
+
     fn cursorBuffer(self: *Platform, cursor: types.Cursor, scale: u32) ?CachedCursor {
         for (self.cursors.items) |cc| if (cc.cursor == cursor and cc.scale == scale) return cc;
-        const shm = self.g.shm orelse return null;
+        if (self.g.shm == null) return null;
         const a = self.gpa();
         const size = xcursor.userSize() * scale;
         const img = xcursor.load(a, &.{ cursor.themeName(), cursor.legacyName() orelse "default" }, size) orelse
@@ -512,14 +526,7 @@ pub const Platform = struct {
         defer a.free(pixels);
         @memset(pixels, 0);
         for (0..img.height) |y| @memcpy(pixels[y * w ..][0..img.width], img.pixels[y * img.width ..][0..img.width]);
-        const fd = memfd_create("zer0-cursor", 1);
-        if (fd < 0) return null;
-        defer sys.closeFd(fd);
-        const bytes = std.mem.sliceAsBytes(pixels);
-        if (writeNoSigpipe(fd, bytes) != bytes.len) return null;
-        const pool = wl.create(shm, .create_pool, .{ fd, bytes.len }) orelse return null;
-        defer wl.destroy(pool, .destroy);
-        const buffer = wl.create(pool, .create_buffer, .{ 0, w, h, w * 4, 0 }) orelse return null;
+        const buffer = self.pixelBuffer(pixels, w, h) orelse return null;
         const cc: CachedCursor = .{ .cursor = cursor, .scale = scale, .buffer = buffer, .hot_x = img.hot_x / scale, .hot_y = img.hot_y / scale };
         self.cursors.append(a, cc) catch {
             wl.destroy(buffer, .destroy);
@@ -1207,7 +1214,7 @@ const Seat = struct {
             0x110 => if (down) {
                 w.framePress(self, hit, self.clicks.press(.left, sys.nowNs(), p.x, p.y));
             } else w.frameRelease(hit),
-            0x111 => if (down and hit == .caption) wl.call(w.toplevel, .show_window_menu, .{ self.seat, self.plat.serial, int(p.x), int(p.y) }),
+            0x111 => if (down and hit == .caption) w.request(.show_window_menu, .{ self.seat, self.plat.serial, int(p.x), int(p.y) }),
             else => {},
         }
     }
@@ -1217,16 +1224,19 @@ const Seat = struct {
         if (self.frame_win) |w| return self.showCursor(ptr, w, self.frame_hit.cursor());
         const w = self.focus orelse return;
         if (!w.cursor_visible or w.lock == .locked) return wl.call(ptr, .set_cursor, .{ self.enter_serial, null, 0, 0 });
+        if (w.customCursor()) |cc| return self.attachCursor(ptr, cc);
         self.showCursor(ptr, w, w.cursor);
     }
 
     fn showCursor(self: *Seat, ptr: *wl.wl_pointer.Object, w: *const Window, cursor: types.Cursor) void {
         if (self.cursor_shape) |dev| return wl.call(dev, .set_shape, .{ self.enter_serial, shapeOf(cursor) });
-        const scale: u32 = @intFromFloat(@max(1, @ceil(w.win.state.scale)));
-        const cc = self.plat.cursorBuffer(cursor, scale) orelse return;
+        self.attachCursor(ptr, self.plat.cursorBuffer(cursor, w.cursorScale()) orelse return);
+    }
+
+    fn attachCursor(self: *Seat, ptr: *wl.wl_pointer.Object, cc: CachedCursor) void {
         if (self.cursor_surface == null) self.cursor_surface = wl.create(self.plat.g.compositor.?, .create_surface, .{});
         const surf = self.cursor_surface orelse return;
-        wl.call(surf, .set_buffer_scale, .{scale});
+        wl.call(surf, .set_buffer_scale, .{cc.scale});
         wl.call(surf, .attach, .{ cc.buffer, 0, 0 });
         wl.call(surf, .damage, .{ 0, 0, std.math.maxInt(i32), std.math.maxInt(i32) });
         wl.call(surf, .commit, .{});
@@ -1778,8 +1788,11 @@ pub const Window = struct {
     plat: *Platform,
     win: *os.Window,
     surface: *wl.wl_surface.Object,
-    xdg_surface: *wl.xdg_surface.Object,
-    toplevel: *wl.xdg_toplevel.Object,
+    /// The window role. Null while the window is hidden: xdg-shell has no
+    /// request to hide a window, so `setVisible(false)` takes the role away
+    /// and `setVisible(true)` builds it again on the same surface.
+    xdg_surface: ?*wl.xdg_surface.Object = null,
+    toplevel: ?*wl.xdg_toplevel.Object = null,
     decoration: ?*wl.zxdg_toplevel_decoration_v1.Object = null,
     viewport: ?*wl.wp_viewport.Object = null,
     fractional: ?*wl.wp_fractional_scale_v1.Object = null,
@@ -1823,6 +1836,15 @@ pub const Window = struct {
     accept_drops: bool,
     cursor: types.Cursor = .default,
     cursor_visible: bool = true,
+    cursor_image: ?types.CursorImage = null,
+    cursor_buffer: ?CachedCursor = null,
+    icon: ?*wl.xdg_toplevel_icon_v1.Object = null,
+    icon_buffers: std.ArrayList(*wl.wl_buffer.Object) = .empty,
+    parent: ?*Window = null,
+    /// The mode to ask for when the window is shown.
+    start_mode: types.WindowMode,
+    app_id: [256]u8 = undefined,
+    app_id_len: usize = 0,
     lock: types.PointerLock = .none,
     text_input: ?types.TextInputState = null,
     surrounding: std.ArrayList(u8) = .empty,
@@ -1836,18 +1858,12 @@ pub const Window = struct {
         const g = &plat.g;
         const surface = wl.create(g.compositor.?, .create_surface, .{}) orelse return error.BackendFailed;
         errdefer wl.destroy(surface, .destroy);
-        const xdg_surface = wl.create(g.wm_base.?, .get_xdg_surface, .{surface}) orelse return error.BackendFailed;
-        errdefer wl.destroy(xdg_surface, .destroy);
-        const toplevel = wl.create(xdg_surface, .get_toplevel, .{}) orelse return error.BackendFailed;
-        errdefer wl.destroy(toplevel, .destroy);
         const self = try plat.gpa().create(Window);
         errdefer plat.gpa().destroy(self);
         self.* = .{
             .plat = plat,
             .win = win,
             .surface = surface,
-            .xdg_surface = xdg_surface,
-            .toplevel = toplevel,
             .wanted = options.size,
             .logical = options.size,
             .min_size = options.min_size,
@@ -1855,39 +1871,113 @@ pub const Window = struct {
             .resizable = options.resizable,
             .decorations = options.decorations,
             .accept_drops = options.accept_drops,
+            .start_mode = options.mode,
         };
+        self.title_len = cstr(&self.title, options.title).len;
+        self.app_id_len = cstr(&self.app_id, options.app_id orelse plat.core.app_id).len;
+        if (plat.core.findWindow(options.parent)) |parent| self.parent = parent.impl.wayland;
         try plat.windows.append(plat.gpa(), self);
+        errdefer _ = plat.windows.pop();
         wl.listen(surface, self, onSurface);
-        wl.listen(xdg_surface, self, onXdgSurface);
-        wl.listen(toplevel, self, onToplevel);
         if (g.viewporter) |m| self.viewport = wl.create(m, .get_viewport, .{surface});
         if (self.viewport != null) if (g.fractional) |m| {
             self.fractional = wl.create(m, .get_fractional_scale, .{surface});
             if (self.fractional) |f| wl.listen(f, self, onFractional);
         };
+        errdefer {
+            dropOpt(&self.fractional);
+            dropOpt(&self.viewport);
+        }
+        self.guessScale();
+        if (options.visible) {
+            self.activate_on_map = sys.env("XDG_ACTIVATION_TOKEN") != null;
+            try self.show();
+        } else _ = self.reportSize();
+        return self;
+    }
+
+    /// Give the surface its window role and wait for the first configure, so
+    /// the window knows its real size and scale before a frame is drawn.
+    fn show(self: *Window) !void {
+        if (self.toplevel != null) return;
+        const g = &self.plat.g;
+        self.dropFrameCallback();
+        self.configured = false;
+        self.pending = .{};
+        self.geometry = null;
+        self.limit_insets = .{};
+        // A surface must have no buffer when it gets its role.
+        wl.call(self.surface, .attach, .{ null, 0, 0 });
+        wl.call(self.surface, .commit, .{});
+        const xs = wl.create(g.wm_base.?, .get_xdg_surface, .{self.surface}) orelse return error.BackendFailed;
+        const top = wl.create(xs, .get_toplevel, .{}) orelse {
+            wl.destroy(xs, .destroy);
+            return error.BackendFailed;
+        };
+        self.xdg_surface = xs;
+        self.toplevel = top;
+        wl.listen(xs, self, onXdgSurface);
+        wl.listen(top, self, onToplevel);
         if (g.decorations) |m| {
-            self.decoration = wl.create(m, .get_toplevel_decoration, .{toplevel});
+            self.decoration = wl.create(m, .get_toplevel_decoration, .{top});
             if (self.decoration) |d| wl.listen(d, self, onDecoration);
             self.server_decorated = self.decoration != null;
             self.requestDecorations();
         }
-        self.setTitle(options.title);
         var buf: [256]u8 = undefined;
-        wl.call(toplevel, .set_app_id, .{cstr(&buf, options.app_id orelse plat.core.app_id)});
-        if (plat.core.findWindow(options.parent)) |parent| self.setParent(parent);
+        self.request(.set_title, .{cstr(&buf, self.title[0..self.title_len])});
+        self.request(.set_app_id, .{cstr(&buf, self.app_id[0..self.app_id_len])});
+        self.sendParent();
+        for (self.plat.windows.items) |w| if (w.parent == self) w.sendParent();
         self.sendSizeLimits();
-        switch (options.mode) {
-            .maximized => wl.call(toplevel, .set_maximized, .{}),
-            .fullscreen => wl.call(toplevel, .set_fullscreen, .{null}),
+        if (self.icon != null) self.sendIcon();
+        switch (self.start_mode) {
+            .maximized => self.request(.set_maximized, .{}),
+            .fullscreen => self.request(.set_fullscreen, .{null}),
             .normal, .minimized => {},
         }
-        self.activate_on_map = sys.env("XDG_ACTIVATION_TOKEN") != null;
-        wl.call(surface, .commit, .{});
-        // Wait for the first configure so the window knows its real size and
-        // scale before the caller builds a swapchain for it.
-        _ = wl.c.wl_display_roundtrip(plat.display);
-        if (options.mode == .minimized) wl.call(toplevel, .set_minimized, .{});
-        return self;
+        wl.call(self.surface, .commit, .{});
+        _ = wl.c.wl_display_roundtrip(self.plat.display);
+        if (self.start_mode == .minimized) self.request(.set_minimized, .{});
+    }
+
+    /// Take the role away. The surface, and so the application's swapchain,
+    /// stays; whatever it still presents is not shown.
+    fn hide(self: *Window) void {
+        if (self.toplevel == null) return;
+        const mode = self.win.state.mode;
+        self.start_mode = if (mode == .minimized) .normal else mode;
+        self.dropRole();
+        wl.call(self.surface, .attach, .{ null, 0, 0 });
+        wl.call(self.surface, .commit, .{});
+        if (self.win.state.focused) self.push(.{ .focus = false });
+        self.push(.{ .visible = false });
+    }
+
+    fn dropRole(self: *Window) void {
+        self.dropFrameCallback();
+        if (self.frame) |f| {
+            for (self.plat.seats.items) |seat| seat.forgetFrame(self);
+            f.destroy();
+        }
+        self.frame = null;
+        self.frame_hover = .none;
+        self.frame_pressed = .none;
+        self.configured = false;
+        dropOpt(&self.token);
+        dropOpt(&self.decoration);
+        dropOpt(&self.toplevel);
+        dropOpt(&self.xdg_surface);
+    }
+
+    fn dropFrameCallback(self: *Window) void {
+        if (self.frame_cb) |cb| wl.release(cb);
+        self.frame_cb = null;
+    }
+
+    /// A toplevel request, skipped while the window is hidden.
+    fn request(self: *const Window, comptime req: wl.xdg_toplevel.Req, args: anytype) void {
+        if (self.toplevel) |t| wl.call(t, req, args);
     }
 
     pub fn destroy(self: *Window) void {
@@ -1900,16 +1990,16 @@ pub const Window = struct {
             _ = plat.windows.swapRemove(i);
             break;
         };
-        if (self.frame_cb) |cb| wl.release(cb);
-        if (self.frame) |f| f.destroy();
-        dropOpt(&self.token);
+        for (plat.windows.items) |w| if (w.parent == self) {
+            w.parent = null;
+        };
         dropOpt(&self.locked);
         dropOpt(&self.confined);
-        dropOpt(&self.decoration);
         dropOpt(&self.fractional);
         dropOpt(&self.viewport);
-        wl.destroy(self.toplevel, .destroy);
-        wl.destroy(self.xdg_surface, .destroy);
+        self.dropRole();
+        self.dropIcon();
+        self.dropCursorImage();
         wl.destroy(self.surface, .destroy);
         _ = wl.c.wl_display_flush(plat.display);
         self.entered.deinit(plat.gpa());
@@ -1972,7 +2062,6 @@ pub const Window = struct {
             if (self.pending.bounds[1] > 0) size.height = @max(1, @min(size.height, @as(f32, @floatFromInt(self.pending.bounds[1])) - fy));
             self.logical = size;
         }
-        if (first) self.guessScale();
         const resized = self.updateScale();
         self.reportDecorations();
         if (mode != st.mode) self.push(.{ .mode = mode });
@@ -2028,6 +2117,10 @@ pub const Window = struct {
     /// Returns true when it reported a change.
     fn updateScale(self: *Window) bool {
         if (!self.configured) return false;
+        return self.reportSize();
+    }
+
+    fn reportSize(self: *Window) bool {
         const logical = self.logical;
         const s = self.scale();
         if (logical.eql(self.reported.logical) and s == self.reported.scale) return false;
@@ -2044,7 +2137,7 @@ pub const Window = struct {
             .pixels = .{ .width = @intFromFloat(@round(logical.width * s)), .height = @intFromFloat(@round(logical.height * s)) },
             .scale = s,
         } });
-        for (self.plat.seats.items) |seat| if ((seat.focus == self or seat.frame_win == self) and seat.cursor_shape == null) seat.applyCursor();
+        for (self.plat.seats.items) |seat| if ((seat.focus == self or seat.frame_win == self) and (seat.cursor_shape == null or self.cursor_image != null)) seat.applyCursor();
         return true;
     }
 
@@ -2120,7 +2213,7 @@ pub const Window = struct {
         if (self.frame != null or self.geometry != null) {
             const geo: wf.Box = if (self.frame != null) layout.geometry() else .{ .w = layout.width, .h = layout.height };
             if (self.geometry == null or !std.meta.eql(self.geometry.?, geo)) {
-                wl.call(self.xdg_surface, .set_window_geometry, .{ geo.x, geo.y, geo.w, geo.h });
+                wl.call(self.xdg_surface.?, .set_window_geometry, .{ geo.x, geo.y, geo.w, geo.h });
                 self.geometry = geo;
                 commit = true;
             }
@@ -2152,7 +2245,7 @@ pub const Window = struct {
                 seat.clicks.reset();
                 return self.toggleMaximized();
             }
-            return wl.call(self.toplevel, .move, .{ seat.seat, self.plat.serial });
+            return self.request(.move, .{ seat.seat, self.plat.serial });
         }
         if (hit.edge()) |e| self.resizeWith(seat, e);
     }
@@ -2177,8 +2270,8 @@ pub const Window = struct {
 
     fn toggleMaximized(self: *Window) void {
         if (self.win.state.mode == .maximized) {
-            wl.call(self.toplevel, .unset_maximized, .{});
-        } else wl.call(self.toplevel, .set_maximized, .{});
+            self.request(.unset_maximized, .{});
+        } else self.request(.set_maximized, .{});
     }
 
     fn onSurface(self: *Window, _: *wl.wl_surface.Object, ev: wl.wl_surface.Ev, a: [*]Arg) void {
@@ -2247,7 +2340,7 @@ pub const Window = struct {
 
     pub fn setTitle(self: *Window, title: []const u8) void {
         var buf: [1024]u8 = undefined;
-        wl.call(self.toplevel, .set_title, .{cstr(&buf, title)});
+        self.request(.set_title, .{cstr(&buf, title)});
         self.title_len = cstr(&self.title, title).len;
         self.syncFrame(true);
     }
@@ -2277,8 +2370,8 @@ pub const Window = struct {
                 return if (int(v) > 0) int(v) + by else 0;
             }
         };
-        wl.call(self.toplevel, .set_min_size, .{ S.grow(min.width, fx), S.grow(min.height, fy) });
-        wl.call(self.toplevel, .set_max_size, .{ S.grow(max.width, fx), S.grow(max.height, fy) });
+        self.request(.set_min_size, .{ S.grow(min.width, fx), S.grow(min.height, fy) });
+        self.request(.set_max_size, .{ S.grow(max.width, fx), S.grow(max.height, fy) });
     }
 
     /// Size limits are double-buffered surface state; commit them now so they
@@ -2317,7 +2410,10 @@ pub const Window = struct {
     }
 
     pub fn setMode(self: *Window, mode: types.WindowMode) void {
-        const t = self.toplevel;
+        const t = self.toplevel orelse {
+            self.start_mode = mode;
+            return;
+        };
         switch (mode) {
             .normal => {
                 wl.call(t, .unset_fullscreen, .{});
@@ -2336,18 +2432,98 @@ pub const Window = struct {
         }
     }
 
-    /// Unmapping a Vulkan-presented surface and mapping it again races the
-    /// swapchain's own commits, so Wayland windows stay mapped.
-    pub fn setVisible(_: *Window, _: bool) void {}
+    pub fn setVisible(self: *Window, visible: bool) void {
+        if (visible) self.show() catch self.plat.markDead() else self.hide();
+    }
 
     pub fn setAlwaysOnTop(_: *Window, _: bool) void {}
 
     pub fn setOpacity(_: *Window, _: f32) void {}
 
     pub fn setCursor(self: *Window, cursor: types.Cursor) void {
-        if (self.cursor == cursor) return;
+        if (self.cursor == cursor and self.cursor_image == null) return;
         self.cursor = cursor;
+        self.dropCursorImage();
         self.refreshCursor();
+    }
+
+    pub fn setCursorImage(self: *Window, cursor: types.CursorImage) error{ OutOfMemory, Unsupported }!void {
+        if (self.plat.g.shm == null) return error.Unsupported;
+        var copy = cursor;
+        copy.image = try cursor.image.dupe(self.plat.gpa());
+        self.dropCursorImage();
+        self.cursor_image = copy;
+        self.refreshCursor();
+    }
+
+    fn dropCursorImage(self: *Window) void {
+        if (self.cursor_buffer) |cc| wl.destroy(cc.buffer, .destroy);
+        self.cursor_buffer = null;
+        if (self.cursor_image) |c| c.image.deinit(self.plat.gpa());
+        self.cursor_image = null;
+    }
+
+    /// Cursor surfaces use integer buffer scales.
+    fn cursorScale(self: *const Window) u32 {
+        return @intFromFloat(@max(1, @ceil(self.win.state.scale)));
+    }
+
+    /// The application's pointer image as a buffer for the current scale.
+    fn customCursor(self: *Window) ?CachedCursor {
+        const cursor = self.cursor_image orelse return null;
+        const s = self.cursorScale();
+        if (self.cursor_buffer) |cc| if (cc.scale == s) return cc;
+        const a = self.plat.gpa();
+        const r = cursor.render(a, @floatFromInt(s), s) catch return null;
+        defer a.free(r.pixels);
+        const buffer = self.plat.pixelBuffer(r.pixels, r.width, r.height) orelse return null;
+        if (self.cursor_buffer) |cc| wl.destroy(cc.buffer, .destroy);
+        self.cursor_buffer = .{ .cursor = .default, .scale = s, .buffer = buffer, .hot_x = r.hot_x / s, .hot_y = r.hot_y / s };
+        return self.cursor_buffer;
+    }
+
+    /// Icons are square shared-memory buffers; other shapes are centred.
+    pub fn setIcon(self: *Window, images: []const types.Image) error{OutOfMemory}!void {
+        const m = self.plat.g.icons orelse return;
+        self.dropIcon();
+        if (images.len > 0) {
+            const a = self.plat.gpa();
+            const icon = wl.create(m, .create_icon, .{}) orelse return;
+            self.icon = icon;
+            errdefer self.dropIcon();
+            for (images) |img| {
+                const px = try img.premultiplied(a, img.width, img.height);
+                defer a.free(px);
+                const n = @max(img.width, img.height);
+                const square = try a.alloc(u32, @as(usize, n) * n);
+                defer a.free(square);
+                @memset(square, 0);
+                const x0 = (n - img.width) / 2;
+                const y0 = (n - img.height) / 2;
+                for (0..img.height) |y| @memcpy(square[(y + y0) * n + x0 ..][0..img.width], px[y * img.width ..][0..img.width]);
+                const buffer = self.plat.pixelBuffer(square, n, n) orelse continue;
+                self.icon_buffers.append(a, buffer) catch |err| {
+                    wl.destroy(buffer, .destroy);
+                    return err;
+                };
+                wl.call(icon, .add_buffer, .{ buffer, 1 });
+            }
+        }
+        self.sendIcon();
+        if (self.configured) wl.call(self.surface, .commit, .{});
+    }
+
+    fn sendIcon(self: *Window) void {
+        const m = self.plat.g.icons orelse return;
+        const t = self.toplevel orelse return;
+        wl.call(m, .set_icon, .{ t, self.icon });
+    }
+
+    /// The buffers have to outlive the icon object.
+    fn dropIcon(self: *Window) void {
+        dropOpt(&self.icon);
+        for (self.icon_buffers.items) |b| wl.destroy(b, .destroy);
+        self.icon_buffers.clearAndFree(self.plat.gpa());
     }
 
     pub fn setCursorVisible(self: *Window, visible: bool) void {
@@ -2397,7 +2573,7 @@ pub const Window = struct {
 
     pub fn startMove(self: *Window) void {
         const seat = self.plat.activeSeat() orelse return;
-        wl.call(self.toplevel, .move, .{ seat.seat, self.plat.serial });
+        self.request(.move, .{ seat.seat, self.plat.serial });
     }
 
     pub fn startResize(self: *Window, edge: types.ResizeEdge) void {
@@ -2415,12 +2591,12 @@ pub const Window = struct {
             .top_right => 9,
             .bottom_right => 10,
         };
-        wl.call(self.toplevel, .resize, .{ seat.seat, self.plat.serial, edges });
+        self.request(.resize, .{ seat.seat, self.plat.serial, edges });
     }
 
     pub fn showWindowMenu(self: *Window, pos: types.LogicalPoint) void {
         const seat = self.plat.activeSeat() orelse return;
-        wl.call(self.toplevel, .show_window_menu, .{ seat.seat, self.plat.serial, int(pos.x), int(pos.y) });
+        self.request(.show_window_menu, .{ seat.seat, self.plat.serial, int(pos.x), int(pos.y) });
     }
 
     /// A token without an input serial cannot steal focus; compositors mark
@@ -2471,11 +2647,15 @@ pub const Window = struct {
     }
 
     pub fn setParent(self: *Window, parent: ?*os.Window) void {
-        const p: ?*wl.xdg_toplevel.Object = if (parent) |pw| switch (pw.impl) {
-            .wayland => |w| w.toplevel,
+        self.parent = if (parent) |pw| switch (pw.impl) {
+            .wayland => |w| w,
             else => null,
         } else null;
-        wl.call(self.toplevel, .set_parent, .{p});
+        self.sendParent();
+    }
+
+    fn sendParent(self: *Window) void {
+        self.request(.set_parent, .{if (self.parent) |p| p.toplevel else null});
     }
 };
 

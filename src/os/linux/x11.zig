@@ -29,6 +29,7 @@ const Atoms = extern struct {
     WM_CLIENT_MACHINE: Atom,
     _NET_WM_PING: Atom,
     _NET_WM_NAME: Atom,
+    _NET_WM_ICON: Atom,
     _NET_WM_ICON_NAME: Atom,
     _NET_WM_PID: Atom,
     _NET_WM_STATE: Atom,
@@ -485,6 +486,8 @@ pub const Platform = struct {
         self.scale = scale;
         for (self.windows.items) |w| {
             w.applyHints();
+            w.renderCursor() catch {};
+            if (w.custom_cursor != 0) w.applyCursor();
             // Keep the logical size: the window grows with the new scale.
             if (w.mode == .normal and w.mapped) {
                 const px = w.toPixels(w.win.state.logical);
@@ -791,6 +794,9 @@ pub const Window = struct {
     lock: types.PointerLock = .none,
     cursor: types.Cursor = .default,
     cursor_hidden: bool = false,
+    /// The application's own pointer image and the cursor made from it.
+    cursor_image: ?types.CursorImage = null,
+    custom_cursor: abi.Cursor = 0,
     display: types.DisplayId = .none,
     /// Geometry to return to when no window manager handles maximize.
     restore: ?[4]c_int = null,
@@ -880,6 +886,7 @@ pub const Window = struct {
         if (self.ic) |ic| p.x.XDestroyIC(ic);
         _ = p.x.XDestroyWindow(p.dpy, self.xwin);
         if (self.colormap != 0) _ = p.x.XFreeColormap(p.dpy, self.colormap);
+        self.dropCursorImage();
         _ = p.x.XFlush(p.dpy);
         for (p.windows.items, 0..) |w, i| if (w == self) {
             _ = p.windows.swapRemove(i);
@@ -1436,7 +1443,7 @@ pub const Window = struct {
 
     fn applyCursor(self: *Window) void {
         const p = self.plat;
-        const c = if (self.cursor_hidden or self.lock == .locked) p.blankCursor() else p.loadCursor(self.cursor);
+        const c = if (self.cursor_hidden or self.lock == .locked) p.blankCursor() else if (self.custom_cursor != 0) self.custom_cursor else p.loadCursor(self.cursor);
         _ = p.x.XDefineCursor(p.dpy, self.xwin, c);
     }
 
@@ -1541,8 +1548,68 @@ pub const Window = struct {
     }
 
     pub fn setCursor(self: *Window, cursor: types.Cursor) void {
+        self.dropCursorImage();
         self.cursor = cursor;
         self.applyCursor();
+    }
+
+    pub fn setCursorImage(self: *Window, cursor: types.CursorImage) error{ OutOfMemory, Unsupported }!void {
+        const a = self.plat.alloc;
+        var copy = cursor;
+        copy.image = try cursor.image.dupe(a);
+        const old = self.cursor_image;
+        self.cursor_image = copy;
+        self.renderCursor() catch |err| {
+            copy.image.deinit(a);
+            self.cursor_image = old;
+            return err;
+        };
+        if (old) |o| o.image.deinit(a);
+        self.applyCursor();
+    }
+
+    /// Make a server cursor from the image at the current scale.
+    fn renderCursor(self: *Window) error{ OutOfMemory, Unsupported }!void {
+        const p = self.plat;
+        const cursor = self.cursor_image orelse return;
+        const xc = p.xcursor orelse return error.Unsupported;
+        const r = try cursor.render(p.alloc, p.scale, 1);
+        defer p.alloc.free(r.pixels);
+        const img = xc.XcursorImageCreate(@intCast(r.width), @intCast(r.height)) orelse return error.OutOfMemory;
+        defer xc.XcursorImageDestroy(img);
+        img.xhot = r.hot_x;
+        img.yhot = r.hot_y;
+        @memcpy(img.pixels[0..r.pixels.len], r.pixels);
+        const made = xc.XcursorImageLoadCursor(p.dpy, img);
+        if (made == 0) return error.Unsupported;
+        if (self.custom_cursor != 0) _ = p.x.XFreeCursor(p.dpy, self.custom_cursor);
+        self.custom_cursor = made;
+    }
+
+    fn dropCursorImage(self: *Window) void {
+        const p = self.plat;
+        if (self.custom_cursor != 0) _ = p.x.XFreeCursor(p.dpy, self.custom_cursor);
+        self.custom_cursor = 0;
+        if (self.cursor_image) |c| c.image.deinit(p.alloc);
+        self.cursor_image = null;
+    }
+
+    /// `_NET_WM_ICON`: for each size its width, height and straight ARGB.
+    pub fn setIcon(self: *Window, images: []const types.Image) error{OutOfMemory}!void {
+        const p = self.plat;
+        if (images.len == 0) {
+            _ = p.x.XDeleteProperty(p.dpy, self.xwin, p.atoms._NET_WM_ICON);
+            return;
+        }
+        var data: std.ArrayList(c_ulong) = .empty;
+        defer data.deinit(p.alloc);
+        for (images) |img| {
+            const n = @as(usize, img.width) * img.height;
+            try data.ensureUnusedCapacity(p.alloc, n + 2);
+            data.appendSliceAssumeCapacity(&.{ img.width, img.height });
+            for (0..n) |i| data.appendAssumeCapacity(img.argb(i));
+        }
+        p.setProp32(self.xwin, p.atoms._NET_WM_ICON, abi.XA.CARDINAL, data.items);
     }
 
     pub fn setCursorVisible(self: *Window, visible: bool) void {

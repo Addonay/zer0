@@ -52,6 +52,8 @@ pub const WindowMode = types.WindowMode;
 pub const Decorations = types.Decorations;
 pub const ResizeEdge = types.ResizeEdge;
 pub const Cursor = types.Cursor;
+pub const CursorImage = types.CursorImage;
+pub const Image = types.Image;
 pub const PointerLock = types.PointerLock;
 pub const MouseButton = types.MouseButton;
 pub const ScrollSource = types.ScrollSource;
@@ -339,6 +341,8 @@ pub const Platform = struct {
             .wayland => |p| win.impl = .{ .wayland = try wayland.Window.create(p, win, options) },
             .x11 => |p| win.impl = .{ .x11 = try x11.Window.create(p, win, options) },
         }
+        // The backend window cannot fail from here on.
+        if (options.icon.len > 0) win.setIcon(options.icon) catch {};
         return win;
     }
 
@@ -680,6 +684,29 @@ pub const Window = struct {
 
     pub fn setCursor(self: *Window, cursor: Cursor) void {
         self.call("setCursor", .{cursor});
+    }
+
+    /// Show the application's own image as the pointer, until `setCursor`.
+    /// The pixels are copied. `error.Unsupported` when the system cannot
+    /// show one; the pointer then keeps its shape.
+    pub fn setCursorImage(self: *Window, cursor: CursorImage) error{ InvalidImage, OutOfMemory, Unsupported }!void {
+        try cursor.check();
+        return switch (self.impl) {
+            .headless => {},
+            inline else => |w| w.setCursorImage(cursor),
+        };
+    }
+
+    /// Give the window an icon for task bars and window switchers, in one or
+    /// more sizes; the system picks. An empty list goes back to the icon of
+    /// the application's desktop file (`app_id`). Wayland compositors without
+    /// xdg-toplevel-icon always show that one.
+    pub fn setIcon(self: *Window, images: []const Image) error{ InvalidImage, OutOfMemory }!void {
+        for (images) |img| try img.check();
+        return switch (self.impl) {
+            .headless => {},
+            inline else => |w| w.setIcon(images),
+        };
     }
 
     pub fn setCursorVisible(self: *Window, visible: bool) void {

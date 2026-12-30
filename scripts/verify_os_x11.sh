@@ -25,7 +25,7 @@ lacks() { ! grep -qF -- "$2" "$1" || { echo "unexpected: $2"; return 1; }; }
 
 echo "building probe and helper client"
 zig build install >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; exit 1; }
-gcc -O1 -o "$TMP/client" scripts/verify_os_x11_client.c -lX11 || exit 1
+gcc -O1 -o "$TMP/client" scripts/verify_os_x11_client.c -lX11 -lXfixes || exit 1
 PROBE=./zig-out/bin/zer0-os-probe
 CLIENT="$TMP/client"
 
@@ -54,6 +54,18 @@ finish
 check "window maps: resized, visible, frame" bash -c "grep -q 'event resized 480x320 px 480x320 scale 1.00' $TMP/map.log && grep -q 'event visible true' $TMP/map.log && grep -q 'event frame' $TMP/map.log && grep -q 'event window_display 1' $TMP/map.log"
 check "ICCCM/EWMH properties" bash -c "grep -q 'WM_CLASS(STRING) = \"dev.zer0.probe\", \"dev.zer0.probe\"' $TMP/props.txt && grep -q '_NET_WM_NAME(UTF8_STRING) = \"zer0 os probe\"' $TMP/props.txt && grep -q '_NET_WM_PID(CARDINAL)' $TMP/props.txt && grep -q 'WM_DELETE_WINDOW, _NET_WM_PING' $TMP/props.txt && grep -q 'XdndAware' $TMP/props.txt && grep -q 'accepts input or input focus: True' $TMP/props.txt"
 check "_NET_WM_PING answered on the root window" has "$TMP/ping.txt" "pong window=root stamp=4242"
+
+probe "$TMP/icon.log" 1200 --icon --cursor-image
+xprop -id "$WIN" -f _NET_WM_ICON 32c _NET_WM_ICON >"$TMP/icon.txt"
+xdotool mousemove --window "$WIN" 100 100; sleep 0.2
+"$CLIENT" cursor "$WIN" >"$TMP/cursor.txt"
+finish
+check "window icon: both sizes, straight ARGB" bash -c "grep -Eq '^_NET_WM_ICON\(CARDINAL\) = 16, 16, (4294901760|-65536), ' $TMP/icon.txt && grep -Eq '(4294901760|-65536), 32, 16, (4294901760|-65536)' $TMP/icon.txt"
+check "custom pointer image with its hot spot" has "$TMP/cursor.txt" "cursor 16x16 hot 3,5 pixel ffff0000"
+
+probe "$TMP/hide.log" 1400 --hide-show
+finish
+check "setVisible hides and shows the window again" bash -c "grep '^event visible' $TMP/hide.log | tr '\n' ' ' | grep -q 'visible true event visible false event visible true'"
 
 probe "$TMP/wm.log" 1500
 xdotool windowsize --sync "$WIN" 600 400

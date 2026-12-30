@@ -19,6 +19,11 @@
 //!   --set-mode MODE                  change the mode after the first frame
 //!   --set-title TEXT                 change the title after the first frame
 //!   --set-decorations system|none    change the decorations after the first frame
+//!   --icon                           two window icons, 16x16 and 32x16
+//!   --cursor SHAPE                   the pointer shape
+//!   --cursor-image                   a 16x16 red pointer image with hot spot 3,5
+//!   --hide-show                      hide the window after 400 ms, show it 400 ms later
+//!   --hidden                         create the window hidden, show it after 400 ms
 //!   --clip-file PATH                 own the clipboard with a file's bytes
 //!   --press-actions                  left press: startMove, right: startResize,
 //!                                    middle: showWindowMenu, requestAttention, activate
@@ -93,6 +98,12 @@ pub fn main(init: std.process.Init) !void {
     var set_decorations: ?os.Decorations = null;
     var clip_file: ?[]const u8 = null;
     var press_actions = false;
+    var icon = false;
+    var cursor: ?os.Cursor = null;
+    var cursor_image = false;
+    var hidden = false;
+    var hide_at: u64 = std.math.maxInt(u64);
+    var show_at: u64 = std.math.maxInt(u64);
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--backend")) {
             backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.BadBackend;
@@ -134,12 +145,24 @@ pub fn main(init: std.process.Init) !void {
             clip_file = args.next() orelse return error.MissingValue;
         } else if (std.mem.eql(u8, a, "--press-actions")) {
             press_actions = true;
+        } else if (std.mem.eql(u8, a, "--icon")) {
+            icon = true;
+        } else if (std.mem.eql(u8, a, "--cursor")) {
+            cursor = std.meta.stringToEnum(os.Cursor, args.next() orelse return error.MissingValue) orelse return error.BadCursor;
+        } else if (std.mem.eql(u8, a, "--cursor-image")) {
+            cursor_image = true;
+        } else if (std.mem.eql(u8, a, "--hide-show")) {
+            hide_at = 400;
+            show_at = 800;
+        } else if (std.mem.eql(u8, a, "--hidden")) {
+            hidden = true;
+            show_at = 400;
         }
     }
 
     const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.zer0.probe", .backend = backend });
     defer plat.deinit();
-    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode, .transparent = transparent });
+    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode, .transparent = transparent, .visible = !hidden });
     defer win.destroy();
     var out_buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(init.io, &out_buf);
@@ -161,6 +184,16 @@ pub fn main(init: std.process.Init) !void {
     if (presenter) |p| try out.print("vulkan swapchain {s}\n", .{if (p.swapchain.composite_alpha == 1) "opaque" else "alpha"});
     if (text_input) win.setTextInput(.{ .area = .{ .x = 10, .y = 10, .width = 200, .height = 24 }, .caret = .{ .x = 12, .y = 12, .width = 1, .height = 20 } });
 
+    const red: [32 * 16][4]u8 = @splat(.{ 255, 0, 0, 255 });
+    const pixels = std.mem.sliceAsBytes(&red);
+    if (icon) try win.setIcon(&.{
+        .{ .width = 16, .height = 16, .rgba = pixels[0 .. 16 * 16 * 4] },
+        .{ .width = 32, .height = 16, .rgba = pixels },
+    });
+    if (cursor) |c| win.setCursor(c);
+    if (cursor_image) try win.setCursorImage(.{ .image = .{ .width = 16, .height = 16, .rgba = pixels[0 .. 16 * 16 * 4] }, .hot_x = 3, .hot_y = 5 });
+
+    const start = plat.now();
     const deadline = plat.now() + ms * std.time.ns_per_ms;
     var asked = false;
     var retried = false;
@@ -168,7 +201,16 @@ pub fn main(init: std.process.Init) !void {
     while (true) {
         const t = plat.now();
         if (t >= deadline) break;
-        plat.pump(deadline - t);
+        const elapsed = (t - start) / std.time.ns_per_ms;
+        if (elapsed >= hide_at) {
+            hide_at = std.math.maxInt(u64);
+            win.setVisible(false);
+        } else if (elapsed >= show_at) {
+            show_at = std.math.maxInt(u64);
+            win.setVisible(true);
+        }
+        const due = @min(hide_at, show_at) -| elapsed;
+        plat.pump(@min(deadline - t, @max(1, due) *| std.time.ns_per_ms));
         while (plat.next()) |ev| {
             try printEvent(out, ev);
             switch (ev.data) {

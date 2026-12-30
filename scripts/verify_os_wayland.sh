@@ -217,6 +217,29 @@ swaymsg output "$new" unplug >/dev/null
 finish_probe "$f"
 check "display added, window moves, display removed" "$f" '^event display_added' '^event resized 1916x1076' '^event display_removed' '^exit 0$'
 
+# 10. Icon, pointer image, hiding and showing. WAYLAND_DEBUG shows the requests.
+f=$work/icon.txt
+WAYLAND_DEBUG=1 run_probe "$f" 2000 --vulkan --icon --cursor-image
+"$inject" pointer move 300 300 move 320 310
+finish_probe "$f"
+if grep -q 'xdg_toplevel_icon_manager_v1' "$f.err"; then
+    check "window icon: square buffers for both sizes" "$f.err" 'xdg_toplevel_icon_v1[#@][0-9]+\.add_buffer' 'create_buffer\(new id wl_buffer[#@][0-9]+, 0, 32, 32, 128, 0\)' 'set_icon\(xdg_toplevel[#@][0-9]+, xdg_toplevel_icon_v1'
+else pass "window icon: compositor has no xdg-toplevel-icon"; fi
+check "custom pointer image with its hot spot" "$f.err" 'create_buffer\(new id wl_buffer[#@][0-9]+, 0, 16, 16, 64, 0\)' 'set_cursor\([0-9]+, wl_surface[#@][0-9]+, 3, 5\)'
+
+f=$work/hide.txt
+run_probe "$f" 2500 --vulkan --hide-show --set-mode fullscreen
+during=$(swaymsg -t get_tree | grep -c 'zer0 os probe')
+sleep 0.6
+after=$(swaymsg -t get_tree | grep -c 'zer0 os probe')
+finish_probe "$f"
+if [ "$during" -eq 0 ] && [ "$after" -gt 0 ]; then pass "setVisible(false) takes the window away, true brings it back"; else fail "setVisible (hidden: $during windows, shown: $after)"; fi
+awk '/^event visible false/ { on = 1 } on' "$f" >"$work/shown.txt"
+check "a shown window draws again and keeps its mode" "$work/shown.txt" '^event visible true' '^event frame' '^event focus true' 'state 1280x800' '^exit 0$'
+f=$work/hidden.txt
+"$probe" --backend wayland --ms 1200 --vulkan --hidden >"$f" 2>&1
+check "a window created hidden appears later" "$f" '^event visible true' '^event frame'
+
 leaky=$(grep -l "leaked" "$work"/*.txt "$work"/*.err 2>/dev/null | xargs -r -n1 basename | tr '\n' ' ')
 if [ -z "$leaky" ]; then pass "no leaks in any probe run"; else fail "no leaks in any probe run ($leaky)"; fi
 

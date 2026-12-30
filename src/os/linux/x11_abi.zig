@@ -627,6 +627,21 @@ pub const XFixesSelectionEvent = extern struct { h: Header, window: Window, subt
 
 pub const Xcursor = struct {
     XcursorLibraryLoadCursor: *const fn (D, [*:0]const u8) callconv(.c) Cursor,
+    XcursorImageCreate: *const fn (c_int, c_int) callconv(.c) ?*XcursorImage,
+    XcursorImageDestroy: *const fn (*XcursorImage) callconv(.c) void,
+    XcursorImageLoadCursor: *const fn (D, *const XcursorImage) callconv(.c) Cursor,
+};
+
+/// Premultiplied ARGB pixels, owned by the image.
+pub const XcursorImage = extern struct {
+    version: u32,
+    size: u32,
+    width: u32,
+    height: u32,
+    xhot: u32,
+    yhot: u32,
+    delay: u32,
+    pixels: [*]u32,
 };
 
 test "Xlib layouts match the 64-bit ABI" {

@@ -83,6 +83,8 @@ pub fn setVisible(self: *Window, visible: bool) void
 pub fn setAlwaysOnTop(self: *Window, on_top: bool) void              // no-op on Wayland
 pub fn setOpacity(self: *Window, opacity: f32) void                  // no-op on Wayland
 pub fn setCursor(self: *Window, cursor: types.Cursor) void
+pub fn setCursorImage(self: *Window, cursor: types.CursorImage) error{ OutOfMemory, Unsupported }!void
+pub fn setIcon(self: *Window, images: []const types.Image) error{OutOfMemory}!void
 pub fn setCursorVisible(self: *Window, visible: bool) void
 pub fn setPointerLock(self: *Window, lock: types.PointerLock) bool
 pub fn warpPointer(self: *Window, pos: types.LogicalPoint) void
@@ -97,6 +99,15 @@ pub fn setParent(self: *Window, parent: ?*os.Window) void
 ```
 
 `win.id` is the `WindowId` to put on events; `win.state` is the live state.
+
+- `setCursorImage` and `setIcon` get images `root.zig` has checked and must
+  copy what they keep. `setCursor` ends a custom image. An empty icon list
+  goes back to the desktop file's icon.
+- `setVisible(false)` on Wayland destroys the xdg role (and zer0's frame) and
+  detaches the buffer; `true` builds the role again on the same `wl_surface`
+  with the title, limits, icon, parent and mode it had, then reports
+  `.visible`, `.focus` and `.frame` as for a new window. Requests made while
+  hidden are kept. The application must not wait for `.frame` while hidden.
 
 ## Decorations
 

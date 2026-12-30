@@ -393,6 +393,8 @@ pub const zwp_tablet_pad_ring_v2 = I("zwp_tablet_pad_ring_v2", 1, "set_feedback:
 pub const zwp_tablet_pad_strip_v2 = I("zwp_tablet_pad_strip_v2", 1, "set_feedback:su destroy:", "source:u position:u stop: frame:u");
 pub const xdg_activation_v1 = I("xdg_activation_v1", 1, "destroy: get_activation_token:n[xdg_activation_token_v1] activate:so", "");
 pub const xdg_activation_token_v1 = I("xdg_activation_token_v1", 1, "set_serial:uo set_app_id:s set_surface:o commit: destroy:", "done:s");
+pub const xdg_toplevel_icon_manager_v1 = I("xdg_toplevel_icon_manager_v1", 1, "destroy: create_icon:n[xdg_toplevel_icon_v1] set_icon:o?o", "icon_size:i done:");
+pub const xdg_toplevel_icon_v1 = I("xdg_toplevel_icon_v1", 1, "destroy: set_name:s add_buffer:oi", "");
 
 test "interface tables match the protocol" {
     const t = std.testing;
