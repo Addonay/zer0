@@ -21,6 +21,19 @@ pub const Affinity = enum { upstream, downstream };
 /// What the last edit was, for merging typing into one undo step.
 const Group = enum { none, typing, deleting_back, deleting_forward };
 
+/// A field's caret, as `TextAreaOptions.caret` sends it. The offsets are bytes
+/// of its text; they are the same when nothing is selected.
+pub const TextCaret = extern struct {
+    /// The end of the selection that moves.
+    caret: u32,
+    /// The end that stays.
+    anchor: u32,
+    /// Counted from 1, by line breaks and not by wrapping.
+    line: u32,
+    /// Counted from 1, in characters as people see them.
+    column: u32,
+};
+
 pub const TextField = struct {
     allocator: std.mem.Allocator,
     buffer: std.ArrayList(u8) = .empty,
@@ -82,6 +95,28 @@ pub const TextField = struct {
             .caret = self.caret,
             .anchor = self.anchor,
         });
+    }
+
+    /// Forget what could be undone or redone.
+    pub fn clearHistory(self: *TextField) void {
+        self.clearStack(&self.undo_stack);
+        self.clearStack(&self.redo_stack);
+        self.group = .none;
+    }
+
+    /// Where the caret is, for a status bar.
+    pub fn caretInfo(self: *const TextField) TextCaret {
+        const before = self.buffer.items[0..self.caret];
+        const start = if (std.mem.findScalarLast(u8, before, '\n')) |nl| nl + 1 else 0;
+        var column: u32 = 1;
+        var at = start;
+        while (at < self.caret) : (column += 1) at = nextGraphemeBoundary(self.buffer.items, at);
+        return .{
+            .caret = @intCast(self.caret),
+            .anchor = @intCast(self.anchor),
+            .line = @intCast(std.mem.countScalar(u8, before[0..start], '\n') + 1),
+            .column = column,
+        };
     }
 
     pub fn text(self: *const TextField) []const u8 {

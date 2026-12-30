@@ -578,6 +578,9 @@ pub fn UiRuntime(comptime App: type) type {
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
+            // After the commands, so that a selection the app made is reported
+            // before it can make another.
+            try self.reportCarets();
             try self.flushDirtyScopes();
             self.updateCaretBlink(now.ns);
             self.runEffects();
@@ -618,6 +621,50 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handleWindowFocused(self: *Self) void {
             self.window_focused = true;
             self.needs_paint = true;
+        }
+
+        /// Send each field's `caret` action when its caret, selection or text
+        /// is not what was last sent.
+        fn reportCarets(self: *Self) !void {
+            // Sending runs the app, which may add or remove fields, so look
+            // again after each one.
+            var left = self.fields.entries.count();
+            next: while (left > 0) : (left -= 1) {
+                var it = self.fields.entries.iterator();
+                while (it.next()) |kv| {
+                    const f = &kv.value_ptr.field;
+                    const at: [3]u64 = .{ f.caret, f.anchor, f.revision };
+                    if (kv.value_ptr.reported) |r| if (std.mem.eql(u64, &r, &at)) continue;
+                    const act = self.actions.get(.{ .mount = kv.key_ptr.*, .event = .caret_change }) orelse continue;
+                    kv.value_ptr.reported = at;
+                    try self.dispatchPayload(act, f.caretInfo());
+                    _ = try self.graph.flushBindings();
+                    self.needs_paint = true;
+                    continue :next;
+                }
+                return;
+            }
+        }
+
+        /// Undo or redo one step in a field, as Ctrl+Z does.
+        pub fn stepFieldHistory(self: *Self, mount: ui.ids.MountId, is_redo: bool) !void {
+            const entry = self.fields.get(mount) orelse return;
+            if (entry.field.read_only) return;
+            self.fields.handlePreeditReset(mount);
+            if (!(if (is_redo) try entry.field.redo() else try entry.field.undo())) return;
+            _ = try self.host.tree.setLabel(mount, entry.field.text());
+            self.ime_area_dirty = true;
+            self.needs_paint = true;
+            try self.dispatchTextChange(mount);
+        }
+
+        /// Give a field another text to edit: nothing of the old one can be
+        /// undone, and the caret is at the start.
+        pub fn loadFieldText(self: *Self, mount: ui.ids.MountId, text: []const u8) !void {
+            try self.replaceFieldText(mount, text);
+            const entry = self.fields.get(mount) orelse return;
+            entry.field.clearHistory();
+            entry.field.moveTo(0, .downstream, false);
         }
 
         /// Replace a field's text as one edit the user can undo.

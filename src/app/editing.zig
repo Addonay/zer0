@@ -62,6 +62,8 @@ pub const FieldEntry = struct {
     /// to the caret. The view only follows the caret when one changes, so
     /// the wheel can scroll away from it.
     reveal_stamp: u64 = 0,
+    /// Caret, anchor and text revision last sent to the `caret` action.
+    reported: ?[3]u64 = null,
 
     pub fn deinit(self: *FieldEntry, allocator: std.mem.Allocator) void {
         if (self.shaped) |*sh| sh.deinit();

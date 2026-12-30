@@ -133,6 +133,12 @@ pub const DocumentApp = struct {
         query: []const u8,
         edited: []const u8,
         goto: usize,
+        undo,
+        redo,
+        caret: zer0.TextCaret,
+        /// Go on with what would lose unsaved changes, or do not.
+        discard,
+        keep,
         toggle_wrap,
         toggle_outline,
         toggle_theme,
@@ -144,8 +150,11 @@ pub const DocumentApp = struct {
     /// What the text area shows, copied from its changes: the app's own copy,
     /// for saving, finding and the outline.
     text: std.ArrayList(u8) = .empty,
-    /// Given to the text area at its first build, then cleared.
-    initial: []const u8 = "",
+    /// The text area is new, so the next build gives it the text.
+    fresh: bool = true,
+    /// What to do once the user agrees to lose the changes.
+    asking: ?enum { new_doc, open_file } = null,
+    caret: zer0.TextCaret = .{ .caret = 0, .anchor = 0, .line = 1, .column = 1 },
     headings: std.ArrayList(Heading) = .empty,
     lines: usize = 1,
     path: [std.Io.Dir.max_path_bytes]u8 = undefined,
@@ -170,7 +179,6 @@ pub const DocumentApp = struct {
             try self.readPath(p);
         } else {
             try generate(allocator, &self.text, options.lines, options.seed);
-            self.initial = self.text.items;
             try self.scan();
         }
         return self;
@@ -231,30 +239,50 @@ pub const DocumentApp = struct {
         if (!std.unicode.utf8ValidateSlice(bytes)) return error.NotUtf8;
         self.text.clearRetainingCapacity();
         try self.text.appendSlice(self.allocator, bytes);
-        self.path_len = @min(path.len, self.path.len);
-        @memcpy(self.path[0..self.path_len], path[0..self.path_len]);
+        self.setPath(path);
         self.dirty = false;
         self.match = null;
         try self.scan();
     }
 
-    /// Replace the whole document, as one edit the user can undo.
-    fn replaceAll(self: *DocumentApp, bytes: []const u8) !void {
+    /// `path` may be the one already set, when saving again.
+    fn setPath(self: *DocumentApp, path: []const u8) void {
+        self.path_len = @min(path.len, self.path.len);
+        @memmove(self.path[0..self.path_len], path[0..self.path_len]);
+    }
+
+    fn newDocument(self: *DocumentApp) !void {
         self.text.clearRetainingCapacity();
-        try self.text.appendSlice(self.allocator, bytes);
         try self.scan();
+        self.path_len = 0;
+        self.dirty = false;
         self.match = null;
-        if (self.ui) |ui| ui.setText(.doc, bytes);
+        self.say("New document.");
+        if (self.ui) |ui| ui.loadText(.doc, "");
+    }
+
+    fn askForFile(self: *DocumentApp) void {
+        if (self.ui) |ui| ui.showFileDialog(.{ .title = "Open document", .filters = fileFilters() }, .to(.opened));
+    }
+
+    /// Written beside the file and moved over it, so a failure half way
+    /// leaves the old one whole.
+    fn writeFile(self: *DocumentApp, path: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        const tmp = try std.fmt.allocPrint(self.allocator, "{s}.saving", .{path});
+        defer self.allocator.free(tmp);
+        errdefer cwd.deleteFile(self.io, tmp) catch {};
+        try cwd.writeFile(self.io, .{ .sub_path = tmp, .data = self.text.items });
+        try cwd.rename(tmp, cwd, path, self.io);
     }
 
     fn writeTo(self: *DocumentApp, path: []const u8) void {
-        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = self.text.items }) catch {
+        self.writeFile(path) catch {
             self.sayFmt("Could not save {s}.", .{path});
             if (self.ui) |ui| ui.toast(.{ .title = "Not saved", .body = path, .kind = .failure });
             return;
         };
-        self.path_len = @min(path.len, self.path.len);
-        @memcpy(self.path[0..self.path_len], path[0..self.path_len]);
+        self.setPath(path);
         self.dirty = false;
         self.sayFmt("Saved {s}.", .{path});
         if (self.ui) |ui| ui.toast(.{ .title = "Saved", .body = path, .kind = .success, .duration_ms = 3000 });
@@ -291,7 +319,7 @@ pub const DocumentApp = struct {
         const q = self.query();
         if (q.len == 0) return self.say("Type something to find.");
         const t = self.text.items;
-        const from = if (self.match) |m| m + 1 else 0;
+        const from = if (self.match) |m| m + 1 else @max(self.caret.caret, self.caret.anchor);
         const at = (if (from < t.len) std.mem.findPos(u8, t, from, q) else null) orelse std.mem.find(u8, t, q) orelse
             return self.sayFmt("No match for \"{s}\".", .{q});
         self.select(at, q.len);
@@ -301,8 +329,8 @@ pub const DocumentApp = struct {
         const q = self.query();
         if (q.len == 0) return self.say("Type something to find.");
         const t = self.text.items;
-        const cur = self.match orelse t.len;
-        const end = @min(t.len, cur + q.len - 1);
+        // A match that ends before this one's does, or before the caret.
+        const end = @min(t.len, if (self.match) |m| m + q.len - 1 else @min(self.caret.caret, self.caret.anchor));
         const at = std.mem.findLast(u8, t[0..end], q) orelse std.mem.findLast(u8, t, q) orelse
             return self.sayFmt("No match for \"{s}\".", .{q});
         self.select(at, q.len);
@@ -359,6 +387,9 @@ pub const DocumentApp = struct {
         }
         if (try bar.menu(.edit_menu, .{ .label = "Edit" })) |m| {
             var menu = m;
+            try menu.menuItem(.edit_undo, .{ .label = "Undo", .shortcut = "Ctrl+Z", .activate = .undo });
+            try menu.menuItem(.edit_redo, .{ .label = "Redo", .shortcut = "Ctrl+Shift+Z", .activate = .redo });
+            try menu.menuDivider(.line_c);
             try menu.commandItem(.edit_select_all, .cmd_select_all);
             try menu.menuDivider(.line_b);
             try menu.commandItem(.edit_find, .cmd_find);
@@ -383,9 +414,10 @@ pub const DocumentApp = struct {
         // Outline and editor, side by side.
         const editor_fn = struct {
             fn run(app: *DocumentApp, area: *zer0.View(Action)) !void {
-                // The text is handed over once, at the first build.
-                const initial = app.initial;
-                app.initial = "";
+                // The area keeps the text itself, so hand it over only when
+                // the area is new.
+                const initial = if (app.fresh) app.text.items else "";
+                app.fresh = false;
                 try area.textArea(.doc, .{
                     .accessible_name = "Document",
                     .initial_text = initial,
@@ -395,6 +427,7 @@ pub const DocumentApp = struct {
                     .width = .{ .percent = 1 },
                     .flex_grow = 1,
                     .change = .to(.edited),
+                    .caret = .to(.caret),
                 });
             }
         };
@@ -414,33 +447,55 @@ pub const DocumentApp = struct {
         try status.label(.lines, std.fmt.bufPrint(&lines_buf, "Lines {d}", .{self.lines}) catch "", .{ .font_size = 13 });
         var bytes_buf: [48]u8 = undefined;
         try status.label(.bytes, std.fmt.bufPrint(&bytes_buf, "{d} bytes", .{self.text.items.len}) catch "", .{ .font_size = 13 });
-        // The text area does not report its caret, so there is nothing to show yet.
-        try status.label(.caret, "Ln –, Col –", .{ .font_size = 13, .color = .theme(.muted) });
+        var caret_buf: [48]u8 = undefined;
+        try status.label(.caret, std.fmt.bufPrint(&caret_buf, "Ln {d}, Col {d}", .{ self.caret.line, self.caret.column }) catch "", .{ .font_size = 13, .color = .theme(.muted) });
         try status.label(.state, if (self.dirty) "Modified" else "Saved", .{ .font_size = 13, .color = .theme(.muted) });
         try status.label(.message, self.message[0..self.message_len], .{ .font_size = 13, .flex_grow = 1, .overflow = .ellipsis, .color = .theme(.muted) });
 
         try page.commandPalette(.palette, .{});
+        if (self.asking != null) try page.confirm(.discard, .{
+            .title = "Discard the changes?",
+            .message = "This document has changes that are not saved.",
+            .confirm_label = "Discard",
+            .danger = true,
+            .initial_focus = .cancel,
+            .confirm = .discard,
+            .cancel = .keep,
+        });
     }
 
     pub fn onAction(self: *DocumentApp, action: Action) !void {
         self.needs_view = true;
         const ui = self.ui;
         switch (action) {
-            .new_doc => {
-                self.text.clearRetainingCapacity();
-                try self.scan();
-                self.path_len = 0;
-                self.dirty = false;
-                self.match = null;
-                self.say("New document.");
-                if (ui) |h| h.setText(.doc, "");
+            .new_doc => if (self.dirty) {
+                self.asking = .new_doc;
+            } else try self.newDocument(),
+            .open_file => if (self.dirty) {
+                self.asking = .open_file;
+            } else self.askForFile(),
+            .discard => if (self.asking) |what| {
+                self.asking = null;
+                switch (what) {
+                    .new_doc => try self.newDocument(),
+                    .open_file => self.askForFile(),
+                }
             },
-            .open_file => if (ui) |h| h.showFileDialog(.{ .title = "Open document", .filters = fileFilters() }, .to(.opened)),
+            .keep => self.asking = null,
+            .undo => if (ui) |h| h.undoText(.doc),
+            .redo => if (ui) |h| h.redoText(.doc),
+            .caret => |c| {
+                self.caret = c;
+                // Find goes on from a match only while it is still selected.
+                if (self.match) |m| if (@min(c.caret, c.anchor) != m) {
+                    self.match = null;
+                };
+            },
             .opened => |r| switch (r.status) {
                 .accepted => if (r.paths.len > 0) {
                     const path = r.paths[0];
                     if (self.readPath(path)) {
-                        if (ui) |h| h.setText(.doc, self.text.items);
+                        if (ui) |h| h.loadText(.doc, self.text.items);
                         self.sayFmt("Opened {s}.", .{path});
                     } else |_| self.sayFmt("Could not open {s} as UTF-8 text.", .{path});
                 },
@@ -482,7 +537,11 @@ pub const DocumentApp = struct {
                 h.focus(.doc);
             },
             .toggle_wrap => self.wrap = !self.wrap,
-            .toggle_outline => self.outline = !self.outline,
+            .toggle_outline => {
+                // The area moves to another parent, which makes a new one.
+                self.outline = !self.outline;
+                self.fresh = true;
+            },
             .toggle_theme => self.dark = !self.dark,
         }
     }
@@ -671,6 +730,8 @@ test "find next and previous move the selection to each match, and wrap" {
     try h.key(.home, .{ .ctrl = true });
     try h.typeText("zqneedle two ");
     try h.frame();
+    // Finding starts at the caret.
+    try h.key(.home, .{ .ctrl = true });
 
     h.handle().focus(.find);
     try h.frame();
@@ -740,4 +801,76 @@ test "saving without a file goes through the save dialog, and the document shows
 fn allocCopy(dst: *[]u8, src: []const u8) void {
     std.testing.allocator.free(dst.*);
     dst.* = std.testing.allocator.dupe(u8, src) catch unreachable;
+}
+
+test "the text survives hiding the outline, and the status bar follows the caret" {
+    var h = try Harness.initWith(std.testing.allocator, std.testing.io, .init(1100, 800), Options{ .io = std.testing.io, .lines = 30, .seed = 6 });
+    defer h.deinit();
+    const before = try std.testing.allocator.dupe(u8, try textNow(&h));
+    defer std.testing.allocator.free(before);
+    h.handle().send(.toggle_outline);
+    try h.frame();
+    try h.frame();
+    try std.testing.expectEqualStrings(before, try textNow(&h));
+    h.handle().focus(.doc);
+    try h.frame();
+    try h.key(.home, .{ .ctrl = true });
+    try h.typeText("ab");
+    try h.key(.enter, .{});
+    try h.typeText("e\u{301}x");
+    try h.frame();
+    try h.frame();
+    try std.testing.expectEqualStrings("Ln 2, Col 3", try h.textOf(.caret));
+}
+
+test "the Edit menu undoes, and an opened document cannot be undone into the last" {
+    var h = try Harness.initWith(std.testing.allocator, std.testing.io, .init(1100, 800), Options{ .io = std.testing.io, .lines = 10, .seed = 6 });
+    defer h.deinit();
+    h.handle().focus(.doc);
+    try h.frame();
+    const before = try std.testing.allocator.dupe(u8, try textNow(&h));
+    defer std.testing.allocator.free(before);
+    try h.typeText("word");
+    h.handle().send(.undo);
+    try h.frame();
+    try h.frame();
+    try std.testing.expectEqualStrings(before, h.app().text.items);
+    h.handle().send(.redo);
+    try h.frame();
+    try h.frame();
+    try std.testing.expect(!std.mem.eql(u8, before, h.app().text.items));
+    // Unsaved, so it asks first.
+    h.handle().send(.new_doc);
+    try h.frame();
+    try h.frame();
+    try std.testing.expect(h.app().text.items.len > 0);
+    h.handle().send(.discard);
+    try h.frame();
+    try h.frame();
+    try std.testing.expectEqualStrings("", try textNow(&h));
+    h.handle().undoText(.doc);
+    try h.frame();
+    try std.testing.expectEqualStrings("", try textNow(&h));
+}
+
+test "saving again to the same file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/note.txt", .{tmp.sub_path});
+    var h = try Harness.initWith(std.testing.allocator, io, .init(1100, 800), Options{ .io = io, .lines = 5, .seed = 6 });
+    defer h.deinit();
+    h.app().writeTo(path);
+    h.handle().focus(.doc);
+    try h.frame();
+    try h.typeText("more");
+    h.handle().send(.save);
+    try h.frame();
+    try h.frame();
+    try std.testing.expect(!h.app().dirty);
+    try std.testing.expectEqualStrings(path, h.app().pathSlice());
+    const saved = try tmp.dir.readFileAlloc(io, "note.txt", std.testing.allocator, .limited(1 << 20));
+    defer std.testing.allocator.free(saved);
+    try std.testing.expectEqualStrings(h.app().text.items, saved);
 }

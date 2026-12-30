@@ -20,6 +20,7 @@ const widgets = @import("widgets.zig");
 const rich_text = @import("rich_text.zig");
 const node_input = @import("node_input.zig");
 const image_source = @import("image_source.zig");
+const text_field = @import("text_field.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -671,6 +672,9 @@ pub fn TextFieldOptions(comptime Action: type) type {
         /// `.change = .to(.query_changed)` sends `.{ .query_changed = text }`.
         /// The text is borrowed: copy it if it must outlive `onAction`.
         change: ?Handler(Action, []const u8) = null,
+        /// Sends where the caret is when it or the selection moves, once per
+        /// frame, and when the field first shows. For line and column numbers.
+        caret: ?Handler(Action, text_field.TextCaret) = null,
         /// Optional typed action fired on `Enter` when IME is NOT composing.
         submit: ?Action = null,
         /// Optional typed action fired on `Escape` when IME is NOT composing.
@@ -713,6 +717,9 @@ pub fn TextAreaOptions(comptime Action: type) type {
         style: ControlStyle = .{},
         /// Sends the whole text after each edit, borrowed for `onAction`.
         change: ?Handler(Action, []const u8) = null,
+        /// Sends where the caret is when it or the selection moves, once per
+        /// frame, and when the field first shows. For line and column numbers.
+        caret: ?Handler(Action, text_field.TextCaret) = null,
         submit: ?Action = null,
         cancel: ?Action = null,
         min_width: ?props_mod.Length = null,
@@ -1889,6 +1896,7 @@ pub fn View(comptime Action: type) type {
             if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
             try self.bindFlag(idx, .enabled, opts.enabled);
             if (opts.change) |h| try self.recordAction(idx, .text_change, h.action);
+            if (opts.caret) |h| try self.recordAction(idx, .caret_change, h.action);
             if (opts.submit) |act| try self.recordAction(idx, .submit, act);
             if (opts.cancel) |act| try self.recordAction(idx, .dismiss, act);
             if (opts.arrow_up) |act| try self.recordAction(idx, .nav_up, act);
@@ -1929,6 +1937,7 @@ pub fn View(comptime Action: type) type {
             if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
             try self.bindFlag(idx, .enabled, opts.enabled);
             if (opts.change) |h| try self.recordAction(idx, .text_change, h.action);
+            if (opts.caret) |h| try self.recordAction(idx, .caret_change, h.action);
             if (opts.submit) |act| try self.recordAction(idx, .submit, act);
             if (opts.cancel) |act| try self.recordAction(idx, .dismiss, act);
         }

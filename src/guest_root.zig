@@ -33,6 +33,8 @@ pub const View = ui.View;
 pub const Input = ui.Input;
 pub const Key = ui.Key;
 pub const KeyEvent = ui.KeyEvent;
+/// Where a text field's caret is, from its `caret` option.
+pub const TextCaret = ui.text_field.TextCaret;
 pub const PaintList = ui.PaintList;
 pub const Color = core.color.Rgba;
 pub const Point = core.geometry.Point;

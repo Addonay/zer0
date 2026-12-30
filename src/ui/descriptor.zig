@@ -59,6 +59,8 @@ pub const HandlerEvent = enum(u8) {
     pointer_leave_at,
     key_down,
     key_up,
+    /// A field's caret or selection moved.
+    caret_change,
 };
 
 /// Opaque scoped builder trampoline recorded on `StagedTree` when an app uses

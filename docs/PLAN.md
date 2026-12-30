@@ -53,6 +53,9 @@ Written after the merge (`src/tests/presentation.zig` tests all of it):
 - Picking ignores enter fades; the 1% workaround is gone (L.2 item 6).
 - Text the app sets under a composition keeps the composition and the caret
   beside the same characters (L.2 item 7).
+- The `caret` option of text fields, `Ui.undoText`, `redoText` and `loadText`,
+  which `examples/document.zig` needed; `Ui.setTexture` and `Ui.now`; background
+  work that can fail sends `anyerror!T`.
 - `Ui.sender` for components with their own actions; `CanvasOptions.measure_fn`,
   `revision` and `role`; `ImageOptions.sampling`; `pub const ui_fonts` for an
   app that ships its fonts.
@@ -70,6 +73,7 @@ Written after the merge (`src/tests/presentation.zig` tests all of it):
 | Shader and theme file watcher (spec 29) | Not written; reloading by call works |
 | `wp_presentation` feedback, damage tracking | With part F |
 | M1 release, F optimisation | After part E |
+| Long text areas are slow | Measured with `examples/document.zig`, release build: a key takes 2.5 ms at 100 lines, 31 ms at 1,000 and 330 ms at 10,000 (556 KB), and any repaint at 10,000 takes 54 ms. Each edit shapes the whole text again. First target of part F: shape by paragraph, draw only what shows |
 | M6 Windows and macOS | Out of scope for now |
 
 ## 0.3 What was asked for in this round, in Don's words, and the order

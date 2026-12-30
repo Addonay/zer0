@@ -557,7 +557,8 @@ pub fn onStart(self: *App, handle: zer0.Ui(Action)) !void {
 ```
 
 Useful calls: `send(action)`, `focus(key)`, `focusNext()`, `reveal(key)`,
-`setText(key, text)`, `setOpen(key, open)`, `announce(text, urgent)`,
+`setText(key, text)`, `loadText(key, text)` (a new text, with nothing to undo),
+`undoText(key)`, `redoText(key)`, `setOpen(key, open)`, `announce(text, urgent)`,
 `setWindowTitle(text)`, `after(ms, action)` and `every(ms, action)` (both return a
 `TimerId` for `cancel`), `toast(...)`, and `repaint()`.
 

@@ -224,6 +224,7 @@ statistics.
 | editor | `zig build run-editor` | A small monospaced scratchpad |
 | node-editor | `zig build run-node-editor` | A node-graph editor |
 | titlebar | `zig build run-titlebar` | A window that draws its own title bar |
+| document | `zig build run-document` | A text editor: 10,000 generated lines, find, outline, open and save (`--lines=`, `--file=`) |
 | drawing | `zig build run-drawing` | Vector drawing and image decoding (pass an image path as the first argument) |
 | motion-lab | `zig build run-motion-lab` | Every motion option of `View` and every animation call of `Ui` |
 | animations | `zig build run-animations` | Animations with a custom fragment shader (SPIR-V) |

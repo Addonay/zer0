@@ -596,7 +596,7 @@ pub const DropMove = extern struct {
 
 /// The value structs widgets send inside actions. Hot reload carries them
 /// across as bytes, so they hold no pointers.
-pub const struct_payloads = .{ Range, SelectEvent, ColumnWidth, DropMove };
+pub const struct_payloads = .{ Range, SelectEvent, ColumnWidth, DropMove, @import("text_field.zig").TextCaret };
 
 /// What `drop_zone` holds: a zone's id, group and axis, in one number.
 pub const ZoneSpec = struct {

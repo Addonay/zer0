@@ -62,7 +62,8 @@ pub const Command = union(enum) {
     scroll: struct { key: ui.Key, x: ?f32, y: ?f32 },
     scroll_to_index: struct { key: ui.Key, index: usize, alignment: ui.virtual_list.ScrollAlign },
     direction: ui.props.Direction,
-    set_text: struct { key: ui.Key, text: []u8 },
+    set_text: struct { key: ui.Key, text: []u8, load: bool = false },
+    text_history: struct { key: ui.Key, redo: bool },
     select: struct { key: ui.Key, start: usize, end: usize },
     timer: struct { id: TimerId, delay_ns: u64, repeat: bool, action: []u8 },
     cancel_timer: TimerId,
@@ -98,6 +99,7 @@ pub const Command = union(enum) {
                 a.free(c.text);
             },
             .select => |c| freeKey(a, c.key),
+            .text_history => |c| freeKey(a, c.key),
             .timer => |c| a.free(c.action),
             .toast => |t| t.deinit(a),
             .announce => |c| a.free(c.text),
@@ -400,14 +402,32 @@ pub fn Ui(comptime Action: type) type {
         /// Replace the text in a field. The user can undo it. The field's
         /// `change` action does not fire.
         pub fn setText(self: Self, key: anytype, text: []const u8) void {
-            self.core.push(self.setTextCommand(key, text));
+            self.core.push(self.setTextCommand(key, text, false));
         }
 
-        fn setTextCommand(self: Self, key: anytype, text: []const u8) !Command {
+        /// Give a field another text to edit, such as a file just opened.
+        /// Unlike `setText`, nothing before it can be undone, and the caret
+        /// goes to the start. The field's `change` action does not fire.
+        pub fn loadText(self: Self, key: anytype, text: []const u8) void {
+            self.core.push(self.setTextCommand(key, text, true));
+        }
+
+        /// Undo the last edit in a field, as Ctrl+Z in it does: for an Edit
+        /// menu. Its `change` action fires when there was one.
+        pub fn undoText(self: Self, key: anytype) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .text_history = .{ .key = k, .redo = false } } else |e| e);
+        }
+
+        /// Put back what `undoText` or Ctrl+Z took away.
+        pub fn redoText(self: Self, key: anytype) void {
+            self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .text_history = .{ .key = k, .redo = true } } else |e| e);
+        }
+
+        fn setTextCommand(self: Self, key: anytype, text: []const u8, load: bool) !Command {
             const a = self.core.allocator;
             const k = try ownKey(a, key);
             errdefer freeKey(a, k);
-            return .{ .set_text = .{ .key = k, .text = try a.dupe(u8, text) } };
+            return .{ .set_text = .{ .key = k, .text = try a.dupe(u8, text), .load = load } };
         }
 
         /// Select bytes `start..end` of a field; both are clamped to its text.
