@@ -34,6 +34,12 @@ pub const MountedPair = struct {
     mount: ids.MountId,
 };
 
+fn samePropList(a: []const props_mod.PropEntry, b: []const props_mod.PropEntry) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x.tag != y.tag or !x.value.eql(y.value)) return false;
+    return true;
+}
+
 pub const Reconciler = struct {
     allocator: std.mem.Allocator,
     /// Optional borrowed `MountTree` when initialized via `init(&tree)`.
@@ -440,6 +446,11 @@ pub const Reconciler = struct {
             invalidation.markDirty(self.tree, mount, dirty);
             self.stats.props_updated += 1;
             try self.patches.record(.{ .kind = .update_props, .mount = mount, .dirty = dirty });
+        } else if (!samePropList(np.items.items, new_props)) {
+            // Reactions and arrow-key settings change nothing on screen, so they
+            // mark nothing dirty, but they must still be kept.
+            np.items.clearRetainingCapacity();
+            try np.items.appendSlice(self.tree.allocator, new_props);
         }
 
         // Refresh reactive property bindings if any changed on this staged node.
