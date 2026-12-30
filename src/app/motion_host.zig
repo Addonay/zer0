@@ -515,6 +515,9 @@ pub const MotionHost = struct {
         self.now_ns = now_ns;
         self.setReduceMotion(reduce_motion);
         self.active = false;
+        // A frame that failed halfway leaves its ranges behind.
+        self.ranges.clearRetainingCapacity();
+        self.capture_stack.clearRetainingCapacity();
         const dt = self.dt_s;
 
         if (self.engine.tracks.items.len > 0) {
@@ -1379,7 +1382,11 @@ pub const MotionHost = struct {
         }
         const t = self.timeOf(ev.timestamp_ns);
         const deltas = [2]f32{ ev.wheel_dx * 40, ev.wheel_dy * 40 };
+        const dir = input_mod.ScrollController.scrollDirectionOf(tree, sm);
         for (&st.axes, 0..) |*ax, axis| {
+            // A vertical list ignores sideways finger motion, and the other
+            // way round.
+            if ((axis == 0 and dir == .vertical) or (axis == 1 and dir == .horizontal)) continue;
             const d = deltas[axis];
             if (d != 0) {
                 if (!ax.touching) {

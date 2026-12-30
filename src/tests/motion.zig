@@ -747,3 +747,96 @@ test "a pixel width animates through layout, and siblings follow it" {
     try std.testing.expectApproxEqAbs(@as(f32, 200), f.layer(.box).width, 0.01);
     try std.testing.expect(f.idle());
 }
+
+test "a cancelled drag goes back to where it rested and tells no stop" {
+    const App = struct {
+        pub const Action = union(enum) { tapped, settled: u32 };
+        last: ?app_mod.DragEvent = null,
+        settled: usize = 0,
+
+        pub fn init(_: *reactive.Graph) !@This() {
+            return .{};
+        }
+
+        pub fn onAction(self: *@This(), a: Action) !void {
+            if (a == .settled) self.settled += 1;
+        }
+
+        pub fn onDragEvent(self: *@This(), _: Action, ev: app_mod.DragEvent) !void {
+            self.last = ev;
+        }
+
+        pub fn view(_: *@This(), v: *ui.View(Action)) !void {
+            var card = try v.interactive(.card, .{
+                .width = .{ .px = 100 },
+                .height = .{ .px = 60 },
+                .background = .val(core.color.Rgba.white),
+                .drag = .{ .axis = .x, .min = 0, .max = 150, .stops = &.{ 0, 150 } },
+            }, .{ .accessible_name = "Card", .activate = .tapped, .drag_settled = .to(.settled) });
+            try card.label(.title, "Card", .{});
+        }
+    };
+    var f: Fixture(App) = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.run(16);
+    const r = f.world(.card);
+    // Pressed on the label inside: the card is what drags.
+    try f.rt.handlePointer(.{ .kind = .down, .position = .init(r.origin.x + 10, r.origin.y + 10), .timestamp_ns = f.t_ns });
+    try f.rt.handlePointer(.{ .kind = .move, .position = .init(r.origin.x + 60, r.origin.y + 10), .timestamp_ns = f.t_ns + 20 * std.time.ns_per_ms });
+    try f.frame();
+    try std.testing.expectApproxEqAbs(r.origin.x + 50, f.world(.card).origin.x, 0.5);
+    try f.rt.handlePointer(.{ .kind = .cancel, .position = .init(r.origin.x + 60, r.origin.y + 10), .timestamp_ns = f.t_ns + 30 * std.time.ns_per_ms });
+    try std.testing.expectEqual(@TypeOf(f.rt.app.last.?.phase).cancel, f.rt.app.last.?.phase);
+    try std.testing.expectEqual(@as(usize, 0), f.rt.app.settled);
+    try f.run(1500);
+    try std.testing.expectApproxEqAbs(r.origin.x, f.world(.card).origin.x, 0.1);
+    try std.testing.expect(f.idle());
+}
+
+test "an exit under reduced motion only fades, and a node that comes back replaces its leaving self" {
+    const App = struct {
+        pub const Action = union(enum) { none };
+        show: bool = true,
+
+        pub fn init(_: *reactive.Graph) !@This() {
+            return .{};
+        }
+
+        pub fn onAction(_: *@This(), _: Action) !void {}
+
+        pub fn view(self: *@This(), v: *ui.View(Action)) !void {
+            if (self.show) _ = try v.panel(.card, .{ .width = .{ .px = 80 }, .height = .{ .px = 40 }, .background = .val(core.color.Rgba.white), .exit = .{ .y = 40, .scale = 0.5, .duration_ms = 400 } });
+        }
+    };
+    var f: Fixture(App) = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.run(16);
+    f.rt.app.show = false;
+    try f.rebuild();
+    try std.testing.expectEqual(@as(usize, 1), f.rt.motion_host.leaving.items.len);
+    // It comes back before it is gone.
+    f.rt.app.show = true;
+    try f.rebuild();
+    try std.testing.expectEqual(@as(usize, 0), f.rt.motion_host.leaving.items.len);
+
+    f.rt.setReduceMotion(true);
+    try f.run(16);
+    const at = f.world(.card);
+    f.rt.app.show = false;
+    try f.rebuild();
+    const l = f.rt.motion_host.leaving.items[0];
+    try std.testing.expectEqual(@as(f32, 0), l.exit.to[2]);
+    try std.testing.expectEqual(@as(f32, 1), l.exit.to[3]);
+    try std.testing.expect(l.exit.duration_ms <= 120);
+    try f.run(48);
+    const snap = &f.rt.displayed_snap.?;
+    for (snap.paint.ops.items) |op| if (op.kind == .rect) {
+        try std.testing.expectApproxEqAbs(at.origin.y, opWorld(snap, op).origin.y, 0.01);
+    };
+    try f.run(120);
+    try std.testing.expectEqual(@as(usize, 0), f.rt.motion_host.leaving.items.len);
+    try f.run(16);
+    try std.testing.expect(f.idle());
+}
