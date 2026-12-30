@@ -16,11 +16,14 @@ pub const AppWindow = app.AppWindow;
 /// the host hands to `onStart` (see `hmr.abi.GuestVTable.on_start`).
 pub const Ui = app.Ui;
 pub const TimerId = app.ui_handle.TimerId;
+pub const Sender = app.ui_handle.Sender;
+pub const TaskHandle = app.ui_handle.TaskHandle;
 pub const FileDialogResult = app.services.FileDialogResult;
 pub const OpenResult = app.services.OpenResult;
 pub const NotificationId = app.services.NotificationId;
 pub const NotificationResult = app.services.NotificationResult;
 pub const WindowOptions = types.WindowOptions;
+pub const FontFace = types.FontFace;
 pub const DragEvent = types.DragEvent;
 pub const MotionRequest = types.MotionRequest;
 pub const dark_theme = types.dark_theme;
@@ -37,6 +40,11 @@ pub const Size = core.geometry.Size;
 pub const Rect = core.geometry.Rect;
 pub const Insets = core.geometry.Insets;
 pub const CornerRadii = core.geometry.CornerRadii;
+pub const ImageSource = ui.view.ImageSource;
+pub const Gradient = ui.view.Gradient;
+pub const GradientStop = ui.view.GradientStop;
+pub const Shadow = ui.view.Shadow;
+pub const MaterialId = ui.view.MaterialId;
 
 pub const Graph = reactive.Graph;
 pub const Cell = reactive.Cell;

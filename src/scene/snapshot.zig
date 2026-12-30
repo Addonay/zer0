@@ -19,6 +19,8 @@ pub const LayerState = struct {
     width: f32 = 0,
     height: f32 = 0,
     opacity: f32 = 1.0,
+    /// What picking goes by instead of `opacity`, for a layer fading in.
+    pick_opacity: ?f32 = null,
     alive: bool = true,
     pointer_transparent: bool = false,
     destructive: bool = false,

@@ -122,6 +122,8 @@ pub const ContainerOptions = struct {
     drag: ?motion_spec.Drag = null,
     /// Keep a value moving while shown.
     loop: ?motion_spec.Loop = null,
+    /// A value that follows the scroll area it is in: parallax, reveals.
+    scroll_link: ?motion_spec.ScrollLink = null,
     /// Momentum, rubber band and resting points, for `scroll` and `scrollWith`.
     scroll_motion: ?motion_spec.ScrollMotion = null,
     /// A gradient over the background, with up to eight stops.
@@ -231,6 +233,8 @@ pub const max_shadows = 4;
 pub const motion_spec = @import("motion_spec.zig");
 pub const Animate = motion_spec.Animate;
 pub const Exit = motion_spec.Exit;
+pub const Pose = motion_spec.Pose;
+pub const ScrollLink = motion_spec.ScrollLink;
 pub const Curve = motion_spec.Curve;
 pub const Ease = motion_spec.Ease;
 pub const Stagger = motion_spec.Stagger;
@@ -274,6 +278,10 @@ pub const Enter = struct {
     duration_ms: f32 = 140,
     /// Wait this long before moving. See `staggered`.
     delay_ms: f32 = 0,
+    /// Between each pose and the next, when there are `frames`.
+    ease: motion_spec.Ease = .out_cubic,
+    /// Poses to pass through on the way in, at most four, in order of `at`.
+    frames: []const motion_spec.Pose = &.{},
 
     /// The same entrance, delayed by its place in a group, so a list comes in
     /// as a wave.
@@ -561,6 +569,8 @@ pub const ImageOptions = struct {
     /// Where a picture that does not fill the box sits: 0 start, 0.5 middle,
     /// 1 end, on each axis.
     alignment: [2]f32 = .{ 0.5, 0.5 },
+    /// How it is enlarged: smoothly, or with hard pixels for pixel art.
+    sampling: enum { linear, nearest } = .linear,
     tint: Input(core.color.Rgba) = .val(core.color.Rgba.white),
     /// The part of the texture to show, as for a sprite sheet.
     source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
@@ -603,6 +613,13 @@ pub const CanvasOptions = struct {
     accessible_name: []const u8 = "",
     ctx: ?*anyopaque = null,
     paint_fn: ?descriptor.CanvasPaintFn = null,
+    /// The size it takes where `width` or `height` is not set, given the
+    /// width there is when that is known, and `ctx`. Asked again when
+    /// `revision` changes.
+    measure_fn: ?descriptor.CanvasMeasureFn = null,
+    revision: u32 = 0,
+    /// What it is to a screen reader, such as `.image` for a chart.
+    role: semantics_mod.Role = .canvas,
     /// What answers the pointer: the whole box, or only what was painted
     /// (fills, strokes, images and rectangles, inside their clips).
     hit: enum { bounds, painted } = .bounds,
@@ -1047,6 +1064,8 @@ pub fn View(comptime Action: type) type {
                 try self.staged.addProp(idx, .{ .tag = .enter_from, .value = .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } } });
                 try self.staged.addProp(idx, .{ .tag = .enter_ms, .value = .{ .f32_val = e.duration_ms } });
                 try motion_spec.stageEnterDelay(self.staged, idx, e.delay_ms);
+                if (e.ease != .out_cubic) try self.staged.addProp(idx, .{ .tag = .enter_ease, .value = .{ .u32_val = @intFromEnum(e.ease) } });
+                try motion_spec.stageFrames(self.staged, idx, .enter_frame_0, e.frames);
             }
             try motion_spec.stageCommon(self.staged, idx, opts);
         }
@@ -1707,7 +1726,7 @@ pub fn View(comptime Action: type) type {
                 },
             }
             try self.staged.addProp(idx, .{ .tag = .image_fit, .value = .{ .image_fit_val = opts.fit } });
-            try self.staged.addProp(idx, .{ .tag = .image_align, .value = .{ .f32x4 = .{ opts.alignment[0], opts.alignment[1], if (opts.show_error) 1 else 0, 0 } } });
+            try self.staged.addProp(idx, .{ .tag = .image_align, .value = .{ .f32x4 = .{ opts.alignment[0], opts.alignment[1], if (opts.show_error) 1 else 0, if (opts.sampling == .nearest) 1 else 0 } } });
             try self.staged.addProp(idx, .{ .tag = .source_uv, .value = .{ .rect = opts.source_uv } });
             try self.setProp(idx, .foreground_color, opts.tint);
             if (opts.placeholder) |c| try self.setProp(idx, .image_placeholder, c);
@@ -2392,7 +2411,7 @@ pub fn View(comptime Action: type) type {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .canvas, .none);
             var node = &self.staged.nodes.items[idx];
-            node.role = .canvas;
+            node.role = opts.role;
             if (opts.accessible_name.len > 0) {
                 node.accessible_name_slice = try self.staged.copyString(opts.accessible_name);
             }
@@ -2407,7 +2426,9 @@ pub fn View(comptime Action: type) type {
                     .paint_fn = pfn,
                     .hit_painted = opts.hit == .painted,
                     .hit_fn = opts.hit_fn,
+                    .measure_fn = opts.measure_fn,
                 });
+                if (opts.measure_fn != null) try self.staged.addProp(idx, .{ .tag = .canvas_measure, .value = .{ .u32_val = opts.revision } });
             }
         }
 

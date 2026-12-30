@@ -357,6 +357,7 @@ pub const ZafiBridge = struct {
         if (hn.first_child != hot_node.none_slot) return false;
         if (!style.size.width.is_auto() and !style.size.height.is_auto()) return false;
         const kind = hn.kindId();
+        if (kind == .canvas) return tree.propOf(mount, .canvas_measure) != null;
         if (kind == .label or kind == .heading) {
             if (tree.getPropsConst(mount)) |np| {
                 for (np.items.items) |prop| {

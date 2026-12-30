@@ -380,19 +380,14 @@ pub const FieldRegistry = struct {
                 entry.initialized_from_mount = true;
             }
         }
-        if (tree.propOf(mount, .controlled) != null and entry.field.preeditText().len == 0) sync: {
+        if (tree.propOf(mount, .controlled) != null) sync: {
             const np = tree.getPropsConst(mount) orelse break :sync;
             const want = if (np.label_text.isValid()) tree.texts.get(np.label_text) orelse "" else "";
             const have = entry.field.text();
             if (std.mem.eql(u8, want, have)) break :sync;
             // "1." is still on its way to "1.5": the number is the same.
             if (tree.propOf(mount, .slider_step) != null and ui.widget.sameNumber(want, have)) break :sync;
-            const caret = entry.field.caret;
-            try entry.field.setText(want);
-            if (caret < want.len and std.unicode.utf8ValidateSlice(want[0..caret])) {
-                entry.field.caret = caret;
-                entry.field.anchor = caret;
-            }
+            try entry.field.rebase(want);
         }
         entry.field.read_only = ro;
         entry.field.password = pw and !multi;

@@ -327,6 +327,21 @@ pub const PropTag = enum(ids.PropId) {
     particles_d = 318,
     particles_color_a = 319,
     particles_color_b = 320,
+    /// Poses on the way in and out (`motion_spec.Pose.encode`), 650 to 657.
+    enter_frame_0 = 650,
+    enter_frame_1 = 651,
+    enter_frame_2 = 652,
+    enter_frame_3 = 653,
+    exit_frame_0 = 654,
+    exit_frame_1 = 655,
+    exit_frame_2 = 656,
+    exit_frame_3 = 657,
+    enter_ease = 658,
+    /// A value that follows how far the node is through its scroll area.
+    scroll_link_a = 659,
+    scroll_link_b = 660,
+    /// The canvas sizes itself; the value is `CanvasOptions.revision`.
+    canvas_measure = 661,
     /// Layout, input and lists. Numbered apart so other additions do not collide.
     /// Where a child sits in its grid (`grid.Place.toRaw`).
     grid_place = 400,
@@ -467,6 +482,17 @@ pub const PropTag = enum(ids.PropId) {
             .exit_to,
             .exit_timing,
             .enter_delay,
+            .enter_frame_0,
+            .enter_frame_1,
+            .enter_frame_2,
+            .enter_frame_3,
+            .exit_frame_0,
+            .exit_frame_1,
+            .exit_frame_2,
+            .exit_frame_3,
+            .enter_ease,
+            .scroll_link_a,
+            .scroll_link_b,
             .animate_layout,
             .transition_key,
             .drag_axis,
@@ -537,7 +563,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.hit);
                 mask.insert(.semantics);
             },
-            .image_key => {
+            .image_key, .canvas_measure => {
                 mask.insert(.measure);
                 mask.insert(.layout);
                 mask.insert(.paint);

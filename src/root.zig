@@ -15,6 +15,8 @@ pub const Application = app.Application;
 pub const AppWindow = app.AppWindow;
 pub const Ui = app.Ui;
 pub const TimerId = app.ui_handle.TimerId;
+/// Sends one component's actions to its app, from `Ui.sender`.
+pub const Sender = app.ui_handle.Sender;
 /// Background work started with `Ui.spawn`: `cancel`, `isRunning`.
 pub const TaskHandle = app.ui_handle.TaskHandle;
 pub const FileDialogResult = app.services.FileDialogResult;
@@ -22,6 +24,8 @@ pub const OpenResult = app.services.OpenResult;
 pub const NotificationId = app.services.NotificationId;
 pub const NotificationResult = app.services.NotificationResult;
 pub const WindowOptions = types.WindowOptions;
+/// A font the app ships: `pub const ui_fonts: []const zer0.FontFace`.
+pub const FontFace = types.FontFace;
 pub const DragEvent = types.DragEvent;
 pub const MotionRequest = types.MotionRequest;
 pub const dark_theme = types.dark_theme;
@@ -117,6 +121,7 @@ test {
     _ = @import("tests/accessibility.zig");
     _ = @import("tests/tooling.zig");
     _ = @import("tests/faults.zig");
+    _ = @import("tests/presentation.zig");
     _ = os;
     _ = testing;
 }

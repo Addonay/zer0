@@ -108,3 +108,14 @@ pub const WindowOptions = struct {
 /// Built-in themes, registered by every runtime at these fixed ids.
 pub const dark_theme = ids.ThemeId.init(0, 1);
 pub const light_theme = ids.ThemeId.init(1, 1);
+
+/// A font an app ships, for `pub const ui_fonts: []const zer0.FontFace` on
+/// the app: the first one is the family text uses unless it names another.
+/// Without that declaration the system's UI font is used.
+pub const FontFace = struct {
+    family: []const u8,
+    /// A TrueType or OpenType file, usually `@embedFile`.
+    bytes: []const u8,
+    weight: u16 = 400,
+    italic: bool = false,
+};

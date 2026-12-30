@@ -6,6 +6,7 @@ const goldens = @import("goldens.zig");
 
 const Rotated = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
 
     pub fn init(_: *zer0.Graph) !Rotated {
         return .{};
@@ -35,6 +36,7 @@ test "golden: rotated rounded rectangles keep their corners, glyph strokes are s
 
 const Images = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
     card: []const u8 = "",
 
     pub fn init(_: *zer0.Graph) !Images {
@@ -73,6 +75,7 @@ test "golden: image fit modes, rounded corners, alpha and the error placeholder"
 
 const Fills = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
 
     pub fn init(_: *zer0.Graph) !Fills {
         return .{};
@@ -128,6 +131,7 @@ test "golden: multi-stop, radial, conic and hard-edged gradients; offset, layere
 
 const Tilt = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
 
     pub fn init(_: *zer0.Graph) !Tilt {
         return .{};
@@ -156,6 +160,7 @@ test "golden: cards tilted in perspective, with a clipped child" {
 
 const CanvasArt = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
     card: []const u8 = "",
 
     pub fn init(_: *zer0.Graph) !CanvasArt {
@@ -246,6 +251,7 @@ test "golden: canvas paths, fill rules, gradient paints, joins, caps, dashes, tr
 
 const Foil = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
     material: ?zer0.MaterialId = null,
     card: []const u8 = "",
 
@@ -302,6 +308,7 @@ test "golden: a custom shader material (the two-texture foil) drawn through View
 
 const Glass = struct {
     pub const Action = union(enum) { none };
+    pub const ui_fonts = goldens.fonts;
 
     pub fn init(_: *zer0.Graph) !Glass {
         return .{};

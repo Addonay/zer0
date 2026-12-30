@@ -280,6 +280,18 @@ pub const Core = struct {
     }
 };
 
+/// Sends one component's actions to the app it is in. See `Ui.sender`.
+pub fn Sender(comptime Action: type) type {
+    return struct {
+        core: *Core,
+        send_fn: *const fn (*Core, Action) void,
+
+        pub fn send(self: @This(), action: Action) void {
+            self.send_fn(self.core, action);
+        }
+    };
+}
+
 pub fn Ui(comptime Action: type) type {
     return struct {
         core: *Core,
@@ -298,6 +310,22 @@ pub fn Ui(comptime Action: type) type {
             /// or keyboard focus is on a toast.
             duration_ms: u32 = 5000,
         };
+
+        /// A handle that only sends, for a component with actions of its own:
+        /// `wrap` puts them into the app's, as for `View.child`. It can be
+        /// kept and used from any thread, as this one.
+        ///
+        /// ```zig
+        /// self.picker.start(handle.sender(Picker.Action, wrapPicker));
+        /// ```
+        pub fn sender(self: Self, comptime ChildAction: type, comptime wrap: fn (ChildAction) Action) Sender(ChildAction) {
+            return .{ .core = self.core, .send_fn = struct {
+                fn send(c: *Core, action: ChildAction) void {
+                    const parent: Self = .{ .core = c };
+                    parent.send(wrap(action));
+                }
+            }.send };
+        }
 
         /// Run `action` through `onAction` on the UI thread.
         pub fn send(self: Self, action: Action) void {
