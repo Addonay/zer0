@@ -124,6 +124,24 @@ pub fn unpackLimits(arg: i32) struct { before: f32, after: f32 } {
 /// Which keys move focus between the controls inside a container.
 pub const Nav = enum(u8) { none, vertical, horizontal, both };
 
+/// How a group of controls shares the keyboard, as radio buttons and tabs do.
+pub const Roving = packed struct(u32) {
+    /// Tab stops once in the group: on the focused control, else the chosen
+    /// one, else the first. The arrow keys move inside it.
+    one_stop: bool = true,
+    /// Moving there with the arrow keys also chooses it.
+    choose: bool = false,
+    _: u30 = 0,
+
+    pub fn toInt(r: Roving) u32 {
+        return @bitCast(r);
+    }
+
+    pub fn fromInt(v: u32) Roving {
+        return @bitCast(v);
+    }
+};
+
 /// How a floating surface is placed and what closes it.
 pub const Overlay = struct {
     /// Window position for `.point`.
@@ -162,7 +180,9 @@ pub const Overlay = struct {
         menu: bool = false,
         /// Never closed by keys or presses, like a toast.
         passive: bool = false,
-        _: u8 = 0,
+        /// Give focus back to what had it when the surface closes.
+        restore_focus: bool = true,
+        _: u7 = 0,
     };
 
     pub fn eql(a: Overlay, b: Overlay) bool {

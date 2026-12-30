@@ -307,7 +307,7 @@ pub fn syncPortalRecords(rt: anytype) void {
         const rec = rt.portal_records.items[i];
         if (isShown(tree, rec.mount)) continue;
         _ = rt.host.overlays.close(rec.overlay_id);
-        if (rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
+        if (rec.config.flags.restore_focus and rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
         if (rec.state) |path| if (rt.widgets.map.getPtr(path)) |s| {
             s.open = false;
         };
@@ -349,7 +349,7 @@ pub fn syncPortalRecords(rt: anytype) void {
             added = true;
             // A submenu that opened under the pointer leaves focus on its item.
             if (cfg.flags.takes_focus and !(cfg.flags.menu and rt.opened_by_hover)) {
-                if (firstFocus(rt, mount)) |f| {
+                if (initialFocus(rt, mount) orelse firstFocus(rt, mount)) |f| {
                     _ = rt.host.focus.setFocus(tree, f);
                     if (!cfg.flags.menu or rt.last_input_key) rt.keyboard_focus_visible = true;
                     rt.pending_reveal_focus = true;
@@ -376,6 +376,30 @@ fn confineFocus(rt: anytype) void {
         rt.host.focus.confine_to = rec.mount;
         return;
     }
+}
+
+/// The control a surface asked to give focus to when it opens (`focusFirst`),
+/// or one inside it when it is a group.
+fn initialFocus(rt: anytype, surface: MountId) ?MountId {
+    const tree = &rt.host.tree;
+    const want: u64 = @bitCast((tree.propOf(surface, .initial_focus) orelse return null).int_val);
+    const found = findKeyed(tree, surface, want) orelse return null;
+    return rt.findFirstFocusable(found);
+}
+
+fn findKeyed(tree: *const ui.MountTree, mount: MountId, hash: u64) ?MountId {
+    const hn = tree.resolveConst(mount) orelse return null;
+    if (tree.keyOf(mount).hashOf() == hash) return mount;
+    var slot = hn.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        // Surfaces hanging from this one keep their own controls.
+        if ((n.flags & HotNode.flag_portal) == 0) {
+            if (findKeyed(tree, MountId.init(slot, n.generation), hash)) |m| return m;
+        }
+        slot = n.next_sibling;
+    }
+    return null;
 }
 
 /// The selected control if there is one, else the first.
@@ -701,6 +725,10 @@ pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !boo
                 @mod(at + step, @as(isize, @intCast(items.len))))
         ];
     focusByKey(rt, target);
+    // In a radio group the arrow keys choose as they go.
+    if (tree.propOf(box.mount, .roving)) |r| if (ui.widget.Roving.fromInt(r.u32_val).choose and !target.eql(focused)) {
+        _ = try rt.dispatchAction(target, .activate);
+    };
     return true;
 }
 

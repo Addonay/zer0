@@ -827,6 +827,40 @@ pub fn emitGlyph(
     }
 }
 
+/// Draw a progress ring as dots along a circle: a faint full ring, and the
+/// part done from the top clockwise. A `value` below 0 draws a quarter arc
+/// that `turn` (0 to 1) carries round.
+pub fn emitRing(
+    snap: *scene.snapshot.SceneSnapshot,
+    value: f32,
+    turn: f32,
+    tx: scene.ids.TransformId,
+    clip: scene.ids.ClipId,
+    eff: scene.ids.EffectId,
+    box: scene.geometry.Rect,
+    col: LinearPremul,
+    mount: ui.ids.MountId,
+) !void {
+    const s = box.size.width;
+    if (s <= 0) return;
+    const w = @max(2, s * 0.11);
+    const r = (s - w) * 0.5;
+    const cx = box.origin.x + s * 0.5;
+    const cy = box.origin.y + s * 0.5;
+    const round = scene.geometry.CornerRadii.uniform(w * 0.5);
+    // Close enough that the dots read as one smooth stroke.
+    const steps: usize = @max(24, @as(usize, @intFromFloat(@ceil(2 * std.math.pi * r / (w * 0.3)))));
+    const from: f32 = if (value < 0) turn else 0;
+    const to: f32 = if (value < 0) turn + 0.25 else value;
+    for (0..steps) |i| {
+        const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+        const lit = (t >= from and t <= to) or (t + 1 >= from and t + 1 <= to);
+        const a = (t - 0.25) * 2 * std.math.pi;
+        const dot = scene.geometry.Rect.init(cx + @cos(a) * r - w * 0.5, cy + @sin(a) * r - w * 0.5, w, w);
+        try snap.paint.emitRoundedRect(tx, clip, eff, .{ .rect = dot, .radii = round }, if (lit) col else col.scaleAlpha(0.18), mount);
+    }
+}
+
 fn emitTreeWithTheme(
     ec: *const EmitContext,
     snap: *scene.snapshot.SceneSnapshot,
@@ -901,6 +935,7 @@ fn emitTreeWithTheme(
     var track_col_override: ?LinearPremul = null;
     var indeterminate = false;
     var glyph: ?ui.widget.Glyph = null;
+    var ring: ?f32 = null;
     // Background, foreground and border the app asked for, per state.
     var own: [3]?LinearPremul = @splat(null);
     var by_state: [5][3]?LinearPremul = @splat(@splat(null));
@@ -966,6 +1001,9 @@ fn emitTreeWithTheme(
                 .progress_value => progress_val = prop.value.f32_val,
                 .indeterminate => indeterminate = prop.value.bool_val,
                 .glyph => glyph = prop.value.glyph_val,
+                .ring_value => ring = prop.value.f32_val,
+                // Read by the runtime, not painted.
+                .roving, .initial_focus, .highlighted, .drop_zone, .window_chrome, .multi_select => {},
                 .transition => transition_ms = prop.value.f32_val,
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
@@ -1615,6 +1653,14 @@ fn emitTreeWithTheme(
         if (g == .spinner and !ec.reduce_motion) ec.looks.moving = true;
         const turn: f32 = if (g == .spinner and !ec.reduce_motion) @floatFromInt(@mod(@divFloor(ec.now_ns, 90 * std.time.ns_per_ms), 8)) else 0;
         try emitGlyph(snap, g, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
+    }
+
+    if (ring) |value| {
+        const side = @min(hn.rect.size.width, hn.rect.size.height);
+        const spin = value < 0 and !ec.reduce_motion;
+        if (spin) ec.looks.moving = true;
+        const turn: f32 = if (spin) @as(f32, @floatFromInt(@mod(ec.now_ns, 1200 * std.time.ns_per_ms))) / (1200 * std.time.ns_per_ms) else 0;
+        try emitRing(snap, value, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(fg_col, ec.target_is_srgb), mount);
     }
 
     if (kind == .input and ec.fields.getConst(mount) != null and ec.fields.getConst(mount).?.isMultiline()) {

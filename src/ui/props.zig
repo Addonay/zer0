@@ -284,6 +284,25 @@ pub const PropTag = enum(ids.PropId) {
     particles_color_a = 319,
     particles_color_b = 320,
 
+    // W9 widgets, theme and window chrome: 600 to 649.
+    /// On a container: what its arrow keys do beyond moving focus, see
+    /// `widget.Roving`.
+    roving = 600,
+    /// On a floating surface: the path of the control that gets focus when
+    /// it opens.
+    initial_focus = 601,
+    /// The row an open list marks for Enter, as opposed to the chosen one.
+    highlighted = 602,
+    /// How full a progress ring is, 0 to 1, or below 0 while unknown.
+    ring_value = 603,
+    /// On a list of items that can be dragged: its group and options, see
+    /// `widget.DropZone`.
+    drop_zone = 604,
+    /// What part of the window this node stands for, see `widget.Chrome`.
+    window_chrome = 605,
+    /// On a list, tree or table: rows are chosen with Ctrl and Shift too.
+    multi_select = 606,
+
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
     pub fn dirtyMask(self: PropTag) DirtySet {
@@ -348,6 +367,8 @@ pub const PropTag = enum(ids.PropId) {
             .particles_d,
             .particles_color_a,
             .particles_color_b,
+            .highlighted,
+            .ring_value,
             => {
                 mask.insert(.paint);
             },
@@ -415,7 +436,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.semantics);
                 mask.insert(.paint);
             },
-            .on_activate, .on_secondary, .on_hover, .on_dismiss, .on_nav_up, .on_nav_down, .on_submit, .on_text_change, .on_drag, .on_expand, .color_channel, .channel_base, .nav => {},
+            .on_activate, .on_secondary, .on_hover, .on_dismiss, .on_nav_up, .on_nav_down, .on_submit, .on_text_change, .on_drag, .on_expand, .color_channel, .channel_base, .nav, .roving, .initial_focus, .drop_zone, .window_chrome, .multi_select => {},
             .overlay => {
                 mask.insert(.measure);
                 mask.insert(.layout);

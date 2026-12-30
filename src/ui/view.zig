@@ -698,6 +698,18 @@ pub fn View(comptime Action: type) type {
         pub const list = W.list;
         pub const formField = W.formField;
         pub const keyHint = W.keyHint;
+        pub const toggleButton = W.toggleButton;
+        pub const radioGroup = W.radioGroup;
+        pub const banner = W.banner;
+        pub const avatar = W.avatar;
+        pub const card = W.card;
+        pub const emptyState = W.emptyState;
+        pub const breadcrumb = W.breadcrumb;
+        pub const pagination = W.pagination;
+        pub const stepper = W.stepper;
+        pub const progressRing = W.progressRing;
+        pub const sheet = W.sheet;
+        pub const focusFirst = W.focusFirst;
 
         pub fn ensureEpoch(self: *const Self) errors.Error!void {
             if (!self.staged.active or self.staged.epoch != self.epoch) {

@@ -257,6 +257,10 @@ pub fn ConfirmOptions(comptime Action: type) type {
         confirm: Action,
         cancel: Action,
         width: f32 = 380,
+        /// Which button has focus when it opens. Null puts it on the first.
+        initial_focus: ?enum { confirm, cancel } = null,
+        /// Give focus back to what had it when the question goes away.
+        restore_focus: bool = true,
     };
 }
 
@@ -370,6 +374,223 @@ pub const FormFieldOptions = struct {
     required: bool = false,
     container: view.ContainerOptions = .{ .gap = 6 },
 };
+
+/// How a message reads: the colour of its mark and what screen readers make
+/// of it.
+pub const Tone = enum(u8) { info, success, warning, failure };
+
+fn toneColor(t: Tone) view.ThemeColor {
+    return switch (t) {
+        .info => .accent,
+        .success => .success,
+        .warning => .warning,
+        .failure => .danger,
+    };
+}
+
+pub fn ToggleButtonOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8 = "",
+        /// Shown before the label, or alone.
+        glyph: ?widget.Glyph = null,
+        /// Needed when there is no label.
+        accessible_name: ?[]const u8 = null,
+        pressed: bool = false,
+        enabled: Input(bool) = .val(true),
+        height: f32 = 34,
+        width: ?props.Length = null,
+        margin: ?Insets = null,
+        /// Pressed, whichever way it now is. The app flips its own state.
+        activate: ?Action = null,
+    };
+}
+
+pub fn RadioGroupOptions(comptime Action: type) type {
+    return struct {
+        options: []const []const u8,
+        selected: ?usize = null,
+        /// How the options line up, and so which arrow keys move between them.
+        axis: enum { vertical, horizontal } = .vertical,
+        accessible_name: []const u8 = "",
+        enabled: bool = true,
+        gap: f32 = 6,
+        /// Sends the position of the option chosen, by a click or the arrow keys.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn BannerOptions(comptime Action: type) type {
+    return struct {
+        tone: Tone = .info,
+        title: []const u8,
+        body: []const u8 = "",
+        /// A button on the banner. Empty leaves it out.
+        action_label: []const u8 = "",
+        action: ?Action = null,
+        /// With one, the banner has a close button that sends it. The app
+        /// stops showing the banner.
+        dismiss: ?Action = null,
+        margin: ?Insets = null,
+    };
+}
+
+pub const AvatarOptions = struct {
+    /// The person or thing it stands for. Its initials are shown, and
+    /// screen readers say it.
+    name: []const u8,
+    size: f32 = 32,
+    /// A picture to show instead of initials, from `registerTexture`.
+    texture_id: ?u32 = null,
+    /// Picked from the name when null, so the same name keeps its colour.
+    color: ?Input(Rgba) = null,
+    margin: ?Insets = null,
+};
+
+pub fn CardOptions(comptime Action: type) type {
+    return struct {
+        title: []const u8 = "",
+        subtitle: []const u8 = "",
+        /// Makes the whole card a control.
+        activate: ?Action = null,
+        selected: bool = false,
+        accessible_name: ?[]const u8 = null,
+        container: view.ContainerOptions = .{ .padding = .all(16), .gap = 8 },
+    };
+}
+
+pub fn EmptyStateOptions(comptime Action: type) type {
+    return struct {
+        title: []const u8,
+        body: []const u8 = "",
+        glyph: ?widget.Glyph = .info,
+        action_label: []const u8 = "",
+        action: ?Action = null,
+        container: view.ContainerOptions = .{ .padding = .all(32), .gap = 8, .align_items = .center, .justify_content = .center, .flex_grow = 1 },
+    };
+}
+
+pub fn BreadcrumbOptions(comptime Action: type) type {
+    return struct {
+        /// From the top down. The last is where the user is.
+        items: []const []const u8,
+        accessible_name: []const u8 = "Breadcrumb",
+        /// One above the last was chosen. Sends its position.
+        navigate: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn PaginationOptions(comptime Action: type) type {
+    return struct {
+        /// Counting from 0.
+        page: usize,
+        count: usize,
+        /// Pages shown on each side of the current one before a gap.
+        around: usize = 1,
+        accessible_name: []const u8 = "Pages",
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn StepperOptions(comptime Action: type) type {
+    return struct {
+        steps: []const []const u8,
+        /// The step being done. Those before it are complete.
+        current: usize = 0,
+        axis: enum { horizontal, vertical } = .horizontal,
+        accessible_name: []const u8 = "Progress",
+        /// A step was chosen. Only complete steps and the current one can be.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub const ProgressRingOptions = struct {
+    /// 0 to 1. Null for work whose length is not known: the ring turns.
+    value: ?f32 = null,
+    size: f32 = 32,
+    accessible_name: []const u8 = "Progress",
+    color: ?Input(Rgba) = null,
+    margin: ?Insets = null,
+};
+
+pub fn SheetOptions(comptime Action: type) type {
+    return struct {
+        /// The window edge it slides in from.
+        side: @import("floating.zig").Side = .right,
+        /// Width of a sheet at the left or right, height of one at the top or bottom.
+        size: f32 = 360,
+        /// Nothing behind it can be used, and a press there closes it.
+        modal: bool = true,
+        accessible_name: []const u8 = "",
+        /// Escape, or a press beside a modal sheet. Without one only the app
+        /// closes it, by no longer calling `sheet`.
+        dismiss: ?Action = null,
+        /// The control that gets focus when it opens, by the name of its key
+        /// anywhere under the sheet: "done" for `.done`. The first one, else.
+        initial_focus: ?[]const u8 = null,
+        /// Give focus back to what had it when the sheet closes.
+        restore_focus: bool = true,
+        container: view.ContainerOptions = .{ .padding = .all(20), .gap = 12 },
+    };
+}
+
+/// Initials of a name: the first letter of its first and last words.
+pub fn initials(buf: *[8]u8, name: []const u8) []const u8 {
+    var len: usize = 0;
+    var words = std.mem.tokenizeAny(u8, name, " \t-_.");
+    var first: ?[]const u8 = null;
+    var last: ?[]const u8 = null;
+    while (words.next()) |w| {
+        if (first == null) first = w else last = w;
+    }
+    for ([_]?[]const u8{ first, last }) |maybe| {
+        const w = maybe orelse continue;
+        const n = std.unicode.utf8ByteSequenceLength(w[0]) catch 1;
+        if (n > w.len or len + n > buf.len) continue;
+        const cp = std.unicode.utf8Decode(w[0..n]) catch {
+            buf[len] = w[0];
+            len += 1;
+            continue;
+        };
+        // ASCII letters are shown upper case; other scripts as written.
+        if (cp < 0x80) {
+            buf[len] = std.ascii.toUpper(@intCast(cp));
+            len += 1;
+        } else {
+            @memcpy(buf[len..][0..n], w[0..n]);
+            len += n;
+        }
+    }
+    return buf[0..len];
+}
+
+/// A colour that stays with a name, light enough for white initials.
+pub fn colorForName(name: []const u8) Rgba {
+    const h = utils.hash.fnv1a64(name);
+    const hue: f32 = @as(f32, @floatFromInt(h % 360)) / 360.0;
+    return core.color.fromHsv(.{ .h = hue, .s = 0.5, .v = 0.62 }, 1);
+}
+
+/// Page numbers to show, with null for a gap: 1 … 4 5 6 … 20.
+pub fn pageSlots(out: []?usize, page: usize, count: usize, around: usize) []const ?usize {
+    var n: usize = 0;
+    if (count == 0) return out[0..0];
+    const lo = page -| around;
+    const hi = @min(count - 1, page + around);
+    var i: usize = 0;
+    while (i < count and n < out.len) : (i += 1) {
+        const near = i >= lo and i <= hi;
+        // A gap of one page shows the page instead of the gap.
+        const edge = i == 0 or i == count - 1 or (i == 1 and lo == 2) or (i == count - 2 and hi + 3 == count);
+        if (near or edge) {
+            out[n] = i;
+            n += 1;
+        } else if (n > 0 and out[n - 1] != null) {
+            out[n] = null;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
 
 fn subKey(key: ids.Key, comptime part: []const u8) ids.Key {
     return ids.Key.item(utils.hash.combine(key.hashOf(), comptime utils.hash.fnv1a64(part)));
@@ -945,7 +1166,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             var o = onSurface(.{ .width = .{ .px = opts.width }, .padding = .all(20), .gap = 10, .corner_radius = 12, .shadow_radius = 24 });
             o.enter = .{ .scale = 0.97, .duration_ms = 130 };
             o.exit = .{ .scale = 0.97, .duration_ms = 100 };
-            var w = try self.floating(key, o, .{ .flags = .{ .outside_click = false } }, opts.cancel);
+            var w = try self.floating(key, o, .{ .flags = .{ .outside_click = false, .restore_focus = opts.restore_focus } }, opts.cancel);
+            if (opts.initial_focus) |f| try focusFirst(&w, @as([]const u8, @tagName(f)));
             try w.setName(opts.title);
             try w.heading(.title, opts.title, .{ .font_size = 18, .weight = 600, .wrap = .word });
             if (opts.message.len > 0) try w.label(.message, opts.message, .{ .wrap = .word, .color = .theme(.muted) });
@@ -1287,12 +1509,320 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return slot;
         }
 
+        /// A button that stays pressed until it is pressed again, such as Bold.
+        pub fn toggleButton(self: *Self, key: anytype, opts: ToggleButtonOptions(Action)) !void {
+            const k = ids.normalizeKey(key);
+            const name = opts.accessible_name orelse opts.label;
+            const on = try opts.enabled.current(self.graph);
+            var w = try self.interactive(k, .{
+                .height = .{ .px = opts.height },
+                .width = opts.width,
+                .margin = opts.margin,
+                .gap = 6,
+                .padding = .{ .left = if (opts.label.len > 0) 12 else 8, .right = if (opts.label.len > 0) 12 else 8 },
+                .align_items = .center,
+                .corner_radius = 8,
+                .border_width = 1,
+                .border_color = .theme(if (opts.pressed) .accent else .border),
+                .background = .theme(if (opts.pressed) .surface_raised else .surface),
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .pressed = .{ .background = .theme(.border) } },
+                .transition_ms = 90,
+            }, .{ .accessible_name = name, .enabled = opts.enabled, .activate = opts.activate });
+            w.setRole(.toggle_button);
+            nodeOf(self, w.parent_index).checked = opts.pressed;
+            const ink: Input(Rgba) = .theme(if (!on) .disabled else if (opts.pressed) .accent else .foreground);
+            if (opts.glyph) |g| try w.glyph(.glyph, g, .{ .color = ink });
+            if (opts.label.len > 0) try w.label(.text, opts.label, .{ .color = ink, .pointer_transparent = true, .overflow = .ellipsis });
+        }
+
+        /// Options of which one is chosen. Tab reaches the group once; the arrow
+        /// keys move through it and choose as they go.
+        pub fn radioGroup(self: *Self, key: anytype, opts: RadioGroupOptions(Action)) !void {
+            const across = opts.axis == .horizontal;
+            var box = if (across) try self.row(key, .{ .gap = opts.gap * 2, .align_items = .center }) else try self.column(key, .{ .gap = opts.gap });
+            if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
+            try box.arrowKeys(if (across) .horizontal else .vertical);
+            try box.addLateProp(box.parent_index, .{ .tag = .roving, .value = .{ .u32_val = (widget.Roving{ .choose = true }).toInt() } });
+            for (opts.options, 0..) |o, i| {
+                try box.radio(i, .{ .label = o, .selected = .val(opts.selected == i), .enabled = .val(opts.enabled), .activate = filled(opts.change, i) });
+            }
+        }
+
+        /// A message across the top of a page or panel, such as "You are offline".
+        pub fn banner(self: *Self, key: anytype, opts: BannerOptions(Action)) !void {
+            var box = try self.row(key, .{
+                .gap = 12,
+                .padding = .{ .top = 10, .bottom = 10, .left = 12, .right = 8 },
+                .align_items = .center,
+                .margin = opts.margin,
+                .corner_radius = 8,
+                .border_width = 1,
+                .border_color = .theme(toneColor(opts.tone)),
+                .background = .theme(.surface),
+                .flex_shrink = 0,
+            });
+            box.setRole(if (opts.tone == .failure or opts.tone == .warning) .alert else .status);
+            try box.setName(opts.title);
+            try box.glyph(.mark, if (opts.tone == .warning or opts.tone == .failure) .warning else if (opts.tone == .success) .check else .info, .{ .color = .theme(toneColor(opts.tone)) });
+            var texts = try box.column(.texts, .{ .gap = 2, .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 } });
+            try texts.label(.title, opts.title, .{ .font_size = 14, .weight = 600, .wrap = .word });
+            if (opts.body.len > 0) try texts.label(.body, opts.body, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
+            if (opts.action_label.len > 0) try box.button(.act, .{ .label = opts.action_label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = opts.action });
+            if (opts.dismiss) |d| try box.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28, .activate = d });
+        }
+
+        /// A round picture of a person, or their initials.
+        pub fn avatar(self: *Self, key: anytype, opts: AvatarOptions) !void {
+            var circle = try self.panel(key, .{
+                .width = .{ .px = opts.size },
+                .height = .{ .px = opts.size },
+                .flex_shrink = 0,
+                .corner_radius = opts.size * 0.5,
+                .clip = .rounded,
+                .clip_radius = opts.size * 0.5,
+                .align_items = .center,
+                .justify_content = .center,
+                .margin = opts.margin,
+                .background = opts.color orelse .val(colorForName(opts.name)),
+            });
+            circle.setRole(.image);
+            try circle.setName(opts.name);
+            if (opts.texture_id) |t| {
+                try circle.image(.picture, .{ .texture_id = t, .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .fit = .cover, .pointer_transparent = true });
+                return;
+            }
+            var buf: [8]u8 = undefined;
+            try circle.label(.initials, initials(&buf, opts.name), .{ .font_size = @round(opts.size * 0.4), .weight = 600, .color = .val(.white), .pointer_transparent = true });
+        }
+
+        /// A raised box that groups related content, with an optional title.
+        /// Returns where to put the content.
+        pub fn card(self: *Self, key: anytype, opts: CardOptions(Action)) !Self {
+            var o = opts.container;
+            if (o.background == null) o.background = .theme(.surface);
+            if (o.border_color == null) o.border_color = .theme(if (opts.selected) .accent else .border);
+            if (o.border_width == 0) o.border_width = if (opts.selected) 2 else 1;
+            if (o.corner_radius == 0) o.corner_radius = 12;
+            var box = if (opts.activate != null) blk: {
+                o.states = .{ .hover = .{ .background = .theme(.surface_raised) }, .pressed = .{ .background = .theme(.surface_raised) } };
+                if (o.transition_ms == 0) o.transition_ms = 90;
+                break :blk try self.interactive(key, o, .{ .accessible_name = opts.accessible_name orelse opts.title, .selected = .val(opts.selected), .activate = opts.activate });
+            } else try self.column(key, o);
+            if (opts.activate == null) {
+                box.setRole(.region);
+                if (opts.accessible_name orelse if (opts.title.len > 0) opts.title else null) |n| try box.setName(n);
+            }
+            if (opts.title.len > 0 or opts.subtitle.len > 0) {
+                var head = try box.column(.head, .{ .gap = 2, .pointer_transparent = opts.activate != null });
+                if (opts.title.len > 0) try head.heading(.title, opts.title, .{ .font_size = 16, .weight = 600, .wrap = .word, .pointer_transparent = true });
+                if (opts.subtitle.len > 0) try head.label(.subtitle, opts.subtitle, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted), .pointer_transparent = true });
+            }
+            return box;
+        }
+
+        /// What a list or page shows while it has nothing in it.
+        pub fn emptyState(self: *Self, key: anytype, opts: EmptyStateOptions(Action)) !void {
+            var box = try self.column(key, opts.container);
+            box.setRole(.status);
+            try box.setName(opts.title);
+            if (opts.glyph) |g| try box.glyph(.glyph, g, .{ .size = 40, .color = .theme(.muted), .margin = .{ .bottom = 4 } });
+            try box.label(.title, opts.title, .{ .font_size = 17, .weight = 600, .wrap = .word, .text_align = .center });
+            if (opts.body.len > 0) try box.label(.body, opts.body, .{ .wrap = .word, .text_align = .center, .color = .theme(.muted), .max_width = .{ .px = 420 } });
+            if (opts.action_label.len > 0) try box.button(.act, .{ .label = opts.action_label, .margin = .{ .top = 8 }, .activate = opts.action });
+        }
+
+        /// Where the user is, from the top down. Every level but the last is a link.
+        pub fn breadcrumb(self: *Self, key: anytype, opts: BreadcrumbOptions(Action)) !void {
+            var trail = try self.row(key, .{ .gap = 4, .align_items = .center, .flex_wrap = .wrap });
+            try trail.setName(opts.accessible_name);
+            try trail.arrowKeys(.horizontal);
+            for (opts.items, 0..) |item, i| {
+                if (i > 0) try trail.glyph(@as(u64, i) << 32, .chevron_right, .{ .size = 14, .color = .theme(.muted) });
+                if (i + 1 < opts.items.len) {
+                    try trail.link(i, item, .{ .activate = filled(opts.navigate, i) });
+                } else {
+                    try trail.label(i, item, .{ .weight = 600, .accessible_name = item });
+                    // Screen readers say this is where the user is.
+                    trail.staged.nodes.items[trail.lastIndex().?].selected = true;
+                }
+            }
+        }
+
+        /// Buttons to move between pages: Previous, the pages near this one, Next.
+        pub fn pagination(self: *Self, key: anytype, opts: PaginationOptions(Action)) !void {
+            var bar = try self.row(key, .{ .gap = 4, .align_items = .center });
+            try bar.setName(opts.accessible_name);
+            try bar.arrowKeys(.horizontal);
+            const last = opts.count -| 1;
+            try bar.iconButton(.previous, .{ .glyph = .chevron_left, .accessible_name = "Previous page", .enabled = .val(opts.page > 0), .activate = if (opts.page > 0) filled(opts.change, opts.page - 1) else null });
+            var slots: [16]?usize = undefined;
+            var gap: u32 = 0;
+            for (pageSlots(&slots, opts.page, opts.count, opts.around)) |slot| {
+                const p = slot orelse {
+                    try bar.label((@as(u64, 1) << 40) + gap, "…", .{ .color = .theme(.muted), .width = .{ .px = 20 }, .text_align = .center });
+                    gap += 1;
+                    continue;
+                };
+                const here = p == opts.page;
+                var num: [24]u8 = undefined;
+                var name: [32]u8 = undefined;
+                try bar.button(p, .{
+                    .label = std.fmt.bufPrint(&num, "{d}", .{p + 1}) catch "",
+                    .accessible_name = std.fmt.bufPrint(&name, "Page {d}", .{p + 1}) catch "",
+                    .variant = if (here) .primary else .bare,
+                    .min_width = .{ .px = 32 },
+                    .height = .{ .px = 32 },
+                    .font_size = 14,
+                    .selected = .val(here),
+                    .activate = if (here) null else filled(opts.change, p),
+                });
+            }
+            try bar.iconButton(.next, .{ .glyph = .chevron_right, .accessible_name = "Next page", .enabled = .val(opts.page < last), .activate = if (opts.page < last) filled(opts.change, opts.page + 1) else null });
+        }
+
+        /// The steps of a task in order, with those done ticked off.
+        pub fn stepper(self: *Self, key: anytype, opts: StepperOptions(Action)) !void {
+            const across = opts.axis == .horizontal;
+            var box = if (across) try self.row(key, .{ .gap = 8, .align_items = .center }) else try self.column(key, .{ .gap = 4 });
+            box.setRole(.list);
+            try box.setName(opts.accessible_name);
+            try box.arrowKeys(if (across) .horizontal else .vertical);
+            for (opts.steps, 0..) |step, i| {
+                const done = i < opts.current;
+                const here = i == opts.current;
+                if (i > 0) _ = try box.panel(@as(u64, i) << 32, .{
+                    .width = if (across) .{ .px = 24 } else .{ .px = 2 },
+                    .height = if (across) .{ .px = 2 } else .{ .px = 16 },
+                    .margin = if (across) null else .{ .left = 13 },
+                    .flex_grow = if (across) 1 else 0,
+                    .background = .theme(if (done or here) .accent else .border),
+                });
+                var w = try box.interactive(i, .{ .gap = 8, .align_items = .center, .corner_radius = 6, .padding = .symmetric(2, 2) }, .{
+                    .accessible_name = step,
+                    .selected = .val(here),
+                    .focusable = opts.change != null and (done or here),
+                    .enabled = .val(done or here or opts.change == null),
+                    .activate = if (done or here) filled(opts.change, i) else null,
+                });
+                w.setRole(.list_item);
+                nodeOf(&box, w.parent_index).checked = done;
+                var face = try w.row(.face, .{ .gap = 8, .align_items = .center, .pointer_transparent = true });
+                var dot = try face.panel(.dot, .{
+                    .width = .{ .px = 28 },
+                    .height = .{ .px = 28 },
+                    .flex_shrink = 0,
+                    .corner_radius = 14,
+                    .align_items = .center,
+                    .justify_content = .center,
+                    .border_width = if (done or here) 0 else 1,
+                    .border_color = .theme(.border),
+                    .background = .theme(if (done or here) .accent else .surface),
+                    .pointer_transparent = true,
+                });
+                if (done) {
+                    try dot.glyph(.mark, .check, .{ .size = 16, .color = .theme(.background) });
+                } else {
+                    var num: [24]u8 = undefined;
+                    try dot.label(.num, std.fmt.bufPrint(&num, "{d}", .{i + 1}) catch "", .{ .font_size = 13, .weight = 600, .color = .theme(if (here) .background else .muted), .pointer_transparent = true });
+                }
+                try face.label(.text, step, .{ .weight = if (here) 600 else 400, .color = .theme(if (done or here) .foreground else .muted), .pointer_transparent = true });
+            }
+        }
+
+        /// A ring that fills as work gets done, or turns while nobody knows how long.
+        pub fn progressRing(self: *Self, key: anytype, opts: ProgressRingOptions) !void {
+            try self.icon(key, 0, .{
+                .name = opts.accessible_name,
+                .decorative = false,
+                .tint = opts.color orelse .theme(.accent),
+                .width = .{ .px = opts.size },
+                .height = .{ .px = opts.size },
+                .margin = opts.margin,
+            });
+            const idx = self.lastIndex().?;
+            nodeOf(self, idx).role = .progressbar;
+            nodeOf(self, idx).busy = opts.value == null;
+            try self.addLateProp(idx, .{ .tag = .ring_value, .value = .{ .f32_val = if (opts.value) |v| std.math.clamp(v, 0, 1) else -1 } });
+            if (opts.value) |v| try self.addLateProp(idx, .{ .tag = .progress_value, .value = .{ .f32_val = std.math.clamp(v, 0, 1) } });
+            try self.addLateProp(idx, .{ .tag = .flex_shrink, .value = .{ .f32_val = 0 } });
+        }
+
+        /// A panel that slides in from an edge of the window, such as settings
+        /// or details. Call it while the app wants it shown.
+        pub fn sheet(self: *Self, key: anytype, opts: SheetOptions(Action)) !Self {
+            const across = opts.side == .left or opts.side == .right;
+            var o = opts.container;
+            if (o.background == null) o.background = .theme(.surface);
+            if (o.border_color == null) o.border_color = .theme(.border);
+            if (o.border_width == 0) o.border_width = 1;
+            if (o.shadow_radius == 0) o.shadow_radius = 24;
+            if (across) {
+                o.width = o.width orelse .{ .px = opts.size };
+                o.height = o.height orelse .{ .percent = 1 };
+                // Without its own, the runtime keeps a margin free above and below.
+                o.max_height = o.max_height orelse .{ .percent = 1 };
+            } else {
+                o.height = o.height orelse .{ .px = opts.size };
+                o.width = o.width orelse .{ .percent = 1 };
+            }
+            const away: f32 = switch (opts.side) {
+                .left, .top => -opts.size,
+                .right, .bottom => opts.size,
+            };
+            o.enter = .{ .opacity = 1, .x = if (across) away else 0, .y = if (across) 0 else away, .duration_ms = 220 };
+            o.exit = .{ .opacity = 1, .x = if (across) away else 0, .y = if (across) 0 else away, .duration_ms = 180 };
+            const closable = opts.dismiss != null;
+            var w = try self.floating(key, o, .{
+                .anchor = .window,
+                .side = opts.side,
+                .alignment = .start,
+                .gap = 0,
+                .flags = .{
+                    .modal = opts.modal,
+                    .scrim = opts.modal,
+                    .escape = closable,
+                    .outside_click = closable and opts.modal,
+                    .takes_focus = true,
+                    .restore_focus = opts.restore_focus,
+                },
+            }, opts.dismiss);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            if (opts.initial_focus) |f| try focusFirst(&w, f);
+            return w;
+        }
+
+        /// Give focus to the control with `key`, anywhere under this floating
+        /// surface, when it opens.
+        pub fn focusFirst(self: *Self, key: anytype) !void {
+            const hash = ids.normalizeKey(key).hashOf();
+            try self.addLateProp(self.parent_index, .{ .tag = .initial_focus, .value = .{ .int_val = @bitCast(hash) } });
+        }
+
         /// A key as printed on the keyboard, such as "Ctrl".
         pub fn keyHint(self: *Self, key: anytype, text: []const u8) !void {
             var w = try self.row(key, .{ .padding = .symmetric(6, 2), .corner_radius = 4, .border_width = 1, .border_color = .theme(.border), .background = .theme(.surface_raised), .align_self = .start });
             try w.label(.text, text, .{ .font_size = 12, .color = .theme(.muted) });
         }
     };
+}
+
+test "initials, page slots and name colours" {
+    var b: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("AL", initials(&b, "ada lovelace"));
+    try std.testing.expectEqualStrings("G", initials(&b, "Grace"));
+    try std.testing.expectEqualStrings("JD", initials(&b, "  jean-paul  de  dupont "));
+    try std.testing.expectEqualStrings("ÉZ", initials(&b, "Émile Zola"));
+    try std.testing.expectEqualStrings("", initials(&b, "   "));
+    var slots: [16]?usize = undefined;
+    const got = pageSlots(&slots, 9, 20, 1);
+    const want = [_]?usize{ 0, null, 8, 9, 10, null, 19 };
+    try std.testing.expectEqualSlices(?usize, &want, got);
+    // A gap of one page shows that page.
+    const near = pageSlots(&slots, 3, 20, 1);
+    try std.testing.expectEqualSlices(?usize, &.{ 0, 1, 2, 3, 4, null, 19 }, near);
+    try std.testing.expectEqual(@as(usize, 0), pageSlots(&slots, 0, 0, 1).len);
+    try std.testing.expectEqualSlices(?usize, &.{0}, pageSlots(&slots, 0, 1, 1));
+    try std.testing.expect(colorForName("Ada").eql(colorForName("Ada")));
 }
 
 test "dates convert both ways and know their weekday" {
@@ -1405,7 +1935,24 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.richText(.para, &.{ .{ .text = "See " }, .{ .text = "the docs", .weight = 700, .underline = true, .link = "docs" } }, .{ .link = .to(.text), .selectable = true, .features = &.{.{ .tag = "liga".*, .value = 0 }} });
     try v.label(.figures, "0123", .{ .selectable = true, .features = &.{.{ .tag = "tnum".* }}, .variations = &.{.{ .tag = "wght".*, .value = 450 }} });
     try v.textArea(.notes, .{ .placeholder = "Notes", .rows = 3, .tab_inserts = true, .value = "a\nb", .change = .to(.text), .submit = .go });
-    try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back });
+    try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back, .initial_focus = .cancel });
+    try v.toggleButton(.bold, .{ .label = "Bold", .glyph = .check, .pressed = true, .activate = .go });
+    try v.radioGroup(.size_group, .{ .options = &.{ "S", "M", "L" }, .selected = 1, .axis = .horizontal, .change = .to(.pick) });
+    try v.banner(.offline, .{ .tone = .warning, .title = "Offline", .body = "Changes are kept here.", .action_label = "Retry", .action = .go, .dismiss = .back });
+    try v.avatar(.who, .{ .name = "Ada Lovelace" });
+    try v.avatar(.pic, .{ .name = "Grace", .texture_id = 7 });
+    var c = try v.card(.card, .{ .title = "Title", .subtitle = "Sub", .activate = .go });
+    try c.label(.body, "Body", .{});
+    _ = try v.card(.plain_card, .{ .title = "Plain" });
+    try v.emptyState(.empty, .{ .title = "Nothing here", .body = "Add something.", .action_label = "Add", .action = .go });
+    try v.breadcrumb(.trail, .{ .items = &.{ "Home", "Docs", "Page" }, .navigate = .to(.pick) });
+    try v.pagination(.pages, .{ .page = 4, .count = 20, .change = .to(.pick) });
+    try v.stepper(.steps, .{ .steps = &.{ "Cart", "Address", "Pay" }, .current = 1, .change = .to(.pick) });
+    try v.stepper(.steps_down, .{ .steps = &.{ "One", "Two" }, .axis = .vertical });
+    try v.progressRing(.ring, .{ .value = 0.4 });
+    try v.progressRing(.ring_busy, .{});
+    var side = try v.sheet(.details_sheet, .{ .side = .right, .accessible_name = "Details", .dismiss = .back, .initial_focus = "done" });
+    try side.button(.done, .{ .label = "Done", .activate = .back });
 }
 
 test "every widget builds, closed and open" {

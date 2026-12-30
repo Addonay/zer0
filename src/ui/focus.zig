@@ -127,7 +127,7 @@ pub const FocusManager = struct {
         else
             tree.root_id;
 
-        try collectFocusable(tree, scope_root, &order);
+        try collectFocusable(tree, scope_root, &order, self.focused);
         if (order.items.len == 0) {
             self.clearFocus();
             return ids.MountId.invalid();
@@ -169,16 +169,30 @@ pub fn canFocus(tree: *const tree_mod.MountTree, id: ids.MountId) bool {
     return n.isVisible() and n.isEnabled() and n.isFocusable() and !n.isExiting();
 }
 
-fn collectFocusable(tree: *const tree_mod.MountTree, root: ids.MountId, out: *std.ArrayList(ids.MountId)) !void {
+fn collectFocusable(tree: *const tree_mod.MountTree, root: ids.MountId, out: *std.ArrayList(ids.MountId), focused: ids.MountId) !void {
     const root_node = tree.resolveConst(root) orelse return;
     if (!root_node.isVisible()) return;
     if (canFocus(tree, root)) try out.append(tree.allocator, root);
+    const start = out.items.len;
     var child = root_node.first_child;
     while (child != @import("hot_node.zig").none_slot) {
         const cn = tree.hot.items[child];
-        try collectFocusable(tree, ids.MountId.init(child, cn.generation), out);
+        try collectFocusable(tree, ids.MountId.init(child, cn.generation), out, focused);
         child = cn.next_sibling;
     }
+    // A group that shares one tab stop, like radio buttons, keeps only the
+    // control that stands for it.
+    const roving = tree.propOf(root, .roving) orelse return;
+    if (!@import("widget.zig").Roving.fromInt(roving.u32_val).one_stop or out.items.len - start < 2) return;
+    const group = out.items[start..];
+    const keep = for (group) |m| {
+        if (m.eql(focused)) break m;
+    } else for (group) |m| {
+        const flags = tree.resolveConst(m).?.flags;
+        if ((flags & @import("hot_node.zig").HotNode.flag_selected) != 0) break m;
+    } else group[0];
+    out.items[start] = keep;
+    out.shrinkRetainingCapacity(start + 1);
 }
 
 test "focus manager traps Tab inside modal and falls back if prior owner vanished" {
