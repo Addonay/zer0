@@ -505,3 +505,279 @@ test "C.6 a field with value follows the app, but leaves \"1.\" alone on the way
     try expectEqualStrings("ADA", try h.textOf(.name));
 }
 
+
+// ---- tables ----
+
+const Table = struct {
+    pub const Action = union(enum) { row: usize, sort: usize };
+    picked: ?usize = null,
+    sorted: ?usize = null,
+
+    pub fn init(_: *reactive.Graph) !Table {
+        return .{};
+    }
+
+    const columns = [_]ui.widgets.Column{ .{ .title = "Name", .sortable = true }, .{ .title = "Size", .width = .{ .px = 80 }, .alignment = .end } };
+
+    fn row(_: *Table, v: *View(Action), i: usize) anyerror!void {
+        var r = try v.tableRow(i, .{ .columns = &columns, .index = i, .activate = .{ .row = i } });
+        var buf: [16]u8 = undefined;
+        try r.text(std.fmt.bufPrint(&buf, "row {d}", .{i}) catch "");
+        try r.text("1 KB");
+    }
+
+    pub fn view(self: *Table, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.table(.table, .{ .columns = &columns, .count = 400, .sort_change = .to(.sort) }, self, row);
+    }
+
+    pub fn onAction(self: *Table, act: Action) !void {
+        switch (act) {
+            .row => |i| self.picked = i,
+            .sort => |c| self.sorted = c,
+        }
+    }
+};
+
+fn expectInside(h: anytype, inner: anytype, outer: anytype) !void {
+    const r = try h.rectOf(inner);
+    const o = try h.rectOf(outer);
+    if (r.origin.y < o.origin.y - 0.5 or r.bottom() > o.bottom() + 0.5) {
+        std.debug.print("{any} at y {d}..{d} is outside {any} at {d}..{d}\n", .{ inner, r.origin.y, r.bottom(), outer, o.origin.y, o.bottom() });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "B.4 table rows: Up and Down walk past the built rows and keep the focused row in sight" {
+    var h = try testing.Harness(Table).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.{ .rows, 0 });
+    try expectEqual(@as(?usize, 0), h.app().picked);
+    try h.expectFocused(.{ .rows, 0 });
+    for (0..40) |_| try h.key(.arrow_down, .{});
+    try h.expectFocused(.{ .rows, 40 });
+    try expectInside(&h, .{ .rows, 40 }, .rows);
+    for (0..15) |_| try h.key(.arrow_up, .{});
+    try h.expectFocused(.{ .rows, 25 });
+    try expectInside(&h, .{ .rows, 25 }, .rows);
+    try h.key(.enter, .{});
+    try expectEqual(@as(?usize, 25), h.app().picked);
+}
+
+test "B.4 table rows: Home and End go to the first and last row, built or not" {
+    var h = try testing.Harness(Table).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.{ .rows, 1 });
+    try h.key(.end, .{});
+    try h.expectFocused(.{ .rows, 399 });
+    try expectInside(&h, .{ .rows, 399 }, .rows);
+    try h.key(.home, .{});
+    try h.expectFocused(.{ .rows, 0 });
+    try expectInside(&h, .{ .rows, 0 }, .rows);
+    // A page is the rows in sight less one, so one row stays for context.
+    try h.key(.page_down, .{});
+    const k = h.focusedKey().?.index;
+    try expect(k >= 4 and k <= 8);
+    try expectInside(&h, .{ .rows, k }, .rows);
+    try h.key(.page_up, .{});
+    try h.expectFocused(.{ .rows, 0 });
+}
+
+test "table headers sort, and keep the column's alignment" {
+    var h = try testing.Harness(Table).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.{ .header, 0 });
+    try expectEqual(@as(?usize, 0), h.app().sorted);
+    const cell = try h.rectOf(.{ .header, 0 });
+    const title = try h.rectOf(.{ .header, 0, .title });
+    try expect(title.origin.x - cell.origin.x < 16);
+    // The fixed column on the right ends its text at the right.
+    const size_cell = try h.rectOf(.{ .rows, 0, 1 });
+    const size_text = try h.rectOf(.{ .rows, 0, 1, .text });
+    try expect(size_cell.right() - size_text.right() < 16);
+}
+
+
+
+// ---- choosing ----
+
+const cities = [_][]const u8{ "Oslo", "Osaka", "Ottawa", "Paris", "Perth" };
+
+const Choosing = struct {
+    pub const Action = union(enum) { typed: []const u8, chose: usize, submitted, size: usize, copy, paste, open_context, open_city };
+    ui: ?app_mod.Ui(Action) = null,
+    rev: reactive.Cell(u32),
+    text: [32]u8 = undefined,
+    text_len: usize = 0,
+    offered: [cities.len][]const u8 = undefined,
+    offered_len: usize = 0,
+    chosen: ?[]const u8 = null,
+    size: ?usize = null,
+    log: Log(Action) = .{},
+
+    pub fn init(graph: *reactive.Graph) !Choosing {
+        var c: Choosing = .{ .rev = try .create(graph, 0) };
+        c.filter();
+        return c;
+    }
+
+    pub fn onStart(self: *Choosing, handle: app_mod.Ui(Action)) !void {
+        self.ui = handle;
+    }
+
+    fn filter(self: *Choosing) void {
+        self.offered_len = 0;
+        if (self.text_len == 0) return;
+        for (cities) |c| if (std.ascii.startsWithIgnoreCase(c, self.text[0..self.text_len]) and c.len != self.text_len) {
+            self.offered[self.offered_len] = c;
+            self.offered_len += 1;
+        };
+    }
+
+    pub fn view(self: *Choosing, v: *View(Action)) !void {
+        _ = try v.read(self.rev);
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.autocomplete(.city, .{ .options = self.offered[0..self.offered_len], .value = self.text[0..self.text_len], .change = .to(.typed), .choose = .to(.chose), .submit = .submitted });
+        try root.select(.size, .{ .options = &.{ "Small", "Medium", "Large" }, .selected = self.size, .change = .to(.size) });
+        var area = try root.column(.area, .{ .width = .{ .px = 200 }, .height = .{ .px = 80 } });
+        try area.label(.hint, "Right-click", .{});
+        if (try area.contextMenu(.context, .{})) |m| {
+            var menu = m;
+            try menu.menuItem(.copy, .{ .label = "Copy", .activate = .copy });
+            try menu.menuItem(.paste, .{ .label = "Paste", .activate = .paste });
+        }
+        try root.button(.open_context, .{ .label = "Open context", .activate = .open_context });
+        try root.button(.open_city, .{ .label = "Open city", .activate = .open_city });
+    }
+
+    pub fn onAction(self: *Choosing, act: Action) !void {
+        self.log.add(act);
+        switch (act) {
+            .typed => |t| {
+                self.text_len = @min(t.len, self.text.len);
+                @memcpy(self.text[0..self.text_len], t[0..self.text_len]);
+                self.filter();
+            },
+            .chose => |i| {
+                const c = self.offered[i];
+                @memcpy(self.text[0..c.len], c);
+                self.text_len = c.len;
+                self.chosen = c;
+                self.filter();
+            },
+            .size => |i| self.size = i,
+            .open_context => self.ui.?.setOpen(.context, true),
+            .open_city => self.ui.?.setOpen(.city, true),
+            else => {},
+        }
+        try self.rev.set(try self.rev.get() +% 1);
+    }
+};
+
+test "autocomplete offers, marks with Up and Down, and Enter chooses" {
+    var h = try testing.Harness(Choosing).init(a, io, .init(480, 400));
+    defer h.deinit();
+    try h.click(.city);
+    try h.typeText("O");
+    // The list opens with the first option marked, focus staying in the field.
+    try expect((try h.accessOf(.city)).states.expanded);
+    try h.expectFocused(.city);
+    try expect((try h.accessOf(.{ .root, 0 })).states.selected);
+    try h.key(.arrow_down, .{});
+    try expect((try h.accessOf(.{ .root, 1 })).states.selected);
+    try h.key(.enter, .{});
+    try expectEqualStrings("Osaka", h.app().chosen.?);
+    try expectEqualStrings("Osaka", try h.textOf(.city));
+    try expect(!(try h.accessOf(.city)).states.expanded);
+    try h.expectFocused(.city);
+    // With no list open, Enter submits.
+    try h.key(.enter, .{});
+    try expectEqual(@as(usize, 1), h.app().log.count(.submitted));
+}
+
+test "autocomplete: a click on an option chooses it" {
+    var h = try testing.Harness(Choosing).init(a, io, .init(480, 400));
+    defer h.deinit();
+    try h.click(.city);
+    try h.typeText("P");
+    try h.click(.{ .root, 1 });
+    try expectEqualStrings("Perth", h.app().chosen.?);
+    try expectEqualStrings("Perth", try h.textOf(.city));
+}
+
+test "B.4 autocomplete: a press on the field while the list is open moves the caret and keeps the list" {
+    var h = try testing.Harness(Choosing).init(a, io, .init(480, 400));
+    defer h.deinit();
+    try h.click(.city);
+    try h.typeText("Ot");
+    try expect((try h.accessOf(.city)).states.expanded);
+    // Press at the start of the field: the caret goes there and typing lands in front.
+    const r = try h.rectOf(.city);
+    try h.moveTo(.init(r.origin.x + 2, r.origin.y + r.size.height / 2));
+    try h.press(ui.input_router.PointerButton.left, .{});
+    try h.release(ui.input_router.PointerButton.left, .{});
+    try expect((try h.accessOf(.city)).states.expanded);
+    try h.expectFocused(.city);
+    try h.key(.delete, .{});
+    try expectEqualStrings("t", try h.textOf(.city));
+}
+
+test "B.4 Ui.setOpen reaches a context menu and an autocomplete list" {
+    var h = try testing.Harness(Choosing).init(a, io, .init(480, 400));
+    defer h.deinit();
+    try h.click(.open_context);
+    try h.expectShown(.copy);
+    // It opens in the middle of the area it belongs to.
+    const area = try h.rectOf(.area);
+    const item = try h.rectOf(.copy);
+    try expect(item.origin.y >= area.origin.y + area.size.height / 2 - 1);
+    try h.key(.escape, .{});
+    try h.expectHidden(.copy);
+    h.app().ui.?.setOpen(.context, true);
+    try h.frame();
+    try h.expectShown(.copy);
+    h.app().ui.?.setOpen(.context, false);
+    try h.frame();
+    try h.expectHidden(.copy);
+
+    try h.click(.city);
+    try h.typeText("O");
+    try h.key(.escape, .{});
+    try expect(!(try h.accessOf(.city)).states.expanded);
+    try h.click(.open_city);
+    try expect((try h.accessOf(.city)).states.expanded);
+}
+
+test "a context menu opens at the pointer after a right click and runs its item" {
+    var h = try testing.Harness(Choosing).init(a, io, .init(480, 400));
+    defer h.deinit();
+    const r = try h.rectOf(.area);
+    try h.moveTo(.init(r.origin.x + 30, r.origin.y + 20));
+    try h.press(ui.input_router.PointerButton.right, .{});
+    try h.release(ui.input_router.PointerButton.right, .{});
+    try h.expectShown(.copy);
+    const item = try h.rectOf(.copy);
+    try expect(@abs(item.origin.x - (r.origin.x + 30)) < 16 and @abs(item.origin.y - (r.origin.y + 20)) < 16);
+    try h.click(.paste);
+    try expectEqual(@as(usize, 1), h.app().log.count(.paste));
+    try h.expectHidden(.copy);
+}
+
+test "select opens with Down, marks the chosen option, and sends the choice" {
+    var h = try testing.Harness(Choosing).init(a, io, .init(480, 400));
+    defer h.deinit();
+    try h.click(.size);
+    // Its list is at least as wide as the button.
+    const button = try h.rectOf(.size);
+    const option = try h.rectOf(.{ .root, 2 });
+    try expect(option.size.width >= button.size.width - 12);
+    try h.click(.{ .root, 2 });
+    try expectEqual(@as(?usize, 2), h.app().size);
+    try expectEqualStrings("Large", try h.textOf(.size));
+    try h.expectFocused(.size);
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(.{ .root, 2 });
+    try h.key(.arrow_up, .{});
+    try h.key(.enter, .{});
+    try expectEqual(@as(?usize, 1), h.app().size);
+}

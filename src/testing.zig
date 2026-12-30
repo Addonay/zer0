@@ -10,7 +10,9 @@
 //! A key used in more than one place is named by a path from an outer key to
 //! the inner one, outer first: `.{ .calendar, 2, 5 }` is the node keyed `5`
 //! inside one keyed `2` inside `.calendar`. The keys in a path need not be
-//! parent and child, only nested in that order.
+//! parent and child, only nested in that order; when several nodes fit, the
+//! one with the fewest nodes between it and the outer keys is meant, and a tie
+//! is an error.
 //!
 //! ```zig
 //! test "the counter counts" {
@@ -428,26 +430,37 @@ fn failed(err: Error, comptime fmt: []const u8, args: anytype) Error {
     return err;
 }
 
-/// The single live node keyed `keys[keys.len - 1]` that sits inside nodes
-/// keyed by the earlier ones, in that order.
+/// The live node keyed `keys[keys.len - 1]` that sits inside nodes keyed by
+/// the earlier ones, in that order. When several do, the one with the fewest
+/// nodes between it and the outer keys wins; a tie is ambiguous.
 fn findPath(tree: *const ui.MountTree, keys: []const ui.Key) !?MountId {
     std.debug.assert(keys.len > 0);
     var found: ?MountId = null;
+    var best: usize = std.math.maxInt(usize);
+    var tied = false;
     for (tree.hot.items, 0..) |hn, slot| {
         if (!hn.isAlive()) continue;
         const m = MountId.init(@intCast(slot), hn.generation);
         if (!tree.keyOf(m).eql(keys[keys.len - 1])) continue;
         var want = keys.len - 1;
         var up = hn.parent;
+        // Nodes passed over between matched keys; above the outermost key
+        // nothing counts.
+        var skipped: usize = 0;
         while (want > 0 and up != ui.hot_node.none_slot) {
             const pn = tree.hot.items[up];
-            if (tree.keyOf(MountId.init(up, pn.generation)).eql(keys[want - 1])) want -= 1;
+            if (tree.keyOf(MountId.init(up, pn.generation)).eql(keys[want - 1])) want -= 1 else skipped += 1;
             up = pn.parent;
         }
         if (want != 0) continue;
-        if (found != null) return error.AmbiguousKey;
-        found = m;
+        if (keys.len == 1) skipped = 0;
+        if (skipped < best) {
+            best = skipped;
+            found = m;
+            tied = false;
+        } else if (skipped == best) tied = true;
     }
+    if (tied) return error.AmbiguousKey;
     return found;
 }
 
