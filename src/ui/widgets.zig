@@ -160,6 +160,9 @@ pub fn AutocompleteOptions(comptime Action: type) type {
         /// each edit through `change`.
         options: []const []const u8,
         value: ?[]const u8 = null,
+        /// The option chosen last, ticked in the list. Up and Down mark
+        /// another for Enter without choosing it.
+        selected: ?usize = null,
         placeholder: []const u8 = "",
         accessible_name: ?[]const u8 = null,
         enabled: Input(bool) = .val(true),
@@ -877,6 +880,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             enabled: bool = true,
             danger: bool = false,
             selected: bool = false,
+            /// Marked for Enter while focus stays in a field, which is not
+            /// the same as chosen.
+            highlighted: bool = false,
             focusable: bool = true,
         };
 
@@ -887,6 +893,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .flex_shrink = 0,
                 .corner_radius = 5,
                 .padding = .symmetric(10, 0),
+                .background = if (f.highlighted) .theme(.surface_raised) else null,
                 .states = .{
                     .hover = .{ .background = .theme(.surface_raised) },
                     .focused = .{ .background = .theme(.surface_raised) },
@@ -894,6 +901,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 },
             }, .{ .accessible_name = f.label, .enabled = .val(f.enabled), .selected = .val(f.selected), .focusable = f.focusable });
             w.setRole(role);
+            if (f.highlighted) try w.addLateProp(w.parent_index, .{ .tag = .highlighted, .value = .{ .bool_val = true } });
             const ink: Input(Rgba) = .theme(if (!f.enabled) .disabled else if (f.danger) .danger else .foreground);
             var row = try w.row(.face, .{ .gap = 8, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
             if (f.mark) |m| {
@@ -1019,7 +1027,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .flags = .{ .modal = false, .scrim = false, .match_width = true, .takes_focus = false },
             }, .listbox, 80);
             for (opts.options, 0..) |o, i| {
-                const at = try line_item(&items, i, .option, .{ .label = o, .selected = i == marked, .focusable = false });
+                const at = try line_item(&items, i, .option, .{ .label = o, .highlighted = i == marked, .selected = opts.selected == i, .mark = if (opts.selected == i) .check else null, .marks = opts.selected != null, .focusable = false });
                 if (filled(opts.choose, i)) |act| try items.recordAction(at, .activate, act);
                 try react(&items, at, .on_activate, .choose, target, 0);
             }
@@ -2028,7 +2036,7 @@ fn testBuild(v: *view.View(TestAction)) !void {
         try w.menuItem(.copy, .{ .label = "Copy" });
     }
     try v.select(.size, .{ .options = &.{ "Small", "Large" }, .selected = 1, .change = .to(.pick) });
-    try v.autocomplete(.city, .{ .options = &.{ "Oslo", "Osaka" }, .value = "Os", .change = .to(.text), .choose = .to(.pick), .submit = .go });
+    try v.autocomplete(.city, .{ .options = &.{ "Oslo", "Osaka" }, .value = "Os", .selected = 1, .change = .to(.text), .choose = .to(.pick), .submit = .go });
     if (try v.disclosure(.details, .{ .title = "Details", .initially_open = true })) |b| {
         var w = b;
         try w.label(.text, "Shown", .{});

@@ -43,6 +43,17 @@ pub fn Timer(comptime Action: type) type {
 pub const Toast = struct {
     id: u64,
     data: ui_handle.ToastData,
+    /// While toasts are held, how long this one had left.
+    left_ns: u64 = 0,
+};
+
+/// What the widgets of stream W9 keep in the runtime between events.
+pub const Extra = struct {
+    /// Where the pointer was before its latest move, to tell whether it is
+    /// heading for an open submenu.
+    last_pointer: core.geometry.Point = .zero,
+    /// The pointer or keyboard focus is on a toast, so none times out.
+    toasts_held: bool = false,
 };
 
 /// Ids above every timer an app can start.
@@ -50,6 +61,8 @@ const tip_timer: u64 = std.math.maxInt(u64);
 const hover_timer: u64 = tip_timer - 1;
 const typeahead_timer: u64 = tip_timer - 2;
 const toast_timers: u64 = 1 << 62;
+/// Key of the floating surface that holds the toasts.
+const toast_stack = "zer0:toasts";
 
 pub const Tip = struct {
     mount: MountId = MountId.invalid(),
@@ -85,6 +98,7 @@ pub fn advance(rt: anytype, now: core.time.Instant) !void {
     for (rt.timers.items) |*t| {
         if (t.deadline == null) t.deadline = now.ns +| @as(i64, @intCast(@min(t.delay_ns, std.math.maxInt(i63))));
     }
+    try holdToasts(rt);
     // A callback may start or stop timers, so look again after each one. The
     // bound keeps a timer that restarts itself from holding the frame.
     var fired: usize = 0;
@@ -307,7 +321,11 @@ pub fn syncPortalRecords(rt: anytype) void {
         const rec = rt.portal_records.items[i];
         if (isShown(tree, rec.mount)) continue;
         _ = rt.host.overlays.close(rec.overlay_id);
-        if (rec.config.flags.restore_focus and rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
+        // Only focus that was inside what closed goes back: focus the user
+        // has since put elsewhere, such as on a sibling menu item, stays.
+        const now = rt.host.focus.current();
+        const was_inside = !now.isValid() or !ui.focus.canFocus(tree, now) or rt.isDescendantOf(now, rec.mount);
+        if (rec.config.flags.restore_focus and was_inside and rec.opener_focus.isValid() and tree.isAlive(rec.opener_focus)) give_back = rec.opener_focus;
         if (rec.state) |path| if (rt.widgets.map.getPtr(path)) |s| {
             s.open = false;
         };
@@ -359,6 +377,7 @@ pub fn syncPortalRecords(rt: anytype) void {
     }
     rt.opened_by_hover = false;
     confineFocus(rt);
+    syncActiveDescendant(rt);
 }
 
 fn closingState(tree: *const ui.MountTree, mount: MountId) ?ui.widget.PathId {
@@ -514,7 +533,34 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
 /// The marked row of the surface in front.
 fn highlighted(rt: anytype) ?MountId {
     const top = rt.host.overlays.top() orelse return null;
-    return findSelected(&rt.host.tree, top.mount);
+    return findHighlighted(&rt.host.tree, top.mount);
+}
+
+fn findHighlighted(tree: *const ui.MountTree, mount: MountId) ?MountId {
+    const hn = tree.resolveConst(mount) orelse return null;
+    if (tree.propOf(mount, .highlighted)) |v| if (v.bool_val) return mount;
+    var slot = hn.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if (findHighlighted(tree, MountId.init(slot, n.generation))) |m| return m;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+/// A combobox keeps focus while its list is open; tell assistive technology
+/// which option is marked, as the active descendant of the field.
+pub fn syncActiveDescendant(rt: anytype) void {
+    const tree = &rt.host.tree;
+    const field = rt.host.focus.current();
+    const np = tree.getPropsConst(field) orelse return;
+    if (np.role != .combobox) return;
+    const open = if (tree.propOf(field, .expanded)) |v| v.bool_val else false;
+    const marked: MountId = if (open) highlighted(rt) orelse MountId.invalid() else MountId.invalid();
+    if (!marked.eql(rt.host.focus.activeDescendant())) {
+        rt.host.focus.setActiveDescendant(marked);
+        rt.needs_paint = true;
+    }
 }
 
 fn findSelected(tree: *const ui.MountTree, mount: MountId) ?MountId {
@@ -1077,6 +1123,12 @@ pub fn hoverChanged(rt: anytype, target: MountId) !void {
     if (overlayOf(tree, item)) |surface| {
         const rec = recordOf(rt, surface) orelse return;
         if (navContainer(tree, item) == null or tree.resolveConst(item).?.kindId() == .input) return;
+        if (rec.config.flags.menu and aimingAtSubmenu(rt, rec.*)) {
+            // On the way to the submenu that is open: leave it and its item
+            // alone unless the pointer stops here.
+            try startTimer(rt, .{ .id = hover_timer, .delay_ns = 300 * ms, .what = .menu_hover });
+            return;
+        }
         if (rt.host.focus.setFocus(tree, item)) rt.keyboard_focus_visible = false;
         if (rec.config.flags.menu) try startTimer(rt, .{ .id = hover_timer, .delay_ns = 180 * ms, .what = .menu_hover });
         return;
@@ -1095,6 +1147,27 @@ pub fn hoverChanged(rt: anytype, target: MountId) !void {
     try perform(rt, item, v.intent);
 }
 
+/// Note every pointer move, so `aimingAtSubmenu` knows where it came from.
+pub fn pointerMoved(rt: anytype, to: core.geometry.Point) void {
+    if (to.x != rt.pointer.x or to.y != rt.pointer.y) rt.w9.last_pointer = rt.pointer;
+}
+
+/// Whether the pointer, moving across the menu `rec`, is heading for the
+/// submenu open beside it: inside the triangle from where it was to that
+/// submenu's near edge.
+fn aimingAtSubmenu(rt: anytype, rec: PortalRecord) bool {
+    const tree = &rt.host.tree;
+    const sub = for (rt.portal_records.items) |r| {
+        if (!r.config.flags.menu or r.mount.eql(rec.mount)) continue;
+        const from = anchorOf(tree, r.mount, r.config.anchor) orelse continue;
+        if (overlayOf(tree, from)) |o| if (o.eql(rec.mount)) break r;
+    } else return false;
+    const box = windowRect(rt, sub.mount) orelse return false;
+    const from = rt.w9.last_pointer;
+    const edge = if (box.origin.x >= from.x) box.origin.x else box.right();
+    return ui.floating.pointInTriangle(rt.pointer, from, .init(edge, box.origin.y), .init(edge, box.bottom()));
+}
+
 /// The pointer rested on a menu item: open its submenu, close others.
 fn settleMenuHover(rt: anytype) !void {
     const tree = &rt.host.tree;
@@ -1104,6 +1177,8 @@ fn settleMenuHover(rt: anytype) !void {
         item = MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
     }
     const surface = overlayOf(tree, item) orelse return;
+    // Focus waited while the pointer was on its way to a submenu.
+    if (ui.focus.canFocus(tree, item) and rt.host.focus.setFocus(tree, item)) rt.keyboard_focus_visible = false;
     const opens: ?Intent = if (tree.propOf(item, .on_hover)) |v| v.intent else null;
     if (opens) |o| if (rt.widgets.get(o.target).open) return;
     var guard: usize = 0;
@@ -1224,7 +1299,38 @@ fn addToast(rt: anytype, data: ui_handle.ToastData) !void {
         try rt.toasts.append(rt.allocator, .{ .id = id, .data = data });
     }
     rt.widgets.changed = true;
-    if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .deadline = deadlineAfter(rt, data.duration_ns), .what = .{ .toast = id } });
+    if (rt.w9.toasts_held) {
+        rt.toasts.items[rt.toasts.items.len - 1].left_ns = data.duration_ns;
+    } else if (data.duration_ns > 0) try startTimer(rt, .{ .id = toast_timers + id, .delay_ns = data.duration_ns, .deadline = deadlineAfter(rt, data.duration_ns), .what = .{ .toast = id } });
+}
+
+/// Whether `m` is inside the stack of toasts.
+fn inToasts(tree: *const ui.MountTree, m: MountId) bool {
+    const surface = overlayOf(tree, m) orelse return false;
+    return tree.keyOf(surface).eql(ui.Key.name(toast_stack));
+}
+
+/// Stop the toasts' clocks while someone reads or uses one, and start them
+/// again, with what each had left, once the pointer and focus move away.
+fn holdToasts(rt: anytype) !void {
+    const tree = &rt.host.tree;
+    const hold = rt.toasts.items.len > 0 and (inToasts(tree, rt.host.input.hovered) or inToasts(tree, rt.host.focus.current()));
+    if (hold == rt.w9.toasts_held) return;
+    rt.w9.toasts_held = hold;
+    for (rt.toasts.items) |*t| {
+        if (t.data.duration_ns == 0) continue;
+        const id = toast_timers + t.id;
+        if (hold) {
+            for (rt.timers.items) |timer| if (timer.id == id) {
+                t.left_ns = if (timer.deadline) |d| @intCast(@max(0, d - rt.now.ns)) else timer.delay_ns;
+            };
+            stopTimer(rt, id);
+        } else {
+            // Long enough to read the toast again after looking away.
+            const left = @max(t.left_ns, 1500 * ms);
+            try startTimer(rt, .{ .id = id, .delay_ns = left, .deadline = deadlineAfter(rt, left), .what = .{ .toast = t.id } });
+        }
+    }
 }
 
 pub fn closeToast(rt: anytype, id: u64) void {
@@ -1241,7 +1347,7 @@ pub fn closeToast(rt: anytype, id: u64) void {
 /// Add the open toasts to the end of the app's view.
 pub fn buildToasts(rt: anytype, v: anytype) !void {
     if (rt.toasts.items.len == 0) return;
-    var stack = try v.floating("zer0:toasts", .{ .gap = 8 }, .{
+    var stack = try v.floating(toast_stack, .{ .gap = 8 }, .{
         .anchor = .window,
         .side = .bottom,
         .alignment = .end,
@@ -1275,6 +1381,10 @@ pub fn buildToasts(rt: anytype, v: anytype) !void {
         if (d.body.len > 0) try texts.label(.body, d.body, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
         if (d.action) |bytes| {
             try card.button(.act, .{ .label = d.label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = @TypeOf(rt.*).decodeAction(bytes) });
+            try card.reaction(.on_activate, .{ .op = .close_toast, .arg = @intCast(t.id) });
+        }
+        if (d.action2) |bytes| {
+            try card.button(.act2, .{ .label = d.label2, .variant = .bare, .height = .{ .px = 30 }, .font_size = 13, .activate = @TypeOf(rt.*).decodeAction(bytes) });
             try card.reaction(.on_activate, .{ .op = .close_toast, .arg = @intCast(t.id) });
         }
         try card.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28 });

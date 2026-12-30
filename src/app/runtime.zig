@@ -128,6 +128,8 @@ pub fn UiRuntime(comptime App: type) type {
         widgets: ui.widget.Store,
         looks: scene_prep.Looks,
         divider: widgets_mod.Drag = .{},
+        /// State of the widgets stream W9 (submenu aim, held toasts, drags).
+        w9: widgets_mod.Extra = .{},
         handle_core: ui_handle.Core,
         command_scratch: std.ArrayList(ui_handle.Command) = .empty,
         /// File dialogs, notifications and the like waiting for an answer.
@@ -261,6 +263,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.looks = .{ .allocator = allocator };
             errdefer self.looks.deinit();
             self.divider = .{};
+            self.w9 = .{};
             self.handle_core = ui_handle.Core.init(allocator, io);
             errdefer self.handle_core.deinit();
             self.command_scratch = .empty;
@@ -1997,6 +2000,7 @@ pub fn UiRuntime(comptime App: type) type {
             const prev_focus = self.host.focus.current();
             if (ev.kind == .down) self.keyboard_focus_visible = false;
             self.last_input_key = false;
+            widgets_mod.pointerMoved(self, ev.position);
             self.pointer = ev.position;
             if (ev.kind == .down or ev.kind == .wheel) widgets_mod.hideTip(self);
             if (self.displayed_snap == null) return;

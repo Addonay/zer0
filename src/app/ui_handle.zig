@@ -107,6 +107,9 @@ pub const ToastData = struct {
     body: []u8,
     label: []u8,
     action: ?[]u8,
+    /// A second button, such as "View" beside "Undo".
+    label2: []u8 = &.{},
+    action2: ?[]u8 = null,
     duration_ns: u64,
 
     pub fn deinit(self: ToastData, a: std.mem.Allocator) void {
@@ -114,6 +117,8 @@ pub const ToastData = struct {
         a.free(self.body);
         a.free(self.label);
         if (self.action) |b| a.free(b);
+        a.free(self.label2);
+        if (self.action2) |b| a.free(b);
     }
 };
 
@@ -224,7 +229,10 @@ pub fn Ui(comptime Action: type) type {
             kind: ToastKind = .info,
             /// A button in the toast, such as "Undo".
             button: ?struct { label: []const u8, action: Action } = null,
-            /// 0 keeps it until it is closed.
+            /// Another button after it.
+            second: ?struct { label: []const u8, action: Action } = null,
+            /// 0 keeps it until it is closed. The time stops while the pointer
+            /// or keyboard focus is on a toast.
             duration_ms: u32 = 5000,
         };
 
@@ -316,12 +324,18 @@ pub fn Ui(comptime Action: type) type {
             errdefer a.free(body);
             const label = try a.dupe(u8, if (t.button) |b| b.label else "");
             errdefer a.free(label);
+            const label2 = try a.dupe(u8, if (t.second) |b| b.label else "");
+            errdefer a.free(label2);
+            const action = if (t.button) |b| try bytesOf(a, b.action) else null;
+            errdefer if (action) |b| a.free(b);
             return .{ .toast = .{
                 .kind = t.kind,
                 .title = title,
                 .body = body,
                 .label = label,
-                .action = if (t.button) |b| try bytesOf(a, b.action) else null,
+                .action = action,
+                .label2 = label2,
+                .action2 = if (t.second) |b| try bytesOf(a, b.action) else null,
                 .duration_ns = @as(u64, t.duration_ms) * std.time.ns_per_ms,
             } };
         }

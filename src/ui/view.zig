@@ -609,7 +609,16 @@ pub fn DialogOptions(comptime Action: type) type {
     return struct {
         title: []const u8,
         open: bool = true,
+        /// Escape asks for it to close. Without one only the app closes it.
         dismiss: ?Action = null,
+        /// Show `title` as a heading at the top. Screen readers say it either way.
+        show_title: bool = true,
+        /// The control that gets focus when it opens, by the name of its key
+        /// anywhere inside: "save" for `.save`. The first one, else.
+        initial_focus: ?[]const u8 = null,
+        /// Give focus back to what had it when the dialog closes.
+        restore_focus: bool = true,
+        width: f32 = 420,
     };
 }
 
@@ -1032,17 +1041,29 @@ pub fn View(comptime Action: type) type {
             return self.childWriter(idx);
         }
 
+        /// A modal surface in the middle of the window: nothing behind it can
+        /// be used, Tab stays inside, and focus goes back when it closes.
+        /// Add its content to the writer it returns.
         pub fn dialog(self: *Self, key: anytype, opts: DialogOptions(Action)) !Self {
-            try self.ensureEpoch();
-            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .dialog, .none);
-            var node = &self.staged.nodes.items[idx];
-            node.role = .dialog;
-            node.visible = opts.open;
-            node.accessible_name_slice = try self.staged.copyString(opts.title);
-            if (opts.dismiss) |act| {
-                try self.recordAction(idx, .dismiss, act);
-            }
-            return self.childWriter(idx);
+            // Closed, its content goes into a hidden box: building it costs
+            // little, and the surface itself comes and goes as a whole.
+            if (!opts.open) return self.emitContainer(.column, key, .{ .visible = false }, .none);
+            var w = try self.floating(key, .{
+                .width = .{ .px = opts.width },
+                .padding = .all(20),
+                .gap = 12,
+                .background = .theme(.surface),
+                .border_color = .theme(.border),
+                .border_width = 1,
+                .corner_radius = 12,
+                .shadow_radius = 24,
+                .enter = .{ .scale = 0.97, .duration_ms = 130 },
+                .exit = .{ .scale = 0.97, .duration_ms = 100 },
+            }, .{ .flags = .{ .outside_click = false, .escape = opts.dismiss != null, .restore_focus = opts.restore_focus } }, opts.dismiss);
+            try w.setName(opts.title);
+            if (opts.show_title) try w.heading(.title, opts.title, .{ .font_size = 18, .weight = 600, .wrap = .word });
+            if (opts.initial_focus) |f| try w.focusFirst(f);
+            return w;
         }
 
         pub fn label(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {

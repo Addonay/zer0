@@ -436,3 +436,232 @@ test "W9 a tab bar is one tab stop and shows tabs as the arrows reach them" {
     try h.key(.enter, .{});
     try expectEqual(@as(usize, 2), h.app().shown);
 }
+
+// ---- toasts held while used, second button ----
+
+const Toasting = struct {
+    pub const Action = union(enum) { undo, view, other };
+    ui: ?@import("../app.zig").Ui(Action) = null,
+    last: ?Action = null,
+
+    pub fn init(_: *reactive.Graph) !Toasting {
+        return .{};
+    }
+
+    pub fn onStart(self: *Toasting, handle: @import("../app.zig").Ui(Action)) !void {
+        self.ui = handle;
+    }
+
+    pub fn view(_: *Toasting, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.button(.other, .{ .label = "Elsewhere", .activate = .other });
+    }
+
+    pub fn onAction(self: *Toasting, act: Action) !void {
+        self.last = act;
+    }
+};
+
+test "W9 a toast's time stops while the pointer is on it, and goes on after" {
+    var h = try testing.Harness(Toasting).init(a, io, .init(800, 600));
+    defer h.deinit();
+    h.app().ui.?.toast(.{ .title = "Saved", .duration_ms = 1000 });
+    try h.frame();
+    try h.advance(600);
+    try h.hover(.{ 1, .title });
+    try h.advance(2000);
+    try h.expectShown(.{ 1, .title });
+    try h.hover(.other);
+    // What it had left, but long enough to read it again.
+    try h.advance(1400);
+    try h.expectShown(.{ 1, .title });
+    try h.advance(200);
+    try h.expectHidden(.{ 1, .title });
+}
+
+test "W9 a toast's time stops while focus is in it; a toast can have two buttons" {
+    var h = try testing.Harness(Toasting).init(a, io, .init(800, 600));
+    defer h.deinit();
+    h.app().ui.?.toast(.{ .title = "Deleted", .duration_ms = 1000, .button = .{ .label = "Undo", .action = .undo }, .second = .{ .label = "View", .action = .view } });
+    try h.frame();
+    h.handle().focus(.act2);
+    try h.frame();
+    try h.expectFocused(.{ 1, .act2 });
+    try h.advance(3000);
+    try h.expectShown(.{ 1, .title });
+    try h.key(.enter, .{});
+    try expect(h.app().last.? == .view);
+    try h.expectHidden(.{ 1, .title });
+}
+
+// ---- dialog ----
+
+const Asking = struct {
+    pub const Action = union(enum) { open, close, save, keep };
+    open: bool = false,
+    restore: bool = true,
+    dirty: bool = false,
+
+    pub fn consumeNeedsRebuild(self: *Asking) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Asking {
+        return .{};
+    }
+
+    pub fn view(self: *Asking, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.button(.open, .{ .label = "Rename", .activate = .open });
+        try root.button(.keep, .{ .label = "Keep", .activate = .keep });
+        var d = try root.dialog(.rename, .{ .title = "Rename", .open = self.open, .dismiss = .close, .initial_focus = "save", .restore_focus = self.restore });
+        try d.textField(.name, .{});
+        var buttons = try d.row(.buttons, .{ .gap = 8 });
+        try buttons.button(.cancel, .{ .label = "Cancel", .activate = .close });
+        try buttons.button(.save, .{ .label = "Save", .activate = .save });
+    }
+
+    pub fn onAction(self: *Asking, act: Action) !void {
+        self.dirty = true;
+        switch (act) {
+            .open => self.open = true,
+            .close, .save => self.open = false,
+            .keep => {},
+        }
+    }
+};
+
+test "W9 a dialog is modal, focuses what it names and gives focus back, or not" {
+    var h = try testing.Harness(Asking).init(a, io, .init(800, 600));
+    defer h.deinit();
+    try h.expectHidden(.rename);
+    try h.click(.open);
+    try h.advance(300);
+    try h.expectShown(.rename);
+    try h.expectFocused(.save);
+    try expect((try h.accessOf(.rename)).states.modal);
+    try h.key(.tab, .{});
+    try h.expectFocused(.name);
+    try h.key(.escape, .{});
+    try h.advance(300);
+    try h.expectHidden(.rename);
+    try h.expectFocused(.open);
+
+    h.app().restore = false;
+    h.app().dirty = true;
+    try h.click(.open);
+    try h.advance(300);
+    try h.click(.save);
+    try h.advance(300);
+    try h.expectHidden(.rename);
+    try expect(!try h.isFocused(.open));
+}
+
+// ---- submenu aim ----
+
+const Aiming = struct {
+    pub const Action = union(enum) { a, b, c, x, y };
+
+    pub fn init(_: *reactive.Graph) !Aiming {
+        return .{};
+    }
+
+    pub fn view(_: *Aiming, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var bar = try root.menuBar(.bar, .{});
+        if (try bar.menu(.file, .{ .label = "File" })) |menu| {
+            var m = menu;
+            if (try m.submenu(.recent, .{ .label = "Recent" })) |sub| {
+                var s = sub;
+                try s.menuItem(.x, .{ .label = "X", .activate = .x });
+                try s.menuItem(.y, .{ .label = "Y", .activate = .y });
+            }
+            try m.menuItem(.a, .{ .label = "A", .activate = .a });
+            try m.menuItem(.b, .{ .label = "B", .activate = .b });
+            try m.menuItem(.c, .{ .label = "C", .activate = .c });
+        }
+    }
+
+    pub fn onAction(_: *Aiming, _: Action) !void {}
+};
+
+test "W9 moving across siblings towards an open submenu keeps it open" {
+    var h = try testing.Harness(Aiming).init(a, io, .init(800, 600));
+    defer h.deinit();
+    try h.click(.file);
+    try h.hover(.recent);
+    try h.advance(200);
+    try h.expectShown(.x);
+    const item = try h.rectOf(.recent);
+    const sub = try h.rectOf(.x);
+    // From the left of Recent, slant down and right across A towards Y.
+    const start = @import("../core/root.zig").geometry.Point.init(item.origin.x + 20, item.origin.y + item.size.height * 0.5);
+    try h.moveTo(start);
+    const a_rect = try h.rectOf(.a);
+    const target_x = sub.origin.x - 4;
+    const via = @import("../core/root.zig").geometry.Point.init(start.x + (target_x - start.x) * 0.8, a_rect.origin.y + a_rect.size.height * 0.5);
+    try h.moveTo(via);
+    try h.advance(100);
+    try h.expectShown(.x);
+    try h.expectFocused(.recent);
+    // Into the submenu: it is still there to use.
+    try h.hover(.y);
+    try h.advance(50);
+    try h.expectShown(.y);
+    try h.click(.y);
+    // Resting on a sibling, not heading anywhere, still switches.
+    try h.click(.file);
+    try h.hover(.recent);
+    try h.advance(200);
+    try h.expectShown(.x);
+    try h.hover(.c);
+    try h.moveTo(.init((try h.rectOf(.c)).origin.x + 4, (try h.rectOf(.c)).origin.y + 4));
+    try h.advance(400);
+    try h.expectHidden(.x);
+    try h.expectFocused(.c);
+}
+
+// ---- combobox: marked is not chosen ----
+
+const Combo = struct {
+    pub const Action = union(enum) { typed: []const u8, chose: usize };
+    chosen: ?usize = 1,
+    dirty: bool = false,
+
+    pub fn consumeNeedsRebuild(self: *Combo) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Combo {
+        return .{};
+    }
+
+    pub fn view(self: *Combo, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.autocomplete(.city, .{ .options = &.{ "Oslo", "Osaka", "Ottawa" }, .value = "O", .selected = self.chosen, .change = .to(.typed), .choose = .to(.chose) });
+    }
+
+    pub fn onAction(self: *Combo, act: Action) !void {
+        self.dirty = true;
+        if (act == .chose) self.chosen = act.chose;
+    }
+};
+
+test "W9 a combobox ticks the chosen option and marks another for Enter" {
+    var h = try testing.Harness(Combo).init(a, io, .init(480, 400));
+    defer h.deinit();
+    try h.click(.city);
+    try h.key(.arrow_down, .{});
+    try expect((try h.accessOf(.city)).states.expanded);
+    try expect((try h.accessOf(.{ .root, 1 })).states.selected);
+    try h.key(.arrow_down, .{});
+    try h.key(.arrow_down, .{});
+    try expectEqual((try h.accessOf(.{ .root, 2 })).id, (try h.accessOf(.city)).active_descendant);
+    try expect((try h.accessOf(.{ .root, 1 })).states.selected);
+    try expect(!(try h.accessOf(.{ .root, 2 })).states.selected);
+    try h.key(.enter, .{});
+    try expectEqual(@as(?usize, 2), h.app().chosen);
+    try expectEqual(@as(u64, 0), (try h.accessOf(.city)).active_descendant);
+}
