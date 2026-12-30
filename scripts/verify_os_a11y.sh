@@ -312,6 +312,7 @@ if [ -n "$CLIENT" ]; then
     check "libatspi: a cell by row and column" "$DIR/gallery-client.log" '^table cell at 1,0 table cell'
     check "libatspi: a cell knows its position" "$DIR/gallery-client.log" '^cell position 1,0'
     check "libatspi: Selection reports the chosen tree item" "$DIR/gallery-client.log" '^selected child tree item "README.md"'
+    check "libatspi: a tree item knows its place among its siblings" "$DIR/gallery-client.log" '^selected child attributes posinset=2 setsize=2'
     check "libatspi: Collection finds headings" "$DIR/gallery-client.log" '^collection headings [1-9]'
     check "libatspi: gallery checks ran" "$DIR/gallery-client.log" '^ok gallery'
     check_not "libatspi: no failures" "$DIR/gallery-client.log" '^fail|WARNING'

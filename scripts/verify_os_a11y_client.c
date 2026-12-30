@@ -341,7 +341,16 @@ static void gallery(AtspiAccessible *app) {
         int n = sel ? atspi_selection_get_n_selected_children(sel, &err) : -1;
         check(err, "selected children");
         printf("selection count %d\n", n);
-        if (n > 0) print_name("selected child", atspi_selection_get_selected_child(sel, 0, &err));
+        if (n > 0) {
+            AtspiAccessible *child = atspi_selection_get_selected_child(sel, 0, &err);
+            print_name("selected child", child);
+            void *attrs = child ? atspi_accessible_get_attributes(child, &err) : NULL;
+            if (attrs) {
+                const char *pos = g_hash_table_lookup(attrs, "posinset");
+                const char *size = g_hash_table_lookup(attrs, "setsize");
+                printf("selected child attributes posinset=%s setsize=%s\n", pos ? pos : "-", size ? size : "-");
+            }
+        }
     } else printf("fail no tree named Files\n");
 
     AtspiAccessible *frame = atspi_accessible_get_child_at_index(app, 0, &err);
