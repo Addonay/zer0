@@ -18,7 +18,8 @@ pub fn runBatch(
     comptime body: fn (*tx_mod.Tx, @TypeOf(ctx)) anyerror!void,
 ) !BatchSummary {
     const commit_result = try tx_mod.transact(graph, ctx, body);
-    if (commit_result.changed_cells == 0) {
+    // Inside an app hook the writes joined its transaction and publish later.
+    if (commit_result.changed_cells == 0 or (graph.ambient != null and graph.phase == .transaction)) {
         return .{
             .commit = commit_result,
             .bindings_flushed = 0,

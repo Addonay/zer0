@@ -6,6 +6,7 @@ const equality = @import("equality.zig");
 const graph_mod = @import("graph.zig");
 const reads_mod = @import("reads.zig");
 const batch = @import("batch.zig");
+const tx_mod = @import("tx.zig");
 
 /// Read-only view handle that can reference either a `Cell(T)` or a `Memo(T)`.
 pub fn Read(comptime T: type) type {
@@ -43,6 +44,7 @@ pub fn Read(comptime T: type) type {
             return switch (self.kind) {
                 .cell => {
                     try graph.ensureCanRead();
+                    if (ambientTx(graph)) |tx| return tx.get(Cell(T){ .id = ids.castNodeId(ids.CellId, self.node), .graph = graph });
                     const rec = graph.resolveNodeConst(self.node) orelse return error.StaleHandle;
                     if (rec.kind != .cell or !rec.has_value) return error.StaleHandle;
                     return (rec.value.asConstPtr(T) orelse return error.TypeMismatch).*;
@@ -62,6 +64,13 @@ pub fn Read(comptime T: type) type {
             };
         }
     };
+}
+
+/// The app hook's transaction, while one is open and writable.
+fn ambientTx(graph: *graph_mod.Graph) ?*tx_mod.Tx {
+    const tx = graph.ambient orelse return null;
+    if (graph.phase != .transaction or tx.committed or tx.rolled_back) return null;
+    return tx;
 }
 
 /// Mutable model source cell: `get` and `set` for one value, `Tx` to change
@@ -109,14 +118,19 @@ pub fn Cell(comptime T: type) type {
             return self.peek(self.graph);
         }
 
-        /// Write a value and update everything bound to it. Equal values are ignored.
+        /// Write a value and update everything bound to it. Equal values are
+        /// ignored. Inside `onAction` and the other app hooks the write joins
+        /// the hook's transaction and publishes when the hook returns.
         pub fn set(self: Self, value: T) !void {
+            if (ambientTx(self.graph)) |tx| return tx.set(self, value);
             _ = try batch.setAndFlush(self.graph, self, value);
         }
 
-        /// Untracked read against an explicit graph.
+        /// Untracked read against an explicit graph. Inside an app hook it
+        /// sees the hook's own writes.
         pub fn peek(self: Self, graph: *graph_mod.Graph) anyerror!T {
             try graph.ensureCanRead();
+            if (ambientTx(graph)) |tx| return tx.get(self);
             const rec = graph.resolveNodeConst(self.nodeId()) orelse return error.StaleHandle;
             if (rec.kind != .cell or !rec.has_value) return error.StaleHandle;
             return (rec.value.asConstPtr(T) orelse return error.TypeMismatch).*;

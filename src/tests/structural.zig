@@ -81,7 +81,7 @@ test "structural v.read updates title label automatically without manual needs_r
     try rt.handleKey(.{ .code = .space, .down = true });
     try renderFrame(rt, 16_000_000);
 
-    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(rt.graph));
     try std.testing.expectEqualStrings("Updated", rt.host.tree.labelOf(title_m).?);
     try std.testing.expectEqual(@as(u64, 2), rt.stats.builder_runs);
 }
@@ -167,7 +167,7 @@ test "structural reactivity: lazy memo suppression, untracked peek, batch coales
             try tx.set(c.flag, false); // switches branch A -> B
         }
     };
-    _ = try reactive.batch.runBatch(&rt.graph, BatchCtx{
+    _ = try reactive.batch.runBatch(rt.graph, BatchCtx{
         .flag = rt.app.branch_flag,
         .a = rt.app.branch_a,
         .b = rt.app.branch_b,

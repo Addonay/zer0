@@ -128,7 +128,7 @@ test "UiRuntime reactive controls, semantic values, and failed rebuild rollback 
     try rt.handleKey(.{ .code = .tab, .down = true });
     try std.testing.expect(rt.keyboard_focus_visible);
     try rt.handleKey(.{ .code = .space, .down = true });
-    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(rt.graph));
     try std.testing.expectEqual(@as(u64, 1), rt.stats.builder_runs);
 
     const fr1 = try rt.host.endFrame(core.time.Instant.fromNs(16_000_000));
@@ -158,7 +158,7 @@ test "UiRuntime reactive controls, semantic values, and failed rebuild rollback 
     rt.app.emit_dup_key = false;
 
     try rt.handleKey(.{ .code = .enter, .down = true });
-    try std.testing.expectEqual(@as(i64, 2), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(@as(i64, 2), try rt.app.count.peek(rt.graph));
 
     // Target color encoding restores #2563eb for UNORM while keeping sRGB linear.
     const lin = scene.color_space.LinearPremul.fromSrgbHex(0x2563eb, 1.0);

@@ -225,7 +225,7 @@ fn send(rt: anytype, done: []const u8, value: anytype) !void {
     const Rt = @TypeOf(rt.*);
     const act = payload.withPayload(Rt.Action, Rt.decodeAction(done), value) orelse return;
     rt.needs_paint = true;
-    try rt.app.onAction(act);
+    try rt.deliverAction(act);
     _ = try rt.graph.flushBindings();
 }
 

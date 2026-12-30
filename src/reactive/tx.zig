@@ -47,8 +47,16 @@ pub const Tx = struct {
     rolled_back: bool = false,
     prev_phase: phase_mod.Phase = .idle,
     owns_phase: bool = false,
+    /// Set for a transaction opened inside an app hook's ambient one: its
+    /// commit hands its writes and commands to `parent` instead of publishing.
+    parent: ?*Tx = null,
 
     pub fn begin(graph: *graph_mod.Graph) !Tx {
+        if (graph.ambient) |outer| {
+            if (graph.phase == .transaction and !outer.committed and !outer.rolled_back) {
+                return .{ .graph = graph, .parent = outer };
+            }
+        }
         if (graph.phase.mustEnqueueAction()) {
             graph.diagnostic.clear();
             graph.diagnostic.kind = .reentrant_commit;
@@ -87,16 +95,24 @@ pub const Tx = struct {
     pub fn get(self: *Tx, cell: anytype) !@TypeOf(cell).ValueType {
         const T = @TypeOf(cell).ValueType;
         if (self.rolled_back or self.committed) return error.NotInTransaction;
-        var i = self.writes.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.writes.items[i].cell_id.eql(cell.id)) {
-                return (self.writes.items[i].box.asConstPtr(T) orelse return error.TypeMismatch).*;
-            }
+        var level: ?*const Tx = self;
+        while (level) |t| : (level = t.parent) {
+            if (t.pendingPtr(T, cell.id)) |p| return (p orelse return error.TypeMismatch).*;
         }
         const rec = self.graph.resolveNodeConst(cell.nodeId()) orelse return error.StaleHandle;
         if (rec.kind != .cell or !rec.has_value) return error.StaleHandle;
         return (rec.value.asConstPtr(T) orelse return error.TypeMismatch).*;
+    }
+
+    /// The newest staged value of `id` at this level: null when none is
+    /// staged, an inner null when one of another type is.
+    fn pendingPtr(self: *const Tx, comptime T: type, id: ids.CellId) ??*const T {
+        var i = self.writes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.writes.items[i].cell_id.eql(id)) return self.writes.items[i].box.asConstPtr(T);
+        }
+        return null;
     }
 
     /// Stage a write to `cell`. Writing twice keeps only the final value.
@@ -247,6 +263,10 @@ pub const Tx = struct {
     /// try tx.apply();
     /// ```
     pub fn apply(self: *Tx) !void {
+        if (self.parent != null) {
+            _ = try self.commit();
+            return;
+        }
         const result = try self.commit();
         self.graph.phase = self.prev_phase;
         self.owns_phase = false;
@@ -273,6 +293,7 @@ pub const Tx = struct {
         for (self.validators.items) |v| {
             try v.check_fn(v.ctx, self);
         }
+        if (self.parent) |outer| return self.mergeInto(outer);
 
         // Deduplicate write log keeping only the latest write per cell_id.
         var final_indices: std.ArrayList(usize) = .empty;
@@ -384,6 +405,29 @@ pub const Tx = struct {
             .dispatched_commands = cmd_count,
         };
     }
+
+    /// A nested commit: the outer transaction takes over every write and
+    /// command, so they publish with it or are dropped with it.
+    fn mergeInto(self: *Tx, outer: *Tx) !CommitResult {
+        const a = self.graph.allocator;
+        try outer.writes.ensureUnusedCapacity(a, self.writes.items.len);
+        try outer.commands.ensureUnusedCapacity(a, self.commands.items.len);
+        const staged = self.writes.items.len;
+        outer.writes.appendSliceAssumeCapacity(self.writes.items);
+        self.writes.clearRetainingCapacity();
+        // Commands the outer transaction already holds keep their request id.
+        for (self.commands.items) |cmd| {
+            for (outer.commands.items) |existing| {
+                if (existing.request_id == cmd.request_id) {
+                    cmd.destroy_fn(a, cmd.payload);
+                    break;
+                }
+            } else outer.commands.appendAssumeCapacity(cmd);
+        }
+        self.commands.clearRetainingCapacity();
+        self.committed = true;
+        return .{ .revision = self.graph.revision, .changed_cells = staged, .dispatched_commands = 0 };
+    }
 };
 
 /// Run a transaction closure, committing on success and rolling back on error.
@@ -492,4 +536,59 @@ test "a large transaction keeps the last write to each cell" {
     const result = try tx.commit();
     try std.testing.expectEqual(@as(usize, 500), result.changed_cells);
     for (cells, 0..) |c, i| try std.testing.expectEqual(@as(u32, @intCast(2000 + i)), try c.peek(&graph));
+}
+
+test "an ambient transaction gathers cell writes and nested transactions" {
+    var g = graph_mod.Graph.init(std.testing.allocator);
+    defer g.deinit();
+    const a = try cell_mod.Cell(i64).create(&g, 1);
+    const b = try cell_mod.Cell(i64).create(&g, 2);
+
+    {
+        var outer = try Tx.begin(&g);
+        defer outer.deinit();
+        g.ambient = &outer;
+        defer g.ambient = null;
+        try a.set(10);
+        try std.testing.expectEqual(@as(i64, 10), try a.get());
+        // Nothing is published yet.
+        g.ambient = null;
+        const committed_a = blk: {
+            const saved = g.phase;
+            g.phase = .idle;
+            defer g.phase = saved;
+            break :blk try a.get();
+        };
+        g.ambient = &outer;
+        try std.testing.expectEqual(@as(i64, 1), committed_a);
+        {
+            var inner = try Tx.begin(&g);
+            defer inner.deinit();
+            try std.testing.expect(inner.parent == &outer);
+            try inner.set(b, 20);
+            try std.testing.expectEqual(@as(i64, 10), try inner.get(a));
+            try inner.apply();
+        }
+        try std.testing.expectEqual(@as(i64, 20), try b.get());
+        g.ambient = null;
+        const res = try outer.commit();
+        try std.testing.expectEqual(@as(usize, 2), res.changed_cells);
+    }
+    try std.testing.expectEqual(@as(i64, 10), try a.get());
+    try std.testing.expectEqual(@as(i64, 20), try b.get());
+
+    // A failure drops every write, the nested ones too.
+    {
+        var outer = try Tx.begin(&g);
+        defer outer.deinit();
+        g.ambient = &outer;
+        defer g.ambient = null;
+        try a.set(99);
+        var inner = try Tx.begin(&g);
+        defer inner.deinit();
+        try inner.set(b, 99);
+        try inner.apply();
+    }
+    try std.testing.expectEqual(@as(i64, 10), try a.get());
+    try std.testing.expectEqual(@as(i64, 20), try b.get());
 }

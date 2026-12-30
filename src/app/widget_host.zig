@@ -105,7 +105,7 @@ pub fn advance(rt: anytype, now: core.time.Instant) !void {
         } else _ = rt.timers.orderedRemove(i);
         switch (t.what) {
             .action => |a| {
-                try rt.app.onAction(a);
+                try rt.deliverAction(a);
                 _ = try rt.graph.flushBindings();
                 if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
             },
@@ -1186,7 +1186,7 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
     rt.needs_paint = true;
     switch (c) {
         .action => |bytes| {
-            try rt.app.onAction(Rt.decodeAction(bytes));
+            try rt.deliverAction(Rt.decodeAction(bytes));
             _ = try rt.graph.flushBindings();
             if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
         },

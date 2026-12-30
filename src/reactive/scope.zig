@@ -393,7 +393,7 @@ pub const Scope = struct {
         errdefer self.tree.graph.allocator.destroy(payload);
 
         const id = try self.tree.graph.createEffect(
-            payload,
+            @ptrCast(payload),
             struct {
                 fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
                     const typed: *Ctx = @ptrCast(@alignCast(raw));
@@ -414,6 +414,8 @@ pub const Scope = struct {
             }.call,
         );
         try self.trackNode(ids.toNodeId(id));
+        // A new effect runs once at the next flush, then whenever what it read changes.
+        try self.tree.graph.scheduleEffect(id);
         return id;
     }
 
@@ -430,7 +432,7 @@ pub const Scope = struct {
         errdefer self.tree.graph.allocator.destroy(payload);
 
         const id = try self.tree.graph.createEffect(
-            payload,
+            @ptrCast(payload),
             struct {
                 fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
                     const typed: *Ctx = @ptrCast(@alignCast(raw));
@@ -451,6 +453,8 @@ pub const Scope = struct {
             }.call,
         );
         try self.trackNode(ids.toNodeId(id));
+        // A new effect runs once at the next flush, then whenever what it read changes.
+        try self.tree.graph.scheduleEffect(id);
         return id;
     }
 
@@ -469,7 +473,7 @@ pub const Scope = struct {
         errdefer self.tree.graph.allocator.destroy(payload);
 
         const id = try self.tree.graph.createBinding(
-            payload,
+            @ptrCast(payload),
             struct {
                 fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
                     const typed: *Ctx = @ptrCast(@alignCast(raw));

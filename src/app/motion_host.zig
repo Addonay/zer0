@@ -1241,7 +1241,7 @@ pub const MotionHost = struct {
         const App = @TypeOf(rt.app);
         if (!@hasDecl(App, "onDragEvent")) return;
         const act = rt.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
-        try rt.app.onDragEvent(act, ev);
+        try rt.runHook(void, @TypeOf(rt.app).onDragEvent, .{ &rt.app, act, ev });
         _ = try rt.graph.flushBindings();
         rt.needs_paint = true;
     }
@@ -1252,10 +1252,10 @@ pub const MotionHost = struct {
         const act = rt.actions.get(.{ .mount = mount, .event = .value_change }) orelse return;
         const value: u32 = stop;
         if (comptime @hasDecl(App, "forwardPayload")) {
-            try rt.app.forwardPayload(act, value);
+            try rt.runHook(void, App.forwardPayload, .{ &rt.app, act, value });
         } else {
             const Action = @TypeOf(act);
-            try rt.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
+            try rt.deliverAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
         _ = try rt.graph.flushBindings();
         if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;

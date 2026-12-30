@@ -244,12 +244,12 @@ test "API breadth: controls kit (checkbox, switch, radio, slider, progress, tabs
     try std.testing.expectEqual(ui.props.CursorShape.pointer, rt.cursorShape());
     try rt.handlePointer(.{ .kind = .down, .position = mid_pt, .button = 0 });
     try std.testing.expectEqual(ui.props.CursorShape.grabbing, rt.cursorShape());
-    try std.testing.expectApproxEqAbs(@as(f32, 50.0), try rt.app.slider_val.peek(&rt.graph), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), try rt.app.slider_val.peek(rt.graph), 0.01);
     try rt.handlePointer(.{ .kind = .up, .position = mid_pt, .button = 0 });
     try rt.handleKey(.{ .code = .arrow_right, .down = true });
-    try std.testing.expectApproxEqAbs(@as(f32, 60.0), try rt.app.slider_val.peek(&rt.graph), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), try rt.app.slider_val.peek(rt.graph), 0.01);
     try rt.handleKey(.{ .code = .end, .down = true });
-    try std.testing.expectApproxEqAbs(@as(f32, 100.0), try rt.app.slider_val.peek(&rt.graph), 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), try rt.app.slider_val.peek(rt.graph), 0.01);
 
     // Tabs roving keyboard focus: focus t0, ArrowRight -> t1, Space -> activates tab 1, End -> t2.
     const t0 = (try rt.resolveMountByKey(.t0)).?;
@@ -259,7 +259,7 @@ test "API breadth: controls kit (checkbox, switch, radio, slider, progress, tabs
     try rt.handleKey(.{ .code = .arrow_right, .down = true });
     try std.testing.expect(rt.host.focus.current().eql(t1));
     try rt.handleKey(.{ .code = .space, .down = true });
-    try std.testing.expectEqual(@as(u8, 1), try rt.app.tab_sel.peek(&rt.graph));
+    try std.testing.expectEqual(@as(u8, 1), try rt.app.tab_sel.peek(rt.graph));
     try rt.handleKey(.{ .code = .end, .down = true });
     try std.testing.expect(rt.host.focus.current().eql(t2));
 

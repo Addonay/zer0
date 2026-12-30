@@ -449,7 +449,7 @@ test "scroll region and draggable handle: baseline cancel, lifecycle once, mouse
     try rt.handlePointer(.{ .kind = .down, .position = core.geometry.Point.init(50, 155) });
     try rt.handlePointer(.{ .kind = .move, .position = core.geometry.Point.init(90, 155) });
     try std.testing.expect(rt.hasActiveDrag());
-    try std.testing.expectApproxEqAbs(@as(f32, 40.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), try rt.app.drag_x.peek(rt.graph), 0.1);
     try rt.handlePointer(.{ .kind = .up, .position = core.geometry.Point.init(90, 155) });
     try std.testing.expectEqual(@as(usize, 1), rt.app.begins);
     try std.testing.expectEqual(@as(usize, 1), rt.app.commits);
@@ -458,20 +458,20 @@ test "scroll region and draggable handle: baseline cancel, lifecycle once, mouse
     // 5. Keyboard ArrowRight preserves prior 40 -> 52!
     try presentDummy(rt, 32_000_000, 0.0);
     try rt.handleKey(.{ .code = .arrow_right, .down = true });
-    try std.testing.expectApproxEqAbs(@as(f32, 52.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 52.0), try rt.app.drag_x.peek(rt.graph), 0.1);
     try std.testing.expectEqual(@as(usize, 2), rt.app.commits);
 
     // 6. Drag 52 -> 92 then Escape cancels EXACTLY ONCE and restores 52 (NOT 0!)!
     try presentDummy(rt, 40_000_000, 0.0);
     try rt.handlePointer(.{ .kind = .down, .position = core.geometry.Point.init(100, 155) });
     try rt.handlePointer(.{ .kind = .move, .position = core.geometry.Point.init(140, 155) });
-    try std.testing.expectApproxEqAbs(@as(f32, 92.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 92.0), try rt.app.drag_x.peek(rt.graph), 0.1);
     try rt.handleKey(.{ .code = .escape, .down = true });
     try rt.handlePointer(.{ .kind = .up, .position = core.geometry.Point.init(140, 155) });
     try std.testing.expectEqual(@as(usize, 1), rt.app.cancels);
     try std.testing.expectEqual(@as(usize, 2), rt.app.commits);
     try std.testing.expectEqual(@as(usize, 1), rt.app.clicks);
-    try std.testing.expectApproxEqAbs(@as(f32, 52.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 52.0), try rt.app.drag_x.peek(rt.graph), 0.1);
 
     // 7. Pointer leave during drag MUST clear hover WITHOUT synthetic (-10000,-10000) delta,
     // and releasing with `in_window=false` MUST NOT activate a click at stale `pointer_pos`!
@@ -480,7 +480,7 @@ test "scroll region and draggable handle: baseline cancel, lifecycle once, mouse
     try rt.handlePointer(.{ .kind = .move, .position = core.geometry.Point.init(120, 155) });
     rt.handlePointerLeave();
     try std.testing.expect(!rt.host.input.hovered.isValid());
-    try std.testing.expectApproxEqAbs(@as(f32, 72.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 72.0), try rt.app.drag_x.peek(rt.graph), 0.1);
     try rt.handlePointer(.{ .kind = .up, .position = core.geometry.Point.init(120, 155), .in_window = false });
     try std.testing.expect(!rt.host.input.captured.isValid());
     try std.testing.expectEqual(@as(usize, 1), rt.app.clicks);
@@ -497,7 +497,7 @@ test "scroll region and draggable handle: baseline cancel, lifecycle once, mouse
     try rt.handlePointer(.{ .kind = .move, .position = core.geometry.Point.init(150, 155) });
     rt.handleWindowUnfocused();
     try std.testing.expectEqual(@as(usize, 2), rt.app.cancels);
-    try std.testing.expectApproxEqAbs(@as(f32, 72.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 72.0), try rt.app.drag_x.peek(rt.graph), 0.1);
 
     // 9. Unmount/replace owner mid-drag cancels old owner once and never mutates replacement!
     try rt.handlePointer(.{ .kind = .down, .position = core.geometry.Point.init(110, 155) });
@@ -505,7 +505,7 @@ test "scroll region and draggable handle: baseline cancel, lifecycle once, mouse
     rt.app.swap_handle = true;
     try rt.rebuildAndCommit();
     try std.testing.expectEqual(@as(usize, 3), rt.app.cancels);
-    try std.testing.expectApproxEqAbs(@as(f32, 72.0), try rt.app.drag_x.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 72.0), try rt.app.drag_x.peek(rt.graph), 0.1);
     try presentDummy(rt, 64_000_000, 0.0);
     try rt.handlePointer(.{ .kind = .move, .position = core.geometry.Point.init(200, 155) });
     try rt.handlePointer(.{ .kind = .up, .position = core.geometry.Point.init(200, 155) });
@@ -641,7 +641,7 @@ test "nested scroll focus reveal, residual chaining, resize reveal, motion mid-i
     try presentDummy(rt, 64_000_000, 0.0);
     try rt.handlePointer(.{ .kind = .move, .position = core.geometry.Point.init(100, drag_y) });
     try rt.handlePointer(.{ .kind = .up, .position = core.geometry.Point.init(100, drag_y) });
-    try std.testing.expectApproxEqAbs(@as(f32, 50.0), try rt.app.inner_dx.peek(&rt.graph), 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), try rt.app.inner_dx.peek(rt.graph), 0.1);
 }
 
 test "Home and End use real scroll extents for lists longer than 10000 logical units" {
