@@ -9,6 +9,7 @@ const scene = @import("../scene/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const scene_prep = @import("scene_prep.zig");
 const ui_handle = @import("ui_handle.zig");
+const services = @import("services.zig");
 
 const MountId = ui.ids.MountId;
 const Rect = core.geometry.Rect;
@@ -467,6 +468,8 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
         },
         // Only by dragging, see `dragTo`.
         .resize_x, .resize_y => {},
+        // A link's address is its tooltip, as in GTK.
+        .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
         .clear_field => if (rt.host.tree.findPath(in.target)) |m| {
             try rt.replaceFieldText(m, "");
@@ -1063,5 +1066,6 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         },
         .close_menus => try closeMenus(rt),
         .repaint => {},
+        .service => |call| try services.run(rt, call),
     }
 }

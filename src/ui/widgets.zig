@@ -234,6 +234,10 @@ pub fn NumberFieldOptions(comptime Action: type) type {
 
 pub fn LinkOptions(comptime Action: type) type {
     return struct {
+        /// Opened with the user's browser (or the file's application) when the
+        /// link is activated, before `activate` runs. It is also the link's
+        /// tooltip and description, as in GTK; a later `tip` replaces it.
+        url: ?[]const u8 = null,
         activate: ?Action = null,
         font_size: ?f32 = null,
         enabled: bool = true,
@@ -924,6 +928,10 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             w.setRole(.link);
             try w.label(.text, text, .{ .color = .theme(if (opts.enabled) .accent else .disabled), .font_size = opts.font_size, .pointer_transparent = true });
             _ = try w.panel(.underline, .{ .height = .{ .px = 1 }, .background = .theme(if (opts.enabled) .accent else .disabled), .opacity = .val(0.5), .pointer_transparent = true });
+            if (opts.url) |url| if (url.len > 0) {
+                try self.tip(url);
+                try self.reaction(.on_activate, .{ .op = .open_url });
+            };
         }
 
         /// A question in the middle of the window that has to be answered first.
@@ -1352,6 +1360,7 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.searchField(.search, .{ .value = "x", .change = .to(.text) });
     try v.numberField(.count, .{ .value = 2, .min = 0, .max = 9, .change = .to(.number) });
     try v.link(.link, "Read more", .{ .activate = .go });
+    try v.link(.site, "ziglang.org", .{ .url = "https://ziglang.org/" });
     var tree = try v.tree(.tree, .{});
     if (try tree.treeItem(.root, .{ .label = "Root", .expandable = true, .initially_open = true, .activate = .go })) |u| {
         var under = u;

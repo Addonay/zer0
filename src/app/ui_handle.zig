@@ -16,6 +16,8 @@
 const std = @import("std");
 const ui = @import("../ui/root.zig");
 const payload = @import("../ui/payload.zig");
+const os = @import("../os/root.zig");
+const services = @import("services.zig");
 
 pub const TimerId = enum(u64) { none = 0, _ };
 
@@ -38,6 +40,8 @@ pub const Command = union(enum) {
     open: struct { key: ui.Key, open: bool },
     close_menus,
     repaint,
+    /// A file dialog, opening, a notification or inhibiting.
+    service: *services.Call,
 
     pub fn deinit(self: Command, a: std.mem.Allocator) void {
         switch (self) {
@@ -53,6 +57,7 @@ pub const Command = union(enum) {
             .toast => |t| t.deinit(a),
             .announce => |c| a.free(c.text),
             .open => |c| freeKey(a, c.key),
+            .service => |c| c.destroy(),
             else => {},
         }
     }
@@ -91,6 +96,7 @@ pub const Core = struct {
     mutex: std.Io.Mutex = .init,
     queue: std.ArrayList(Command) = .empty,
     next_timer: u64 = 1,
+    next_note: u32 = 1,
     tasks: std.Io.Group = .init,
     /// Interrupts the event loop's wait. Set by the window host.
     wake_ctx: ?*anyopaque = null,
@@ -150,6 +156,14 @@ pub const Core = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.queue.items.len > 0;
+    }
+
+    fn newNote(self: *Core) services.NotificationId {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        defer self.next_note +%= 1;
+        if (self.next_note == 0) self.next_note = 1;
+        return @fromBackingInt(self.next_note);
     }
 
     fn newTimer(self: *Core) TimerId {
@@ -294,6 +308,63 @@ pub fn Ui(comptime Action: type) type {
 
         pub fn repaint(self: Self) void {
             self.core.push(.repaint);
+        }
+
+        /// Ask the user for files with the desktop's own dialog, kept above
+        /// this window unless `options.parent` names another. `done` gets
+        /// the result, accepted, cancelled or failed:
+        ///
+        /// ```zig
+        /// self.ui.showFileDialog(.{ .title = "Open image", .filters = &.{.{ .name = "Images", .mimes = &.{"image/*"} }} }, .to(.picked));
+        /// // in onAction:  .picked => |r| if (r.status == .accepted) for (r.paths) |p| try self.load(p),
+        /// ```
+        ///
+        /// The paths are valid until `onAction` returns.
+        pub fn showFileDialog(self: Self, options: os.FileDialogOptions, done: payload.Handler(Action, services.FileDialogResult)) void {
+            self.service(.{ .file_dialog = options }, done.action);
+        }
+
+        /// Open a link with the user's default application. A `file:` URI
+        /// opens the file. `done`, if given, hears whether it worked.
+        pub fn openUri(self: Self, uri: []const u8, done: ?payload.Handler(Action, services.OpenResult)) void {
+            self.service(.{ .open_uri = uri }, if (done) |d| d.action else null);
+        }
+
+        /// Open a local file or folder, or show it in the file manager.
+        pub fn openPath(self: Self, path: []const u8, how: os.OpenHow, done: ?payload.Handler(Action, services.OpenResult)) void {
+            self.service(.{ .open_path = .{ .path = path, .how = how } }, if (done) |d| d.action else null);
+        }
+
+        pub const NotifyOptions = struct {
+            /// Hears clicks (`activated`, with the button id), closing and failure.
+            done: ?payload.Handler(Action, services.NotificationResult) = null,
+            /// Raise this window when the notification is clicked.
+            raise: bool = true,
+        };
+
+        /// Show a desktop notification. The id closes it and comes back in
+        /// `done`'s result.
+        pub fn notify(self: Self, n: os.Notification, opts: NotifyOptions) services.NotificationId {
+            const id = self.core.newNote();
+            self.service(.{ .notify = .{ .id = id, .n = n, .raise = opts.raise } }, if (opts.done) |d| d.action else null);
+            return id;
+        }
+
+        pub fn closeNotification(self: Self, id: services.NotificationId) void {
+            if (id != .none) self.service(.{ .close_notification = id }, null);
+        }
+
+        /// Keep the session from going idle, suspending or logging out while
+        /// this window is open, for `reason`; an empty set lets go.
+        pub fn setInhibit(self: Self, flags: os.Inhibit, reason: []const u8) void {
+            self.service(.{ .inhibit = .{ .flags = flags, .reason = reason } }, null);
+        }
+
+        fn service(self: Self, what: services.Call.What, done: ?Action) void {
+            const a = self.core.allocator;
+            const bytes: ?[]u8 = if (done) |d| bytesOf(a, d) catch return self.core.push(error.OutOfMemory) else null;
+            defer if (bytes) |b| a.free(b);
+            self.core.push(if (services.Call.create(a, what, bytes)) |c| .{ .service = c } else |e| e);
         }
 
         /// Run `work` on another thread and send its result as an action:

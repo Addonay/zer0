@@ -11,6 +11,7 @@ const renderer_mod = @import("../renderer/root.zig");
 const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
 const platform = @import("platform.zig");
+const services = @import("services.zig");
 const printTrace = platform.printTrace;
 
 /// One process's windows. Each window has its own `App`, state and runtime,
@@ -194,6 +195,7 @@ pub fn WindowHost(comptime App: type) type {
         surface: vk.WindowSwapchain,
         runtime: *RuntimeT,
         clip_bridge: ClipboardBridge,
+        services_bridge: services.OsBridge,
         a11y_arena: std.heap.ArenaAllocator,
         a11y_stamp: ?u64 = null,
         physical: os.PixelSize,
@@ -255,6 +257,7 @@ pub fn WindowHost(comptime App: type) type {
                 .surface = undefined,
                 .runtime = undefined,
                 .clip_bridge = .{ .plat = plat },
+                .services_bridge = .{ .plat = plat, .window = window },
                 .a11y_arena = .init(allocator),
                 .physical = window.pixelSize(),
                 .paced = plat.backend() == .wayland,
@@ -294,6 +297,7 @@ pub fn WindowHost(comptime App: type) type {
             runtime.fields.request_clip_fn = ClipboardBridge.requestPaste;
             runtime.fields.set_primary_fn = ClipboardBridge.setPrimary;
             runtime.fields.request_primary_fn = ClipboardBridge.requestPrimaryPaste;
+            runtime.services.bridge = self.services_bridge.bridge();
 
             try runtime.handleSystemThemeChanged(plat.theme());
             try runtime.handleAppearanceChanged(plat.appearance(), options.reduce_motion);
@@ -311,6 +315,7 @@ pub fn WindowHost(comptime App: type) type {
             const allocator = self.handle.application.allocator;
             if (self.ime_enabled) self.handle.window.setTextInput(null);
             self.runtime.fields.set_clip_ctx = null;
+            self.runtime.services.bridge = null;
             self.runtime.destroy();
             self.ctx.wait_idle();
             self.dev.deinit();
@@ -542,7 +547,8 @@ pub fn WindowHost(comptime App: type) type {
                 .clipboard_data => |c| if (c.request == self.clip_bridge.pending) {
                     self.clip_bridge.pending = 0;
                     if (c.bytes) |bytes| try runtime.handlePasteText(bytes);
-                },
+                } else try self.osEvent(event),
+                .file_dialog, .open_result, .notification => if (!try services.handleEvent(runtime, event)) try self.osEvent(event),
                 .display_added, .display_removed, .display_changed, .window_display => try runtime.handleDisplayEvent(event),
                 .clipboard_changed => |target| try runtime.handleClipboardChanged(target),
                 .theme_changed => |theme| try runtime.handleSystemThemeChanged(theme),
@@ -571,8 +577,17 @@ pub fn WindowHost(comptime App: type) type {
                     }
                     if (platform.translateKey(k, event_ts_ns)) |kev| try runtime.handleKey(kev);
                 },
-                else => {},
+                else => try self.osEvent(event),
             }
+        }
+
+        /// Hand an event the runtime has no use for to
+        /// `pub fn onOsEvent(self: *App, event: zer0.os.Event) !void`: wakes,
+        /// watched descriptors, moves, mode and decoration changes, raw
+        /// relative motion, and service answers no request here waits for.
+        /// It asks for no repaint; state the app changes schedules its own.
+        fn osEvent(self: *Self, event: os.Event) !void {
+            if (@hasDecl(App, "onOsEvent")) try self.runtime.app.onOsEvent(event);
         }
 
         fn tick(handle: *AppWindow) anyerror!?u64 {
