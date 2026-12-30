@@ -1,12 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 ### Faster
 - Text areas: an edit reshapes only the lines it touches, and only the visible lines are painted. With
   10,000 lines a key press takes 4 ms instead of 319, and a repaint 0.5 ms instead of 53.
 - Opening, resizing, deleting a selection and moving the caret in long texts.
 - `zig build bench-text` measures all of this; the results are in `docs/benchmarks.md`.
+
+### Added
+- Links and files open with `xdg-open` when the desktop has no portal. A portal that refuses is not
+  worked around.
+
+### Changed
+- `ui.text_area`: `Stop.offset` counts from the start of its line, and `Line.baseline` is gone.
+- `openUri` refuses text that does not start like a link.
+
+### Known limits
+- Linux only.
+- Opening a long text, or changing its width, still lays out every line: about 0.2 s and 33 ms for
+  10,000 lines.
 
 ## 0.7.0
 

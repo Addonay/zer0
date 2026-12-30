@@ -81,7 +81,7 @@ Written after the merge (`src/tests/presentation.zig` tests all of it):
 | Item | State |
 |---|---|
 | Part E, the big test pass | Next |
-| `xdg-open` when there is no portal (K.3) | Waits for a decision |
+| `xdg-open` when there is no portal (K.3) | Done in 0.8.0 |
 | Shader and theme file watcher (spec 29) | Not written; reloading by call works |
 | `wp_presentation` feedback, damage tracking | With part F |
 | M1 release, F optimisation | After part E |
@@ -559,7 +559,7 @@ Not before the code and API are done. Measure first, change one thing, measure
 again, and drop what gains nothing. Sections M2, M3 and M8 in part H have the
 details on frames, batching, layout, SIMD and benchmarks.
 
-Done so far (after v0.7.0, which is published): text areas, see
+Done so far (released in v0.8.0): text areas, see
 `docs/benchmarks.md`. Left there: laying out only the visible lines when a text
 opens or its width changes.
 
@@ -1551,8 +1551,7 @@ tests for its details.
 
 ## K.3 Desktop services (on main)
 
-- No fallback for opening links without a portal (no `xdg-open` spawn). That
-  is a decision for Don: spawning a process from the library or not.
+- Links and files open with `xdg-open` when there is no portal (since 0.8.0).
 - Wayland idle inhibitor checked at the protocol level only.
 - `XScreenSaverSuspend` is called but its effect cannot be checked here.
 - Nothing tested against a real xdg-desktop-portal, GNOME or KDE; only a fake
@@ -1616,7 +1615,7 @@ left them out:
 5. Enter and exit keyframes (K.2).
 6. Picking that ignores enter fades, then drop the 1% workaround (K.4).
 7. Re-base input-method composition when text changes under it (K.1).
-8. `xdg-open` fallback, if Don wants one (K.3).
+8. `xdg-open` fallback (K.3): done.
 9. CI (Part H, M7): `.github/workflows/ci.yml` with the jobs listed there,
    plus `test-contracts` and `test-goldens` with lavapipe.
 10. `zig fmt` over the whole tree, in a commit of its own, after everything

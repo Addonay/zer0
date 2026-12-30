@@ -9,7 +9,7 @@ nine runs in microseconds; "open" and "clear all" are single runs.
 
 AMD Ryzen 5 5625U, December 30, 2026.
 
-| 10,000 lines, 556 KB | v0.7.0 | now |
+| 10,000 lines, 556 KB | v0.7.0 | v0.8.0 |
 |---|---:|---:|
 | Open | 475,263 | 205,503 |
 | Type a character | 318,900 | 4,088 |
@@ -21,7 +21,7 @@ AMD Ryzen 5 5625U, December 30, 2026.
 | Resize the window | 325,659 | 32,718 |
 | Select all and delete | 2,441,635 | 9,806 |
 
-| 1,000 lines, 55 KB | v0.7.0 | now |
+| 1,000 lines, 55 KB | v0.7.0 | v0.8.0 |
 |---|---:|---:|
 | Open | 57,887 | 35,152 |
 | Type a character | 30,018 | 734 |
