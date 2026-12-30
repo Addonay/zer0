@@ -33,6 +33,7 @@ pub const hit_test = @import("hit_test.zig");
 pub const input_router = @import("input_router.zig");
 pub const scroll_view = @import("scroll_view.zig");
 pub const text_field = @import("text_field.zig");
+pub const text_area = @import("text_area.zig");
 pub const list_adapter = @import("list_adapter.zig");
 pub const accessibility_bridge = @import("accessibility_bridge.zig");
 pub const component_host = @import("component_host.zig");
