@@ -72,6 +72,8 @@ pub const Command = union(enum) {
     open: struct { key: ui.Key, open: bool },
     close_menus,
     repaint,
+    /// Pixels for `ImageSource.texture`; null takes them away.
+    texture: struct { id: u32, width: u32, height: u32, pixels: ?[]u8 },
     /// A file dialog, opening, a notification or inhibiting.
     service: *services.Call,
     animate: struct { key: ui.Key, channel: Channel, to: [4]f32, curve: Curve, release: bool },
@@ -99,6 +101,7 @@ pub const Command = union(enum) {
             .timer => |c| a.free(c.action),
             .toast => |t| t.deinit(a),
             .announce => |c| a.free(c.text),
+            .texture => |c| if (c.pixels) |p| a.free(p),
             .open => |c| freeKey(a, c.key),
             .service => |c| c.destroy(),
             .animate => |c| freeKey(a, c.key),
@@ -280,6 +283,18 @@ pub const Core = struct {
     }
 };
 
+/// Sends one component's actions to the app it is in. See `Ui.sender`.
+pub fn Sender(comptime Action: type) type {
+    return struct {
+        core: *Core,
+        send_fn: *const fn (*Core, Action) void,
+
+        pub fn send(self: @This(), action: Action) void {
+            self.send_fn(self.core, action);
+        }
+    };
+}
+
 pub fn Ui(comptime Action: type) type {
     return struct {
         core: *Core,
@@ -298,6 +313,22 @@ pub fn Ui(comptime Action: type) type {
             /// or keyboard focus is on a toast.
             duration_ms: u32 = 5000,
         };
+
+        /// A handle that only sends, for a component with actions of its own:
+        /// `wrap` puts them into the app's, as for `View.child`. It can be
+        /// kept and used from any thread, as this one.
+        ///
+        /// ```zig
+        /// self.picker.start(handle.sender(Picker.Action, wrapPicker));
+        /// ```
+        pub fn sender(self: Self, comptime ChildAction: type, comptime wrap: fn (ChildAction) Action) Sender(ChildAction) {
+            return .{ .core = self.core, .send_fn = struct {
+                fn send(c: *Core, action: ChildAction) void {
+                    const parent: Self = .{ .core = c };
+                    parent.send(wrap(action));
+                }
+            }.send };
+        }
 
         /// Run `action` through `onAction` on the UI thread.
         pub fn send(self: Self, action: Action) void {
@@ -320,6 +351,27 @@ pub fn Ui(comptime Action: type) type {
         /// Leave no widget focused.
         pub fn blur(self: Self) void {
             self.core.push(.blur);
+        }
+
+        /// The time now, for `History.push` and measuring how long things
+        /// take. It only goes forward and has nothing to do with the date.
+        pub fn now(self: Self) @import("../core/root.zig").time.Instant {
+            return .fromNs(@intCast(std.Io.Clock.awake.now(self.core.io).nanoseconds));
+        }
+
+        /// Give `id` pixels of the app's own, four bytes each (red, green,
+        /// blue, alpha), row by row from the top, for an image with the source
+        /// `.{ .texture = id }`. They are copied. Setting them again replaces
+        /// the picture, so this also does for video or a plot.
+        pub fn setTexture(self: Self, id: u32, width: u32, height: u32, rgba: []const u8) !void {
+            const len = try std.math.mul(usize, try std.math.mul(usize, width, height), 4);
+            if (len == 0 or rgba.len != len) return error.InvalidExtent;
+            self.core.push(.{ .texture = .{ .id = id, .width = width, .height = height, .pixels = try self.core.allocator.dupe(u8, rgba) } });
+        }
+
+        /// Free what `setTexture` set.
+        pub fn removeTexture(self: Self, id: u32) void {
+            self.core.push(.{ .texture = .{ .id = id, .width = 0, .height = 0, .pixels = null } });
         }
 
         /// Scroll whatever contains the widget until it is visible.
@@ -649,15 +701,15 @@ pub fn Ui(comptime Action: type) type {
         /// try self.ui.run(readConfig, .{path}, .to(.config_read));
         /// ```
         ///
-        /// The result is what `work` returns; an error can be carried in a
-        /// result type of your own. Work still running when the window closes
+        /// The result is what `work` returns. When that can be an error, the
+        /// action carries `anyerror!T`: `config_read: anyerror!Config`. Work still running when the window closes
         /// is cancelled and waited for, so it must return soon after a
         /// cancelled I/O call. `spawn` does the same and can be cancelled.
         pub fn run(
             self: Self,
             comptime work: anytype,
             args: task_mod.ArgsOf(work),
-            done: payload.Handler(Action, task_mod.ResultOf(work)),
+            done: payload.Handler(Action, task_mod.PayloadOf(work)),
         ) !void {
             _ = try self.spawn(work, args, done, .{});
         }
@@ -682,6 +734,7 @@ pub fn Ui(comptime Action: type) type {
         /// comes back after the window closed or its owner unmounted.
         ///
         /// ```zig
+        /// // hits: anyerror!Hits
         /// fn search(task: zer0.Task, query: []const u8) !Hits { ... try task.checkpoint(); ... }
         /// _ = try self.ui.spawn(search, .{q}, .to(.hits), .{ .key = .name("search") });
         /// ```
@@ -689,10 +742,10 @@ pub fn Ui(comptime Action: type) type {
             self: Self,
             comptime work: anytype,
             args: task_mod.ArgsOf(work),
-            done: payload.Handler(Action, task_mod.ResultOf(work)),
-            opts: SpawnOptions(task_mod.ResultOf(work)),
+            done: payload.Handler(Action, task_mod.PayloadOf(work)),
+            opts: SpawnOptions(task_mod.PayloadOf(work)),
         ) !TaskHandle {
-            const R = task_mod.ResultOf(work);
+            const R = task_mod.PayloadOf(work);
             const Pay = struct { action: Action, discard: ?*const fn (R) void };
             const Hooks = struct {
                 pub fn deliver(p: *Pay, result: R, sink: *const task_mod.Sink) anyerror!void {

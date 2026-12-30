@@ -19,7 +19,7 @@ pub const Source = union(enum) {
     /// Not copied and identified by address, so the same slice must not be
     /// overwritten with another image.
     static_bytes: []const u8,
-    /// A texture the app registered itself (`UiRuntime.createRgbaTexture`).
+    /// A texture the app registered itself with `Ui.setTexture`.
     texture: u32,
 };
 

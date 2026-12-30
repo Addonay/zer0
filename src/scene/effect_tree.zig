@@ -39,6 +39,8 @@ pub const EffectNode = struct {
     force_isolate: bool = false,
     cache_candidate: bool = false,
     revision: u64 = 1,
+    /// For an opacity: what picking goes by instead, while it fades in.
+    pick_opacity: ?f32 = null,
 
     /// Whether overlapping children must render to an isolated offscreen group
     /// before compositing (e.g. group opacity < 1, content blur, mask).
@@ -118,6 +120,21 @@ pub const EffectTree = struct {
             if (guard > self.nodes.items.len) return 0.0;
             const node = self.resolveConst(eid) orelse return 0.0;
             if (node.op == .opacity) acc *= node.op.opacity;
+            curr = node.parent;
+        }
+        return acc;
+    }
+
+    /// As `effectiveOpacity`, with groups that are fading in counted as
+    /// already there, so they take input from their first frame.
+    pub fn effectivePickOpacity(self: *const EffectTree, id: ids.EffectId) f32 {
+        var acc: f32 = 1.0;
+        var curr: ?ids.EffectId = id;
+        var guard: usize = 0;
+        while (curr) |eid| : (guard += 1) {
+            if (guard > self.nodes.items.len) return 0.0;
+            const node = self.resolveConst(eid) orelse return 0.0;
+            if (node.op == .opacity) acc *= node.pick_opacity orelse node.op.opacity;
             curr = node.parent;
         }
         return acc;

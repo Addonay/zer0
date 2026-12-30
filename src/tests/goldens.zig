@@ -2,25 +2,30 @@
 //! real Vulkan renderer offscreen and compared with PNGs in `goldens/`.
 //!
 //! `zig build test-goldens` runs them. They need a Vulkan driver; lavapipe
-//! works headless (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`).
+//! works headless (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`).
 //! Without one they are skipped. `ZER0_UPDATE_GOLDENS=1` rewrites the PNGs;
 //! look at every rewritten picture before committing it.
 //!
-//! Text is drawn with the fonts the machine has, so goldens made on another
-//! machine may differ in text alone; the tolerance absorbs antialiasing, not
-//! a different typeface.
+//! Text is drawn with the font in `fonts/`, so the pictures do not depend on
+//! what the machine has installed; the tolerance absorbs antialiasing.
 const std = @import("std");
 const zer0 = @import("zer0");
 const gpu = @import("gpu");
 
 const golden_dir = "src/tests/goldens/";
 
+pub const fonts: []const zer0.FontFace = &.{.{ .family = "Roboto", .bytes = @embedFile("fonts/Roboto-Regular.ttf") }};
+
 pub const Gpu = struct {
     ctx: gpu.vulkan.Context,
     dev: *gpu.Device,
 
     pub fn init(allocator: std.mem.Allocator) !Gpu {
-        var ctx = gpu.vulkan.Context.init(.headless, .any) catch return error.SkipZigTest;
+        var ctx = gpu.vulkan.Context.init(.headless, .any) catch |err| {
+            // A driver that was asked for by name has to be there.
+            if (std.c.getenv("VK_ICD_FILENAMES") != null or std.c.getenv("VK_DRIVER_FILES") != null) return err;
+            return error.SkipZigTest;
+        };
         errdefer ctx.deinit();
         const dev = try allocator.create(gpu.Device);
         errdefer allocator.destroy(dev);
@@ -47,6 +52,7 @@ pub fn expectGolden(h: anytype, name: []const u8) !void {
 
 const Buttons = struct {
     pub const Action = union(enum) { go };
+    pub const ui_fonts = fonts;
 
     pub fn init(_: *zer0.Graph) !Buttons {
         return .{};
@@ -89,6 +95,7 @@ test "golden: button variants and states" {
 
 const Menus = struct {
     pub const Action = union(enum) { go, wrap };
+    pub const ui_fonts = fonts;
     wrap: bool = true,
 
     pub fn init(_: *zer0.Graph) !Menus {
@@ -131,6 +138,7 @@ test "golden: an open menu" {
 
 const Table = struct {
     pub const Action = union(enum) { row: usize, sort: usize };
+    pub const ui_fonts = fonts;
     selected: usize = 2,
 
     pub fn init(_: *zer0.Graph) !Table {

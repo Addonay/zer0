@@ -11,6 +11,7 @@ const renderer_mod = @import("../renderer/root.zig");
 const editing_mod = @import("editing.zig");
 const input_mod = @import("input.zig");
 const scrollbars = @import("scrollbars.zig");
+const motion_spec = ui.motion_spec;
 const input_host_mod = @import("input_host.zig");
 const sticky_mod = @import("sticky.zig");
 
@@ -752,6 +753,27 @@ fn mix(a: LinearPremul, b: LinearPremul, t: f32) LinearPremul {
     return .{ .r = a.r + (b.r - a.r) * t, .g = a.g + (b.g - a.g) * t, .b = a.b + (b.b - a.b) * t, .a = a.a + (b.a - a.a) * t };
 }
 
+/// How far through `link`'s range `hn` is in the scroll area around it.
+/// Null outside one.
+fn scrollProgress(ec: *const EmitContext, hn: *const ui.hot_node.HotNode, link: ui.motion_spec.ScrollLink) ?f32 {
+    const x = link.horizontal;
+    var pos = if (x) hn.rect.origin.x else hn.rect.origin.y;
+    var slot = hn.parent;
+    while (slot != ui.hot_node.none_slot) {
+        const pn = &ec.tree.hot.items[slot];
+        if (input_mod.ScrollController.isScrollableKind(pn.kindId())) {
+            const m = ui.ids.MountId.init(slot, pn.generation);
+            const max = if (x) ec.scroll.maxScrollXFor(ec.tree, ec.motions, m) else ec.scroll.maxScrollForCached(ec.tree, ec.motions, m);
+            const off = std.math.clamp(if (x) ec.scroll.getOffsetX(m) else ec.scroll.getOffset(m), 0, max);
+            const len = if (x) hn.rect.size.width else hn.rect.size.height;
+            return link.progress(pos, len, if (x) pn.rect.size.width else pn.rect.size.height, off);
+        }
+        pos += if (x) pn.rect.origin.x else pn.rect.origin.y;
+        slot = pn.parent;
+    }
+    return null;
+}
+
 fn focusWithin(ec: *const EmitContext, mount: ui.ids.MountId) bool {
     var cur = ec.focus.current();
     while (ec.tree.resolveConst(cur)) |n| {
@@ -966,6 +988,7 @@ const ImagePaint = struct {
     fit: ui.props.ImageFit,
     alignment: [2]f32,
     show_error: bool,
+    nearest: bool,
     source_uv: scene.geometry.Rect,
     tint: LinearPremul,
     placeholder: LinearPremul,
@@ -1016,6 +1039,7 @@ fn emitImage(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, ip: Im
         .continuous = ip.continuous,
         .color = encodeForTarget(ip.tint, ec.target_is_srgb),
         .texture_id = texture,
+        .sample_mode = if (ip.nearest) .nearest else .linear,
         .source_uv = placed.uv,
         .mount = ip.mount,
     });
@@ -1118,6 +1142,10 @@ fn emitTreeWithTheme(
     var enter_from: ?[4]f32 = null;
     var enter_ms: f32 = 0;
     var enter_delay_ms: f32 = 0;
+    var enter_ease: motion_spec.Ease = .out_cubic;
+    var enter_frames: [motion_spec.Pose.max]?[4]f32 = @splat(null);
+    var link_a: ?[4]f32 = null;
+    var link_b: [4]f32 = @splat(0);
     var own_border_w: ?f32 = null;
     var has_motion = false;
 
@@ -1203,6 +1231,11 @@ fn emitTreeWithTheme(
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
                 .enter_delay => enter_delay_ms = prop.value.f32_val,
+                .enter_ease => enter_ease = motion_spec.easeFrom(@floatFromInt(prop.value.u32_val)),
+                .enter_frame_0, .enter_frame_1, .enter_frame_2, .enter_frame_3 => enter_frames[@intFromEnum(prop.tag) - @intFromEnum(ui.props.PropTag.enter_frame_0)] = prop.value.f32x4,
+                .scroll_link_a => link_a = prop.value.f32x4,
+                .scroll_link_b => link_b = prop.value.f32x4,
+                .canvas_measure => {},
                 .sticky => {
                     const by = sticky_mod.shift(ec.tree, ec.scroll, ec.motions, mount);
                     prop_tx += by.x;
@@ -1222,20 +1255,40 @@ fn emitTreeWithTheme(
         }
     }
 
+    // What picking goes by while the node fades in; null for `opacity`.
+    var pick_opacity: ?f32 = null;
     if (enter_from) |from| if (enter_ms > 0 and !ec.reduce_motion) {
         const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
         const delay_ns: i64 = @intFromFloat(@max(enter_delay_ms, 0) * std.time.ns_per_ms);
-        const t = Looks.eased(l.look.shown_at + delay_ns, ec.now_ns, enter_ms);
-        if (t < 1) {
+        const u = @as(f32, @floatFromInt(@max(0, ec.now_ns - l.look.shown_at - delay_ns))) / (enter_ms * std.time.ns_per_ms);
+        if (u < 1) {
             ec.looks.moving = true;
-            // Something appearing takes input from its first frame. Picking
-            // skips what is almost transparent, so the fade starts just above.
-            opacity *= @max(0.01, from[0] + (1 - from[0]) * t);
-            prop_tx += from[1] * (1 - t);
-            prop_ty += from[2] * (1 - t);
-            prop_scale *= from[3] + (1 - from[3]) * t;
+            // Something appearing takes input from its first frame, however
+            // faint it still is.
+            pick_opacity = opacity;
+            var frames: [motion_spec.Pose.max]motion_spec.Pose = undefined;
+            const n = motion_spec.decodeFrames(&enter_frames, &frames);
+            const at = motion_spec.poseAt(from, .{ 1, 0, 0, 1 }, frames[0..n], enter_ease, u);
+            opacity *= at[0];
+            prop_tx += at[1];
+            prop_ty += at[2];
+            prop_scale *= at[3];
         }
     };
+
+    if (link_a) |a| {
+        const link = motion_spec.decodeScrollLink(a, link_b);
+        if (!(link.decorative and ec.reduce_motion)) if (scrollProgress(ec, hn, link)) |p| {
+            const v = link.valueAt(p);
+            switch (link.channel) {
+                .opacity => opacity *= v,
+                .translate_x => prop_tx += v,
+                .translate_y => prop_ty += v,
+                .scale => prop_scale *= v,
+                .rotation => prop_rot += v,
+            }
+        };
+    }
 
     var mo: motion_host_mod.NodeMotion = .{};
     if (ec.motion) |mh| if (has_motion or mh.hasOverrides()) {
@@ -1450,6 +1503,7 @@ fn emitTreeWithTheme(
             eff_id = try snap.effects.add(eff_id, .{ .content_blur = content_blur });
         } else {
             eff_id = try snap.effects.add(eff_id, .{ .opacity = opacity });
+            snap.effects.nodes.items[eff_id.slot].pick_opacity = pick_opacity;
         }
         try snap.paint.emit(.{
             .kind = .group_push,
@@ -1474,6 +1528,7 @@ fn emitTreeWithTheme(
         .width = hn.rect.size.width,
         .height = hn.rect.size.height,
         .opacity = opacity,
+        .pick_opacity = pick_opacity,
         .pointer_transparent = pointer_transparent,
     });
 
@@ -1628,6 +1683,7 @@ fn emitTreeWithTheme(
             .fit = image_fit,
             .alignment = .{ image_align[0], image_align[1] },
             .show_error = image_align[2] > 0.5,
+            .nearest = image_align[3] > 0.5,
             .source_uv = source_uv,
             .tint = if (has_explicit_fg) fg_col else LinearPremul.white_opaque,
             .placeholder = image_placeholder orelse palette.surface_raised,

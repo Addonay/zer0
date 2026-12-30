@@ -127,7 +127,10 @@ pub const Exit = struct {
     scale: f32 = 1,
     duration_ms: f32 = 140,
     delay_ms: f32 = 0,
+    /// Between each pose and the next, when there are `frames`.
     ease: Ease = .in_cubic,
+    /// Poses to pass through on the way, at most four, in order of `at`.
+    frames: []const Pose = &.{},
 
     /// The same exit, delayed by its place in a group. See `stagger`.
     pub fn staggered(self: Exit, index: usize, count: usize, how: Stagger) Exit {
@@ -136,6 +139,58 @@ pub const Exit = struct {
         return out;
     }
 };
+
+/// A pose on the way in or out, as an offset from where the node rests.
+///
+/// ```zig
+/// // Overshoots before it settles.
+/// .enter = .{ .y = 24, .duration_ms = 300, .frames = &.{.{ .at = 0.6, .y = -6, .scale = 1.04 }} },
+/// ```
+pub const Pose = struct {
+    /// When, as a fraction of the duration.
+    at: f32,
+    opacity: f32 = 1,
+    x: f32 = 0,
+    y: f32 = 0,
+    scale: f32 = 1,
+
+    pub const max = 4;
+
+    /// `at` in thousandths before the point, half the opacity after it.
+    pub fn encode(self: Pose) [4]f32 {
+        const at = @round(std.math.clamp(self.at, 0, 1) * 1000);
+        return .{ at + std.math.clamp(self.opacity, 0, 1) * 0.5, self.x, self.y, self.scale };
+    }
+
+    pub fn decode(raw: [4]f32) Pose {
+        const at = @floor(raw[0]);
+        return .{ .at = at / 1000, .opacity = std.math.clamp((raw[0] - at) * 2, 0, 1), .x = raw[1], .y = raw[2], .scale = raw[3] };
+    }
+};
+
+/// The pose at `u` (0 to 1) between `from` and `to`, each
+/// `(opacity, x, y, scale)`, passing through `frames`. `ease` shapes every
+/// stretch between two poses, as in CSS keyframes.
+pub fn poseAt(from: [4]f32, to: [4]f32, frames: []const Pose, ease: Ease, u: f32) [4]f32 {
+    var a = from;
+    var a_at: f32 = 0;
+    var b = to;
+    var b_at: f32 = 1;
+    for (frames) |f| {
+        const pose = [4]f32{ f.opacity, f.x, f.y, f.scale };
+        if (f.at > u) {
+            b = pose;
+            b_at = f.at;
+            break;
+        }
+        a = pose;
+        a_at = @max(f.at, a_at);
+    }
+    const t = if (b_at > a_at) easeEval(ease, std.math.clamp((u - a_at) / (b_at - a_at), 0, 1)) else 1;
+    var out: [4]f32 = undefined;
+    for (&out, a, b) |*o, x, y| o.* = x + (y - x) * t;
+    return out;
+}
 
 pub const StaggerOrigin = enum(u8) { start, end, center };
 
@@ -257,6 +312,55 @@ pub const Loop = struct {
     offset: f32 = 0,
 };
 
+/// Which stretch of scrolling a `ScrollLink` covers.
+pub const ScrollRange = enum(u8) {
+    /// From the node's first edge entering the view to its last leaving it.
+    cover,
+    /// While the node comes in, until all of it is in view.
+    entry,
+    /// While the node goes out past the start of the view.
+    exit,
+    /// From `start` to `end` points scrolled, wherever the node is.
+    offset,
+};
+
+/// A value that follows scrolling rather than time: the node's place in the
+/// nearest scroll area around it moves `channel` from `from` to `to`. For
+/// parallax, reveals and headers that shrink. It adds to (or multiplies, for
+/// opacity and scale) the node's own value.
+pub const ScrollLink = struct {
+    channel: LoopChannel = .translate_y,
+    from: f32 = 0,
+    to: f32 = 0,
+    range: ScrollRange = .cover,
+    /// For `range = .offset`, in points scrolled.
+    start: f32 = 0,
+    end: f32 = 100,
+    ease: Ease = .linear,
+    /// Follow sideways scrolling.
+    horizontal: bool = false,
+    /// Left out under reduced motion. Turn off when the app does not work
+    /// without it.
+    decorative: bool = true,
+
+    /// How far through the range the node is: `pos` and `len` are its place
+    /// and length in the scrolled content, `view` the length of the view.
+    pub fn progress(self: ScrollLink, pos: f32, len: f32, view: f32, scrolled: f32) f32 {
+        const a: f32, const b: f32 = switch (self.range) {
+            .cover => .{ pos - view, pos + len },
+            .entry => .{ pos - view, pos + len - view },
+            .exit => .{ pos, pos + len },
+            .offset => .{ self.start, self.end },
+        };
+        if (!(@abs(b - a) > 0)) return if (scrolled >= a) 1 else 0;
+        return std.math.clamp((scrolled - a) / (b - a), 0, 1);
+    }
+
+    pub fn valueAt(self: ScrollLink, p: f32) f32 {
+        return self.from + (self.to - self.from) * easeEval(self.ease, p);
+    }
+};
+
 pub const ScrollSnap = union(enum) {
     none,
     /// Rest on multiples of this many points.
@@ -321,6 +425,36 @@ pub fn stageAnimate(staged: *descriptor.StagedTree, idx: u32, a: Animate) !void 
 pub fn stageExit(staged: *descriptor.StagedTree, idx: u32, e: Exit) !void {
     try add(staged, idx, .exit_to, .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } });
     try add(staged, idx, .exit_timing, .{ .f32x4 = .{ e.duration_ms, e.delay_ms, @floatFromInt(@intFromEnum(e.ease)), 0 } });
+    try stageFrames(staged, idx, .exit_frame_0, e.frames);
+}
+
+/// Stage up to `Pose.max` poses as the tags from `first` on.
+pub fn stageFrames(staged: *descriptor.StagedTree, idx: u32, first: props_mod.PropTag, frames: []const Pose) !void {
+    if (frames.len > Pose.max) return error.CapacityExceeded;
+    for (frames, 0..) |f, i| {
+        try add(staged, idx, @enumFromInt(@intFromEnum(first) + @as(@typeInfo(props_mod.PropTag).@"enum".tag_type, @intCast(i))), .{ .f32x4 = f.encode() });
+    }
+}
+
+pub fn stageScrollLink(staged: *descriptor.StagedTree, idx: u32, l: ScrollLink) !void {
+    const flags: f32 = @floatFromInt(@as(u8, @intFromBool(l.horizontal)) + @as(u8, 2) * @intFromBool(l.decorative));
+    try add(staged, idx, .scroll_link_a, .{ .f32x4 = .{ @floatFromInt(@intFromEnum(l.channel)), l.from, l.to, @floatFromInt(@intFromEnum(l.range)) } });
+    try add(staged, idx, .scroll_link_b, .{ .f32x4 = .{ l.start, l.end, @floatFromInt(@intFromEnum(l.ease)), flags } });
+}
+
+pub fn decodeScrollLink(a: [4]f32, b: [4]f32) ScrollLink {
+    const flags: u8 = @intFromFloat(std.math.clamp(b[3], 0, 3));
+    return .{
+        .channel = @enumFromInt(@as(u8, @intFromFloat(std.math.clamp(a[0], 0, 4)))),
+        .from = a[1],
+        .to = a[2],
+        .range = @enumFromInt(@as(u8, @intFromFloat(std.math.clamp(a[3], 0, 3)))),
+        .start = b[0],
+        .end = b[1],
+        .ease = easeFrom(b[2]),
+        .horizontal = flags & 1 != 0,
+        .decorative = flags & 2 != 0,
+    };
 }
 
 pub fn stageEnterDelay(staged: *descriptor.StagedTree, idx: u32, delay_ms: f32) !void {
@@ -389,6 +523,7 @@ pub fn stageCommon(staged: *descriptor.StagedTree, idx: u32, opts: anytype) !voi
     if (@hasField(T, "transition_key")) if (opts.transition_key) |k| try stageTransitionKey(staged, idx, k);
     if (@hasField(T, "drag")) if (opts.drag) |d| try stageDrag(staged, idx, d);
     if (@hasField(T, "loop")) if (opts.loop) |l| try stageLoop(staged, idx, l);
+    if (@hasField(T, "scroll_link")) if (opts.scroll_link) |l| try stageScrollLink(staged, idx, l);
     if (@hasField(T, "scroll_motion")) if (opts.scroll_motion) |s| try stageScrollMotion(staged, idx, s);
 }
 
@@ -399,7 +534,19 @@ pub const DecodedExit = struct {
     duration_ms: f32,
     delay_ms: f32,
     ease: Ease,
+    frames: [Pose.max]Pose = undefined,
+    frame_count: u8 = 0,
 };
+
+/// The poses among `raw` that were staged, in order.
+pub fn decodeFrames(raw: *const [Pose.max]?[4]f32, out: *[Pose.max]Pose) u8 {
+    var n: u8 = 0;
+    for (raw) |r| if (r) |v| {
+        out[n] = .decode(v);
+        n += 1;
+    };
+    return n;
+}
 
 pub fn decodeExit(to: [4]f32, timing: [4]f32) DecodedExit {
     return .{ .to = to, .duration_ms = @max(timing[0], 0), .delay_ms = @max(timing[1], 0), .ease = easeFrom(timing[2]) };
@@ -465,6 +612,42 @@ pub fn decodeScrollMotion(raw: [4]f32) DecodedScroll {
             else => .none,
         },
     };
+}
+
+test "poses survive staging, and a path passes through each of them" {
+    const p: Pose = .{ .at = 0.6, .opacity = 0.75, .x = -3, .y = 8, .scale = 1.1 };
+    const q = Pose.decode(p.encode());
+    try std.testing.expectApproxEqAbs(p.at, q.at, 1e-3);
+    try std.testing.expectApproxEqAbs(p.opacity, q.opacity, 1e-3);
+    try std.testing.expectEqual(p.y, q.y);
+    const full = Pose.decode((Pose{ .at = 1 }).encode());
+    try std.testing.expectEqual(@as(f32, 1), full.at);
+    try std.testing.expectEqual(@as(f32, 1), full.opacity);
+
+    const from = [4]f32{ 0, 0, 24, 1 };
+    const rest = [4]f32{ 1, 0, 0, 1 };
+    const frames = [_]Pose{ .{ .at = 0.5, .y = -6 }, .{ .at = 0.75, .y = 2 } };
+    try std.testing.expectEqual(from, poseAt(from, rest, &frames, .linear, 0));
+    try std.testing.expectEqual(@as(f32, 9), poseAt(from, rest, &frames, .linear, 0.25)[2]);
+    try std.testing.expectEqual(@as(f32, -6), poseAt(from, rest, &frames, .linear, 0.5)[2]);
+    try std.testing.expectEqual(@as(f32, 2), poseAt(from, rest, &frames, .linear, 0.75)[2]);
+    try std.testing.expectEqual(rest, poseAt(from, rest, &frames, .linear, 1));
+    // Without poses it is one eased stretch.
+    try std.testing.expectEqual(@as(f32, 12), poseAt(from, rest, &.{}, .linear, 0.5)[2]);
+}
+
+test "a scroll link covers its range and survives staging" {
+    const l: ScrollLink = .{ .channel = .opacity, .from = 0, .to = 1, .range = .entry, .ease = .out_quad, .horizontal = true, .decorative = false };
+    const d = decodeScrollLink(.{ 0, l.from, l.to, 1 }, .{ l.start, l.end, @floatFromInt(@intFromEnum(l.ease)), 1 });
+    try std.testing.expectEqual(l, d);
+    // A 50 long node at 300 in a view 200 long comes in from 100 to 150.
+    try std.testing.expectEqual(@as(f32, 0), l.progress(300, 50, 200, 100));
+    try std.testing.expectEqual(@as(f32, 0.5), l.progress(300, 50, 200, 125));
+    try std.testing.expectEqual(@as(f32, 1), l.progress(300, 50, 200, 400));
+    const cover: ScrollLink = .{};
+    try std.testing.expectEqual(@as(f32, 0.5), cover.progress(300, 50, 200, 225));
+    const by: ScrollLink = .{ .range = .offset, .start = 10, .end = 10 };
+    try std.testing.expectEqual(@as(f32, 1), by.progress(0, 0, 0, 10));
 }
 
 test "curves, drags and scroll options survive staging as numbers" {

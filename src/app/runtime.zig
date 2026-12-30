@@ -628,7 +628,8 @@ pub fn UiRuntime(comptime App: type) type {
             const was_read_only = entry.field.read_only;
             entry.field.read_only = false;
             defer entry.field.read_only = was_read_only;
-            entry.field.cancelPreedit();
+            // What was being composed belonged to the old text.
+            self.fields.handlePreeditReset(mount);
             entry.field.selectAll();
             if (text.len > 0) try entry.field.insert(text) else if (entry.field.hasSelection()) try entry.field.deleteSelection();
             _ = try self.host.tree.setLabel(mount, entry.field.text());
@@ -969,12 +970,20 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Pick the first UI and monospace family installed under a known
         /// distribution path. `loadSystemFonts` covers everything else.
+        /// The app's own `pub const ui_fonts: []const zer0.FontFace`, or the
+        /// first UI family the system has.
         fn loadDefaultFonts(self: *Self) void {
-            for (default_fonts.sans) |face| {
+            var own = false;
+            if (@hasDecl(App, "ui_fonts")) for (@as([]const types.FontFace, App.ui_fonts)) |f| {
+                _ = self.text.loadFontMemory(f.bytes, .{ .family = f.family, .weight = f.weight, .style = if (f.italic) .italic else .normal }) catch continue;
+                if (!own) self.primary_family = f.family;
+                own = true;
+            };
+            if (!own) for (default_fonts.sans) |face| {
                 if (!self.loadDefaultFace(face, face.family, false)) continue;
                 self.primary_family = face.family;
                 break;
-            }
+            };
             for (default_fonts.mono) |face| {
                 if (self.loadDefaultFace(face, "monospace", true)) break;
             }
@@ -3188,6 +3197,10 @@ pub fn UiRuntime(comptime App: type) type {
                     const rows = self.host.tree.propOf(mount, .visible_lines) orelse return core.geometry.Size.init(220.0, 38.0);
                     const fs = self.labels.text_scale * if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
                     return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * fs * 1.25 + 16.0);
+                },
+                .canvas => {
+                    const sc = self.canvases.get(mount) orelse return core.geometry.Size.zero;
+                    return if (sc.measure_fn) |f| f(sc.ctx, known_w) else core.geometry.Size.zero;
                 },
                 .slider => return core.geometry.Size.init(180.0, 28.0),
                 .progress => return core.geometry.Size.init(180.0, 8.0),

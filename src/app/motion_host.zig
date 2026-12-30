@@ -107,6 +107,7 @@ pub const MotionProps = struct {
     mask: u32 = 0,
     exit_to: ?[4]f32 = null,
     exit_timing: [4]f32 = .{ 140, 0, @floatFromInt(@intFromEnum(spec.Ease.in_cubic)), 0 },
+    exit_frames: [spec.Pose.max]?[4]f32 = @splat(null),
     layout: ?spec.Curve = null,
     transition_key: ?i64 = null,
     drag_axis: ?[4]f32 = null,
@@ -127,6 +128,7 @@ pub const MotionProps = struct {
             .animate_channels => m.mask = p.value.u32_val,
             .exit_to => m.exit_to = p.value.f32x4,
             .exit_timing => m.exit_timing = p.value.f32x4,
+            .exit_frame_0, .exit_frame_1, .exit_frame_2, .exit_frame_3 => m.exit_frames[@intFromEnum(p.tag) - @intFromEnum(ui.props.PropTag.exit_frame_0)] = p.value.f32x4,
             .animate_layout => m.layout = spec.Curve.decode(p.value.f32x4),
             .transition_key => m.transition_key = p.value.int_val,
             .drag_axis => m.drag_axis = p.value.f32x4,
@@ -155,7 +157,9 @@ pub const MotionProps = struct {
 
     pub fn exit(self: MotionProps) ?spec.DecodedExit {
         const to = self.exit_to orelse return null;
-        return spec.decodeExit(to, self.exit_timing);
+        var out = spec.decodeExit(to, self.exit_timing);
+        out.frame_count = spec.decodeFrames(&self.exit_frames, &out.frames);
+        return out;
     }
 };
 
@@ -1803,14 +1807,13 @@ pub const MotionHost = struct {
     fn exitPose(self: *const MotionHost, l: *const Leaving) struct { m: Mat4, opacity: f32, done: bool } {
         const elapsed = @as(f32, @floatFromInt(self.now_ns - l.start_ns)) / 1e6 - l.exit.delay_ms;
         const u = if (l.exit.duration_ms <= 0) 1 else std.math.clamp(elapsed / l.exit.duration_ms, 0, 1);
-        const p = spec.easeEval(l.exit.ease, u);
-        const to = l.exit.to;
-        const s = 1 + (to[3] - 1) * p;
+        const at = spec.poseAt(.{ 1, 0, 0, 1 }, l.exit.to, l.exit.frames[0..l.exit.frame_count], l.exit.ease, u);
+        const s = at[3];
         const b = l.cap.bounds;
         const cx: f64 = b.origin.x + b.size.width * 0.5;
         const cy: f64 = b.origin.y + b.size.height * 0.5;
-        const m = Mat4.translation(cx + to[1] * p, cy + to[2] * p, 0).mul(Mat4.scaling(s, s, 1)).mul(Mat4.translation(-cx, -cy, 0));
-        return .{ .m = m, .opacity = 1 + (to[0] - 1) * p, .done = elapsed >= l.exit.duration_ms };
+        const m = Mat4.translation(cx + at[1], cy + at[2], 0).mul(Mat4.scaling(s, s, 1)).mul(Mat4.translation(-cx, -cy, 0));
+        return .{ .m = m, .opacity = at[0], .done = elapsed >= l.exit.duration_ms };
     }
 
     /// Draw the exits of `parent`'s children that left, in its place.
@@ -1872,6 +1875,7 @@ pub const MotionHost = struct {
                     ex.to = .{ ex.to[0], 0, 0, 1 };
                     ex.duration_ms = @min(ex.duration_ms, @as(f32, @floatCast(self.engine.prefs.short_fade_duration_s * 1000)));
                     ex.delay_ms = 0;
+                    ex.frame_count = 0;
                 }
                 try self.leaving.append(self.allocator, .{ .cap = cap, .exit = ex, .start_ns = self.now_ns });
                 self.stats.exits_started += 1;

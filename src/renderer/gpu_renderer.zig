@@ -201,6 +201,8 @@ pub const GpuRenderer = struct {
     cache: pipeline_cache.PipelineCache,
     vbuf: gpu.Buffer,
     sampler_linear: gpu.Sampler,
+    /// Hard pixels, for `ImageOptions.sampling = .nearest`.
+    sampler_nearest: gpu.Sampler,
     max_vertices: usize,
 
     // Scratch buffers reused across frames (prepared strictly before beginPass).
@@ -370,6 +372,15 @@ pub const GpuRenderer = struct {
             .wrap_v = .clamp_to_edge,
             .label = "zer0_ui_linear_clamp",
         });
+        errdefer dev.destroy(sampler_linear);
+        const sampler_nearest = try dev.createSampler(.{
+            .min_filter = .nearest,
+            .mag_filter = .nearest,
+            .mipmap_filter = .nearest,
+            .wrap_u = .clamp_to_edge,
+            .wrap_v = .clamp_to_edge,
+            .label = "zer0_ui_nearest_clamp",
+        });
 
         return .{
             .allocator = allocator,
@@ -377,6 +388,7 @@ pub const GpuRenderer = struct {
             .cache = cache,
             .vbuf = vbuf,
             .sampler_linear = sampler_linear,
+            .sampler_nearest = sampler_nearest,
             .max_vertices = cap,
             .vs_ui_quad = vs_ui_quad,
             .fs_ui_solid = fs_ui_solid,
@@ -412,6 +424,7 @@ pub const GpuRenderer = struct {
         self.vertices.deinit(self.allocator);
         self.packets.deinit(self.allocator);
         if (self.sampler_linear != .invalid) self.dev.destroy(self.sampler_linear);
+        if (self.sampler_nearest != .invalid) self.dev.destroy(self.sampler_nearest);
         if (self.vbuf != .invalid) self.dev.destroy(self.vbuf);
         self.cache.deinit(self.dev);
         self.* = undefined;
@@ -424,8 +437,10 @@ pub const GpuRenderer = struct {
         self.group_width = 0;
         self.group_height = 0;
         if (self.sampler_linear != .invalid) self.dev.destroy(self.sampler_linear);
+        if (self.sampler_nearest != .invalid) self.dev.destroy(self.sampler_nearest);
         if (self.vbuf != .invalid) self.dev.destroy(self.vbuf);
         self.sampler_linear = .invalid;
+        self.sampler_nearest = .invalid;
         self.vbuf = .invalid;
         self.cache.deinit(self.dev);
         self.cache = pipeline_cache.PipelineCache.init(self.allocator);
@@ -441,6 +456,7 @@ pub const GpuRenderer = struct {
         self.cache = fresh.cache;
         self.vbuf = fresh.vbuf;
         self.sampler_linear = fresh.sampler_linear;
+        self.sampler_nearest = fresh.sampler_nearest;
         inline for (.{ "vs_ui_quad", "fs_ui_solid", "fs_ui_shape", "fs_ui_textured", "fs_ui_glyph", "fs_ui_foil", "fs_gradient", "fs_blur", "fs_downsample", "sh_gradient", "sh_solid", "sh_shape", "sh_blur", "sh_downsample", "sh_textured", "sh_glyph", "sh_foil" }) |name| {
             @field(self, name) = @field(fresh, name);
         }
@@ -448,6 +464,7 @@ pub const GpuRenderer = struct {
         fresh.cache = pipeline_cache.PipelineCache.init(self.allocator);
         fresh.vbuf = .invalid;
         fresh.sampler_linear = .invalid;
+        fresh.sampler_nearest = .invalid;
         fresh.deinit();
     }
 
@@ -1587,11 +1604,12 @@ pub const GpuRenderer = struct {
                         if (self.strict_ops) return error.UnsupportedPaintOp;
                         continue;
                     };
-                    const bind = resolver.resolve_fn(resolver.ctx, op.texture_id) orelse {
+                    var bind = resolver.resolve_fn(resolver.ctx, op.texture_id) orelse {
                         unsupported += 1;
                         if (self.strict_ops) return error.UnsupportedPaintOp;
                         continue;
                     };
+                    if (op.sample_mode == .nearest) bind.sampler = self.sampler_nearest;
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, op.blend_mode, .ui_quad);
                     const first = (try self.placeQuad(pl, 0, op.source_uv, op.color, radii)) orelse {
                         culled += 1;

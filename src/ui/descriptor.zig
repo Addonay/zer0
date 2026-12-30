@@ -86,6 +86,9 @@ pub const CanvasPaintFn = *const fn (ctx: ?*anyopaque, paint: *custom_paint.Pain
 /// Whether a point in canvas coordinates is on the canvas for the pointer.
 pub const CanvasHitFn = *const fn (ctx: ?*anyopaque, local: @import("../core/root.zig").geometry.Point) bool;
 
+/// How large a canvas wants to be, given the width available when known.
+pub const CanvasMeasureFn = *const fn (ctx: ?*anyopaque, width: ?f32) @import("../core/root.zig").geometry.Size;
+
 pub const StagedCanvas = struct {
     node_index: u32,
     ctx: ?*anyopaque = null,
@@ -94,6 +97,7 @@ pub const StagedCanvas = struct {
     hit_painted: bool = false,
     /// Decides presses instead, with the same `ctx`.
     hit_fn: ?CanvasHitFn = null,
+    measure_fn: ?CanvasMeasureFn = null,
 };
 
 /// An image node's source, recorded by `v.image(...)`. Paths and copied bytes

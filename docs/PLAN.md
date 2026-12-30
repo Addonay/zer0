@@ -23,57 +23,54 @@ context should be able to pick the work up from here.
 
 # Part 0: where everything stands right now
 
-Written 2026-12-30 around 05:30 UTC, when Don asked to stop and hand over.
-Parts A to I below are kept as they were and are still true unless this part
-or parts J to L say otherwise.
+Updated 2026-12-30, after wave 2 was merged. Parts A to I and J to L below are
+kept as they were written; where they disagree with this part, this part is
+right.
 
 ## 0.1 The short version
 
-- `main` (pushed) has the os-subsystem work, Don's widget layer, the spec
-  folded in (Part I and `docs/spec-audit.md`), and **wave 1** of the "write
-  the whole library" push: the test harness, desktop services, multi-line text
-  and rich text, and motion. 609 library tests pass on `main`, plus
-  `check`, `test-hmr` (4/4), `test-contracts` (12/12) and `test-goldens` (3/3).
-- **Wave 2 is written but not merged.** Five branches are pushed to
-  `origin`, each a clean set of commits on top of `main` at `778cf58`:
-  `w5-layout`, `w6-drawing`, `w7-app`, `w8-a11y`, `w9-widgets`. About 22,000
-  lines added in total. Part J says what each holds and how to merge them.
-- I was stopped while merging wave 2, before any of it reached `main`.
-  Nothing half-merged was committed.
-- Nothing has been released and nothing has been optimised. The big test pass
-  (Part E) has not run on the combined code.
+- **All five wave 2 branches are merged** (`w7`, `w5`, `w9`, `w6`, `w8`, in
+  that order), and the API surface from part D, part I and the spec audit is
+  written, apart from the short list in 0.2.
+- `test-lib`, `check`, `test-hmr`, `test-contracts` and `test-goldens` (11 of
+  11, against real pixels) pass on the combined code.
+- **The desktop suites have not run on the combined code**, and nobody has
+  looked at the examples on a screen. That is part E, the next step.
+- Nothing has been released or optimised.
 
-## 0.2 Where each piece of the plan stands
+What the merge itself needed, beyond keeping both sides:
 
-| Plan item | What it is | State |
-|---|---|---|
-| D.1 | `zer0.testing` harness | **On main** (`src/testing.zig`) |
-| D.2 | Multi-line editor, rich text, selectable labels | **On main** |
-| D.3 | Grid, scrollbars, smooth wheel, sticky headers | Written, branch `w5-layout` |
-| D.4 | Exit and layout animations, stagger, keyframes | **On main** (`src/app/motion_host.zig`) |
-| D.5 commands, forms, settings, undo | | Written, branch `w7-app` |
-| D.5 drag and drop, table columns, multi-select, theme tokens, `setOpen` | | Written, branch `w9-widgets` (`setOpen` for every widget is on main) |
-| D.5 images | | Written, branch `w6-drawing` |
-| D.5 promote or delete `src/experimental` | | Done across `w5`, `w7`, `w9` (motion files on main) |
-| D.6 | Desktop services (file dialogs, open, notifications, inhibit) | **On main** |
-| D.7 | Accessibility | Written, branch `w8-a11y` |
-| D.8 | Known bugs | Items 1, 3, 4, 5, 6 in `w8-a11y`; item 2 on main; item 7 (`zig fmt`) open |
-| D.9 | README, BACKENDS.md, widgets example, guide | Widgets example on main; README and guide open |
-| E | The big test pass | Not started |
-| F | Optimisation | Not started |
-| I.1 to I.7 | Motion from the spec | **On main** |
-| I.8 to I.12 | Input, lists, container queries, right to left | `w5-layout` |
-| I.13 to I.17 | Canvas v2, gradients, shadows, tilt, materials, image limits | `w6-drawing` |
-| I.18, I.19 | Caret blink, affinity, OpenType features | **On main** |
-| I.20 to I.25 | Effects, transactions, owners, resources, cancellable work, one graph, diagnostics | `w7-app` |
-| I.26 to I.28 | Theme, new widgets, window chrome | `w9-widgets` |
-| I.29 | Device-loss recovery | `w8-a11y` |
-| I.30 | Contracts step, pixel goldens, fault suite | Contracts and goldens on main; fault suite in `w8-a11y` |
-| I.31 | Inspector, pause and step, `--profile` | `w8-a11y` |
-| I.32 | Showcases | Gallery of 7,300 items in `w9-widgets`; motion lab on main; document editor open |
-| M1 (Part H) | Version 0.7.0, changelog, tag, release | Open |
-| M7 (Part H) | CI | Open |
-| M6 (Part H) | Windows and macOS | Out of scope for now |
+- Custom materials (`w6`) are compiled again after a lost device (`w8`).
+- `w8` and `w9` each had a function that tells screen readers which row of an
+  open list is marked. They are one now, in `src/app/access_host.zig`.
+- `avatar` takes any image source instead of a texture id.
+- The mouse-button hooks run as transactions like the other hooks.
+
+Written after the merge (`src/tests/presentation.zig` tests all of it):
+
+- `scroll_link` on containers: parallax and reveals that follow scrolling.
+- `frames` and `ease` on enter and exit (L.2 item 5).
+- Picking ignores enter fades; the 1% workaround is gone (L.2 item 6).
+- Text the app sets under a composition keeps the composition and the caret
+  beside the same characters (L.2 item 7).
+- `Ui.sender` for components with their own actions; `CanvasOptions.measure_fn`,
+  `revision` and `role`; `ImageOptions.sampling`; `pub const ui_fonts` for an
+  app that ships its fonts.
+- The goldens draw with a font in the repository. **They used to be skipped
+  without a word when the driver path was wrong**, which happened with the path
+  this plan gives: on Fedora the file is `lvp_icd.x86_64.json`. Now a driver
+  that was asked for by name and is not there is a failure.
+
+## 0.2 What is still open
+
+| Item | State |
+|---|---|
+| Part E, the big test pass | Next |
+| `xdg-open` when there is no portal (K.3) | Waits for a decision |
+| Shader and theme file watcher (spec 29) | Not written; reloading by call works |
+| `wp_presentation` feedback, damage tracking | With part F |
+| M1 release, F optimisation | After part E |
+| M6 Windows and macOS | Out of scope for now |
 
 ## 0.3 What was asked for in this round, in Don's words, and the order
 
@@ -843,7 +840,7 @@ The sandbox I used blocked ziglang.org and codeberg.org, so:
 - **Linux packages** for the test beds: `xvfb xdotool xclip openbox sway
   weston wtype wl-clipboard dbus at-spi2-core mesa-vulkan-drivers` (for
   lavapipe), plus a C compiler for the two small C test clients.
-- **Vulkan without a GPU:** `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`
+- **Vulkan without a GPU:** `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`
   (some distros name it `lvp_icd.x86_64.json`; the scripts look for both).
 - **Headless sway:** `WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
   WLR_RENDERER=pixman sway`. It has a seat, the clipboard, `text-input-v3`,
@@ -1477,7 +1474,7 @@ What to expect:
   Remove all the ones any branch removed.
 - **`src/guest_root.zig`**: `w7` and `w8` both add stand-ins. Keep both.
 - After each merge, also run `zig build test-hmr` and, with
-  `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`,
+  `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`,
   `zig build test-goldens`. If a golden changes because another branch
   changed the renderer (`w6`), look at the `.diff.png` before rewriting it.
 

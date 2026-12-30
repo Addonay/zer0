@@ -1,0 +1,367 @@
+# CI for zer0 (M7). Every job installs Zig 0.17.1, runs one slice of the
+# build steps in build.zig, and keeps its logs as an artifact when it fails.
+#
+# Linux packages are Ubuntu 24.04 names (ubuntu-24.04 runner). They are the
+# ones the scripts/verify_*.sh files and docs/PLAN.md section 1.4 use.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: "0.17.1"
+
+defaults:
+  run:
+    # Pipelines in steps must fail when the first command fails (the scripts
+    # are piped through tee to keep their logs).
+    shell: bash -eo pipefail {0}
+
+jobs:
+  lib:
+    name: library, check and contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          # The official tarball first; PyPI's ziglang wheel if that host is blocked.
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          if curl --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/zig.tar.xz"; then
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          else
+            echo "ziglang.org not reachable; using the PyPI wheel"
+            python3 -m venv "$RUNNER_TEMP/zig-pypi"
+            "$RUNNER_TEMP/zig-pypi/bin/pip" install --quiet "ziglang==${ZIG_VERSION}"
+            echo "$RUNNER_TEMP/zig-pypi/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Check Zig version
+        run: |
+          zig version
+          test "$(zig version)" = "$ZIG_VERSION"
+
+      - name: Cache the Zig global package directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+
+      - name: Build check, library tests and contract checks
+        run: |
+          mkdir -p logs
+          zig build check test-lib test-contracts 2>&1 | tee logs/lib.log
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-lib
+          path: logs/
+          if-no-files-found: warn
+
+  hmr:
+    name: hot module reload
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        run: |
+          # The official tarball first; PyPI's ziglang wheel if that host is blocked.
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          if curl --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/zig.tar.xz"; then
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          else
+            echo "ziglang.org not reachable; using the PyPI wheel"
+            python3 -m venv "$RUNNER_TEMP/zig-pypi"
+            "$RUNNER_TEMP/zig-pypi/bin/pip" install --quiet "ziglang==${ZIG_VERSION}"
+            echo "$RUNNER_TEMP/zig-pypi/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Check Zig version
+        run: |
+          zig version
+          test "$(zig version)" = "$ZIG_VERSION"
+
+      - name: Cache the Zig global package directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+
+      - name: Run the live .so hot-reload suite
+        run: |
+          mkdir -p logs
+          zig build test-hmr 2>&1 | tee logs/hmr.log
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-hmr
+          path: logs/
+          if-no-files-found: warn
+
+  goldens:
+    name: pixel goldens (lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # The goldens draw text with the font in src/tests/fonts, not the
+      # machine's; the font package only covers the fallback lookup.
+      - name: Install Mesa Vulkan (lavapipe) and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan1 fonts-dejavu-core
+
+      - name: Find the lavapipe ICD and export it
+        # The file name differs between distributions (lvp_icd.json or
+        # lvp_icd.x86_64.json). Without a driver the goldens skip silently,
+        # so a missing file fails the job here.
+        run: |
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if [ "${#icds[@]}" -eq 0 ]; then
+            echo "::error::no lavapipe ICD (lvp_icd*.json) under /usr/share/vulkan/icd.d"
+            exit 1
+          fi
+          icd="${icds[0]}"
+          echo "using $icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+
+      - name: Install Zig
+        run: |
+          # The official tarball first; PyPI's ziglang wheel if that host is blocked.
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          if curl --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/zig.tar.xz"; then
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          else
+            echo "ziglang.org not reachable; using the PyPI wheel"
+            python3 -m venv "$RUNNER_TEMP/zig-pypi"
+            "$RUNNER_TEMP/zig-pypi/bin/pip" install --quiet "ziglang==${ZIG_VERSION}"
+            echo "$RUNNER_TEMP/zig-pypi/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Check Zig version
+        run: |
+          zig version
+          test "$(zig version)" = "$ZIG_VERSION"
+
+      - name: Cache the Zig global package directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+
+      - name: Run the pixel goldens
+        run: |
+          mkdir -p logs
+          zig build test-goldens --summary all 2>&1 | tee logs/goldens.log
+          # The suite returns SkipZigTest when no Vulkan device opens, which
+          # is not a failure for Zig. Any skipped test here is a failure.
+          if grep -Eq '(^|[^0-9])[1-9][0-9]* skipped' logs/goldens.log; then
+            echo "::error::goldens reported skipped tests (no Vulkan device?)"
+            exit 1
+          fi
+
+      - name: Upload logs and any changed goldens
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-goldens
+          path: |
+            logs/
+            src/tests/goldens/*.actual.png
+            src/tests/goldens/*.diff.png
+          if-no-files-found: warn
+
+  linux-x11:
+    name: linux x11 backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install X11, D-Bus, AT-SPI, sway and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xdotool xclip x11-utils openbox imagemagick \
+            libx11-dev libxfixes-dev libglib2.0-dev gcc \
+            libx11-6 libxrandr2 libxi6 libxcursor1 libxss1 \
+            dbus-daemon at-spi2-core \
+            sway wtype wl-clipboard \
+            python3-pil \
+            mesa-vulkan-drivers libvulkan1 fonts-dejavu-core
+
+      - name: Find the lavapipe ICD and export it
+        run: |
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if [ "${#icds[@]}" -eq 0 ]; then
+            echo "::error::no lavapipe ICD (lvp_icd*.json) under /usr/share/vulkan/icd.d"
+            exit 1
+          fi
+          echo "VK_ICD_FILENAMES=${icds[0]}" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+
+      - name: Install Zig
+        run: |
+          # The official tarball first; PyPI's ziglang wheel if that host is blocked.
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          if curl --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/zig.tar.xz"; then
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          else
+            echo "ziglang.org not reachable; using the PyPI wheel"
+            python3 -m venv "$RUNNER_TEMP/zig-pypi"
+            "$RUNNER_TEMP/zig-pypi/bin/pip" install --quiet "ziglang==${ZIG_VERSION}"
+            echo "$RUNNER_TEMP/zig-pypi/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Check Zig version
+        run: |
+          zig version
+          test "$(zig version)" = "$ZIG_VERSION"
+
+      - name: Cache the Zig global package directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+
+      - name: Build the examples the Python scripts drive
+        run: |
+          mkdir -p logs
+          zig build install examples 2>&1 | tee logs/build-examples.log
+
+      # Each script starts its own Xvfb on a private display and prints
+      # PASS/FAIL per check; a non-zero exit fails the step.
+      - name: verify_os_x11.sh
+        run: bash scripts/verify_os_x11.sh 2>&1 | tee logs/verify_os_x11.log
+
+      - name: verify_os_dbus.sh
+        run: bash scripts/verify_os_dbus.sh 2>&1 | tee logs/verify_os_dbus.log
+
+      - name: verify_os_portal.sh
+        run: bash scripts/verify_os_portal.sh 2>&1 | tee logs/verify_os_portal.log
+
+      - name: verify_os_a11y.sh
+        run: bash scripts/verify_os_a11y.sh 2>&1 | tee logs/verify_os_a11y.log
+
+      - name: X11 example scripts (Python)
+        run: |
+          python3 scripts/verify_counter_x11.py 2>&1 | tee logs/verify_counter_x11.log
+          python3 scripts/verify_examples_x11.py 2>&1 | tee logs/verify_examples_x11.log
+          python3 scripts/verify_interact_x11.py 2>&1 | tee logs/verify_interact_x11.log
+          python3 scripts/verify_motion_routing_x11.py 2>&1 | tee logs/verify_motion_routing_x11.log
+          python3 scripts/verify_quick_open_x11.py 2>&1 | tee logs/verify_quick_open_x11.log
+          python3 scripts/verify_windows_x11.py 2>&1 | tee logs/verify_windows_x11.log
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-linux-x11
+          path: logs/
+          if-no-files-found: warn
+
+  linux-wayland:
+    name: linux wayland backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install sway, weston and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway weston wtype wl-clipboard \
+            libwayland-client0 libwayland-cursor0 libxkbcommon0 \
+            python3-pil \
+            mesa-vulkan-drivers libvulkan1 fonts-dejavu-core
+
+      - name: Find the lavapipe ICD and export it
+        run: |
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          if [ "${#icds[@]}" -eq 0 ]; then
+            echo "::error::no lavapipe ICD (lvp_icd*.json) under /usr/share/vulkan/icd.d"
+            exit 1
+          fi
+          echo "VK_ICD_FILENAMES=${icds[0]}" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+          # The runner user has no logind or seat. libseat's no-op backend
+          # lets headless sway and weston start without one.
+          echo "LIBSEAT_BACKEND=noop" >> "$GITHUB_ENV"
+
+      - name: Install Zig
+        run: |
+          # The official tarball first; PyPI's ziglang wheel if that host is blocked.
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          if curl --fail --location --silent --show-error "$url" -o "$RUNNER_TEMP/zig.tar.xz"; then
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+            echo "$RUNNER_TEMP/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          else
+            echo "ziglang.org not reachable; using the PyPI wheel"
+            python3 -m venv "$RUNNER_TEMP/zig-pypi"
+            "$RUNNER_TEMP/zig-pypi/bin/pip" install --quiet "ziglang==${ZIG_VERSION}"
+            echo "$RUNNER_TEMP/zig-pypi/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Check Zig version
+        run: |
+          zig version
+          test "$(zig version)" = "$ZIG_VERSION"
+
+      - name: Cache the Zig global package directory
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+
+      # The scripts start headless sway (verify_os_wayland.sh) or headless
+      # weston (verify_os_csd.sh) themselves, with the environment they
+      # expect, and unset WAYLAND_DISPLAY and SWAYSOCK first.
+      - name: verify_os_wayland.sh (headless sway)
+        run: |
+          mkdir -p logs
+          bash scripts/verify_os_wayland.sh 2>&1 | tee logs/verify_os_wayland.log
+
+      - name: verify_os_csd.sh (headless weston)
+        run: bash scripts/verify_os_csd.sh 2>&1 | tee logs/verify_os_csd.log
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-linux-wayland
+          path: logs/
+          if-no-files-found: warn

@@ -122,6 +122,39 @@ pub const TextField = struct {
         self.revision += 1;
     }
 
+    /// Take text the app set while someone edits: the caret, the other end of
+    /// the selection and text being composed stay with the characters they
+    /// were next to, wherever the change moved those.
+    /// OOM-atomic, as `setText`.
+    pub fn rebase(self: *TextField, next: []const u8) !void {
+        const old = self.buffer.items;
+        const shortest = @min(old.len, next.len);
+        var head: usize = 0;
+        while (head < shortest and old[head] == next[head]) head += 1;
+        var tail: usize = 0;
+        while (tail < shortest - head and old[old.len - 1 - tail] == next[next.len - 1 - tail]) tail += 1;
+        const caret = mapOffset(self.caret, old.len, next, head, tail);
+        const anchor = mapOffset(self.anchor, old.len, next, head, tail);
+        try self.buffer.ensureTotalCapacity(self.allocator, next.len);
+        self.buffer.clearRetainingCapacity();
+        self.buffer.appendSliceAssumeCapacity(next);
+        self.caret = caret;
+        self.anchor = anchor;
+        self.affinity = .downstream;
+        self.group = .none;
+        self.revision += 1;
+    }
+
+    /// Where offset `at` of the old text is in `next`, which shares its first
+    /// `head` and last `tail` bytes.
+    fn mapOffset(at: usize, old_len: usize, next: []const u8, head: usize, tail: usize) usize {
+        if (at <= head and !(at == old_len and tail == 0)) return at;
+        if (at >= old_len - tail) return next.len - (old_len - at);
+        var to = @min(at, next.len - tail);
+        while (to > 0 and to < next.len and next[to] & 0xc0 == 0x80) to -= 1;
+        return to;
+    }
+
     /// End the current undo group, so the next edit is a step of its own.
     /// Called on caret jumps, focus changes, pastes and commits.
     pub fn breakUndoGroup(self: *TextField) void {
@@ -720,6 +753,36 @@ test "text field deletes whole extended grapheme clusters and stays atomic on OO
         }
     };
     try Base.run();
+}
+
+test "text set under a composition keeps the caret by its neighbours" {
+    var f = TextField.init(std.testing.allocator);
+    defer f.deinit();
+    try f.setText("one three");
+    f.caret = 4;
+    f.anchor = 4;
+    try f.setPreedit("two");
+    // Text added before and after the caret.
+    try f.rebase("zero one three four");
+    try std.testing.expectEqualStrings("two", f.preeditText());
+    try std.testing.expect(f.composing);
+    try f.setText("one three");
+    f.caret = 4;
+    f.anchor = 0;
+    try f.rebase("(one three");
+    try std.testing.expectEqual(@as(usize, 5), f.caret);
+    // Text put in right at an end goes after it.
+    try std.testing.expectEqual(@as(usize, 0), f.anchor);
+    // The end stays the end, and a caret inside a change stays on a character.
+    f.caret = f.text().len;
+    f.anchor = f.caret;
+    try f.rebase("(ONE");
+    try std.testing.expectEqual(f.text().len, f.caret);
+    try f.setText("abc");
+    f.caret = 1;
+    f.anchor = 1;
+    try f.rebase("ééé");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(f.text()[0..f.caret]));
 }
 
 test "deleteSurrounding keeps the selection and whole characters" {

@@ -14,8 +14,8 @@ pub const SnapshotHit = struct {
 };
 
 fn isLayerVisible(snap: *const snapshot_mod.SceneSnapshot, layer: snapshot_mod.LayerState) bool {
-    if (!layer.alive or layer.opacity <= 0.001 or layer.width <= 0 or layer.height <= 0) return false;
-    if (layer.effect_id.isValid() and snap.effects.effectiveOpacity(layer.effect_id) <= 0.001) return false;
+    if (!layer.alive or (layer.pick_opacity orelse layer.opacity) <= 0.001 or layer.width <= 0 or layer.height <= 0) return false;
+    if (layer.effect_id.isValid() and snap.effects.effectivePickOpacity(layer.effect_id) <= 0.001) return false;
     return true;
 }
 
