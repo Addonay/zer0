@@ -5,6 +5,7 @@ agreed, what is written, what has been checked and what has not, what is still
 to write and how, and every trap found on the way. Someone with no other
 context should be able to pick the work up from here.
 
+- Part 0: where everything stands right now (read first)
 - Part A: the goal and what we agreed
 - Part B: where things stand
 - Part C: how the new widget layer works
@@ -14,6 +15,94 @@ context should be able to pick the work up from here.
 - Part G: how to work in this repo
 - Part H: the earlier plan from the `os-subsystem` branch, with its status
 - Part I: what the spec adds, and how the work is split (written 2026-12-30, later the same day)
+- Part J: what each unmerged branch holds, and how to merge them
+- Part K: problems the helpers reported, by area
+- Part L: the full list of next steps, in order
+
+---
+
+# Part 0: where everything stands right now
+
+Written 2026-12-30 around 05:30 UTC, when Don asked to stop and hand over.
+Parts A to I below are kept as they were and are still true unless this part
+or parts J to L say otherwise.
+
+## 0.1 The short version
+
+- `main` (pushed) has the os-subsystem work, Don's widget layer, the spec
+  folded in (Part I and `docs/spec-audit.md`), and **wave 1** of the "write
+  the whole library" push: the test harness, desktop services, multi-line text
+  and rich text, and motion. 609 library tests pass on `main`, plus
+  `check`, `test-hmr` (4/4), `test-contracts` (12/12) and `test-goldens` (3/3).
+- **Wave 2 is written but not merged.** Five branches are pushed to
+  `origin`, each a clean set of commits on top of `main` at `778cf58`:
+  `w5-layout`, `w6-drawing`, `w7-app`, `w8-a11y`, `w9-widgets`. About 22,000
+  lines added in total. Part J says what each holds and how to merge them.
+- I was stopped while merging wave 2, before any of it reached `main`.
+  Nothing half-merged was committed.
+- Nothing has been released and nothing has been optimised. The big test pass
+  (Part E) has not run on the combined code.
+
+## 0.2 Where each piece of the plan stands
+
+| Plan item | What it is | State |
+|---|---|---|
+| D.1 | `zer0.testing` harness | **On main** (`src/testing.zig`) |
+| D.2 | Multi-line editor, rich text, selectable labels | **On main** |
+| D.3 | Grid, scrollbars, smooth wheel, sticky headers | Written, branch `w5-layout` |
+| D.4 | Exit and layout animations, stagger, keyframes | **On main** (`src/app/motion_host.zig`) |
+| D.5 commands, forms, settings, undo | | Written, branch `w7-app` |
+| D.5 drag and drop, table columns, multi-select, theme tokens, `setOpen` | | Written, branch `w9-widgets` (`setOpen` for every widget is on main) |
+| D.5 images | | Written, branch `w6-drawing` |
+| D.5 promote or delete `src/experimental` | | Done across `w5`, `w7`, `w9` (motion files on main) |
+| D.6 | Desktop services (file dialogs, open, notifications, inhibit) | **On main** |
+| D.7 | Accessibility | Written, branch `w8-a11y` |
+| D.8 | Known bugs | Items 1, 3, 4, 5, 6 in `w8-a11y`; item 2 on main; item 7 (`zig fmt`) open |
+| D.9 | README, BACKENDS.md, widgets example, guide | Widgets example on main; README and guide open |
+| E | The big test pass | Not started |
+| F | Optimisation | Not started |
+| I.1 to I.7 | Motion from the spec | **On main** |
+| I.8 to I.12 | Input, lists, container queries, right to left | `w5-layout` |
+| I.13 to I.17 | Canvas v2, gradients, shadows, tilt, materials, image limits | `w6-drawing` |
+| I.18, I.19 | Caret blink, affinity, OpenType features | **On main** |
+| I.20 to I.25 | Effects, transactions, owners, resources, cancellable work, one graph, diagnostics | `w7-app` |
+| I.26 to I.28 | Theme, new widgets, window chrome | `w9-widgets` |
+| I.29 | Device-loss recovery | `w8-a11y` |
+| I.30 | Contracts step, pixel goldens, fault suite | Contracts and goldens on main; fault suite in `w8-a11y` |
+| I.31 | Inspector, pause and step, `--profile` | `w8-a11y` |
+| I.32 | Showcases | Gallery of 7,300 items in `w9-widgets`; motion lab on main; document editor open |
+| M1 (Part H) | Version 0.7.0, changelog, tag, release | Open |
+| M7 (Part H) | CI | Open |
+| M6 (Part H) | Windows and macOS | Out of scope for now |
+
+## 0.3 What was asked for in this round, in Don's words, and the order
+
+Don, Dec 30: go back to zer0, read the plan and the spec, fold the spec in,
+then "write all the code up front, then all the code, all the tests,
+everything that's needed for the whole UI library to be complete. That's
+including the windows, the widgets, everything", push to `main`, then run the
+tests, checks and verifiers, debug, push again and release, then an
+optimisation pass and an optimised release. Use subagents.
+
+So the remaining order is: merge wave 2 (Part J), write what is still missing
+(Part L.2), push, Part E, fix, push, release `v0.7.0`, Part F, release
+`v0.8.0`.
+
+## 0.4 How the work was done, so the same way can continue
+
+- Each stream was written by a helper in its own git worktree and branch,
+  four or five at a time, with a shared brief. The streams and what they
+  cover are in the table in I.3 (W1 to W8) plus W9 for widgets, theme and
+  window chrome (split out of W7 because W7 was too big).
+- Each stream used its own range of property tag numbers in
+  `src/ui/props.zig` so merges do not collide: W3 160 to 162, W4 300 to 320,
+  W5 400 to 449, W6 450 to 499, W7 500 to 549, W8 550 to 599, W9 600 to 649.
+- Each kept `zig build test-lib` and `zig build check` green at every commit.
+- Wave 1 merged with only small conflicts (lists of examples in `build.zig`,
+  test imports in `src/root.zig`, and adjacent additions in `runtime.zig`,
+  `scene_prep.zig`, `ui_handle.zig`, `widget_host.zig`, `view.zig`,
+  `props.zig`). Nearly all were "keep both sides".
+
 
 ---
 
@@ -1209,3 +1298,334 @@ command.
 5. M5 and M4 together (many small items).
 6. M6 (Windows, then macOS).
 7. M8 (benchmarks).
+
+---
+
+# Part J: what each unmerged branch holds, and how to merge them
+
+All five branches are pushed to `origin` and start from `main` at `778cf58`.
+Each one passed `zig build test-lib` and `zig build check` at every commit on
+its own. None of them has been merged with the others yet, so the combination
+is untested.
+
+## J.1 `w5-layout`: input, layout and lists (D.3, I.8 to I.12)
+
+10 commits, about 4,400 lines added.
+
+- **Grid layout**: `View.grid` with px, fr, auto, minmax and repeat tracks,
+  placement and spans (`src/ui/grid.zig`, passed through
+  `src/ui/zafi_bridge.zig`).
+- **Scrollbars you can drag**, track paging, auto-hide, paging keys, smooth
+  wheel scrolling and touch scrolling (`src/app/scrollbars.zig`,
+  `src/app/input_host.zig`).
+- **Sticky children**: `ContainerOptions.sticky` keeps a header at the top of
+  its scroll area (`src/app/sticky.zig`).
+- **Per-node pointer and key handlers** with capture, stop and prevent, and
+  hover picked again when content moves under a still pointer
+  (`src/ui/node_input.zig`, `src/app/input_host.zig`).
+- **Virtual list v2**: measured rows, kept scroll anchor, `follow_end`,
+  visible-range callback, set size for screen readers, `scrollToIndex`
+  (`src/app/virtual_host.zig`).
+- **`View.virtualGrid`**: a two-way scrolling grid that builds only the cells
+  near the view (promoted from `src/experimental/ui/virtual_grid.zig`).
+- **`View.adaptive`**: container queries with hysteresis (`src/app/adaptive.zig`).
+- **Right to left**: window direction (`setDirection`), mirrored arrow keys
+  and pointing glyphs.
+- **Keyboard context menus** (Menu key, Shift+F10), link and text cursors,
+  auto-scroll while dragging out of a text area or list.
+- Tests: `src/tests/layout.zig` (about 935 lines). Gallery additions in
+  `examples/widgets.zig`.
+
+## J.2 `w6-drawing`: drawing and images (D.5 images, I.13 to I.17)
+
+8 commits, about 5,000 lines added.
+
+- **Renderer**: rotated and tilted shapes are drawn in their own frame (they
+  used to be drawn as their upright bounding box); glyph strokes are rotated
+  bars again instead of rows of dots (`src/renderer/gpu_renderer.zig`,
+  `src/renderer/shaders/ui.zig`).
+- **Images**: `View.image(key, source, opts)` with decoding in the
+  background and a per-window cache (`src/app/image_cache.zig`,
+  `src/ui/image_source.zig`). Pictures loaded before the swapchain exists
+  are uploaded for its colour space.
+- **Drawing**: multi-stop and conic gradients, layered and inset shadows,
+  squircle corners, perspective tilt.
+- **Canvas v2**: paths, gradient paints, strokes with caps, joins and dashes,
+  images, text, transforms, clips and hit shapes (`src/ui/custom_paint.zig`,
+  `src/app/canvas_host.zig`, `src/scene/path.zig`).
+- **Custom shader materials** from the view: `registerMaterial` and
+  `View.material` (`src/app/materials.zig`).
+- `examples/drawing.zig`, and seven new goldens: canvas, fills, glass,
+  images, foil material, rotated shapes, tilt. Tests in
+  `src/tests/drawing.zig`, `drawing_goldens.zig` and `images.zig`.
+
+## J.3 `w7-app`: authoring, state and async (D.5, I.20 to I.25)
+
+12 commits, about 4,700 lines added and 1,700 removed (experimental code
+promoted or replaced).
+
+- **App hooks run as one transaction**, and effects run after commit.
+- **Owners**: `View.owner`, `View.component`, `remember` and mount hooks
+  (`src/ui/owner.zig`).
+- **Cancellable background work**: `Ui.spawn`, `Task.checkpoint`,
+  latest-wins keys, `cancel`, `cancelKey`, `isRunning`
+  (`src/reactive/task.zig`).
+- **Declarative resources per mount**: `Owner.resource` and `View.resource`.
+- **One reactive graph per `Application`**, so a cell can feed two windows.
+- **Readable diagnostics** for failed builds, and `zer0.debug.rebuilds`
+  (`src/app/debug.zig`).
+- **Commands** with shortcuts, command menu items and a command palette
+  (`src/ui/commands.zig`).
+- **Forms**: `reactive/form.zig` promoted, plus `Form(Values)`.
+- **Settings**: loaded from the XDG config directory, saved after a pause
+  (`src/app/settings.zig`).
+- **Undo history** for app state with Ctrl+Z and Ctrl+Shift+Z commands.
+- `src/experimental/reactive/` gone through: what is good is promoted, what
+  is replaced is deleted.
+- Tests: `src/tests/authoring.zig` (about 880 lines).
+
+## J.4 `w8-a11y`: accessibility, bugs, runtime, tooling (D.7, D.8, I.29 to I.31)
+
+10 commits, about 3,600 lines added. **This helper was stopped by Don's stop
+before it sent its final report**, so its last checks (the desktop scripts at
+the end of its brief) may not have run. Its commits are clean.
+
+- **Accessibility**: relations (labelled-by, described-by), set positions,
+  live regions and announcements, active descendant, bounds that include
+  scrolling, text requests; AT-SPI EditableText, Selection, Table, TableCell
+  and Collection (`src/os/linux/atspi.zig`, `src/app/access_host.zig`,
+  `src/ui/accessibility_bridge.zig`). The check script covers windows, title
+  changes, X11 screen coordinates, relations, editing, tables, selection and
+  collection.
+- **Bugs**: Wayland lays a window out once at the right scale on fractional
+  outputs (D.8.1); Escape after a cancelled X11 drag (D.8.3); `test-vulkan`
+  finds fonts where the text system looks (D.8.6); window title check (D.8.4).
+- **Hot reload**: `onStart` and `onOsEvent` for guests; `Ui`, `TimerId` and
+  `Application` stand-ins (B.4 item 11).
+- **Device-loss recovery**: rebuild device, swapchain, pipelines, atlas and
+  textures, keep app state (`src/app/device_host.zig`).
+- **Inspector overlay** with pause and step, and `--profile` per-frame
+  timings (`src/app/inspector_host.zig`, `src/app/profile.zig`). This is the
+  F.1 profile flag that Part F depends on.
+- **Fault suite**: windows closed, input and background work in random
+  orders (`src/tests/faults.zig`).
+
+## J.5 `w9-widgets`: widgets, theme and window chrome (I.26 to I.28, I.32)
+
+12 commits, about 4,700 lines added and 2,000 removed.
+
+- **New widgets**: toggle button, radio group with one tab stop, banner,
+  avatar, card, empty state, breadcrumb, pagination, stepper, progress ring,
+  sheet, range slider with two thumbs, tab lists sharing one tab stop.
+- **Behaviour**: toasts hold their time while hovered or focused and take a
+  second button; dialog focus options; combobox highlight kept apart from
+  the choice; submenu aim (safe triangle).
+- **Tables and lists**: several rows at once (Ctrl and Shift) in lists, trees
+  and tables; resizable and reorderable table columns; striped rows with
+  their own colour.
+- **Drag and drop inside a window**: drop zones, a drop line, keys.
+- **Theme**: an app's own tokens (`defineTokens`, `token`), metrics that
+  widgets read, density, high contrast, solid surfaces instead of glass
+  (reduced transparency), text scale (`src/app/theme_host.zig`,
+  `src/ui/style_tokens.zig`).
+- **Window chrome from the view**: drag regions, title-bar controls, resize
+  edges; `examples/titlebar.zig` rewritten to use it.
+- `src/experimental/ui/`: the widget models the built-in widgets replace are
+  deleted (menu, tooltip, toast, tree, table, tabs, dialog, control state).
+- **`examples/gallery.zig`**: 7,300 pictures in a virtual list, with search,
+  a shape filter, Ctrl and Shift choice and a details sheet. It is also a
+  benchmark workload for Part F.
+- Tests: `src/tests/w9_widgets.zig` (about 1,240 lines).
+
+## J.6 How to merge them
+
+Merge in this order, running `zig build test-lib` and `zig build check`
+after each:
+
+1. `w7-app` first. It touches the runtime's action and build paths, which
+   the others build on, and removes experimental files.
+2. `w5-layout`. It touches input and layout paths in `runtime.zig`,
+   `scene_prep.zig`, `view.zig` and `widgets.zig`.
+3. `w9-widgets`. Largest overlap with `w5` in `widgets.zig`,
+   `widget_host.zig` and `examples/widgets.zig`; both add to the gallery and
+   to `testBuild`.
+4. `w6-drawing`. Overlaps mostly in `scene_prep.zig` and the renderer.
+5. `w8-a11y` last. Touches `atspi.zig`, `application.zig` and the hot-reload
+   files that `w7` also touched (`src/guest_root.zig`).
+
+What to expect:
+
+- **`build.zig`**: lists of examples and test steps. Keep every entry.
+- **`src/root.zig`**: test imports. Keep every line.
+- **`src/ui/props.zig`**: no number clashes, because each stream used its
+  own range (see 0.4). Keep both sides. The `dirtyMask` switch may need
+  both sides' cases.
+- **`src/ui/view.zig`**: new fields in `ContainerOptions`, `LabelOptions` and
+  `InteractiveActions` from several branches. Keep all fields; where two
+  branches each added a line at the end of the same function, keep both
+  lines in that function.
+- **`src/app/runtime.zig`**: new fields, init and deinit lines, calls in
+  `prepareFrame`, `handlePointer` and `handleKey`. Watch the pointer and
+  wheel paths: `w5` adds per-node handlers and scrollbars, `w4` (on main)
+  added drag and kinetic scrolling, `w3` (on main) added text-area wheel
+  scrolling. The order that works: text area first, then per-node handlers
+  that stop propagation, then motion (drag and kinetic), then scrollbars,
+  then the scroll chain.
+- **`src/ui/widgets.zig` and `examples/widgets.zig`**: `w5` and `w9` both add
+  sections. Keep both.
+- **`src/experimental/root.zig`**: `w5`, `w7` and `w9` each remove exports.
+  Remove all the ones any branch removed.
+- **`src/guest_root.zig`**: `w7` and `w8` both add stand-ins. Keep both.
+- After each merge, also run `zig build test-hmr` and, with
+  `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`,
+  `zig build test-goldens`. If a golden changes because another branch
+  changed the renderer (`w6`), look at the `.diff.png` before rewriting it.
+
+When wave 1 merged, `ui_handle.zig` needed a closing brace put back by hand
+after a "keep both" (a function's tail was in the common part). Look for that
+kind of break first when a merge fails to compile.
+
+---
+
+# Part K: problems the helpers reported, by area
+
+Collected from the wave 1 reports in full. The wave 2 helpers (`w5`, `w6`,
+`w7`, `w9`) finished, but their reports were not folded in before the stop,
+and `w8` was stopped before reporting; read each branch's commit messages and
+tests for its details.
+
+## K.1 Text (on main)
+
+- Variable font axes: only `wght`, `ital` and `slnt` reach the font (cozmic
+  exposes no other axes). Other axes are accepted and do nothing.
+- Rich labels are re-shaped on every update (`configMatches` gives up on
+  styled runs). For Part F.
+- Not done: auto-scroll while dragging outside a text area (done in `w5`),
+  link cursor (done in `w5`), multi-line state for screen readers (done in
+  `w8`), re-basing the input-method composition when the text changes under
+  it.
+- During composition the caret sits at the end of the composed text; the
+  input method's own cursor inside it is ignored.
+- Selectable labels and link paragraphs take presses, so a click on them no
+  longer reaches a clickable row around them.
+- `textField` now turns pasted line breaks into spaces.
+- The X11 primary selection was not checked with xclip.
+
+## K.2 Motion (on main)
+
+- Keyframes work in timeline steps only, not in enter or exit (properties
+  cannot hold slices).
+- Kinetic scrolling only for touchpad finger scrolls that end with a stop
+  event. Whether X11 and Wayland report the finger source on real hardware is
+  unchecked. Smooth wheel scrolling and touch drag are in `w5`.
+- Shared elements fly only when the old node goes away in the same build the
+  new one appears; the offset maths assumes ancestors only translate; the old
+  node is a picture, not live; it draws above popups while flying.
+- Exits: canvas paths are not replayed; glyphs reuse atlas positions, so an
+  atlas eviction during an exit could garble text; a child leaving alone is
+  drawn over its parent's later children; the modal scrim disappears at once.
+- Layout glides compare parent-relative rectangles; scaling stretches text;
+  size animation only for pixel sizes.
+- Drag: at most 8 stops; release with no stops clamps without inertia.
+- Speed (Part F): exit and shared paint is copied every frame, track lookups
+  are linear, a pending `Ui.animate` sends every node through `nodeBegin`.
+
+## K.3 Desktop services (on main)
+
+- No fallback for opening links without a portal (no `xdg-open` spawn). That
+  is a decision for Don: spawning a process from the library or not.
+- Wayland idle inhibitor checked at the protocol level only.
+- `XScreenSaverSuspend` is called but its effect cannot be checked here.
+- Nothing tested against a real xdg-desktop-portal, GNOME or KDE; only a fake
+  desktop built on our own D-Bus server code (`scripts/verify_os_portal.sh`,
+  52 checks).
+- `Inhibit.sleep`, not `suspend` (a reserved word in Zig 0.17).
+- A link's url is stored as its tooltip, as GTK does; a later `tip()` on the
+  same link replaces it.
+- The X11 C test helper needs `Xfixes.h` and the `libXfixes.so` link, which
+  this container lacks; the helper ran with `CPATH` pointed at the headers in
+  `zig-pkg/wio_unix_headers…/include` and `LIBRARY_PATH` at a temporary
+  symlink.
+
+## K.4 Harness and widgets (on main)
+
+- Twelve widget and runtime bugs were found by the new tests and fixed
+  (glyph slices on the stack, slanted strokes, menus ignoring input for
+  110 ms during their fade-in, timers firing a frame late, autocomplete field
+  press, table keys past the built rows, `setOpen` for context menus, table
+  selection not shown, the reconciler dropping reaction properties, header
+  alignment, narrow select lists, the date picker focusing the wrong button).
+- The fix for menus ignoring input starts the enter fade at 1% opacity. The
+  cleaner fix is picking that ignores enter fades (`src/scene/picking.zig`).
+- Goldens depend on the machine's fonts.
+- Wheel scrolling under Xvfb with xdotool did not scroll; harness scrolling
+  works.
+- A 1180×1640 window rendered only about 1390 tall on Xvfb; not looked into.
+- The harness has no helpers for clipboard, input methods or drops; use
+  `h.rt` directly.
+
+## K.5 Environment
+
+- `zig build test-vulkan` failed at milestone C because the probe hard-codes
+  Fedora font paths; fixed in `w8`.
+- Zig 0.17.1 comes from the PyPI wheel in this container; deps from
+  `zig fetch <dir>` (see H 1.4).
+
+---
+
+# Part L: the full list of next steps, in order
+
+## L.1 Merge wave 2
+
+Part J.6. Then push `main`.
+
+## L.2 Still to write after the merge
+
+These were in the plan or the spec and no stream covered them, or a stream
+left them out:
+
+1. README: still mentions wio and "six examples", and names a hook
+   `onNativeEvent` that is now `onOsEvent`. Rewrite it around `zer0.os`,
+   `View`, the widgets, `zer0.Ui` and `zer0.testing`.
+2. `src/os/BACKENDS.md`: check that everything added since (services,
+   inhibit, export handles, activation, screen origin, first scale) is in the
+   contract.
+3. A guide in `docs/`: a first app, state, layout, styling, menus and
+   dialogs, background work, testing an app.
+4. A document editor showcase (spec 32, I.32): 10,000 lines, mixed scripts,
+   driven by the harness. It is also a Part F workload.
+5. Enter and exit keyframes (K.2).
+6. Picking that ignores enter fades, then drop the 1% workaround (K.4).
+7. Re-base input-method composition when text changes under it (K.1).
+8. `xdg-open` fallback, if Don wants one (K.3).
+9. CI (Part H, M7): `.github/workflows/ci.yml` with the jobs listed there,
+   plus `test-contracts` and `test-goldens` with lavapipe.
+10. `zig fmt` over the whole tree, in a commit of its own, after everything
+    else is merged (D.8 item 7).
+
+## L.3 Push, then the big test pass
+
+Part E in full, on the merged code:
+
+- Look at `examples/widgets.zig`, `drawing.zig`, `gallery.zig`,
+  `motion-lab.zig`, `desktop.zig`, `titlebar.zig`, `editor.zig` and the rest,
+  in dark and light, at scale 1, 1.5 and 2, and at a small window size.
+- Every desktop suite: `verify_os_x11.sh`, `verify_os_wayland.sh`,
+  `verify_os_dbus.sh`, `verify_os_portal.sh`, `verify_os_csd.sh`,
+  `verify_os_a11y.sh`, and the Python ones (counter, interact, quick open,
+  motion routing, examples, windows), plus `test-hmr`, `test-goldens`,
+  `test-contracts`, `test-platform`, `test-vulkan`.
+- The rule from E.4: find the cause of a flaky check; do not rerun until
+  green.
+- Then fix, push, and release `v0.7.0` (Part H, M1: version in
+  `build.zig.zon`, `CHANGELOG.md`, tag, GitHub release).
+
+## L.4 Optimise, then release again
+
+Part F, with the `--profile` flag from `w8` and the workloads listed at the
+end of `docs/spec-audit.md` (quiescent window, warm scrolling with no
+allocations, 7,300-item gallery, 10,000-line document, 13,000-item grid,
+200 moving cards, 120 Hz frame budget, start-up under 75 ms, a minimal app
+under 2 MiB). The slow spots each stream already knows about are in K and in
+F.2 to F.10. Measure, change one thing, measure again. Then release `v0.8.0`
+with the numbers in `docs/benchmarks.md`.
