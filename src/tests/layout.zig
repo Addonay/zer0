@@ -762,3 +762,65 @@ test "an adaptive container picks its layout by the width it gets, with hysteres
     try h.frame();
     try expectEqual(builds, h.app().builds);
 }
+
+// ---- right to left ----
+
+const Rtl = struct {
+    pub const Action = union(enum) { none };
+    pub const direction = .rtl;
+
+    pub fn init(_: *reactive.Graph) !Rtl {
+        return .{};
+    }
+
+    pub fn view(_: *Rtl, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var row = try root.row(.row, .{ .gap = 10 });
+        try row.button(.first, .{ .label = "One", .width = .{ .px = 60 } });
+        try row.button(.second, .{ .label = "Two", .width = .{ .px = 60 } });
+        var ltr = try root.row(.ltr, .{ .gap = 10, .direction = .ltr });
+        try ltr.button(.first, .{ .label = "One", .width = .{ .px = 60 } });
+        try ltr.button(.second, .{ .label = "Two", .width = .{ .px = 60 } });
+        var g = try root.grid(.g, .{ .columns = .{ .tracks = &.{ .px(50), .px(80) } }, .container = .{ .width = .{ .px = 130 } } });
+        _ = try g.panel(.c1, .{ .height = .{ .px = 20 } });
+        _ = try g.panel(.c2, .{ .height = .{ .px = 20 } });
+        var tabs = try root.tabs(.tabs, .{});
+        try tabs.tab(.t0, .{ .label = "A" });
+        try tabs.tab(.t1, .{ .label = "B" });
+        try tabs.tab(.t2, .{ .label = "C" });
+    }
+
+    pub fn onAction(_: *Rtl, _: Action) !void {}
+};
+
+test "right to left mirrors rows, grids and arrow keys, and a subtree can go back" {
+    var h = try testing.Harness(Rtl).init(a, io, .init(400, 300));
+    defer h.deinit();
+    const one = try h.rectOf(.{ .row, .first });
+    const two = try h.rectOf(.{ .row, .second });
+    // The first child starts at the right edge.
+    try expectApprox(@as(f32, 400), one.origin.x + one.size.width, 0.5);
+    try expectApprox(one.origin.x - 10 - 60, two.origin.x, 0.5);
+    // A subtree that asks for left to right gets it.
+    const l1 = try h.rectOf(.{ .ltr, .first });
+    const l2 = try h.rectOf(.{ .ltr, .second });
+    try expect(l1.origin.x < l2.origin.x);
+    // The first grid column is the right one.
+    const c1 = try h.rectOf(.{ .g, .c1 });
+    const c2 = try h.rectOf(.{ .g, .c2 });
+    try expectApprox(@as(f32, 50), c1.size.width, 0.5);
+    try expect(c1.origin.x > c2.origin.x);
+
+    // Left goes to what comes next on screen: the next tab.
+    try h.click(.t0);
+    try h.key(.arrow_left, .{});
+    try h.expectFocused(.t1);
+    try h.key(.arrow_right, .{});
+    try h.expectFocused(.t0);
+
+    // Back to left to right for the whole window.
+    h.handle().setDirection(.ltr);
+    try h.frame();
+    try h.frame();
+    try expect((try h.rectOf(.{ .row, .first })).origin.x < (try h.rectOf(.{ .row, .second })).origin.x);
+}

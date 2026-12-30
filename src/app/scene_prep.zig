@@ -793,6 +793,24 @@ pub fn emitTree(
 /// The renderer draws a rounded rectangle under rotation as its upright
 /// bounding box, so slanted strokes are laid down as a row of overlapping
 /// dots instead of one rotated bar.
+fn isDirectional(g: ui.widget.Glyph) bool {
+    return switch (g) {
+        .chevron_left, .chevron_right, .arrow_left, .arrow_right => true,
+        else => false,
+    };
+}
+
+/// The glyph pointing the other way across.
+pub fn mirrored(g: ui.widget.Glyph) ui.widget.Glyph {
+    return switch (g) {
+        .chevron_left => .chevron_right,
+        .chevron_right => .chevron_left,
+        .arrow_left => .arrow_right,
+        .arrow_right => .arrow_left,
+        else => g,
+    };
+}
+
 pub fn emitGlyph(
     snap: *scene.snapshot.SceneSnapshot,
     g: ui.widget.Glyph,
@@ -1627,7 +1645,9 @@ fn emitTreeWithTheme(
         const col = if (kind == .icon and !has_explicit_fg and !hn.isEnabled()) palette.text_disabled else fg_col;
         if (g == .spinner and !ec.reduce_motion) ec.looks.moving = true;
         const turn: f32 = if (g == .spinner and !ec.reduce_motion) @floatFromInt(@mod(@divFloor(ec.now_ns, 90 * std.time.ns_per_ms), 8)) else 0;
-        try emitGlyph(snap, g, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
+        // Pointing glyphs point the other way where things run right to left.
+        const shown = if (isDirectional(g) and ec.tree.isRtlAt(mount)) mirrored(g) else g;
+        try emitGlyph(snap, shown, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
     }
 
     if (kind == .input and ec.fields.getConst(mount) != null and ec.fields.getConst(mount).?.isMultiline()) {

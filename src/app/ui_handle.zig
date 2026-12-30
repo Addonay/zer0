@@ -57,6 +57,7 @@ pub const Command = union(enum) {
     reveal: ui.Key,
     scroll: struct { key: ui.Key, x: ?f32, y: ?f32 },
     scroll_to_index: struct { key: ui.Key, index: usize, alignment: ui.virtual_list.ScrollAlign },
+    direction: ui.props.Direction,
     set_text: struct { key: ui.Key, text: []u8 },
     select: struct { key: ui.Key, start: usize, end: usize },
     timer: struct { id: TimerId, delay_ns: u64, repeat: bool, action: []u8 },
@@ -268,6 +269,12 @@ pub fn Ui(comptime Action: type) type {
         /// there. Rows not built yet are found by their (estimated) heights.
         pub fn scrollToIndex(self: Self, key: anytype, index: usize, alignment: ui.virtual_list.ScrollAlign) void {
             self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .scroll_to_index = .{ .key = k, .index = index, .alignment = alignment } } else |e| e);
+        }
+
+        /// Lay the window out right to left (`.rtl`) or left to right, for
+        /// everything without a `direction` of its own: when the language changes.
+        pub fn setDirection(self: Self, dir: ui.props.Direction) void {
+            self.core.push(.{ .direction = dir });
         }
 
         /// Replace the text in a field. The user can undo it. The field's

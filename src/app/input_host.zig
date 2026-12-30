@@ -791,6 +791,24 @@ pub const InputHost = struct {
         return prevent;
     }
 
+    // ---- right to left ----
+
+    /// The key as widgets should take it: in a widget that runs right to
+    /// left, Left and Right swap, so Right still moves toward what comes next
+    /// on screen. Text fields keep the keys as pressed.
+    pub fn mirrorKey(self: *const InputHost, rt: anytype, ev: ui.input_router.KeyEvent) ui.input_router.KeyEvent {
+        _ = self;
+        if (ev.code != .arrow_left and ev.code != .arrow_right) return ev;
+        const f = rt.host.focus.current();
+        if (!f.isValid()) return ev;
+        const hn = rt.host.tree.resolveConst(f) orelse return ev;
+        // A slider's track is not mirrored, so its keys are not either.
+        if (hn.kindId() == .input or hn.kindId() == .slider or !rt.host.tree.isRtlAt(f)) return ev;
+        var out = ev;
+        out.code = if (ev.code == .arrow_left) .arrow_right else .arrow_left;
+        return out;
+    }
+
     // ---- picking again ----
 
     /// When a new frame showed since the pointer last picked, and what is

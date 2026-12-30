@@ -323,6 +323,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.input_host = input_host_mod.InputHost.init(allocator);
             errdefer self.input_host.deinit();
             if (@hasDecl(App, "smooth_wheel")) self.input_host.smooth_default = App.smooth_wheel;
+            // `pub const direction = .rtl;` lays out the whole window right to left.
+            if (@hasDecl(App, "direction")) self.host.tree.setDefaultRtl(@as(ui.props.Direction, App.direction) == .rtl);
 
             self.loadDefaultFonts();
             self.app = if (@hasDecl(App, "initWith"))
@@ -1325,6 +1327,14 @@ pub fn UiRuntime(comptime App: type) type {
                 virtual_host_mod.noteAnchor(&self.virtual_host, vl, scroll_y, max_s, insets.top);
                 try virtual_host_mod.tellVisible(self, vl, scroll_y, inner_h, insets.top);
             }
+        }
+
+        /// Lay out the window right to left or left to right, for nodes with
+        /// no `direction` of their own up the tree. Everything that follows it
+        /// is laid out and shaped again.
+        pub fn setDefaultDirection(self: *Self, dir: ui.props.Direction) void {
+            self.host.tree.setDefaultRtl(dir == .rtl);
+            self.needs_paint = true;
         }
 
         /// Scroll a list that builds only what is in sight so that row
@@ -2330,7 +2340,10 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
+        pub fn handleKey(self: *Self, raw: ui.input_router.KeyEvent) !void {
+            // Left and Right follow the way the focused widget runs; nodes'
+            // own handlers and text get the keys as pressed.
+            const ev = self.input_host.mirrorKey(self, raw);
             if (ev.down) {
                 self.last_input_key = true;
                 if (self.tip.visible) {
@@ -2338,10 +2351,10 @@ pub fn UiRuntime(comptime App: type) type {
                     if (ev.code == .escape) return;
                 }
                 // The focused node's own key handlers come before the library's.
-                if (!self.isComposing() and try self.input_host.nodeKey(self, ev)) return;
+                if (!self.isComposing() and try self.input_host.nodeKey(self, raw)) return;
                 // Arrow keys move a focused `drag` node between its stops.
                 if (!self.isComposing() and try self.motion_host.handleKey(self, ev)) return;
-            } else if (!self.isComposing() and try self.input_host.nodeKey(self, ev)) return;
+            } else if (!self.isComposing() and try self.input_host.nodeKey(self, raw)) return;
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
                     if (try self.app.onKeyEvent(ev)) {
