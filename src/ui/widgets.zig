@@ -1873,8 +1873,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             w.setRole(.toggle_button);
             nodeOf(self, w.parent_index).checked = opts.pressed;
             const ink: Input(Rgba) = .theme(if (!on) .disabled else if (opts.pressed) .accent else .foreground);
-            if (opts.glyph) |g| try w.glyph(.glyph, g, .{ .color = ink });
-            if (opts.label.len > 0) try w.label(.text, opts.label, .{ .color = ink, .pointer_transparent = true, .overflow = .ellipsis });
+            var face = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
+            if (opts.glyph) |g| try face.glyph(.glyph, g, .{ .color = ink });
+            if (opts.label.len > 0) try face.label(.text, opts.label, .{ .color = ink, .pointer_transparent = true, .overflow = .ellipsis });
         }
 
         /// Options of which one is chosen. Tab reaches the group once; the arrow
@@ -1909,8 +1910,11 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             var texts = try box.column(.texts, .{ .gap = 2, .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 } });
             try texts.label(.title, opts.title, .{ .font_size = 14, .weight = 600, .wrap = .word });
             if (opts.body.len > 0) try texts.label(.body, opts.body, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
-            if (opts.action_label.len > 0) try box.button(.act, .{ .label = opts.action_label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = opts.action });
-            if (opts.dismiss) |d| try box.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28, .activate = d });
+            // The buttons keep their size; the text wraps instead.
+            var end = try box.row(.end, .{ .gap = 4, .align_items = .center, .flex_shrink = 0 });
+            end.setRole(.none);
+            if (opts.action_label.len > 0) try end.button(.act, .{ .label = opts.action_label, .variant = .quiet, .height = .{ .px = 30 }, .font_size = 13, .activate = opts.action });
+            if (opts.dismiss) |d| try end.iconButton(.close, .{ .glyph = .close, .accessible_name = "Close", .size = 28, .activate = d });
         }
 
         /// A round picture of a person, or their initials.

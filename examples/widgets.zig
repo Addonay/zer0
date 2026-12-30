@@ -64,6 +64,18 @@ pub const Gallery = struct {
         paste,
         theme,
         link,
+        bold,
+        pick_align: usize,
+        price: zer0.ui.widgets.Range,
+        hide_banner,
+        page: usize,
+        step: usize,
+        tab: usize,
+        details,
+        close_details,
+        moved: zer0.ui.widgets.DropMove,
+        chose: zer0.ui.widgets.SelectEvent,
+        density: usize,
     };
 
     handle: ?zer0.Ui(Action) = null,
@@ -95,9 +107,22 @@ pub const Gallery = struct {
     asking: bool = false,
     deleted: u32 = 0,
     status: []const u8 = "Ready",
+    bold: bool = false,
+    alignment: ?usize = 0,
+    price: zer0.ui.widgets.Range = .{ .low = 20, .high = 80 },
+    banner: bool = true,
+    page: usize = 3,
+    step: usize = 1,
+    tab: usize = 0,
+    details: bool = false,
+    lanes: [2][4]u8 = .{ .{ 'A', 'B', 'C', 0 }, .{ 'D', 0, 0, 0 } },
+    lane_len: [2]usize = .{ 3, 1 },
+    chosen: zer0.ui.widgets.Selection = .{},
+    allocator: std.mem.Allocator = undefined,
+    density: usize = 1,
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, options: Options) !Gallery {
-        var g: Gallery = .{ .options = options, .version = try .create(graph, 0), .dark = !options.light };
+    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, options: Options) !Gallery {
+        var g: Gallery = .{ .options = options, .version = try .create(graph, 0), .dark = !options.light, .allocator = allocator };
         g.filterCities();
         return g;
     }
@@ -189,8 +214,40 @@ pub const Gallery = struct {
             .paste => self.status = "Pasted",
             .theme => self.dark = !self.dark,
             .link => self.status = "Link followed",
+            .bold => self.bold = !self.bold,
+            .pick_align => |i| self.alignment = i,
+            .price => |r| self.price = r,
+            .hide_banner => self.banner = false,
+            .page => |p| self.page = p,
+            .step => |st| self.step = st,
+            .tab => |t| self.tab = t,
+            .details => self.details = true,
+            .close_details => self.details = false,
+            .moved => |m| self.moveCard(m),
+            .chose => |e| try self.chosen.apply(self.allocator, e, files.len),
+            .density => |d| {
+                self.density = d;
+                if (self.handle) |h| h.setDensity(@enumFromInt(d));
+            },
         }
         try self.version.set(try self.version.get() +% 1);
+    }
+
+    pub fn deinit(self: *Gallery) void {
+        self.chosen.deinit(self.allocator);
+    }
+
+    /// Take a card out of its lane and put it into the other, or back.
+    fn moveCard(self: *Gallery, m: zer0.ui.widgets.DropMove) void {
+        const from = &self.lanes[m.from_list];
+        const c = from[m.from];
+        std.mem.copyForwards(u8, from[m.from .. self.lane_len[m.from_list] - 1], from[m.from + 1 .. self.lane_len[m.from_list]]);
+        self.lane_len[m.from_list] -= 1;
+        const to = &self.lanes[m.to_list];
+        const at = @min(m.to, self.lane_len[m.to_list]);
+        std.mem.copyBackwards(u8, to[at + 1 .. self.lane_len[m.to_list] + 1], to[at..self.lane_len[m.to_list]]);
+        to[at] = c;
+        self.lane_len[m.to_list] += 1;
     }
 
     const card: zer0.ui.view.ContainerOptions = .{
@@ -229,6 +286,7 @@ pub const Gallery = struct {
         try self.fields(&grid);
         try self.structure(&grid);
         try self.small(&grid);
+        try self.more(&grid);
 
         if (self.asking) try page.confirm(.ask, .{
             .title = "Delete “notes.txt”?",
@@ -415,6 +473,49 @@ pub const Gallery = struct {
         var list = try c.list(.list, .{ .accessible_name = "Inbox", .container = .{ .gap = 2, .width = .{ .percent = 1 } } });
         for ([_][]const u8{ "Inbox", "Drafts", "Sent", "Archive" }, 0..) |name, i| {
             try list.button(i, .{ .label = name, .variant = if (self.list_pick == i) .secondary else .bare, .selected = .val(self.list_pick == i), .activate = .{ .list_pick = i } });
+        }
+    }
+
+    fn more(self: *Gallery, grid: *zer0.View(Action)) !void {
+        var c = try section(grid, .more, "More widgets");
+        if (self.banner) try c.banner(.offline, .{ .tone = .warning, .title = "You are offline", .body = "Changes are kept here until you reconnect.", .action_label = "Retry", .action = .link, .dismiss = .hide_banner });
+        try c.breadcrumb(.trail, .{ .items = &.{ "Home", "Projects", "zer0" }, .navigate = .{ .action = .{ .page = 0 } } });
+        var tools = try c.row(.tools, .{ .gap = 6, .align_items = .center });
+        try tools.toggleButton(.bold, .{ .label = "Bold", .pressed = self.bold, .activate = .bold });
+        try tools.segmented(.density, .{ .options = &.{ "Compact", "Comfortable", "Spacious" }, .selected = self.density, .change = .to(.density) });
+        try caption(&c, .align_caption, "Radio group: one tab stop, arrows choose");
+        try c.radioGroup(.alignment, .{ .options = &.{ "Left", "Centre", "Right" }, .selected = self.alignment, .axis = .horizontal, .change = .to(.pick_align) });
+        try caption(&c, .price_caption, "Range slider");
+        try c.rangeSlider(.price, .{ .low = self.price.low, .high = self.price.high, .min = 0, .max = 100, .step = 1, .min_gap = 5, .change = .to(.price) });
+        var people = try c.row(.people, .{ .gap = 8, .align_items = .center });
+        for ([_][]const u8{ "Ada Lovelace", "Grace Hopper", "Alan Turing", "Edsger Dijkstra" }, 0..) |n, i| try people.avatar(i, .{ .name = n });
+        try people.progressRing(.ring, .{ .value = @as(f32, @floatFromInt(self.step + 1)) / 4 });
+        try people.progressRing(.busy, .{ .size = 24 });
+        try c.stepper(.steps, .{ .steps = &.{ "Cart", "Address", "Pay", "Done" }, .current = self.step, .change = .to(.step) });
+        try c.pagination(.pages, .{ .page = self.page, .count = 12, .change = .to(.page) });
+        var shown = try c.tabBar(.tabs, .{ .tabs = &.{ "Lanes", "Pick several", "Empty" }, .selected = self.tab, .change = .to(.tab) });
+        switch (self.tab) {
+            0 => {
+                var lanes = try shown.row(.lanes, .{ .gap = 12 });
+                inline for (.{ "todo", "done" }, 0..) |name, id| {
+                    var zone = try lanes.dropZone(@as([]const u8, name), .{ .id = id, .group = 1, .accessible_name = name, .container = .{ .gap = 4, .width = .{ .px = 120 }, .min_height = .{ .px = 90 }, .padding = .all(6), .corner_radius = 8, .background = .theme(.background) }, .move = .to(.moved) });
+                    for (self.lanes[id][0..self.lane_len[id]]) |ch| try zone.listItem(@as(u64, ch), .{ .label = &.{ 'C', 'a', 'r', 'd', ' ', ch } });
+                }
+                try caption(&shown, .lanes_caption, "Drag between lanes, or Alt and the arrow keys");
+            },
+            1 => {
+                var l = try shown.list(.files, .{ .multi_select = true });
+                for (files, 0..) |f, i| try l.listItem(i, .{ .label = f.name, .detail = f.kind, .index = i, .selected = self.chosen.contains(i), .select = .to(.chose) });
+            },
+            else => try shown.emptyState(.empty, .{ .title = "Nothing here yet", .body = "Files you add show up here.", .action_label = "Add a file", .action = .new_file, .container = .{ .padding = .all(12), .gap = 6, .align_items = .center } }),
+        }
+        var card_box = try c.card(.card, .{ .title = "A card", .subtitle = "Click to open the details sheet", .activate = .details });
+        try card_box.label(.body, "Cards group related content.", .{ .color = .theme(.muted), .pointer_transparent = true });
+        if (self.details) {
+            var sheet = try c.sheet(.details_sheet, .{ .accessible_name = "Details", .dismiss = .close_details, .initial_focus = "done" });
+            try sheet.heading(.title, "Details", .{ .font_size = 18, .weight = 600 });
+            try sheet.label(.body, "Sheets slide in from an edge. Escape or a press beside it closes this one.", .{ .wrap = .word, .color = .theme(.muted) });
+            try sheet.button(.done, .{ .label = "Done", .activate = .close_details });
         }
     }
 

@@ -247,9 +247,9 @@ test "W9 a banner says what it is, offers its action and closes" {
     defer h.deinit();
     const node = try h.accessOf(.offline);
     try expectEqual(@import("../os/root.zig").AccessRole.alert, node.role);
-    try h.click(.{ .offline, .act });
+    try h.click(.{ .offline, .end, .act });
     try expect(h.app().last.? == .retry);
-    try h.click(.{ .offline, .close });
+    try h.click(.{ .offline, .end, .close });
     try h.expectHidden(.offline);
 }
 
