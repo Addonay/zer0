@@ -1476,7 +1476,9 @@ pub const GpuRenderer = struct {
                     const fill = op.gradient orelse return error.MissingGradient;
                     const data = try gradientBlock(fill);
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 0, 1, 1), op.color, radii)) orelse {
+                    // A gradient op's colour is its stops; the vertex alpha the
+                    // shader multiplies by is for path coverage, so it is 1 here.
+                    const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 0, 1, 1), .white_opaque, radii)) orelse {
                         culled += 1;
                         continue;
                     };
