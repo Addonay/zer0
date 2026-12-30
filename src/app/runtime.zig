@@ -1500,6 +1500,7 @@ pub fn UiRuntime(comptime App: type) type {
                     caret_h = @min(box.height, height - caret_y);
                 }
                 if (entry.field.password) purpose = .password;
+                if (entry.isMultiline()) purpose = .multiline;
             }
             return .{
                 .area = .{ .x = origin_x, .y = origin_y, .width = @max(1, width), .height = @max(1, height) },

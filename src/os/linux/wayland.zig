@@ -86,6 +86,45 @@ fn cstr(buf: []u8, s: []const u8) [:0]const u8 {
     return buf[0..n :0];
 }
 
+const SurroundingWindow = struct { start: usize = 0, end: usize = 0 };
+
+/// text-input-v3 carries at most 4000 bytes of surrounding text. Take a
+/// window of whole characters around the caret and selection, at most `max`
+/// bytes; the caret and anchor are sent relative to its start. The input
+/// method's delete requests count bytes from the selection, so they need no
+/// mapping back. Null when the selection alone does not fit.
+fn surroundingWindow(text: []const u8, cursor: u32, anchor: u32, max: usize) ?SurroundingWindow {
+    const lo: usize = @min(@min(cursor, anchor), text.len);
+    const hi: usize = @min(@max(cursor, anchor), text.len);
+    if (hi - lo > max) return null;
+    if (text.len <= max) return .{ .start = 0, .end = text.len };
+    const spare = (max - (hi - lo)) / 2;
+    var start = lo - @min(spare, lo);
+    // Room not used after the selection goes before it, and the other way.
+    const after_room = text.len - hi;
+    if (after_room < spare) start -|= spare - after_room;
+    while (start < lo and text[start] & 0xc0 == 0x80) start += 1;
+    var end = @min(text.len, start + max);
+    while (end > hi and end < text.len and text[end] & 0xc0 == 0x80) end -= 1;
+    return .{ .start = start, .end = end };
+}
+
+test "surrounding text over the protocol limit is a window around the caret" {
+    var big: [10_000]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = if (i % 3 == 0) 0xc3 else if (i % 3 == 1) 0xa9 else 'x';
+    const w = surroundingWindow(&big, 6000, 6000, 3999).?;
+    try std.testing.expect(w.end - w.start <= 3999);
+    try std.testing.expect(w.start <= 6000 and w.end >= 6000);
+    try std.testing.expect(big[w.start] & 0xc0 != 0x80);
+    try std.testing.expect(w.end == big.len or big[w.end] & 0xc0 != 0x80);
+    // Near the end the window shifts back to use all its room.
+    const tail = surroundingWindow(&big, 9999, 9999, 3999).?;
+    try std.testing.expect(tail.end == big.len and tail.end - tail.start >= 3990);
+    // Small text goes whole; an oversized selection goes not at all.
+    try std.testing.expectEqual(SurroundingWindow{ .start = 0, .end = 5 }, surroundingWindow("hello", 2, 2, 3999).?);
+    try std.testing.expect(surroundingWindow(&big, 0, 5000, 3999) == null);
+}
+
 /// A string allocated with `dupeSentinel` and kept as a plain slice.
 fn z(s: []const u8) [:0]const u8 {
     return s.ptr[0..s.len :0];
@@ -1532,11 +1571,16 @@ const Seat = struct {
             self.sent_surrounding = false;
         }
         self.ti_enabled = true;
-        if ((st.surrounding.len > 0 or self.sent_surrounding) and st.surrounding.len < 4000) {
-            self.sent_surrounding = true;
+        if (st.surrounding.len > 0 or self.sent_surrounding) {
             var buf: [4000]u8 = undefined;
-            const s = cstr(&buf, st.surrounding);
-            wl.call(ti, .set_surrounding_text, .{ s, @min(st.cursor, s.len), @min(st.anchor, s.len) });
+            // A selection too big for the protocol sends no context rather
+            // than offsets that do not match the text.
+            const w = surroundingWindow(st.surrounding, st.cursor, st.anchor, buf.len - 1) orelse SurroundingWindow{};
+            const s = cstr(&buf, st.surrounding[w.start..w.end]);
+            self.sent_surrounding = s.len > 0;
+            const cursor: u32 = @intCast(@min(st.cursor -| w.start, s.len));
+            const anchor: u32 = @intCast(@min(st.anchor -| w.start, s.len));
+            wl.call(ti, .set_surrounding_text, .{ s, cursor, anchor });
         }
         const hint: u32, const purpose: u32 = switch (st.purpose) {
             .normal => .{ 0, 0 },
