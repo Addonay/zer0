@@ -15,9 +15,10 @@
 //! `.../w<window>` (one frame per window) and `.../n<window>_<node id hex>`.
 //!
 //! Coordinates: AT-SPI wants screen coordinates. Window-relative ones are
-//! exact; screen ones add the window position, which X11 reports. Wayland
-//! never tells a client where its window is, so there screen coordinates
-//! equal window coordinates, the same limitation GTK 4 has.
+//! exact; screen ones add the window's origin, which the X server is asked
+//! for each time. Wayland never tells a client where its window is, so
+//! there screen coordinates equal window coordinates, the same limitation
+//! GTK 4 has.
 const std = @import("std");
 const os = @import("../root.zig");
 const types = @import("../types.zig");
@@ -60,6 +61,7 @@ pub const Bridge = struct {
     broken: bool = false,
     scratch_last: std.ArrayList(u32) = .empty,
     scratch_reordered: std.DynamicBitSetUnmanaged = .{},
+    scratch_matches: std.ArrayList(u32) = .empty,
 
     /// Connect to the accessibility bus and embed under the registry. Errors
     /// mean there is no accessibility bus; the platform then runs without.
@@ -112,6 +114,7 @@ pub const Bridge = struct {
         self.windows.deinit(self.allocator);
         self.scratch_last.deinit(self.allocator);
         self.scratch_reordered.deinit(self.allocator);
+        self.scratch_matches.deinit(self.allocator);
         self.bus.deinit();
         const a = self.allocator;
         a.destroy(self);
@@ -237,6 +240,9 @@ pub const Bridge = struct {
             self.emit(parent_path, event_object, "ChildrenChanged", "remove", @intCast(old.links.items[i].index), 0, .{ .ref = win.nodePath(&p, n.id) });
         }
         var focus: ?u32 = null;
+        // Containers whose selection changed, told once per update.
+        var sel_changed: [8]u32 = undefined;
+        var sel_count: usize = 0;
         for (new.nodes.items, 0..) |*n, i_usize| {
             const i: u32 = @intCast(i_usize);
             const link = new.links.items[i];
@@ -265,6 +271,15 @@ pub const Bridge = struct {
                 if (st == .focused or so.has(st) == sn.has(st)) continue;
                 self.emit(path, event_object, "StateChanged", proto.stateName(st), @intFromBool(sn.has(st)), 0, .{ .int = 0 });
             };
+            if (n.states.selected != o.states.selected) if (nearestOf(new, i, proto.isSelectionContainer)) |c| {
+                const seen = for (sel_changed[0..sel_count]) |x| {
+                    if (x == c) break true;
+                } else false;
+                if (!seen and sel_count < sel_changed.len) {
+                    sel_changed[sel_count] = c;
+                    sel_count += 1;
+                }
+            };
             if (n.states.focused and !o.states.focused) focus = i;
             if (!n.states.focused and o.states.focused) self.emit(path, event_object, "StateChanged", "focused", 0, 0, .{ .int = 0 });
             if (n.active_descendant != o.active_descendant and n.active_descendant != 0 and new.find(n.active_descendant) != null) {
@@ -272,7 +287,16 @@ pub const Bridge = struct {
             }
             if (n.text) |t| self.emitTextChanges(path, if (o.text) |ot| ot else .{ .content = "" }, t, n.role == .text_input);
         }
+        for (sel_changed[0..sel_count]) |c| self.emit(win.nodePath(&p, new.nodes.items[c].id), event_object, "SelectionChanged", "", 0, 0, .{ .int = 0 });
         if (focus) |i| self.emitFocus(win, i);
+    }
+
+    /// Have screen readers speak `text` now, without moving focus. `polite`
+    /// waits for current speech to end; `assertive` interrupts it.
+    pub fn announce(self: *Bridge, id: types.WindowId, text: []const u8, politeness: types.Politeness) void {
+        const win = self.findWin(id) orelse return;
+        var p: PathBuf = undefined;
+        self.emit(win.path(&p), event_object, "Announcement", "", @intFromEnum(politeness), 0, .{ .str = text });
     }
 
     /// Mark in `scratch_reordered` the parents (by new index + 1; 0 is the
@@ -376,18 +400,35 @@ pub const Bridge = struct {
             var s: Interfaces = .initMany(&.{.accessible});
             switch (t) {
                 .root => s.insert(.application),
-                .window => s.insert(.component),
+                .window => {
+                    s.insert(.component);
+                    s.insert(.collection);
+                },
                 .node => |n| {
                     const node = &n.win.cur.nodes.items[n.i];
                     s.insert(.component);
                     if (node.states.actionable) s.insert(.action);
                     if (node.value != null) s.insert(.value);
                     if (node.text != null) s.insert(.text);
+                    if (node.text != null and node.role == .text_input) s.insert(.editable_text);
+                    if (proto.isSelectionContainer(node.role)) s.insert(.selection);
+                    if (node.role == .table) s.insert(.table);
+                    if (node.role == .table_cell or node.role == .column_header) s.insert(.table_cell);
+                    if (isContainer(node.role)) s.insert(.collection);
                 },
             }
             return s;
         }
     };
+
+    /// Nodes that hold others and are searched with Collection, as Orca does
+    /// for quick navigation.
+    fn isContainer(role: types.AccessRole) bool {
+        return switch (role) {
+            .unknown, .group, .region, .dialog, .scroll_area, .table, .list, .listbox, .tree, .menu, .menu_bar, .toolbar, .tab_list => true,
+            else => false,
+        };
+    }
 
     fn resolve(self: *Bridge, path: []const u8) ?Target {
         if (std.mem.eql(u8, path, root_path)) return .root;
@@ -541,7 +582,10 @@ pub const Bridge = struct {
             .action => &.{"NActions"},
             .value => &.{ "MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue", "Text" },
             .text => &.{ "CharacterCount", "CaretOffset" },
-            .component => &.{},
+            .selection => &.{"NSelectedChildren"},
+            .table => &.{ "NRows", "NColumns", "Caption", "Summary", "NSelectedRows", "NSelectedColumns" },
+            .table_cell => &.{ "ColumnSpan", "Position", "RowSpan", "Table" },
+            .component, .editable_text, .collection => &.{},
         };
     }
 
@@ -591,7 +635,45 @@ pub const Bridge = struct {
                 if (eq(name, "CharacterCount")) return putVariant(w, "i", @as(i32, @intCast(proto.charCount(t.content))));
                 if (eq(name, "CaretOffset")) return putVariant(w, "i", @as(i32, @intCast(proto.charOffset(t.content, t.caret))));
             },
-            .component => {},
+            .selection => if (target == .node) {
+                if (eq(name, "NSelectedChildren")) return putVariant(w, "i", @as(i32, @intCast(selCount(target.node.win, target.node.i, true))));
+            },
+            .table => if (target == .node) {
+                const tw = target.node.win;
+                const ti = target.node.i;
+                if (eq(name, "NRows")) return putVariant(w, "i", @as(i32, @intCast(tableRows(tw, ti))));
+                if (eq(name, "NColumns")) return putVariant(w, "i", @as(i32, @intCast(tableColumns(tw, ti))));
+                if (eq(name, "NSelectedRows")) return putVariant(w, "i", @as(i32, @intCast(selCount(tw, ti, true))));
+                if (eq(name, "NSelectedColumns")) return putVariant(w, "i", @as(i32, 0));
+                if (eq(name, "Caption") or eq(name, "Summary")) {
+                    try w.beginVariant("(so)");
+                    try writeRef(w, "", null_path);
+                    try w.endVariant();
+                    return true;
+                }
+            },
+            .table_cell => if (target == .node) {
+                const cw = target.node.win;
+                const pos = cellPosition(cw, target.node.i);
+                if (eq(name, "ColumnSpan") or eq(name, "RowSpan")) return putVariant(w, "i", @as(i32, 1));
+                if (eq(name, "Position")) {
+                    try w.beginVariant("(ii)");
+                    try w.beginStruct();
+                    try w.int32(pos.row);
+                    try w.int32(pos.column);
+                    try w.endStruct();
+                    try w.endVariant();
+                    return true;
+                }
+                if (eq(name, "Table")) {
+                    var p: PathBuf = undefined;
+                    try w.beginVariant("(so)");
+                    if (pos.table) |ti| try writeRef(w, self.bus.uniqueName(), cw.nodePath(&p, cw.cur.nodes.items[ti].id)) else try writeRef(w, "", null_path);
+                    try w.endVariant();
+                    return true;
+                }
+            },
+            .component, .editable_text, .collection => {},
         }
         return false;
     }
@@ -612,6 +694,11 @@ pub const Bridge = struct {
             .action => self.callAction(m, target.node.win, target.node.i, member),
             .value => false,
             .text => self.callText(m, target.node.win, target.node.i, member),
+            .editable_text => self.callEditableText(m, target.node.win, target.node.i, member),
+            .selection => self.callSelection(m, target.node.win, target.node.i, member),
+            .table => self.callTable(m, target.node.win, target.node.i, member),
+            .table_cell => self.callTableCell(m, target.node.win, target.node.i, member),
+            .collection => self.callCollection(m, target, member),
         };
     }
 
@@ -634,6 +721,7 @@ pub const Bridge = struct {
             try w.int32(self.indexInParent(target));
         } else if (eq(u8, member, "GetRelationSet")) {
             try w.beginArray("(ua(so))");
+            if (target == .node) try self.writeRelations(w, target.node.win, target.node.i);
             try w.endArray();
         } else if (eq(u8, member, "GetRole")) {
             try w.uint32(@backingInt(roleOf(target)));
@@ -704,7 +792,8 @@ pub const Bridge = struct {
             if (ok) self.request(target.node.win, target.node.i, .focus);
             try w.boolean(ok);
         } else if (eq(u8, member, "ScrollTo") or eq(u8, member, "ScrollToPoint")) {
-            try w.boolean(false);
+            if (target == .node) self.request(target.node.win, target.node.i, .scroll_to);
+            try w.boolean(target == .node);
         } else return false;
         try self.bus.reply(m);
         return true;
@@ -759,7 +848,22 @@ pub const Bridge = struct {
         } else if (eq(u8, member, "GetCaretOffset")) {
             try w.int32(@intCast(proto.charOffset(s, t.caret)));
         } else if (eq(u8, member, "SetCaretOffset")) {
-            try w.boolean(false);
+            const o = r.int32() catch return self.badArgs(m);
+            self.request(win, i, .{ .set_caret = byteAt(s, o) });
+            try w.boolean(true);
+        } else if (eq(u8, member, "SetSelection") or eq(u8, member, "AddSelection")) {
+            const set = eq(u8, member, "SetSelection");
+            const k: i32 = if (set) r.int32() catch return self.badArgs(m) else 0;
+            const a = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            // A field holds one selection.
+            const ok = k == 0 and (set or t.selection_start == t.selection_end);
+            if (ok) self.request(win, i, .{ .set_selection = .{ .start = byteAt(s, a[0]), .end = byteAt(s, a[1]) } });
+            try w.boolean(ok);
+        } else if (eq(u8, member, "RemoveSelection")) {
+            const k = r.int32() catch return self.badArgs(m);
+            const ok = k == 0 and t.selection_start != t.selection_end;
+            if (ok) self.request(win, i, .{ .set_caret = t.caret });
+            try w.boolean(ok);
         } else if (eq(u8, member, "GetCharacterAtOffset")) {
             const o = r.int32() catch return self.badArgs(m);
             try w.int32(@intCast(proto.charAt(s, o)));
@@ -804,6 +908,573 @@ pub const Bridge = struct {
         } else return false;
         try self.bus.reply(m);
         return true;
+    }
+
+    fn callEditableText(self: *Bridge, m: *const dbus.Message, win: *Win, i: u32, member: []const u8) dbus.Error!bool {
+        const eq = std.mem.eql;
+        const n = &win.cur.nodes.items[i];
+        const s = n.text.?.content;
+        const w = self.bus.writer();
+        var r = m.reader();
+        const can_edit = n.states.editable and !n.states.disabled;
+        if (eq(u8, member, "SetTextContents")) {
+            const text = r.string() catch return self.badArgs(m);
+            const copy = self.platform.events.dupe(text);
+            const ok = can_edit and copy != null;
+            if (ok) self.request(win, i, .{ .set_text = copy.? });
+            try w.boolean(ok);
+        } else if (eq(u8, member, "InsertText")) {
+            const a = r.readArgs(struct { i32, []const u8, i32 }) catch return self.badArgs(m);
+            // `length` counts characters of `text` to insert.
+            const text = if (a[2] >= 0) proto.slice(a[1], 0, a[2]) else a[1];
+            const copy = self.platform.events.dupe(text);
+            const ok = can_edit and copy != null;
+            if (ok) self.request(win, i, .{ .insert_text = .{ .offset = byteAt(s, a[0]), .text = copy.? } });
+            try w.boolean(ok);
+        } else if (eq(u8, member, "CopyText")) {
+            const a = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            if (!n.states.protected) self.request(win, i, .{ .copy_text = rangeOf(s, a[0], a[1]) });
+            self.bus.writer().reset();
+        } else if (eq(u8, member, "CutText") or eq(u8, member, "DeleteText")) {
+            const a = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            const range = rangeOf(s, a[0], a[1]);
+            const ok = can_edit and range.end > range.start and !(n.states.protected and eq(u8, member, "CutText"));
+            if (ok) self.request(win, i, if (eq(u8, member, "CutText")) .{ .cut_text = range } else .{ .delete_text = range });
+            try w.boolean(ok);
+        } else if (eq(u8, member, "PasteText")) {
+            const o = r.int32() catch return self.badArgs(m);
+            if (can_edit) self.request(win, i, .{ .paste_text = byteAt(s, o) });
+            try w.boolean(can_edit);
+        } else return false;
+        try self.bus.reply(m);
+        return true;
+    }
+
+    fn callSelection(self: *Bridge, m: *const dbus.Message, win: *Win, ci: u32, member: []const u8) dbus.Error!bool {
+        const eq = std.mem.eql;
+        const w = self.bus.writer();
+        var r = m.reader();
+        if (eq(u8, member, "GetSelectedChild")) {
+            const k = r.int32() catch return self.badArgs(m);
+            const item = if (k >= 0) selItem(win, ci, @intCast(k), true) else null;
+            var p: PathBuf = undefined;
+            if (item) |it| try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, win.cur.nodes.items[it].id)) else try writeRef(w, "", null_path);
+        } else if (eq(u8, member, "SelectChild") or eq(u8, member, "IsChildSelected")) {
+            const k = r.int32() catch return self.badArgs(m);
+            const item = if (k >= 0) selItem(win, ci, @intCast(k), false) else null;
+            if (eq(u8, member, "SelectChild")) {
+                const ok = item != null and !win.cur.nodes.items[item.?].states.disabled;
+                if (ok) self.request(win, item.?, .{ .select = true });
+                try w.boolean(ok);
+            } else try w.boolean(if (item) |it| win.cur.nodes.items[it].states.selected else false);
+        } else if (eq(u8, member, "DeselectSelectedChild") or eq(u8, member, "DeselectChild")) {
+            _ = r.int32() catch return self.badArgs(m);
+            // zer0's lists hold one chosen row that the app owns; a reader
+            // can choose another but not leave none.
+            try w.boolean(false);
+        } else if (eq(u8, member, "SelectAll") or eq(u8, member, "ClearSelection")) {
+            try w.boolean(false);
+        } else return false;
+        try self.bus.reply(m);
+        return true;
+    }
+
+    fn callTable(self: *Bridge, m: *const dbus.Message, win: *Win, ti: u32, member: []const u8) dbus.Error!bool {
+        const eq = std.mem.eql;
+        const w = self.bus.writer();
+        var r = m.reader();
+        var p: PathBuf = undefined;
+        const cols: i32 = @intCast(@max(1, tableColumns(win, ti)));
+        if (eq(u8, member, "GetAccessibleAt")) {
+            const a = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            const cell = if (rowWithIndex(win, ti, a[0])) |row| cellOf(&win.cur, row, a[1]) else null;
+            if (cell) |c| try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, win.cur.nodes.items[c].id)) else try writeRef(w, "", null_path);
+        } else if (eq(u8, member, "GetIndexAt")) {
+            const a = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            try w.int32(a[0] * cols + a[1]);
+        } else if (eq(u8, member, "GetRowAtIndex") or eq(u8, member, "GetColumnAtIndex")) {
+            const k = r.int32() catch return self.badArgs(m);
+            try w.int32(if (k < 0) -1 else if (eq(u8, member, "GetRowAtIndex")) @divTrunc(k, cols) else @mod(k, cols));
+        } else if (eq(u8, member, "GetRowDescription")) {
+            _ = r.int32() catch return self.badArgs(m);
+            try w.string("");
+        } else if (eq(u8, member, "GetColumnDescription")) {
+            const c = r.int32() catch return self.badArgs(m);
+            const head = columnHeader(win, ti, c);
+            try w.string(if (head) |h| validUtf8(win.cur.nodes.items[h].name) else "");
+        } else if (eq(u8, member, "GetRowExtentAt") or eq(u8, member, "GetColumnExtentAt")) {
+            _ = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            try w.int32(1);
+        } else if (eq(u8, member, "GetRowHeader") or eq(u8, member, "GetColumnHeader")) {
+            const k = r.int32() catch return self.badArgs(m);
+            const head = if (eq(u8, member, "GetColumnHeader")) columnHeader(win, ti, k) else null;
+            if (head) |h| try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, win.cur.nodes.items[h].id)) else try writeRef(w, "", null_path);
+        } else if (eq(u8, member, "GetSelectedRows")) {
+            try w.beginArray("i");
+            var it = RowIter.init(win, ti);
+            while (it.next()) |row| if (win.cur.nodes.items[row.node].states.selected) try w.int32(row.index);
+            try w.endArray();
+        } else if (eq(u8, member, "GetSelectedColumns")) {
+            try w.beginArray("i");
+            try w.endArray();
+        } else if (eq(u8, member, "IsRowSelected") or eq(u8, member, "AddRowSelection")) {
+            const k = r.int32() catch return self.badArgs(m);
+            const row = rowWithIndex(win, ti, k);
+            if (eq(u8, member, "IsRowSelected")) try w.boolean(if (row) |x| win.cur.nodes.items[x].states.selected else false) else {
+                if (row) |x| self.request(win, x, .{ .select = true });
+                try w.boolean(row != null);
+            }
+        } else if (eq(u8, member, "IsSelected")) {
+            const a = r.readArgs(struct { i32, i32 }) catch return self.badArgs(m);
+            const row = rowWithIndex(win, ti, a[0]);
+            try w.boolean(if (row) |x| win.cur.nodes.items[x].states.selected else false);
+        } else if (eq(u8, member, "IsColumnSelected") or eq(u8, member, "AddColumnSelection") or eq(u8, member, "RemoveColumnSelection") or eq(u8, member, "RemoveRowSelection")) {
+            _ = r.int32() catch return self.badArgs(m);
+            try w.boolean(false);
+        } else if (eq(u8, member, "GetRowColumnExtentsAtIndex")) {
+            const k = r.int32() catch return self.badArgs(m);
+            const row_i = @divTrunc(@max(k, 0), cols);
+            const row = if (k >= 0) rowWithIndex(win, ti, row_i) else null;
+            try w.boolean(row != null);
+            try w.int32(if (row != null) row_i else -1);
+            try w.int32(if (row != null) @mod(k, cols) else -1);
+            try w.int32(1);
+            try w.int32(1);
+            try w.boolean(if (row) |x| win.cur.nodes.items[x].states.selected else false);
+        } else return false;
+        try self.bus.reply(m);
+        return true;
+    }
+
+    fn callTableCell(self: *Bridge, m: *const dbus.Message, win: *Win, ci: u32, member: []const u8) dbus.Error!bool {
+        const eq = std.mem.eql;
+        const w = self.bus.writer();
+        const pos = cellPosition(win, ci);
+        if (eq(u8, member, "GetRowColumnSpan")) {
+            try w.int32(pos.row);
+            try w.int32(pos.column);
+            try w.int32(1);
+            try w.int32(1);
+        } else if (eq(u8, member, "GetRowHeaderCells") or eq(u8, member, "GetColumnHeaderCells")) {
+            try w.beginArray("(so)");
+            if (eq(u8, member, "GetColumnHeaderCells")) if (pos.table) |ti| if (columnHeader(win, ti, pos.column)) |h| if (h != ci) {
+                var p: PathBuf = undefined;
+                try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, win.cur.nodes.items[h].id));
+            };
+            try w.endArray();
+        } else return false;
+        try self.bus.reply(m);
+        return true;
+    }
+
+    fn callCollection(self: *Bridge, m: *const dbus.Message, target: Target, member: []const u8) dbus.Error!bool {
+        const eq = std.mem.eql;
+        const win = targetWin(target) orelse return false;
+        const tree = &win.cur;
+        const w = self.bus.writer();
+        var r = m.reader();
+        var p: PathBuf = undefined;
+        // The collection is the target's subtree, in canonical (pre-)order.
+        const lo: u32 = if (target == .node) target.node.i + 1 else 0;
+        const hi: u32 = if (target == .node) subtreeEnd(tree, target.node.i) else @intCast(tree.nodes.items.len);
+        if (eq(u8, member, "GetActiveDescendant")) {
+            const ad: u64 = if (target == .node) tree.nodes.items[target.node.i].active_descendant else 0;
+            if (ad != 0 and tree.find(ad) != null) try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, ad)) else try writeRef(w, "", null_path);
+            try self.bus.reply(m);
+            return true;
+        }
+        const is_matches = eq(u8, member, "GetMatches");
+        const is_to = eq(u8, member, "GetMatchesTo");
+        if (!is_matches and !is_to and !eq(u8, member, "GetMatchesFrom")) return false;
+        var current: ?u32 = null;
+        if (!is_matches) {
+            const cur_path = r.objectPath() catch return self.badArgs(m);
+            const t = self.resolve(cur_path) orelse return self.badArgs(m);
+            if (t != .node or t.node.win != win) return self.badArgs(m);
+            current = t.node.i;
+        }
+        var rule = MatchRule.read(&r) catch return self.badArgs(m);
+        const order: proto.SortOrder = @fromBackingInt(r.uint32() catch return self.badArgs(m));
+        var traversal: proto.TreeTraversal = .inorder;
+        if (!is_matches) traversal = @fromBackingInt(r.uint32() catch return self.badArgs(m));
+        if (is_to) _ = r.boolean() catch return self.badArgs(m); // limit_scope: the collection already bounds it
+        const count = r.int32() catch return self.badArgs(m);
+        const traverse = r.boolean() catch return self.badArgs(m);
+
+        const matches = &self.scratch_matches;
+        matches.clearRetainingCapacity();
+        var j = lo;
+        while (j < hi) : (j += 1) {
+            if (current) |c| {
+                const in_range = switch (traversal) {
+                    .restrict_children => j > c and isUnder(tree, j, c),
+                    .restrict_sibling => tree.links.items[j].parent == tree.links.items[c].parent and (if (is_to) j < c else j > c),
+                    else => if (is_to) j < c else j > c,
+                };
+                if (!in_range) continue;
+            }
+            // Without traversal only the collection's direct children count.
+            if (!traverse and target == .node and tree.links.items[j].parent != target.node.i) continue;
+            if (!traverse and target == .window and tree.links.items[j].parent != none) continue;
+            if (!rule.matches(self, win, j)) continue;
+            try matches.append(self.allocator, j);
+        }
+        if (proto.isReverse(order)) std.mem.reverse(u32, matches.items);
+        const limit: usize = if (count > 0) @min(@as(usize, @intCast(count)), matches.items.len) else matches.items.len;
+        try w.beginArray("(so)");
+        for (matches.items[0..limit]) |k| try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, tree.nodes.items[k].id));
+        try w.endArray();
+        try self.bus.reply(m);
+        return true;
+    }
+
+    /// A Collection match rule, `(aiia{ss}iaiiasib)`. Strings point into
+    /// the message being answered.
+    const MatchRule = struct {
+        states: u64 = 0,
+        state_match: proto.MatchType = .invalid,
+        attrs: [8][2][]const u8 = undefined,
+        attr_len: usize = 0,
+        attr_match: proto.MatchType = .invalid,
+        roles: [5]u32 = @splat(0),
+        role_match: proto.MatchType = .invalid,
+        ifaces: [8][]const u8 = undefined,
+        iface_len: usize = 0,
+        iface_match: proto.MatchType = .invalid,
+        invert: bool = false,
+
+        fn read(r: *dbus.Reader) dbus.DecodeError!MatchRule {
+            var rule: MatchRule = .{};
+            var s = try r.structure();
+            var states = try s.array();
+            var k: u6 = 0;
+            while (states.more()) : (k +%= 1) {
+                const word: u32 = @bitCast(try states.int32());
+                if (k < 2) rule.states |= @as(u64, word) << (@as(u6, k) * 32);
+            }
+            rule.state_match = @enumFromInt(try s.int32());
+            var attrs = try s.array();
+            while (attrs.more()) {
+                var e = try attrs.dictEntry();
+                const key = try e.string();
+                const val = try e.string();
+                if (rule.attr_len < rule.attrs.len) {
+                    rule.attrs[rule.attr_len] = .{ key, val };
+                    rule.attr_len += 1;
+                }
+            }
+            rule.attr_match = @enumFromInt(try s.int32());
+            var roles = try s.array();
+            var ri: usize = 0;
+            while (roles.more()) : (ri += 1) {
+                const word: u32 = @bitCast(try roles.int32());
+                if (ri < rule.roles.len) rule.roles[ri] = word;
+            }
+            rule.role_match = @enumFromInt(try s.int32());
+            var ifaces = try s.array();
+            while (ifaces.more()) {
+                const name = try ifaces.string();
+                if (rule.iface_len < rule.ifaces.len) {
+                    rule.ifaces[rule.iface_len] = name;
+                    rule.iface_len += 1;
+                }
+            }
+            rule.iface_match = @enumFromInt(try s.int32());
+            rule.invert = try s.boolean();
+            return rule;
+        }
+
+        fn matches(rule: *const MatchRule, bridge: *Bridge, win: *Win, i: u32) bool {
+            const t: Target = .{ .node = .{ .win = win, .i = i } };
+            const n = &win.cur.nodes.items[i];
+            const states = bridge.statesOf(t).bits;
+            const role: u32 = @backingInt(proto.roleOf(n));
+            const ok = setMatch(rule.state_match, rule.states != 0, rule.states & states == rule.states, rule.states & states != 0, states == 0) and
+                rule.attrMatch(bridge, t) and
+                setMatch(rule.role_match, anyBit(&rule.roles), roleIn(&rule.roles, role), roleIn(&rule.roles, role), false) and
+                rule.ifaceMatch(t);
+            return ok != rule.invert;
+        }
+
+        /// How AT-SPI combines a rule's set with an object's: an empty rule
+        /// set matches everything except under `empty`.
+        fn setMatch(kind: proto.MatchType, has_rule: bool, all: bool, any: bool, object_empty: bool) bool {
+            return switch (kind) {
+                .all => !has_rule or all,
+                .any => !has_rule or any,
+                .none => !has_rule or !any,
+                .empty => object_empty or !has_rule,
+                else => true,
+            };
+        }
+
+        fn anyBit(words: []const u32) bool {
+            for (words) |x| if (x != 0) return true;
+            return false;
+        }
+
+        fn roleIn(words: []const u32, role: u32) bool {
+            const k = role / 32;
+            return k < words.len and (words[k] >> @intCast(role % 32)) & 1 != 0;
+        }
+
+        fn attrMatch(rule: *const MatchRule, bridge: *Bridge, t: Target) bool {
+            if (rule.attr_len == 0) return true;
+            var found: usize = 0;
+            for (rule.attrs[0..rule.attr_len]) |kv| {
+                if (bridge.attributeIs(t, kv[0], kv[1])) found += 1;
+            }
+            return switch (rule.attr_match) {
+                .all => found == rule.attr_len,
+                .any => found > 0,
+                .none => found == 0,
+                else => true,
+            };
+        }
+
+        fn ifaceMatch(rule: *const MatchRule, t: Target) bool {
+            if (rule.iface_len == 0) return true;
+            const have = t.interfaces();
+            var found: usize = 0;
+            for (rule.ifaces[0..rule.iface_len]) |name| {
+                var it = have.iterator();
+                while (it.next()) |iface| {
+                    const full = iface.dbusName();
+                    const short = full["org.a11y.atspi.".len..];
+                    if (std.ascii.eqlIgnoreCase(name, full) or std.ascii.eqlIgnoreCase(name, short)) {
+                        found += 1;
+                        break;
+                    }
+                }
+            }
+            return switch (rule.iface_match) {
+                .all => found == rule.iface_len,
+                .any => found > 0,
+                .none => found == 0,
+                else => true,
+            };
+        }
+    };
+
+    /// Whether `t`'s attributes (as `GetAttributes` sends them) hold
+    /// `key` with `value`.
+    fn attributeIs(_: *Bridge, t: Target, key: []const u8, value: []const u8) bool {
+        const eq = std.mem.eql;
+        if (eq(u8, key, "toolkit")) return eq(u8, value, "zer0");
+        if (t != .node) return false;
+        const n = &t.node.win.cur.nodes.items[t.node.i];
+        var buf: [16]u8 = undefined;
+        const v: []const u8 = if (eq(u8, key, "level") and n.level > 0)
+            std.fmt.bufPrint(&buf, "{d}", .{n.level}) catch unreachable
+        else if (eq(u8, key, "posinset") and n.pos_in_set > 0)
+            std.fmt.bufPrint(&buf, "{d}", .{n.pos_in_set}) catch unreachable
+        else if (eq(u8, key, "setsize") and n.set_size > 0)
+            std.fmt.bufPrint(&buf, "{d}", .{n.set_size}) catch unreachable
+        else if ((eq(u8, key, "live") or eq(u8, key, "container-live")) and n.live != .off)
+            (if (n.live == .assertive) "assertive" else "polite")
+        else
+            return false;
+        return eq(u8, v, value);
+    }
+
+    /// Relations of node `i`: the caption naming it and the text describing
+    /// it, and the reverse ones for nodes that caption or describe others.
+    fn writeRelations(self: *Bridge, w: *dbus.Writer, win: *Win, i: u32) dbus.Error!void {
+        const tree = &win.cur;
+        const n = &tree.nodes.items[i];
+        var p: PathBuf = undefined;
+        const forward = [_]struct { proto.Relation, u64 }{ .{ .labelled_by, n.labelled_by }, .{ .described_by, n.described_by } };
+        for (forward) |f| if (f[1] != 0 and tree.find(f[1]) != null) {
+            try w.beginStruct();
+            try w.uint32(@backingInt(f[0]));
+            try w.beginArray("(so)");
+            try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, f[1]));
+            try w.endArray();
+            try w.endStruct();
+        };
+        for ([_]proto.Relation{ .label_for, .description_for }) |rel| {
+            var any = false;
+            for (tree.nodes.items) |*o| {
+                const points = if (rel == .label_for) o.labelled_by else o.described_by;
+                if (points != n.id) continue;
+                if (!any) {
+                    try w.beginStruct();
+                    try w.uint32(@backingInt(rel));
+                    try w.beginArray("(so)");
+                    any = true;
+                }
+                try writeRef(w, self.bus.uniqueName(), win.nodePath(&p, o.id));
+            }
+            if (any) {
+                try w.endArray();
+                try w.endStruct();
+            }
+        }
+    }
+
+    // ---- selection and table structure ---------------------------------
+
+    fn selItem(win: *Win, ci: u32, nth: u32, only_selected: bool) ?u32 {
+        const tree = &win.cur;
+        var k: u32 = 0;
+        var j = ci + 1;
+        const end = subtreeEnd(tree, ci);
+        while (j < end) : (j += 1) {
+            if (!isSelItemOf(tree, j, ci, only_selected)) continue;
+            if (k == nth) return j;
+            k += 1;
+        }
+        return null;
+    }
+
+    fn selCount(win: *Win, ci: u32, only_selected: bool) u32 {
+        const tree = &win.cur;
+        var k: u32 = 0;
+        var j = ci + 1;
+        const end = subtreeEnd(tree, ci);
+        while (j < end) : (j += 1) {
+            if (isSelItemOf(tree, j, ci, only_selected)) k += 1;
+        }
+        return k;
+    }
+
+    fn isSelItemOf(tree: *const Tree, j: u32, ci: u32, only_selected: bool) bool {
+        const n = &tree.nodes.items[j];
+        if (!proto.isSelectable(n.role)) return false;
+        if (only_selected and !n.states.selected) return false;
+        return nearestOf(tree, j, proto.isSelectionContainer) == ci;
+    }
+
+    /// Rows of a table in order, with their AT-SPI row index. A table that
+    /// builds only the rows in sight declares how many there are
+    /// (`set_size`), and its rows their position, so indices stay true.
+    const RowIter = struct {
+        tree: *const Tree,
+        table: u32,
+        j: u32,
+        end: u32,
+        ordinal: i32 = 0,
+        header_rows: i32,
+
+        const Row = struct { node: u32, index: i32 };
+
+        fn init(win: *Win, ti: u32) RowIter {
+            const tree = &win.cur;
+            var it: RowIter = .{ .tree = tree, .table = ti, .j = ti + 1, .end = subtreeEnd(tree, ti), .header_rows = 0 };
+            var probe = it;
+            while (probe.nextRaw()) |row| {
+                if (isHeaderRow(tree, row)) it.header_rows += 1;
+            }
+            return it;
+        }
+
+        fn nextRaw(it: *RowIter) ?u32 {
+            while (it.j < it.end) {
+                const j = it.j;
+                it.j += 1;
+                if (it.tree.nodes.items[j].role != .table_row) continue;
+                if (nearestOf(it.tree, j, isTable) != it.table) continue;
+                return j;
+            }
+            return null;
+        }
+
+        fn next(it: *RowIter) ?Row {
+            const j = it.nextRaw() orelse return null;
+            const n = &it.tree.nodes.items[j];
+            const declared = it.tree.nodes.items[it.table].set_size > 0;
+            const index = if (declared and n.pos_in_set > 0 and !isHeaderRow(it.tree, j)) it.header_rows + @as(i32, @intCast(n.pos_in_set)) - 1 else it.ordinal;
+            it.ordinal += 1;
+            return .{ .node = j, .index = index };
+        }
+    };
+
+    fn isTable(role: types.AccessRole) bool {
+        return role == .table;
+    }
+
+    fn isHeaderRow(tree: *const Tree, row: u32) bool {
+        const c = cellOf(tree, row, 0) orelse return false;
+        return tree.nodes.items[c].role == .column_header;
+    }
+
+    fn tableRows(win: *Win, ti: u32) u32 {
+        var it = RowIter.init(win, ti);
+        var built: u32 = 0;
+        var top: i32 = -1;
+        while (it.next()) |row| {
+            built += 1;
+            top = @max(top, row.index);
+        }
+        const declared = win.cur.nodes.items[ti].set_size;
+        const total: u32 = if (declared > 0) @as(u32, @intCast(it.header_rows)) + declared else built;
+        return @max(total, @as(u32, @intCast(top + 1)));
+    }
+
+    fn tableColumns(win: *Win, ti: u32) u32 {
+        var it = RowIter.init(win, ti);
+        var most: u32 = 0;
+        while (it.next()) |row| most = @max(most, cellCount(&win.cur, row.node));
+        return most;
+    }
+
+    fn rowWithIndex(win: *Win, ti: u32, index: i32) ?u32 {
+        var it = RowIter.init(win, ti);
+        while (it.next()) |row| if (row.index == index) return row.node;
+        return null;
+    }
+
+    fn isCell(role: types.AccessRole) bool {
+        return role == .table_cell or role == .column_header;
+    }
+
+    fn cellCount(tree: *const Tree, row: u32) u32 {
+        const l = tree.links.items[row];
+        var k: u32 = 0;
+        for (tree.kids.items[l.kids_start..][0..l.kids_len]) |c| {
+            if (isCell(tree.nodes.items[c].role)) k += 1;
+        }
+        return k;
+    }
+
+    fn cellOf(tree: *const Tree, row: u32, column: i32) ?u32 {
+        if (column < 0) return null;
+        const l = tree.links.items[row];
+        var k: i32 = 0;
+        for (tree.kids.items[l.kids_start..][0..l.kids_len]) |c| {
+            if (!isCell(tree.nodes.items[c].role)) continue;
+            if (k == column) return c;
+            k += 1;
+        }
+        return null;
+    }
+
+    fn columnHeader(win: *Win, ti: u32, column: i32) ?u32 {
+        var it = RowIter.init(win, ti);
+        while (it.next()) |row| if (isHeaderRow(&win.cur, row.node)) return cellOf(&win.cur, row.node, column);
+        return null;
+    }
+
+    const CellPos = struct { row: i32 = -1, column: i32 = -1, table: ?u32 = null };
+
+    fn cellPosition(win: *Win, ci: u32) CellPos {
+        const tree = &win.cur;
+        const row = tree.links.items[ci].parent;
+        if (row == none or tree.nodes.items[row].role != .table_row) return .{};
+        var out: CellPos = .{ .table = nearestOf(tree, row, isTable) };
+        const l = tree.links.items[row];
+        var k: i32 = 0;
+        for (tree.kids.items[l.kids_start..][0..l.kids_len]) |c| {
+            if (c == ci) out.column = k;
+            if (isCell(tree.nodes.items[c].role)) k += 1;
+        }
+        if (out.table) |ti| {
+            var it = RowIter.init(win, ti);
+            while (it.next()) |r| if (r.node == row) {
+                out.row = r.index;
+            };
+        }
+        return out;
     }
 
     fn badArgs(self: *Bridge, m: *const dbus.Message) dbus.Error!bool {
@@ -912,7 +1583,13 @@ pub const Bridge = struct {
             if (n.level > 0) try w.put(dbus.DictEntry([]const u8, []const u8){ .key = "level", .value = std.fmt.bufPrint(&buf, "{d}", .{n.level}) catch unreachable });
             if (n.pos_in_set > 0) {
                 try w.put(dbus.DictEntry([]const u8, []const u8){ .key = "posinset", .value = std.fmt.bufPrint(&buf, "{d}", .{n.pos_in_set}) catch unreachable });
-                try w.put(dbus.DictEntry([]const u8, []const u8){ .key = "setsize", .value = std.fmt.bufPrint(&buf, "{d}", .{n.set_size}) catch unreachable });
+                if (n.set_size > 0) try w.put(dbus.DictEntry([]const u8, []const u8){ .key = "setsize", .value = std.fmt.bufPrint(&buf, "{d}", .{n.set_size}) catch unreachable });
+            }
+            // Live regions as ARIA names them; the speaking is done by Announcement events.
+            if (n.live != .off) {
+                const v: []const u8 = if (n.live == .assertive) "assertive" else "polite";
+                try w.put(dbus.DictEntry([]const u8, []const u8){ .key = "live", .value = v });
+                try w.put(dbus.DictEntry([]const u8, []const u8){ .key = "container-live", .value = v });
             }
         }
         try w.endArray();
@@ -921,7 +1598,7 @@ pub const Bridge = struct {
     /// The window's position on screen, when the system reports it.
     fn windowOrigin(self: *Bridge, win: *Win) types.LogicalPoint {
         const live = self.platform.findWindow(win.id) orelse return .{};
-        return live.state.position;
+        return live.screenOrigin() orelse .{};
     }
 
     fn windowRect(self: *Bridge, win: *Win) types.LogicalRect {
@@ -1034,6 +1711,42 @@ pub const Bridge = struct {
         return .{ @intFromFloat(@round(x0)), full[1], @intFromFloat(@round(wf * (b - a) / count)), full[3] };
     }
 };
+
+/// Index just past `i`'s subtree; the tree is pre-order, so the subtree
+/// is the run of nodes after it that descend from it.
+fn subtreeEnd(tree: *const Tree, i: u32) u32 {
+    var j = i + 1;
+    while (j < tree.nodes.items.len and isUnder(tree, j, i)) j += 1;
+    return j;
+}
+
+fn isUnder(tree: *const Tree, j: u32, i: u32) bool {
+    var p = tree.links.items[j].parent;
+    while (p != none) : (p = tree.links.items[p].parent) {
+        if (p == i) return true;
+    }
+    return false;
+}
+
+/// The nearest proper ancestor of `j` whose role passes `pred`.
+fn nearestOf(tree: *const Tree, j: u32, comptime pred: fn (types.AccessRole) bool) ?u32 {
+    var p = tree.links.items[j].parent;
+    while (p != none) : (p = tree.links.items[p].parent) {
+        if (pred(tree.nodes.items[p].role)) return p;
+    }
+    return null;
+}
+
+/// A character offset from a client as a byte offset into `s`.
+fn byteAt(s: []const u8, char_off: i32) u32 {
+    return @intCast(proto.byteOffset(s, @intCast(std.math.clamp(char_off, 0, @as(i32, @intCast(proto.charCount(s)))))));
+}
+
+fn rangeOf(s: []const u8, a: i32, b: i32) types.AccessRequest.Range {
+    const x = byteAt(s, @min(a, b));
+    const y = byteAt(s, if (b < 0) @intCast(proto.charCount(s)) else @max(a, b));
+    return .{ .start = x, .end = y };
+}
 
 fn rectInts(b: types.LogicalRect) [4]i32 {
     return .{ toInt(b.x), toInt(b.y), toInt(b.width), toInt(b.height) };
@@ -1271,6 +1984,11 @@ const Harness = struct {
     /// Call a method on the bridge and return its reply.
     fn call(h: *Harness, path: []const u8, iface: []const u8, member: []const u8, args: anytype) !dbus.Message {
         try h.client.writer().args(args);
+        return h.send(path, iface, member);
+    }
+
+    /// Send what is already in the client's writer as a call.
+    fn send(h: *Harness, path: []const u8, iface: []const u8, member: []const u8) !dbus.Message {
         const serial = try h.client.send(dbus.methodCall(null, path, iface, member));
         try testing.expect(try h.bridge.bus.wait(std.time.ns_per_s));
         h.bridge.service();
@@ -1498,4 +2216,241 @@ test "structure changes replay in order: removals, then additions at final indic
     var count: usize = 0;
     while (arr.more()) : (count += 1) try arr.skip();
     try testing.expectEqual(@as(usize, 2 + c.len), count);
+}
+
+const rich = [_]types.AccessNode{
+    .{ .id = 1, .role = .group, .name = "Form" },
+    .{ .id = 2, .parent = 1, .role = .label, .name = "Name", .text = .{ .content = "Name" } },
+    .{ .id = 3, .parent = 1, .role = .text_input, .name = "Name", .labelled_by = 2, .described_by = 4, .states = .{ .editable = true, .focusable = true, .multi_line = true }, .text = .{ .content = "aé c", .caret = 1 } },
+    .{ .id = 4, .parent = 1, .role = .label, .name = "Help", .live = .polite },
+    .{ .id = 5, .role = .listbox, .name = "Size" },
+    .{ .id = 6, .parent = 5, .role = .option, .name = "A", .pos_in_set = 1, .set_size = 2 },
+    .{ .id = 7, .parent = 5, .role = .option, .name = "B", .pos_in_set = 2, .set_size = 2, .states = .{ .selected = true } },
+    .{ .id = 8, .role = .table, .name = "Files", .set_size = 10 },
+    .{ .id = 9, .parent = 8, .role = .table_row },
+    .{ .id = 10, .parent = 9, .role = .column_header, .name = "Name" },
+    .{ .id = 11, .parent = 9, .role = .column_header, .name = "Size" },
+    .{ .id = 12, .parent = 8, .role = .table_row, .pos_in_set = 5, .set_size = 10, .states = .{ .selected = true } },
+    .{ .id = 13, .parent = 12, .role = .table_cell, .name = "x" },
+    .{ .id = 14, .parent = 12, .role = .table_cell, .name = "y" },
+};
+
+fn readRefPath(r: *dbus.Reader) ![]const u8 {
+    var ref = try r.structure();
+    _ = try ref.string();
+    return ref.objectPath();
+}
+
+test "relations, editable text, selection and text caret requests" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.bridge.update(h.win, "Main", 3, &rich);
+    while (h.plat.next()) |_| {}
+
+    var m = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.Accessible", "GetRelationSet", .{});
+    try testing.expectEqualStrings("a(ua(so))", m.signature);
+    var r = m.reader();
+    var arr = try r.array();
+    var rel = try arr.structure();
+    try testing.expectEqual(@as(u32, 2), try rel.uint32());
+    var targets = try rel.array();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_2", try readRefPath(&targets));
+    rel = try arr.structure();
+    try testing.expectEqual(@as(u32, 18), try rel.uint32());
+    try testing.expect(!arr.more());
+    m = try h.call("/org/a11y/atspi/accessible/n1_2", "org.a11y.atspi.Accessible", "GetRelationSet", .{});
+    r = m.reader();
+    arr = try r.array();
+    rel = try arr.structure();
+    try testing.expectEqual(@as(u32, 1), try rel.uint32());
+    targets = try rel.array();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_3", try readRefPath(&targets));
+
+    // A text area is multi-line; its interfaces include EditableText.
+    m = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.Accessible", "GetState", .{});
+    r = m.reader();
+    arr = try r.array();
+    try testing.expect((try arr.uint32()) & (1 << 17) != 0);
+    m = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.Accessible", "GetInterfaces", .{});
+    r = m.reader();
+    arr = try r.array();
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(testing.allocator);
+    while (arr.more()) try names.print(testing.allocator, "{s} ", .{(try arr.string())["org.a11y.atspi.".len..]});
+    try testing.expectEqualStrings("Accessible Component Text EditableText ", names.items);
+
+    // Character offsets become byte offsets ("é" is two bytes).
+    _ = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.EditableText", "InsertText", .{ @as(i32, 2), "Zz", @as(i32, 1) });
+    _ = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.EditableText", "DeleteText", .{ @as(i32, 0), @as(i32, 2) });
+    _ = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.Text", "SetCaretOffset", .{@as(i32, 4)});
+    _ = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.Text", "AddSelection", .{ @as(i32, 1), @as(i32, 3) });
+    _ = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.EditableText", "SetTextContents", .{"new"});
+    _ = try h.call("/org/a11y/atspi/accessible/n1_3", "org.a11y.atspi.EditableText", "PasteText", .{@as(i32, 1)});
+    m = try h.call("/org/a11y/atspi/accessible/n1_2", "org.a11y.atspi.EditableText", "SetTextContents", .{"no"});
+    try testing.expectEqual(dbus.Kind.error_reply, m.kind);
+
+    const Want = types.AccessRequest.Action;
+    var e = h.plat.next().?;
+    try testing.expectEqualDeep(Want{ .insert_text = .{ .offset = 3, .text = "Z" } }, e.data.accessibility.action);
+    e = h.plat.next().?;
+    try testing.expectEqualDeep(Want{ .delete_text = .{ .start = 0, .end = 3 } }, e.data.accessibility.action);
+    e = h.plat.next().?;
+    try testing.expectEqualDeep(Want{ .set_caret = 5 }, e.data.accessibility.action);
+    e = h.plat.next().?;
+    try testing.expectEqualDeep(Want{ .set_selection = .{ .start = 1, .end = 4 } }, e.data.accessibility.action);
+    e = h.plat.next().?;
+    try testing.expectEqualDeep(Want{ .set_text = "new" }, e.data.accessibility.action);
+    e = h.plat.next().?;
+    try testing.expectEqualDeep(Want{ .paste_text = 1 }, e.data.accessibility.action);
+
+    // Selection over the list's options.
+    m = try h.call("/org/a11y/atspi/accessible/n1_5", props_iface, "Get", .{ "org.a11y.atspi.Selection", "NSelectedChildren" });
+    r = m.reader();
+    var v = try r.variant();
+    try testing.expectEqual(@as(i32, 1), try v.int32());
+    m = try h.call("/org/a11y/atspi/accessible/n1_5", "org.a11y.atspi.Selection", "GetSelectedChild", .{@as(i32, 0)});
+    r = m.reader();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_7", try readRefPath(&r));
+    m = try h.call("/org/a11y/atspi/accessible/n1_5", "org.a11y.atspi.Selection", "IsChildSelected", .{@as(i32, 0)});
+    r = m.reader();
+    try testing.expect(!try r.boolean());
+    m = try h.call("/org/a11y/atspi/accessible/n1_5", "org.a11y.atspi.Selection", "SelectChild", .{@as(i32, 0)});
+    r = m.reader();
+    try testing.expect(try r.boolean());
+    e = h.plat.next().?;
+    try testing.expectEqual(@as(u64, 6), e.data.accessibility.node);
+    try testing.expectEqualDeep(Want{ .select = true }, e.data.accessibility.action);
+    m = try h.call("/org/a11y/atspi/accessible/n1_6", "org.a11y.atspi.Component", "ScrollTo", .{@as(u32, 0)});
+    e = h.plat.next().?;
+    try testing.expectEqualDeep(Want.scroll_to, e.data.accessibility.action);
+
+    // Attributes carry the position and the live setting.
+    m = try h.call("/org/a11y/atspi/accessible/n1_4", "org.a11y.atspi.Accessible", "GetAttributes", .{});
+    r = m.reader();
+    arr = try r.array();
+    names.clearRetainingCapacity();
+    while (arr.more()) {
+        var kv = try arr.dictEntry();
+        try names.print(testing.allocator, "{s}={s} ", .{ try kv.string(), try kv.string() });
+    }
+    try testing.expectEqualStrings("toolkit=zer0 live=polite container-live=polite ", names.items);
+}
+
+test "tables answer by row and column, counting rows not built" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.bridge.update(h.win, "Main", 1, &rich);
+    const table = "/org/a11y/atspi/accessible/n1_8";
+    var m = try h.call(table, props_iface, "Get", .{ "org.a11y.atspi.Table", "NRows" });
+    var r = m.reader();
+    var v = try r.variant();
+    try testing.expectEqual(@as(i32, 11), try v.int32());
+    m = try h.call(table, props_iface, "Get", .{ "org.a11y.atspi.Table", "NColumns" });
+    r = m.reader();
+    v = try r.variant();
+    try testing.expectEqual(@as(i32, 2), try v.int32());
+    m = try h.call(table, "org.a11y.atspi.Table", "GetAccessibleAt", .{ @as(i32, 5), @as(i32, 1) });
+    r = m.reader();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_e", try readRefPath(&r));
+    m = try h.call(table, "org.a11y.atspi.Table", "GetAccessibleAt", .{ @as(i32, 3), @as(i32, 0) });
+    r = m.reader();
+    try testing.expectEqualStrings(null_path, try readRefPath(&r));
+    m = try h.call(table, "org.a11y.atspi.Table", "GetColumnHeader", .{@as(i32, 1)});
+    r = m.reader();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_b", try readRefPath(&r));
+    m = try h.call(table, "org.a11y.atspi.Table", "GetColumnDescription", .{@as(i32, 0)});
+    r = m.reader();
+    try testing.expectEqualStrings("Name", try r.string());
+    m = try h.call(table, "org.a11y.atspi.Table", "GetSelectedRows", .{});
+    r = m.reader();
+    var arr = try r.array();
+    try testing.expectEqual(@as(i32, 5), try arr.int32());
+    try testing.expect(!arr.more());
+
+    const cell = "/org/a11y/atspi/accessible/n1_e";
+    m = try h.call(cell, props_iface, "Get", .{ "org.a11y.atspi.TableCell", "Position" });
+    r = m.reader();
+    v = try r.variant();
+    var pos = try v.structure();
+    try testing.expectEqual(@as(i32, 5), try pos.int32());
+    try testing.expectEqual(@as(i32, 1), try pos.int32());
+    m = try h.call(cell, "org.a11y.atspi.TableCell", "GetColumnHeaderCells", .{});
+    r = m.reader();
+    arr = try r.array();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_b", try readRefPath(&arr));
+    m = try h.call(cell, "org.a11y.atspi.TableCell", "GetRowColumnSpan", .{});
+    r = m.reader();
+    try testing.expectEqual(struct { i32, i32, i32, i32 }{ 5, 1, 1, 1 }, try r.readArgs(struct { i32, i32, i32, i32 }));
+}
+
+/// Write a Collection match rule: roles (AT-SPI numbers) under `role_match`.
+fn writeRule(w: *dbus.Writer, roles: []const u32, role_match: i32, states: u64, invert: bool) !void {
+    try w.beginStruct();
+    try w.beginArray("i");
+    try w.int32(@bitCast(@as(u32, @truncate(states))));
+    try w.int32(@bitCast(@as(u32, @truncate(states >> 32))));
+    try w.endArray();
+    try w.int32(if (states != 0) 1 else 0);
+    try w.beginArray("{ss}");
+    try w.endArray();
+    try w.int32(0);
+    var words: [5]u32 = @splat(0);
+    for (roles) |x| words[x / 32] |= @as(u32, 1) << @intCast(x % 32);
+    try w.beginArray("i");
+    for (words) |x| try w.int32(@bitCast(x));
+    try w.endArray();
+    try w.int32(role_match);
+    try w.beginArray("s");
+    try w.endArray();
+    try w.int32(0);
+    try w.boolean(invert);
+    try w.endStruct();
+}
+
+test "collection finds matches for quick navigation" {
+    var h = try Harness.init();
+    defer h.deinit();
+    try h.bridge.update(h.win, "Main", 1, &rich);
+    var p: PathBuf = undefined;
+    const wpath = h.bridge.windows.items[0].path(&p);
+    // Every list item (options are list items) in the window, in order.
+    var w = h.client.writer();
+    try writeRule(w, &.{@backingInt(proto.Role.list_item)}, 2, 0, false);
+    try w.args(.{ @as(u32, 1), @as(i32, 0), true });
+    var m = try h.send(wpath, "org.a11y.atspi.Collection", "GetMatches");
+    try testing.expectEqual(dbus.Kind.method_return, m.kind);
+    var r = m.reader();
+    var arr = try r.array();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_6", try readRefPath(&arr));
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_7", try readRefPath(&arr));
+    try testing.expect(!arr.more());
+    // Selected nodes after the first option, newest first, at most one.
+    w = h.client.writer();
+    try w.objectPath("/org/a11y/atspi/accessible/n1_6");
+    try writeRule(w, &.{}, 0, @as(u64, 1) << @backingInt(proto.State.selected), false);
+    try w.args(.{ @as(u32, 4), @as(u32, 2), @as(i32, 1), true });
+    m = try h.send(wpath, "org.a11y.atspi.Collection", "GetMatchesFrom");
+    try testing.expectEqual(dbus.Kind.method_return, m.kind);
+    r = m.reader();
+    arr = try r.array();
+    try testing.expectEqualStrings("/org/a11y/atspi/accessible/n1_c", try readRefPath(&arr));
+    try testing.expect(!arr.more());
+}
+
+test "announcements and selection changes reach clients as events" {
+    var h = try Harness.init();
+    defer h.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try h.bridge.update(h.win, "Main", 1, &rich);
+    try h.signals(&out);
+    h.bridge.announce(h.win.id, "Saved", .assertive);
+    try h.signals(&out);
+    try testing.expectEqualStrings("Announcement::2 ", out.items);
+    var next = rich;
+    next[5].states.selected = true;
+    next[6].states.selected = false;
+    try h.bridge.update(h.win, "Main", 2, &next);
+    try h.signals(&out);
+    try testing.expectEqualStrings("StateChanged:selected:1 StateChanged:selected:0 SelectionChanged::0 ", out.items);
 }

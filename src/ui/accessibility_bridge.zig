@@ -151,7 +151,7 @@ pub const AccessibilityBridge = struct {
         var child_parent = parent;
 
         const role: semantics.Role = if (np) |p| p.role else .none;
-        if (role != .none or (np != null and np.?.actionable)) {
+        if ((role != .none or (np != null and np.?.actionable)) and !isPlainGroup(tree, mount, hn, np)) {
             child_parent = mount;
             const focused = focus.current().eql(mount);
             var num_val: ?i64 = null;
@@ -282,6 +282,20 @@ pub const AccessibilityBridge = struct {
                 if (!scope.description.eql(node.mount)) node.described_by = scope.description;
             }
         }
+    }
+
+    /// A layout container nobody needs to hear about: a row or column with
+    /// no name and nothing to do. Every container is a group, so keeping
+    /// them would bury the controls under panels; their children are
+    /// published as children of the nearest node that is kept.
+    fn isPlainGroup(tree: *const tree_mod.MountTree, mount: ids.MountId, hn: *const hot_node.HotNode, np: anytype) bool {
+        const p = np orelse return false;
+        if (p.role != .group) return false;
+        if (p.actionable or hn.isFocusable()) return false;
+        if (p.accessible_name_text.isValid() or p.label_text.isValid() or p.tip_text.isValid()) return false;
+        if (tree.propOf(mount, .a11y_live) != null or tree.propOf(mount, .overlay) != null) return false;
+        if (tree.propOf(mount, .expanded) != null or tree.propOf(mount, .a11y_set_size) != null) return false;
+        return true;
     }
 
     /// Give set members (rows, options, tabs, radios, items) their 1-based

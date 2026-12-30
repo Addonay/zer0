@@ -134,6 +134,16 @@ fn appendName(rt: anytype, n: SemanticNode, out: *std.ArrayList(u8)) !void {
     try out.appendSlice(rt.allocator, name);
 }
 
+/// Hand queued announcements to the screen-reader bridge, or drop them when
+/// there is none: nobody would hear them later either.
+pub fn flushAnnouncements(rt: anytype, bridge: ?*os.Accessibility, window: os.WindowId) void {
+    for (rt.announcements.items) |an| {
+        if (bridge) |b| b.announce(window, an.text, if (an.urgent) .assertive else .polite);
+        rt.allocator.free(an.text);
+    }
+    rt.announcements.clearRetainingCapacity();
+}
+
 /// Carry out a text or selection request on `mount`. The snapshot was
 /// validated by the caller. Offsets are byte offsets into the text the
 /// bridge was given, which for a password field is one bullet per

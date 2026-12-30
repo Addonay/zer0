@@ -235,3 +235,49 @@ test "an open autocomplete points readers at its marked row" {
     try h.key(.escape, .{});
     try expectEqual(@as(u64, 0), (try h.accessOf(.{ .root, .city })).active_descendant);
 }
+
+const Files = struct {
+    pub const Action = union(enum) { open: usize };
+    pub fn init(_: *reactive.Graph) !Files {
+        return .{};
+    }
+
+    fn row(_: *Files, v: *View(Action), i: usize) anyerror!void {
+        var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size" } }, .index = i, .activate = .{ .open = i }, .selected = i == 2 });
+        try r.text("file");
+        try r.text("1 KB");
+    }
+
+    pub fn view(self: *Files, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        try root.table(.files, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size" } }, .count = 500, .accessible_name = "Files" }, self, row);
+    }
+
+    pub fn onAction(_: *Files, _: Action) !void {}
+};
+
+test "a table's rows know their place among rows not built, and layout groups stay out" {
+    var h = try testing.Harness(Files).init(a, io, .init(400, 300));
+    defer h.deinit();
+    const nodes = try h.accessTree();
+    var rows: usize = 0;
+    var table_id: u64 = 0;
+    for (nodes) |n| {
+        // Plain rows and columns and the row's inner box are not published.
+        try expect(n.role != .group and n.role != .unknown);
+        if (n.role == .table) {
+            table_id = n.id;
+            try expectEqual(@as(u32, 500), n.set_size);
+        }
+        if (n.role == .table_row and n.pos_in_set > 0 and n.set_size == 500) {
+            rows += 1;
+            try expectEqual(table_id, n.parent);
+        }
+        // Cells hang straight off their row.
+        if (n.role == .table_cell) try expectEqual(os.AccessRole.table_row, nodeById(nodes, n.parent).?.role);
+    }
+    try expect(rows >= 3 and rows < 500);
+    const third = try h.accessOf(.{ .root, .files, 2 });
+    try expectEqual(@as(u32, 3), third.pos_in_set);
+    try expect(third.states.selected);
+}

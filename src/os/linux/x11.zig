@@ -1793,6 +1793,17 @@ pub const Window = struct {
         return std.fmt.bufPrint(buf, "x11:{x}", .{self.xwin}) catch "";
     }
 
+    /// Where the window's content starts on screen, asked of the server so
+    /// it is right under any window manager (a reparenting one reports
+    /// frame-relative positions otherwise).
+    pub fn screenOrigin(self: *Window) ?types.LogicalPoint {
+        const p = self.plat;
+        var pos: [2]c_int = .{ 0, 0 };
+        var child: XWindow = 0;
+        if (p.x.XTranslateCoordinates(p.dpy, self.xwin, p.root, 0, 0, &pos[0], &pos[1], &child) == 0) return null;
+        return .{ .x = @as(f32, @floatFromInt(pos[0])) / p.scale, .y = @as(f32, @floatFromInt(pos[1])) / p.scale };
+    }
+
     /// Suspend the X screen saver (MIT-SCREEN-SAVER) while any window asks.
     /// Desktops run idle timers of their own, so this is only part of it.
     pub fn setIdleInhibit(self: *Window, on: bool) types.IdleInhibit {

@@ -1044,6 +1044,16 @@ pub const Window = struct {
         };
     }
 
+    /// Where the window's content starts on screen, in logical points, or
+    /// null where the system does not say (Wayland). Asked of the system
+    /// each time; `state.position` holds the last position reported.
+    pub fn screenOrigin(self: *Window) ?LogicalPoint {
+        return switch (self.impl) {
+            .headless => self.state.position,
+            inline else => |w| w.screenOrigin(),
+        };
+    }
+
     /// Raise and focus the window with an activation token from elsewhere:
     /// a notification's `activation_token`, or one handed over by another
     /// application. Without a token the system may only mark it urgent.

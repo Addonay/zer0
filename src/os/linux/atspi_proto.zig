@@ -136,6 +136,7 @@ pub const State = enum(u6) {
     focused = 12,
     horizontal = 14,
     modal = 16,
+    multi_line = 17,
     pressed = 20,
     resizable = 21,
     selectable = 22,
@@ -187,7 +188,7 @@ pub fn statesOf(n: *const types.AccessNode) StateSet {
         else => {},
     }
     switch (n.role) {
-        .option, .tab, .radio => s.set(.selectable, true),
+        .option, .tab, .radio, .table_row, .tree_item, .list_item => s.set(.selectable, true),
         else => {},
     }
     if (n.role == .toggle_button) s.set(.pressed, f.checked);
@@ -197,7 +198,8 @@ pub fn statesOf(n: *const types.AccessNode) StateSet {
         s.set(.collapsed, !f.expanded);
     }
     if (n.role == .text_input) {
-        s.set(.single_line, std.mem.indexOfScalar(u8, if (n.text) |t| t.content else "", '\n') == null);
+        s.set(.multi_line, f.multi_line);
+        s.set(.single_line, !f.multi_line);
         s.set(.editable, f.editable and !f.disabled);
         s.set(.read_only, !f.editable);
         s.set(.selectable_text, true);
@@ -214,6 +216,7 @@ pub fn stateName(st: State) []const u8 {
     return switch (st) {
         .selectable_text => "selectable-text",
         .single_line => "single-line",
+        .multi_line => "multi-line",
         .read_only => "read-only",
         inline else => |t| @tagName(t),
     };
@@ -237,9 +240,16 @@ pub const Interface = enum {
     action,
     value,
     text,
+    editable_text,
+    selection,
+    table,
+    table_cell,
+    collection,
 
     pub fn dbusName(i: Interface) []const u8 {
         return switch (i) {
+            .editable_text => "org.a11y.atspi.EditableText",
+            .table_cell => "org.a11y.atspi.TableCell",
             inline else => |t| "org.a11y.atspi." ++ comptime capitalized(@tagName(t)),
         };
     }
@@ -259,9 +269,48 @@ pub const Interface = enum {
             .action => action_xml,
             .value => value_xml,
             .text => text_xml,
+            .editable_text => editable_text_xml,
+            .selection => selection_xml,
+            .table => table_xml,
+            .table_cell => table_cell_xml,
+            .collection => collection_xml,
         };
     }
 };
+
+/// Roles whose children can be selected through the Selection interface.
+pub fn isSelectionContainer(role: types.AccessRole) bool {
+    return switch (role) {
+        .listbox, .tab_list, .tree, .table, .list, .menu, .menu_bar => true,
+        else => false,
+    };
+}
+
+pub fn isSelectable(role: types.AccessRole) bool {
+    return switch (role) {
+        .option, .tab, .tree_item, .table_row, .list_item, .menu_item, .menu_item_check => true,
+        else => false,
+    };
+}
+
+/// `AtspiRelationType` values zer0 reports.
+pub const Relation = enum(u32) {
+    label_for = 1,
+    labelled_by = 2,
+    description_for = 17,
+    described_by = 18,
+};
+
+/// `AtspiCollectionMatchType`.
+pub const MatchType = enum(i32) { invalid = 0, all = 1, any = 2, none = 3, empty = 4, _ };
+/// `AtspiCollectionSortOrder`.
+pub const SortOrder = enum(u32) { invalid = 0, canonical = 1, flow = 2, tab = 3, reverse_canonical = 4, reverse_flow = 5, reverse_tab = 6, _ };
+/// `AtspiCollectionTreeTraversalType`.
+pub const TreeTraversal = enum(u32) { restrict_children = 0, restrict_sibling = 1, inorder = 2, _ };
+
+pub fn isReverse(order: SortOrder) bool {
+    return order == .reverse_canonical or order == .reverse_flow or order == .reverse_tab;
+}
 
 fn capitalized(comptime s: []const u8) []const u8 {
     comptime {
@@ -308,8 +357,29 @@ const value_xml =
     \\<interface name="org.a11y.atspi.Value"><property name="MinimumValue" type="d" access="read"/><property name="MaximumValue" type="d" access="read"/><property name="MinimumIncrement" type="d" access="read"/><property name="CurrentValue" type="d" access="readwrite"/><property name="Text" type="s" access="read"/></interface>
     \\
 ;
+const editable_text_xml =
+    \\<interface name="org.a11y.atspi.EditableText"><method name="SetTextContents"><arg type="s" direction="in"/><arg type="b" direction="out"/></method><method name="InsertText"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="CopyText"><arg type="i" direction="in"/><arg type="i" direction="in"/></method><method name="CutText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="DeleteText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="PasteText"><arg type="i" direction="in"/><arg type="b" direction="out"/></method></interface>
+    \\
+;
+const selection_xml =
+    \\<interface name="org.a11y.atspi.Selection"><property name="NSelectedChildren" type="i" access="read"/><method name="GetSelectedChild"><arg type="i" direction="in"/><arg type="(so)" direction="out"/></method><method name="SelectChild"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="DeselectSelectedChild"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="IsChildSelected"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="SelectAll"><arg type="b" direction="out"/></method><method name="ClearSelection"><arg type="b" direction="out"/></method><method name="DeselectChild"><arg type="i" direction="in"/><arg type="b" direction="out"/></method></interface>
+    \\
+;
+const table_xml =
+    \\<interface name="org.a11y.atspi.Table"><property name="NRows" type="i" access="read"/><property name="NColumns" type="i" access="read"/><property name="Caption" type="(so)" access="read"/><property name="Summary" type="(so)" access="read"/><property name="NSelectedRows" type="i" access="read"/><property name="NSelectedColumns" type="i" access="read"/>
+    \\<method name="GetAccessibleAt"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="(so)" direction="out"/></method><method name="GetIndexAt"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetRowAtIndex"><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetColumnAtIndex"><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetRowDescription"><arg type="i" direction="in"/><arg type="s" direction="out"/></method><method name="GetColumnDescription"><arg type="i" direction="in"/><arg type="s" direction="out"/></method><method name="GetRowExtentAt"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetColumnExtentAt"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetRowHeader"><arg type="i" direction="in"/><arg type="(so)" direction="out"/></method><method name="GetColumnHeader"><arg type="i" direction="in"/><arg type="(so)" direction="out"/></method><method name="GetSelectedRows"><arg type="ai" direction="out"/></method><method name="GetSelectedColumns"><arg type="ai" direction="out"/></method><method name="IsRowSelected"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="IsColumnSelected"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="IsSelected"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="AddRowSelection"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="AddColumnSelection"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="RemoveRowSelection"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="RemoveColumnSelection"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="GetRowColumnExtentsAtIndex"><arg type="i" direction="in"/><arg type="b" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="b" direction="out"/></method></interface>
+    \\
+;
+const table_cell_xml =
+    \\<interface name="org.a11y.atspi.TableCell"><property name="ColumnSpan" type="i" access="read"/><property name="Position" type="(ii)" access="read"/><property name="RowSpan" type="i" access="read"/><property name="Table" type="(so)" access="read"/><method name="GetRowHeaderCells"><arg type="a(so)" direction="out"/></method><method name="GetColumnHeaderCells"><arg type="a(so)" direction="out"/></method><method name="GetRowColumnSpan"><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method></interface>
+    \\
+;
+const collection_xml =
+    \\<interface name="org.a11y.atspi.Collection"><method name="GetMatches"><arg type="(aiia{ss}iaiiasib)" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="in"/><arg type="a(so)" direction="out"/></method><method name="GetMatchesTo"><arg type="o" direction="in"/><arg type="(aiia{ss}iaiiasib)" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="b" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="in"/><arg type="a(so)" direction="out"/></method><method name="GetMatchesFrom"><arg type="o" direction="in"/><arg type="(aiia{ss}iaiiasib)" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="in"/><arg type="a(so)" direction="out"/></method><method name="GetActiveDescendant"><arg type="(so)" direction="out"/></method></interface>
+    \\
+;
 const text_xml =
-    \\<interface name="org.a11y.atspi.Text"><property name="CharacterCount" type="i" access="read"/><property name="CaretOffset" type="i" access="read"/><method name="GetText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="out"/></method><method name="GetCaretOffset"><arg type="i" direction="out"/></method><method name="SetCaretOffset"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="GetCharacterAtOffset"><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetStringAtOffset"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetTextAtOffset"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetNSelections"><arg type="i" direction="out"/></method><method name="GetSelection"><arg type="i" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetCharacterExtents"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetRangeExtents"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetOffsetAtPoint"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/></method><method name="GetAttributes"><arg type="i" direction="in"/><arg type="a{ss}" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetAttributeRun"><arg type="i" direction="in"/><arg type="b" direction="in"/><arg type="a{ss}" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetDefaultAttributes"><arg type="a{ss}" direction="out"/></method><method name="GetDefaultAttributeSet"><arg type="a{ss}" direction="out"/></method></interface>
+    \\<interface name="org.a11y.atspi.Text"><property name="CharacterCount" type="i" access="read"/><property name="CaretOffset" type="i" access="read"/><method name="GetText"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="out"/></method><method name="GetCaretOffset"><arg type="i" direction="out"/></method><method name="SetCaretOffset"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="GetCharacterAtOffset"><arg type="i" direction="in"/><arg type="i" direction="out"/></method><method name="GetStringAtOffset"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetTextAtOffset"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetNSelections"><arg type="i" direction="out"/></method><method name="SetSelection"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="AddSelection"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="RemoveSelection"><arg type="i" direction="in"/><arg type="b" direction="out"/></method><method name="GetSelection"><arg type="i" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetCharacterExtents"><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetRangeExtents"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetOffsetAtPoint"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="in"/><arg type="i" direction="out"/></method><method name="GetAttributes"><arg type="i" direction="in"/><arg type="a{ss}" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetAttributeRun"><arg type="i" direction="in"/><arg type="b" direction="in"/><arg type="a{ss}" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/></method><method name="GetDefaultAttributes"><arg type="a{ss}" direction="out"/></method><method name="GetDefaultAttributeSet"><arg type="a{ss}" direction="out"/></method></interface>
     \\
 ;
 

@@ -2781,6 +2781,11 @@ pub const Window = struct {
     }
 
     /// `wayland:` and the xdg-foreign handle, once the compositor sent it.
+    /// Wayland never tells a client where its window is.
+    pub fn screenOrigin(_: *Window) ?types.LogicalPoint {
+        return null;
+    }
+
     pub fn exportHandle(self: *Window, buf: []u8) []const u8 {
         if (self.export_len == 0) return "";
         return std.fmt.bufPrint(buf, "wayland:{s}", .{self.export_handle[0..self.export_len]}) catch "";

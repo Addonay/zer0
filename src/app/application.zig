@@ -10,6 +10,7 @@ const gpu = @import("gpu");
 const renderer_mod = @import("../renderer/root.zig");
 const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
+const access_host = @import("access_host.zig");
 const platform = @import("platform.zig");
 const services = @import("services.zig");
 const printTrace = platform.printTrace;
@@ -689,6 +690,7 @@ pub fn WindowHost(comptime App: type) type {
                     bridge.update(window, window.title(), runtime.host.a11y.snapshot_version, nodes) catch {};
                 }
             } else runtime.host.a11y.platform_status = .in_process_only;
+            access_host.flushAnnouncements(runtime, plat.accessibility(), window.id);
 
             const still_active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or self.options.frame_limit != null;
             var wait_ns: ?u64 = if (!drawable or !still_active)

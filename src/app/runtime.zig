@@ -2925,7 +2925,8 @@ test "accessibility nodes mirror the semantic tree and requests are validated" {
     }
     const b = button.?;
     try std.testing.expectEqualStrings("Increment", b.name);
-    try std.testing.expect(b.states.actionable and b.states.focusable and b.parent != 0);
+    // The unnamed card is a plain layout group and is left out of the tree.
+    try std.testing.expect(b.states.actionable and b.states.focusable and b.parent == 0);
     try std.testing.expect(b.bounds.x >= 10 and b.bounds.width == 60);
     try std.testing.expectEqual(b.id, accessId(mountOfAccessId(b.id)));
 
