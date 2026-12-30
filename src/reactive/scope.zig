@@ -168,6 +168,19 @@ pub const ScopeTree = struct {
         }
     }
 
+    /// Run `run_fn(ctx)` when scope `id` is disposed, then `destroy_fn` on
+    /// `ctx`, for owners whose context lives on the heap.
+    pub fn addCleanup(
+        self: *ScopeTree,
+        id: ids.ScopeId,
+        ctx: *anyopaque,
+        run_fn: *const fn (*anyopaque) void,
+        destroy_fn: ?*const fn (std.mem.Allocator, *anyopaque) void,
+    ) !void {
+        const rec = self.resolve(id) orelse return error.InvalidScope;
+        try rec.cleanups.append(self.graph.allocator, .{ .ctx = ctx, .run_fn = run_fn, .destroy_fn = destroy_fn });
+    }
+
     /// Dispose a scope and all descendants iteratively (children first, LIFO
     /// cleanups, then owned reactive nodes), severing every subscription.
     pub fn disposeScope(self: *ScopeTree, root_id: ids.ScopeId) void {

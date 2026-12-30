@@ -34,6 +34,7 @@ pub const Memo = reactive.Memo;
 pub const Read = reactive.Read;
 pub const Reads = reactive.Reads;
 pub const Tx = reactive.Tx;
+pub const Owner = ui.Owner;
 
 pub const core = @import("core/root.zig");
 pub const reactive = @import("reactive/root.zig");
@@ -56,6 +57,8 @@ pub const ui = struct {
     pub const KeyEvent = input_router.KeyEvent;
     pub const PaintList = custom_paint.PaintList;
     pub const Input = view.Input;
+    pub const owner = @import("ui/owner.zig");
+    pub const Owner = owner.Owner;
 };
 
 /// Mirrors the parts of `zer0.platform` that app event hooks receive.

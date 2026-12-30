@@ -45,6 +45,8 @@ pub const Memo = reactive.Memo;
 pub const Read = reactive.Read;
 pub const Reads = reactive.Reads;
 pub const Tx = reactive.Tx;
+/// A scope's owner: `v.owner()` or `v.component(...)`.
+pub const Owner = ui.Owner;
 
 // Subsystems
 pub const app = @import("app.zig");

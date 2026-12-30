@@ -149,3 +149,114 @@ test "effects run after the commit, once per publication, and failures are repor
     try std.testing.expectEqual(@as(u64, 1), h.stats().effect_failures);
     try std.testing.expectEqual(@as(?anyerror, error.Poisoned), h.rt.last_effect_error);
 }
+
+// ---- scope owners: remembered state and mount hooks ----
+
+const Panels = struct {
+    pub const Action = union(enum) { toggle: reactive.Cell(bool), show_b: bool, fail_next };
+    show_b: reactive.Cell(bool),
+    mounted: std.ArrayList(u8) = .empty,
+    unmounted: std.ArrayList(u8) = .empty,
+    effect_runs: u32 = 0,
+    fail: bool = false,
+    allocator: std.mem.Allocator,
+    /// Scope contexts must outlive the scope, so they live in the app.
+    ctx_a: Ctx = undefined,
+    ctx_b: Ctx = undefined,
+
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, _: void) !Panels {
+        return .{ .show_b = try .create(graph, true), .allocator = allocator };
+    }
+
+    pub fn deinit(self: *Panels) void {
+        self.mounted.deinit(self.allocator);
+        self.unmounted.deinit(self.allocator);
+    }
+
+    const Ctx = struct { app: *Panels, name: u8 };
+
+    fn panel(c: *const Ctx, v: *ui.View(Action), o: ui.Owner) anyerror!void {
+        const open = try o.remember(.open, bool, false);
+        try o.onMount(c.*, onMounted);
+        try o.onUnmount(c.*, onUnmounted);
+        try o.effect(.count, c.app, countRun);
+        try v.button(.toggle, .{ .label = "Toggle", .activate = .{ .toggle = open } });
+        if (try v.read(open)) try v.label(.body, "open", .{});
+        if (c.app.fail) return error.BuildFailed;
+    }
+
+    fn onMounted(c: Ctx) anyerror!void {
+        try c.app.mounted.append(c.app.allocator, c.name);
+    }
+    fn onUnmounted(c: Ctx) void {
+        c.app.unmounted.append(c.app.allocator, c.name) catch {};
+    }
+    fn countRun(app: *Panels, _: *reactive.Reads) anyerror!void {
+        app.effect_runs += 1;
+    }
+
+    pub fn view(self: *Panels, v: *ui.View(Action)) !void {
+        self.ctx_a = .{ .app = self, .name = 'a' };
+        self.ctx_b = .{ .app = self, .name = 'b' };
+        var col = try v.column(.root, .{});
+        try col.component(.a, .{}, &self.ctx_a, panel);
+        if (try v.read(self.show_b)) try col.component(.b, .{}, &self.ctx_b, panel);
+        try col.button(.hide, .{ .label = "Hide", .activate = .{ .show_b = false } });
+        try col.button(.show, .{ .label = "Show", .activate = .{ .show_b = true } });
+    }
+
+    pub fn onAction(self: *Panels, act: Action) !void {
+        switch (act) {
+            .toggle => |c| try c.set(!try c.get()),
+            .show_b => |b| try self.show_b.set(b),
+            .fail_next => self.fail = true,
+        }
+    }
+};
+
+test "a scope owner keeps its state across rebuilds and drops it with its mount" {
+    var h = try Harness(Panels).initWith(std.testing.allocator, std.testing.io, .init(300, 300), {});
+    defer h.deinit();
+    try std.testing.expectEqualStrings("ab", h.app().mounted.items);
+    try std.testing.expectEqual(@as(u32, 2), h.app().effect_runs);
+    try h.expectHidden(.{ .a, .body });
+
+    // Local state opens one panel only, and rebuilds the panel alone.
+    const root_builds = h.stats().builder_runs;
+    try h.click(.{ .a, .toggle });
+    try h.frame();
+    try h.expectShown(.{ .a, .body });
+    try h.expectHidden(.{ .b, .body });
+    try std.testing.expectEqual(root_builds, h.stats().builder_runs);
+    // A root rebuild keeps it.
+    try h.click(.{ .b, .toggle });
+    try h.click(.hide);
+    try h.frame();
+    try h.expectShown(.{ .a, .body });
+    try std.testing.expectEqualStrings("b", h.app().unmounted.items);
+    try std.testing.expectEqualStrings("ab", h.app().mounted.items);
+
+    // Back again, b starts from scratch: closed, mounted a second time.
+    try h.click(.show);
+    try h.frame();
+    try h.expectHidden(.{ .b, .body });
+    try std.testing.expectEqualStrings("abb", h.app().mounted.items);
+    try std.testing.expectEqual(@as(u32, 3), h.app().effect_runs);
+    try std.testing.expectEqual(@as(usize, 2), h.rt.owners.count());
+}
+
+test "a failed build starts no hooks and keeps no new owner" {
+    var h = try Harness(Panels).initWith(std.testing.allocator, std.testing.io, .init(300, 300), {});
+    defer h.deinit();
+    try h.click(.hide);
+    try h.frame();
+    const owners = h.rt.owners.count();
+    h.app().fail = true;
+    h.rt.needs_rebuild = true;
+    try std.testing.expectError(error.BuildFailed, h.frame());
+    try std.testing.expectEqual(owners, h.rt.owners.count());
+    try std.testing.expectEqualStrings("ab", h.app().mounted.items);
+    h.app().fail = false;
+    try h.frame();
+    try h.expectShown(.{ .a, .toggle });
+}

@@ -113,6 +113,8 @@ pub fn UiRuntime(comptime App: type) type {
         /// window on a shared graph shows up as a change here.
         seen_revision: u64 = 0,
         scopes: reactive.ScopeTree,
+        /// Owners of `View.scope`s: remembered state and mount hooks.
+        owners: ui.owner.Store,
         scheduler: structural_mod.StructuralScheduler,
         host: ui.WindowHost,
         motions: motion.engine.MotionEngine,
@@ -250,6 +252,11 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.scheduler.deinit(self.graph);
             self.host = try ui.WindowHost.init(allocator, namespace, self.graph, &self.scopes);
             errdefer self.host.deinit();
+            self.owners = ui.owner.Store.init(allocator, self.graph, &self.scopes);
+            errdefer self.owners.deinit();
+            self.owners.on_error_ctx = self;
+            self.owners.on_error = onOwnerError;
+            self.host.staged.owners = &self.owners;
             self.host.setViewport(viewport);
             self.motions = motion.engine.MotionEngine.init(allocator);
             errdefer self.motions.deinit();
@@ -377,6 +384,8 @@ pub fn UiRuntime(comptime App: type) type {
             // Background work may use the app, so it ends first.
             self.handle_core.stopTasks();
             if (@hasDecl(App, "onBeforeDestroy")) self.app.onBeforeDestroy(self);
+            // Unmount hooks may use the app, so owners go before it.
+            self.owners.deinit();
             if (@hasDecl(App, "deinit")) self.app.deinit();
             if (self.recycle_snap) |*s| s.deinit();
             if (self.candidate_snap) |*s| s.deinit();
@@ -890,6 +899,7 @@ pub fn UiRuntime(comptime App: type) type {
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
             self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, self.graph);
+            self.owners.pruneDead();
             self.stats.motions_pruned += self.motions.pruneDeadMounts(&self.host.tree, struct {
                 fn alive(tree: *const ui.tree.MountTree, m: ui.ids.MountId) bool {
                     return tree.isAlive(m);
@@ -955,6 +965,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.widgets.changed = false;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
             errdefer self.host.staged.end();
+            self.owners.beginBuild();
+            errdefer self.owners.abortBuild();
 
             var v = ui.View(Action).root(&self.host.staged, self.graph, &diag, .{
                 .ctx = &rctx,
@@ -1060,6 +1072,7 @@ pub fn UiRuntime(comptime App: type) type {
 
             try self.sanitizeAfterTopologyChange();
             self.syncPortalRecords();
+            self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
             self.stats.commits += 1;
             self.needs_rebuild = false;
             self.needs_paint = true;
@@ -1072,6 +1085,9 @@ pub fn UiRuntime(comptime App: type) type {
         /// `FieldRegistry`, `Focus`, `MotionEngine`, `TextEngine`, `LabelCache`,
         /// `Themes`, and `GpuRenderer` 100% alive in the host.
         pub fn prepareForGuestSwap(self: *Self) void {
+            // Owners hold the guest's hooks and copies of its contexts.
+            self.owners.abortBuild();
+            self.owners.disposeAll();
             self.actions.clearRetainingCapacity();
             self.action_owner.clearRetainingCapacity();
             self.canvases.clearRetainingCapacity();
@@ -1143,6 +1159,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.host.staged.base_path = if (self.host.tree.getPropsConst(anchor)) |np| np.path else ui.widget.root_path;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
             errdefer self.host.staged.end();
+            self.owners.beginBuild();
+            errdefer self.owners.abortBuild();
 
             self.stats.scope_builder_runs += 1;
             build_fn(ctx, &self.host.staged, self.graph, @ptrCast(&diag), 0, &rctx, RecorderCtx.record) catch |err| {
@@ -1185,6 +1203,7 @@ pub fn UiRuntime(comptime App: type) type {
             try self.registerStagedScopesAndVirtualLists(&self.host.staged, anchor);
             try self.sanitizeAfterTopologyChange();
             self.syncPortalRecords();
+            self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = anchor });
             self.stats.commits += 1;
             self.needs_paint = true;
         }
@@ -2909,6 +2928,27 @@ pub fn UiRuntime(comptime App: type) type {
             if (!self.graph.hasDirtyWork()) return;
             _ = self.graph.flushBindings() catch |err| self.reportGraphError(reactive.ids.NodeId.invalid(), err);
             self.stats.effect_runs += self.graph.flushEffectsGuarded();
+        }
+
+        /// Where a committed build's new owners find their mounts.
+        const OwnerMounts = struct {
+            rt: *Self,
+            /// The mount the build hangs under: staged node 0.
+            root: ui.ids.MountId,
+
+            pub fn mountOf(m: *const @This(), staged_index: u32) ?ui.ids.MountId {
+                if (staged_index == 0) return m.root;
+                return m.rt.staged_to_mount.get(staged_index);
+            }
+
+            pub fn adopt(m: *const @This(), mount: ui.ids.MountId, scope: reactive.ids.ScopeId) bool {
+                return m.rt.host.tree.adoptScope(mount, scope);
+            }
+        };
+
+        fn onOwnerError(raw: ?*anyopaque, err: anyerror) void {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            self.reportGraphError(reactive.ids.NodeId.invalid(), err);
         }
 
         fn onGraphError(raw: ?*anyopaque, node: reactive.ids.NodeId, err: anyerror) void {

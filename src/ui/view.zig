@@ -14,6 +14,7 @@ const descriptor = @import("descriptor.zig");
 const payload = @import("payload.zig");
 const style_tokens = @import("style_tokens.zig");
 const widget = @import("widget.zig");
+const owner_mod = @import("owner.zig");
 const widgets = @import("widgets.zig");
 const rich_text = @import("rich_text.zig");
 
@@ -1551,6 +1552,7 @@ pub fn View(comptime Action: type) type {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .column, .none);
             self.staged.nodes.items[idx].role = .group;
+            self.staged.nodes.items[idx].is_scope = true;
             try self.applyContainerOpts(idx, opts);
 
             const Trampoline = struct {
@@ -1589,6 +1591,44 @@ pub fn View(comptime Action: type) type {
 
             var child_w = self.childWriter(idx);
             try build_fn(ctx, &child_w);
+        }
+
+        /// The owner of the nearest enclosing `scope` (or the window's root):
+        /// keyed local state with `remember`, and `effect`, `onMount`,
+        /// `onUnmount` hooks that start after a commit. See `zer0.ui.owner`.
+        /// Not available while a virtual list builds its rows: give the row
+        /// a `scope` of its own instead.
+        pub fn owner(self: *Self) !owner_mod.Owner {
+            try self.ensureEpoch();
+            const store = self.staged.owners orelse return error.NoOwnerHere;
+            var idx = self.parent_index;
+            while (idx != 0 and !self.staged.nodes.items[idx].is_scope) idx = self.staged.nodes.items[idx].parent_index;
+            return store.ownerAt(self.staged.nodes.items[idx].path, idx);
+        }
+
+        /// A `scope` whose builder also gets its owner:
+        ///
+        /// ```zig
+        /// try v.component(.details, .{}, app, struct {
+        ///     fn build(a: *App, w: *zer0.View(Action), o: zer0.Owner) !void {
+        ///         const open = try o.remember(.open, bool, false);
+        ///         ...
+        ///     }
+        /// }.build);
+        /// ```
+        pub fn component(
+            self: *Self,
+            key: anytype,
+            opts: ContainerOptions,
+            ctx: anytype,
+            comptime build_fn: fn (@TypeOf(ctx), *Self, owner_mod.Owner) anyerror!void,
+        ) !void {
+            const WithOwner = struct {
+                fn build(c: @TypeOf(ctx), w: *Self) anyerror!void {
+                    return build_fn(c, w, try w.owner());
+                }
+            };
+            return self.scope(key, opts, ctx, WithOwner.build);
         }
 
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {
