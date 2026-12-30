@@ -254,6 +254,8 @@ pub const Platform = struct {
             .headless => {},
             inline else => |p| p.deinit(),
         }
+        // The services go first and must not hear of the bus closing after.
+        self.system.listener = null;
         self.services.deinit();
         self.system.deinit();
         for (&self.headless_clipboard) |*c| if (c.*) |*held| held.deinit();
