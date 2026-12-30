@@ -254,6 +254,7 @@ pub fn build(b: *std.Build) !void {
         }),
     });
     const install_a11y_probe = b.addInstallArtifact(a11y_probe_exe, .{});
+    b.getInstallStep().dependOn(&install_a11y_probe.step);
     const run_a11y_probe = b.addRunArtifact(a11y_probe_exe);
     run_a11y_probe.addPassthruArgs();
     run_a11y_probe.step.dependOn(&install_a11y_probe.step);
