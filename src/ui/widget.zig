@@ -91,12 +91,33 @@ pub const Intent = struct {
         /// Empty the text field at `target`.
         clear_field,
         close_toast,
+        /// Open with the first row highlighted.
+        restart,
+        /// Put the text of what was chosen into the field at `target` and close
+        /// what is open there.
+        choose,
+        /// Resize the widget before this one along an axis. `arg` holds the
+        /// least size on each side, see `packLimits`.
+        resize_x,
+        resize_y,
     };
 
     pub fn eql(a: Intent, b: Intent) bool {
         return a.op == b.op and a.target == b.target and a.arg == b.arg;
     }
 };
+
+/// Smallest sizes before and after a divider, for the resize reactions.
+pub fn packLimits(before: f32, after: f32) i32 {
+    const b: u32 = @intFromFloat(std.math.clamp(before, 0, 32767));
+    const a: u32 = @intFromFloat(std.math.clamp(after, 0, 65535));
+    return @bitCast(b << 16 | a);
+}
+
+pub fn unpackLimits(arg: i32) struct { before: f32, after: f32 } {
+    const v: u32 = @bitCast(arg);
+    return .{ .before = @floatFromInt(v >> 16), .after = @floatFromInt(v & 0xffff) };
+}
 
 /// Which keys move focus between the controls inside a container.
 pub const Nav = enum(u8) { none, vertical, horizontal, both };
@@ -171,6 +192,8 @@ pub const Glyph = enum(u8) {
     warning,
     copy,
     refresh,
+    /// Turns while it is shown.
+    spinner,
 };
 
 /// One stroke of a glyph in a unit square.
@@ -215,12 +238,27 @@ pub fn glyphStrokes(g: Glyph) []const Stroke {
             s(.{ 0.36, 0.36, 0.82, 0.36 }), s(.{ 0.82, 0.36, 0.82, 0.82 }), s(.{ 0.82, 0.82, 0.36, 0.82 }),
             s(.{ 0.36, 0.82, 0.36, 0.36 }), s(.{ 0.64, 0.2, 0.2, 0.2 }),    s(.{ 0.2, 0.2, 0.2, 0.64 }),
         },
+        .spinner => &.{
+            s(.{ 0.5, 0.12, 0.5, 0.28 }),   s(.{ 0.77, 0.23, 0.66, 0.34 }), s(.{ 0.88, 0.5, 0.72, 0.5 }),
+            s(.{ 0.77, 0.77, 0.66, 0.66 }), s(.{ 0.5, 0.88, 0.5, 0.72 }),   s(.{ 0.23, 0.77, 0.34, 0.66 }),
+            s(.{ 0.12, 0.5, 0.28, 0.5 }),   s(.{ 0.23, 0.23, 0.34, 0.34 }),
+        },
         .refresh => &.{
-            s(.{ 0.8, 0.5, 0.71, 0.71 }), s(.{ 0.71, 0.71, 0.5, 0.8 }), s(.{ 0.5, 0.8, 0.29, 0.71 }),
-            s(.{ 0.29, 0.71, 0.2, 0.5 }), s(.{ 0.2, 0.5, 0.29, 0.29 }), s(.{ 0.29, 0.29, 0.5, 0.2 }),
+            s(.{ 0.8, 0.5, 0.71, 0.71 }), s(.{ 0.71, 0.71, 0.5, 0.8 }),  s(.{ 0.5, 0.8, 0.29, 0.71 }),
+            s(.{ 0.29, 0.71, 0.2, 0.5 }), s(.{ 0.2, 0.5, 0.29, 0.29 }),  s(.{ 0.29, 0.29, 0.5, 0.2 }),
             s(.{ 0.5, 0.2, 0.74, 0.3 }),  s(.{ 0.74, 0.3, 0.76, 0.12 }), s(.{ 0.74, 0.3, 0.56, 0.34 }),
         },
     };
+}
+
+/// Whether two texts read as the same number, or the first is what an empty
+/// or half-typed second stands for.
+pub fn sameNumber(want: []const u8, have: []const u8) bool {
+    const h = std.mem.trim(u8, have, " ");
+    if (h.len == 0 or std.mem.eql(u8, h, "-") or std.mem.eql(u8, h, ".") or std.mem.eql(u8, h, "-.")) return true;
+    const a = std.fmt.parseFloat(f64, want) catch return false;
+    const b = std.fmt.parseFloat(f64, h) catch return false;
+    return @abs(a - b) <= 1e-9 * @max(1, @abs(a));
 }
 
 /// A number as a person would type it, with as many decimals as `step` needs.

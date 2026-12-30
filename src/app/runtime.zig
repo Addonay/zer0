@@ -120,6 +120,8 @@ pub fn UiRuntime(comptime App: type) type {
         portal_records: std.ArrayList(PortalRecord) = .empty,
         portal_scratch: std.ArrayList(ui.ids.MountId) = .empty,
         widgets: ui.widget.Store,
+        looks: scene_prep.Looks,
+        divider: widgets_mod.Drag = .{},
         handle_core: ui_handle.Core,
         command_scratch: std.ArrayList(ui_handle.Command) = .empty,
         focus_scratch: std.ArrayList(ui.ids.MountId) = .empty,
@@ -241,6 +243,9 @@ pub fn UiRuntime(comptime App: type) type {
             self.widgets = ui.widget.Store.init(allocator);
             errdefer self.widgets.deinit();
             self.host.staged.widgets = &self.widgets;
+            self.looks = .{ .allocator = allocator };
+            errdefer self.looks.deinit();
+            self.divider = .{};
             self.handle_core = ui_handle.Core.init(allocator, io);
             errdefer self.handle_core.deinit();
             self.command_scratch = .empty;
@@ -328,6 +333,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.focus_scratch.deinit(self.allocator);
             self.command_scratch.deinit(self.allocator);
             self.handle_core.deinit();
+            self.looks.deinit();
             self.widgets.deinit();
             self.portal_scratch.deinit(self.allocator);
             self.portal_records.deinit(self.allocator);
@@ -1336,7 +1342,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.candidate_h = 0;
             self.displayed_frame_seq += 1;
             self.stats.displayed_promotions += 1;
-            self.needs_paint = false;
+            self.needs_paint = self.looks.moving;
             self.updatePortalOverlayBoundsFromDisplayed();
         }
 
@@ -1519,7 +1525,16 @@ pub fn UiRuntime(comptime App: type) type {
             _ = try widgets_mod.react(self, mount, .text_change);
             const act = self.actions.get(.{ .mount = mount, .event = .text_change }) orelse return;
             const entry = self.fields.getConst(mount) orelse return;
-            try self.dispatchPayload(act, @as([]const u8, entry.field.text()));
+            const text: []const u8 = entry.field.text();
+            if (self.host.tree.propOf(mount, .color_channel) != null) {
+                const c = core.color.Rgba.parseHex(text) orelse return;
+                try self.dispatchPayload(act, c);
+            } else if (self.isNumberField(mount)) {
+                const cfg = self.readSliderConfig(mount);
+                const n = std.fmt.parseFloat(f64, std.mem.trim(u8, text, " ")) catch return;
+                if (!std.math.isFinite(n)) return;
+                try self.dispatchPayload(act, std.math.clamp(n, @as(f64, cfg.min), @as(f64, cfg.max)));
+            } else try self.dispatchPayload(act, text);
             _ = try self.graph.flushBindings();
             if (self.scheduler.hasDirty()) self.needs_rebuild = false;
             self.needs_paint = true;
@@ -1577,7 +1592,10 @@ pub fn UiRuntime(comptime App: type) type {
             self.needs_paint = true;
             if (self.actions.get(.{ .mount = mount, .event = .value_change })) |act| {
                 self.stats.actions_dispatched += 1;
-                try self.dispatchPayload(act, next);
+                if (self.host.tree.propOf(mount, .color_channel)) |ch| {
+                    const base = (self.host.tree.propOf(mount, .channel_base) orelse return).color;
+                    try self.dispatchPayload(act, ui.widgets.withChannel(base, @fromBackingInt(ch.u32_val), next));
+                } else try self.dispatchPayload(act, next);
                 _ = try self.graph.flushBindings();
                 if (self.scheduler.hasDirty()) self.needs_rebuild = false;
             }
@@ -1864,6 +1882,31 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
+        /// Text and pictures inside a control are part of it: a press on them is
+        /// one on the control.
+        fn controlAround(self: *Self, hit: ui.hit_test.HitResult, at: core.geometry.Point) ui.hit_test.HitResult {
+            const tree = &self.host.tree;
+            const start = tree.resolveConst(hit.mount.id) orelse return hit;
+            switch (start.kindId()) {
+                .label, .heading, .number, .icon, .image, .badge, .divider, .progress, .spacer, .row, .column, .panel => {},
+                else => return hit,
+            }
+            var m = hit.mount.id;
+            while (tree.resolveConst(m)) |hn| {
+                if (if (tree.getPropsConst(m)) |np| np.actionable else false) {
+                    if (m.eql(hit.mount.id)) return hit;
+                    var out = hit;
+                    out.mount.id = m;
+                    const p = scene.picking.screenToMountLocal(&self.displayed_snap.?, m, at.x, at.y) orelse return hit;
+                    out.local_point = .init(p.x, p.y);
+                    return out;
+                }
+                if ((hn.flags & ui.hot_node.HotNode.flag_portal) != 0 or hn.parent == ui.hot_node.none_slot) break;
+                m = ui.ids.MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+            }
+            return hit;
+        }
+
         pub fn handlePointer(self: *Self, ev: ui.input_router.PointerEvent) !void {
             const prev_hover = self.host.input.hovered;
             const prev_cap = self.host.input.captured;
@@ -1882,11 +1925,17 @@ pub fn UiRuntime(comptime App: type) type {
             if (resolved) |hit| if (widgets_mod.blockedByModal(self, hit.mount.id)) {
                 resolved = null;
             };
+            if (resolved) |hit| resolved = self.controlAround(hit, ev.position);
             const cap_local: ?core.geometry.Point = if (self.host.input.captured.isValid()) blk: {
                 const pt = scene.picking.screenToMountLocal(&self.displayed_snap.?, self.host.input.captured, ev.position.x, ev.position.y) orelse break :blk null;
                 break :blk core.geometry.Point.init(pt.x, pt.y);
             } else null;
 
+            if (self.divider.mount.isValid()) {
+                if (ev.kind == .up or ev.kind == .cancel or !self.host.tree.isAlive(self.divider.mount)) {
+                    self.divider = .{};
+                } else if (ev.kind == .move) return widgets_mod.dragTo(self, ev.position);
+            }
             const out = self.host.input.handlePointerResolved(
                 &self.host.tree,
                 &self.host.overlays,
@@ -1931,7 +1980,9 @@ pub fn UiRuntime(comptime App: type) type {
                     self.active_slider = ui.ids.MountId.invalid();
                     if (out.captured and self.host.tree.resolveConst(out.captured_target) != null) {
                         const cap_kind = self.host.tree.resolveConst(out.captured_target).?.kindId();
-                        if (cap_kind == .input) {
+                        if (widgets_mod.dragStart(self, out.captured_target, ev.position)) {
+                            self.drag = .{};
+                        } else if (cap_kind == .input) {
                             _ = try self.fields.handlePointerDownClicks(&self.host.tree, out.captured_target, out.local_point.x, ev.shift, out.clicks);
                             self.ime_area_dirty = true;
                             self.needs_paint = true;
@@ -2570,7 +2621,12 @@ pub fn UiRuntime(comptime App: type) type {
                 .frame_num = self.host.frame_number,
                 .target_is_srgb = target_is_srgb,
                 .virtual_row_offsets = &self.virtual_host.row_offsets,
+                .looks = &self.looks,
+                .now_ns = now.ns,
+                .reduce_motion = self.motions.prefs.reduce_motion,
             };
+            self.looks.moving = false;
+            defer self.looks.prune(self.host.frame_number);
             try scene_prep.emitTree(&ec, &snap, self.host.tree.root_id, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, false);
 
             // Floating surfaces come last, each in front of the one before.

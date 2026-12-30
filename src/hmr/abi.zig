@@ -173,6 +173,22 @@ pub const GuestVTable = extern struct {
         value: f32,
     ) callconv(.c) i32,
 
+    /// Number fields.
+    on_number_change: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: f64,
+    ) callconv(.c) i32,
+
+    /// Colour pickers: red, green, blue, alpha.
+    on_color_change: ?*const fn (
+        app: *anyopaque,
+        action_ptr: [*]const u8,
+        action_len: usize,
+        value: *const [4]f32,
+    ) callconv(.c) i32,
+
     on_drag_event: ?*const fn (
         app: *anyopaque,
         action_ptr: [*]const u8,

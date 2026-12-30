@@ -1,0 +1,1408 @@
+//! Widgets composed from the basic ones: menus, pickers, tables, trees and so
+//! on. `View` exposes every function here as a method.
+//!
+//! What a widget only needs for itself, such as whether a menu is open, the
+//! library keeps. What the app cares about, such as the chosen row, the app
+//! passes in and hears about through an action.
+const std = @import("std");
+const core = @import("../core/root.zig");
+const descriptor = @import("descriptor.zig");
+const ids = @import("ids.zig");
+const payload = @import("payload.zig");
+const props = @import("props.zig");
+const semantics = @import("semantics.zig");
+const utils = @import("../utils/root.zig");
+const view = @import("view.zig");
+const widget = @import("widget.zig");
+
+const Rgba = core.color.Rgba;
+const Insets = core.geometry.Insets;
+const Input = view.Input;
+const Handler = payload.Handler;
+
+/// A calendar day.
+pub const Date = struct {
+    year: i32,
+    /// 1 to 12.
+    month: u8,
+    day: u8,
+
+    pub fn eql(a: Date, b: Date) bool {
+        return a.year == b.year and a.month == b.month and a.day == b.day;
+    }
+
+    pub fn order(a: Date, b: Date) std.math.Order {
+        return std.math.order(a.toDays(), b.toDays());
+    }
+
+    /// Days since 1970-01-01.
+    pub fn toDays(d: Date) i64 {
+        const y: i64 = @as(i64, d.year) - @intFromBool(d.month <= 2);
+        const era = @divFloor(y, 400);
+        const yoe = y - era * 400;
+        const m: i64 = d.month;
+        const doy = @divFloor(153 * (if (m > 2) m - 3 else m + 9) + 2, 5) + d.day - 1;
+        const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    pub fn fromDays(days: i64) Date {
+        const z = days + 719468;
+        const era = @divFloor(z, 146097);
+        const doe = z - era * 146097;
+        const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+        const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+        const mp = @divFloor(5 * doy + 2, 153);
+        const m = if (mp < 10) mp + 3 else mp - 9;
+        return .{
+            .year = @intCast(yoe + era * 400 + @intFromBool(m <= 2)),
+            .month = @intCast(m),
+            .day = @intCast(doy - @divFloor(153 * mp + 2, 5) + 1),
+        };
+    }
+
+    pub fn addDays(d: Date, n: i64) Date {
+        return fromDays(d.toDays() + n);
+    }
+
+    /// 0 is Monday.
+    pub fn weekday(d: Date) u8 {
+        return @intCast(@mod(d.toDays() + 3, 7));
+    }
+
+    pub fn daysInMonth(year: i32, month: u8) u8 {
+        const next: Date = if (month == 12) .{ .year = year + 1, .month = 1, .day = 1 } else .{ .year = year, .month = month + 1, .day = 1 };
+        return @intCast(next.toDays() - (Date{ .year = year, .month = month, .day = 1 }).toDays());
+    }
+
+    /// The day a clock reading in UTC falls on, moved by `offset_minutes`.
+    pub fn fromUnix(seconds: i64, offset_minutes: i32) Date {
+        return fromDays(@divFloor(seconds + @as(i64, offset_minutes) * 60, 86400));
+    }
+
+    /// "2026-03-09".
+    pub fn format(d: Date, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const year: u32 = @intCast(std.math.clamp(d.year, 0, 9999));
+        try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ year, d.month, d.day });
+    }
+};
+
+pub const month_names = [12][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+const weekday_names = [7][]const u8{ "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+
+pub const PopoverOptions = struct {
+    side: @import("floating.zig").Side = .bottom,
+    alignment: @import("floating.zig").Alignment = .start,
+    gap: u8 = 4,
+    /// At least as wide as what it opens from.
+    match_width: bool = false,
+    /// Move focus into it when it opens.
+    takes_focus: bool = true,
+    accessible_name: []const u8 = "",
+    container: view.ContainerOptions = .{ .padding = .all(12), .gap = 8 },
+};
+
+pub const MenuOptions = struct {
+    label: []const u8 = "",
+    /// Shown instead of a label.
+    glyph: ?widget.Glyph = null,
+    accessible_name: ?[]const u8 = null,
+    /// A small arrow after the label.
+    chevron: bool = true,
+    variant: props.ButtonVariant = .quiet,
+    enabled: Input(bool) = .val(true),
+    height: f32 = 34,
+    alignment: @import("floating.zig").Alignment = .start,
+    /// Width of the list that opens.
+    min_width: f32 = 200,
+};
+
+pub const ListOptions = struct {
+    container: view.ContainerOptions = .{ .gap = 2 },
+    accessible_name: []const u8 = "",
+};
+
+pub fn MenuItemOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8,
+        /// Shown at the right, such as "Ctrl+S". It does not bind the key.
+        shortcut: []const u8 = "",
+        glyph: ?widget.Glyph = null,
+        /// Set for items that turn something on and off.
+        checked: ?bool = null,
+        enabled: bool = true,
+        danger: bool = false,
+        /// Leave the menu open, for items people flip several of.
+        keep_open: bool = false,
+        activate: ?Action = null,
+    };
+}
+
+pub fn SelectOptions(comptime Action: type) type {
+    return struct {
+        options: []const []const u8,
+        selected: ?usize = null,
+        placeholder: []const u8 = "Select",
+        accessible_name: ?[]const u8 = null,
+        enabled: Input(bool) = .val(true),
+        width: ?props.Length = .{ .px = 200 },
+        height: f32 = 36,
+        flex_grow: f32 = 0,
+        margin: ?Insets = null,
+        /// `.change = .to(.country)` sends the position of the chosen option.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn AutocompleteOptions(comptime Action: type) type {
+    return struct {
+        /// What to offer for the text typed so far. The app filters: it gets
+        /// each edit through `change`.
+        options: []const []const u8,
+        value: ?[]const u8 = null,
+        placeholder: []const u8 = "",
+        accessible_name: ?[]const u8 = null,
+        enabled: Input(bool) = .val(true),
+        width: ?props.Length = .{ .px = 240 },
+        height: ?props.Length = .{ .px = 36 },
+        change: ?Handler(Action, []const u8) = null,
+        /// An option was chosen, by its position in `options`.
+        choose: ?Handler(Action, usize) = null,
+        /// Enter while no list is open.
+        submit: ?Action = null,
+    };
+}
+
+pub const DisclosureOptions = struct {
+    title: []const u8,
+    /// Whether it is open the first time it is shown.
+    initially_open: bool = false,
+    enabled: bool = true,
+    container: view.ContainerOptions = .{ .padding = .{ .left = 24, .top = 4, .bottom = 8, .right = 0 }, .gap = 8 },
+};
+
+pub const SplitOptions = struct {
+    /// Which way the panes sit beside each other.
+    axis: enum { horizontal, vertical } = .horizontal,
+    /// Size of the first pane until the user moves the divider.
+    initial: f32 = 240,
+    min_first: f32 = 80,
+    min_second: f32 = 80,
+    accessible_name: []const u8 = "Resize",
+    container: view.ContainerOptions = .{ .flex_grow = 1, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } },
+};
+
+pub fn SegmentedOptions(comptime Action: type) type {
+    return struct {
+        options: []const []const u8,
+        selected: usize = 0,
+        accessible_name: []const u8 = "",
+        enabled: bool = true,
+        height: f32 = 34,
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
+pub fn SearchOptions(comptime Action: type) type {
+    return struct {
+        placeholder: []const u8 = "Search",
+        /// The current query. Pass it to show the button that clears it.
+        value: ?[]const u8 = null,
+        accessible_name: ?[]const u8 = null,
+        width: ?props.Length = .{ .px = 240 },
+        flex_grow: f32 = 0,
+        change: ?Handler(Action, []const u8) = null,
+        submit: ?Action = null,
+        cancel: ?Action = null,
+    };
+}
+
+pub fn NumberFieldOptions(comptime Action: type) type {
+    return struct {
+        value: f64 = 0,
+        min: f64 = -1e9,
+        max: f64 = 1e9,
+        step: f64 = 1,
+        accessible_name: []const u8 = "",
+        enabled: bool = true,
+        width: ?props.Length = .{ .px = 132 },
+        /// Sends the number, kept within `min` and `max`.
+        change: ?Handler(Action, f64) = null,
+        submit: ?Action = null,
+    };
+}
+
+pub fn LinkOptions(comptime Action: type) type {
+    return struct {
+        activate: ?Action = null,
+        font_size: ?f32 = null,
+        enabled: bool = true,
+        margin: ?Insets = null,
+    };
+}
+
+pub fn ConfirmOptions(comptime Action: type) type {
+    return struct {
+        title: []const u8,
+        message: []const u8 = "",
+        confirm_label: []const u8 = "OK",
+        /// Empty leaves the button out, for plain messages.
+        cancel_label: []const u8 = "Cancel",
+        /// The confirming button destroys something.
+        danger: bool = false,
+        confirm: Action,
+        cancel: Action,
+        width: f32 = 380,
+    };
+}
+
+pub fn TreeItemOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8,
+        glyph: ?widget.Glyph = null,
+        /// Has, or may have, items under it.
+        expandable: bool = false,
+        initially_open: bool = false,
+        selected: bool = false,
+        enabled: bool = true,
+        /// Clicked, or Enter pressed. Without one a click opens and closes it.
+        activate: ?Action = null,
+    };
+}
+
+pub const Column = struct {
+    title: []const u8,
+    /// Logical pixels, or a share of what the fixed ones leave.
+    width: union(enum) { px: f32, share: f32 } = .{ .share = 1 },
+    alignment: enum { start, center, end } = .start,
+    sortable: bool = false,
+};
+
+pub const Sort = struct { column: usize, descending: bool = false };
+
+pub fn TableOptions(comptime Action: type) type {
+    return struct {
+        columns: []const Column,
+        count: usize,
+        row_height: f32 = 34,
+        sort: ?Sort = null,
+        /// A sortable header was pressed. Sends the column.
+        sort_change: ?Handler(Action, usize) = null,
+        accessible_name: []const u8 = "",
+        container: view.ContainerOptions = .{ .flex_grow = 1 },
+    };
+}
+
+pub fn TableRowOptions(comptime Action: type) type {
+    return struct {
+        columns: []const Column,
+        /// Tint every other row.
+        striped: bool = false,
+        index: usize = 0,
+        selected: bool = false,
+        height: f32 = 34,
+        accessible_name: []const u8 = "",
+        activate: ?Action = null,
+        secondary_activate: ?Action = null,
+    };
+}
+
+pub fn CalendarOptions(comptime Action: type) type {
+    return struct {
+        value: ?Date = null,
+        /// Marked, and the month shown when there is no value.
+        today: ?Date = null,
+        min: ?Date = null,
+        max: ?Date = null,
+        /// 0 is Monday, 6 Sunday.
+        first_weekday: u8 = 0,
+        change: ?Handler(Action, Date) = null,
+    };
+}
+
+pub fn DatePickerOptions(comptime Action: type) type {
+    return struct {
+        calendar: CalendarOptions(Action) = .{},
+        placeholder: []const u8 = "Pick a date",
+        accessible_name: ?[]const u8 = null,
+        width: ?props.Length = .{ .px = 180 },
+        enabled: Input(bool) = .val(true),
+    };
+}
+
+pub fn ColorPickerOptions(comptime Action: type) type {
+    return struct {
+        value: Rgba,
+        alpha: bool = false,
+        /// Offered below the sliders.
+        swatches: []const Rgba = &.{},
+        change: ?Handler(Action, Rgba) = null,
+    };
+}
+
+/// What a slider of the colour picker changes.
+pub const ColorChannel = enum(u32) { hue, saturation, value, alpha, hex };
+
+/// `base` with one channel replaced.
+pub fn withChannel(base: Rgba, channel: ColorChannel, v: f32) Rgba {
+    var hsv = core.color.toHsv(base);
+    switch (channel) {
+        // A full turn is red again, and must not read back as zero.
+        .hue => hsv.h = @min(v, 0.9999),
+        .saturation => hsv.s = v,
+        .value => hsv.v = v,
+        .alpha => return .{ .r = base.r, .g = base.g, .b = base.b, .a = v },
+        .hex => return base,
+    }
+    return core.color.fromHsv(hsv, base.a);
+}
+
+pub const FormFieldOptions = struct {
+    label: []const u8,
+    /// Shown below the control.
+    help: []const u8 = "",
+    /// Replaces the help text and is announced. Empty when all is well.
+    problem: []const u8 = "",
+    required: bool = false,
+    container: view.ContainerOptions = .{ .gap = 6 },
+};
+
+fn subKey(key: ids.Key, comptime part: []const u8) ids.Key {
+    return ids.Key.item(utils.hash.combine(key.hashOf(), comptime utils.hash.fnv1a64(part)));
+}
+
+const no_pointer: view.LabelOptions = .{ .pointer_transparent = true };
+
+pub fn Widgets(comptime Self: type, comptime Action: type) type {
+    return struct {
+        fn pathOf(self: *const Self, idx: u32) widget.PathId {
+            return self.staged.nodes.items[idx].path;
+        }
+
+        fn stateOf(self: *const Self, path: widget.PathId) widget.State {
+            return self.staged.widgetState(path);
+        }
+
+        /// State that starts out open.
+        fn openState(self: *Self, path: widget.PathId, initially: bool) !bool {
+            const store = self.staged.widgets orelse return initially;
+            if (store.map.get(path)) |s| return s.open;
+            if (initially) (try store.ptr(path)).open = true;
+            return initially;
+        }
+
+        fn nodeOf(self: *Self, idx: u32) *descriptor.StagedNode {
+            return &self.staged.nodes.items[idx];
+        }
+
+        fn flag(self: *Self, idx: u32, tag: props.PropTag, value: bool) !void {
+            try self.addLateProp(idx, .{ .tag = tag, .value = .{ .bool_val = value } });
+        }
+
+        fn react(self: *Self, idx: u32, tag: props.PropTag, op: widget.Intent.Op, target: widget.PathId, arg: i32) !void {
+            try self.addLateProp(idx, .{ .tag = tag, .value = .{ .intent = .{ .op = op, .target = target, .arg = arg } } });
+        }
+
+        fn filled(handler: anytype, value: anytype) ?Action {
+            const h = handler orelse return null;
+            return payload.withPayload(Action, h.action, value);
+        }
+
+        const surface: view.ContainerOptions = .{
+            .background = .theme(.surface),
+            .border_color = .theme(.border),
+            .border_width = 1,
+            .corner_radius = 8,
+            .shadow_radius = 12,
+            .enter = .{ .y = -4, .duration_ms = 110 },
+        };
+
+        /// `opts` on the look every popup shares.
+        fn onSurface(opts: view.ContainerOptions) view.ContainerOptions {
+            var o = opts;
+            if (o.background == null) o.background = surface.background;
+            if (o.border_color == null) o.border_color = surface.border_color;
+            if (o.border_width == 0) o.border_width = surface.border_width;
+            if (o.corner_radius == 0) o.corner_radius = surface.corner_radius;
+            if (o.shadow_radius == 0) o.shadow_radius = surface.shadow_radius;
+            if (o.enter == null) o.enter = surface.enter;
+            return o;
+        }
+
+        /// A list hanging from `anchor` that scrolls when it does not fit.
+        fn hangingList(self: *Self, key: ids.Key, target: widget.PathId, how: widget.Overlay, role: semantics.Role, min_width: f32) !Self {
+            var outer = try self.floating(key, onSurface(.{ .min_width = .{ .px = min_width } }), how, null);
+            outer.setRole(.none);
+            try react(self, outer.parent_index, .on_dismiss, .close, target, 0);
+            var inner = try outer.scroll(.items, .{ .padding = .all(4), .gap = 1, .flex_shrink = 1, .min_height = .{ .px = 0 } });
+            inner.setRole(role);
+            try inner.arrowKeys(.vertical);
+            return inner;
+        }
+
+        /// Content that opens when the widget added last is activated, or null
+        /// while it is closed. The library keeps track of which it is.
+        ///
+        /// ```zig
+        /// try v.button(.filters, .{ .label = "Filters" });
+        /// if (try v.popover(.filter_panel, .{})) |panel| {
+        ///     var p = panel;
+        ///     try p.checkbox(.unread, .{ .label = "Unread only" });
+        /// }
+        /// ```
+        pub fn popover(self: *Self, key: anytype, opts: PopoverOptions) !?Self {
+            const idx = self.lastIndex() orelse return null;
+            const target = pathOf(self, idx);
+            const open = stateOf(self, target).open;
+            try flag(self, idx, .expanded, open);
+            try react(self, idx, .on_activate, .toggle, target, 0);
+            if (!open) return null;
+            var w = try self.floating(key, onSurface(opts.container), .{
+                .anchor = .previous,
+                .side = opts.side,
+                .alignment = opts.alignment,
+                .gap = opts.gap,
+                .flags = .{ .modal = false, .scrim = false, .match_width = opts.match_width, .takes_focus = opts.takes_focus },
+            }, null);
+            try react(self, w.parent_index, .on_dismiss, .close, target, 0);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            return w;
+        }
+
+        /// A button drawn as a row of label and glyph.
+        fn faceButton(self: *Self, key: ids.Key, text: []const u8, name: []const u8, look: struct {
+            glyph: ?widget.Glyph = null,
+            chevron: bool = false,
+            variant: props.ButtonVariant = .quiet,
+            enabled: Input(bool) = .val(true),
+            height: f32 = 34,
+            width: ?props.Length = null,
+            flex_grow: f32 = 0,
+            margin: ?Insets = null,
+            muted: bool = false,
+        }) !u32 {
+            const fill: struct { rest: ?view.ThemeColor, hover: view.ThemeColor, border: bool, text: view.ThemeColor } = switch (look.variant) {
+                .primary => .{ .rest = .accent, .hover = .accent_hover, .border = false, .text = .background },
+                .secondary => .{ .rest = .surface_raised, .hover = .border, .border = false, .text = .foreground },
+                .quiet => .{ .rest = .surface, .hover = .surface_raised, .border = true, .text = .foreground },
+                .destructive => .{ .rest = .danger, .hover = .danger, .border = false, .text = .background },
+                .bare => .{ .rest = null, .hover = .surface_raised, .border = false, .text = .foreground },
+            };
+            const on = try look.enabled.current(self.graph);
+            const ink: Input(Rgba) = .theme(if (!on) .disabled else if (look.muted) .muted else fill.text);
+            var w = try self.interactive(key, .{
+                .height = .{ .px = look.height },
+                .width = look.width,
+                .flex_grow = look.flex_grow,
+                .margin = look.margin,
+                .gap = 6,
+                .padding = .{ .left = if (text.len > 0) 12 else 8, .right = if (look.chevron or text.len == 0) 8 else 12 },
+                .corner_radius = 8,
+                .background = if (fill.rest) |c| .theme(c) else null,
+                .border_width = if (fill.border) 1 else 0,
+                .border_color = if (fill.border) .theme(.border) else null,
+                .states = .{ .hover = .{ .background = .theme(fill.hover) }, .pressed = .{ .background = .theme(fill.hover) } },
+                .transition_ms = 90,
+            }, .{ .accessible_name = name, .enabled = look.enabled });
+            const idx = w.parent_index;
+            var line = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
+            if (look.glyph) |g| try line.glyph(.glyph, g, .{ .color = ink });
+            if (text.len > 0) try line.label(.text, text, .{ .color = ink, .flex_grow = 1, .overflow = .ellipsis, .pointer_transparent = true });
+            if (look.chevron) try line.glyph(.arrow, .chevron_down, .{ .size = 14, .color = ink });
+            return idx;
+        }
+
+        /// A button that opens a menu. Returns the menu to fill while it is open.
+        ///
+        /// ```zig
+        /// if (try v.menu(.file, .{ .label = "File" })) |menu| {
+        ///     var m = menu;
+        ///     try m.menuItem(.open, .{ .label = "Open…", .shortcut = "Ctrl+O", .activate = .open });
+        ///     try m.menuDivider(.line);
+        ///     try m.menuItem(.quit, .{ .label = "Quit", .activate = .quit });
+        /// }
+        /// ```
+        pub fn menu(self: *Self, key: anytype, opts: MenuOptions) !?Self {
+            const k = ids.normalizeKey(key);
+            const idx = try faceButton(self, k, opts.label, opts.accessible_name orelse opts.label, .{
+                .glyph = opts.glyph,
+                .chevron = opts.chevron,
+                .variant = opts.variant,
+                .enabled = opts.enabled,
+                .height = opts.height,
+            });
+            const target = pathOf(self, idx);
+            const open = stateOf(self, target).open;
+            try flag(self, idx, .expanded, open);
+            try react(self, idx, .on_activate, .toggle, target, 0);
+            try react(self, idx, .on_hover, .open, target, 0);
+            if (!open) return null;
+            return try hangingList(self, subKey(k, "menu"), target, .{
+                .anchor = .previous,
+                .alignment = opts.alignment,
+                .flags = .{ .modal = false, .scrim = false, .menu = true },
+            }, .menu, opts.min_width);
+        }
+
+        /// A menu that opens at the pointer after a right click anywhere in this
+        /// container. Null while it is closed.
+        pub fn contextMenu(self: *Self, key: anytype, opts: struct { min_width: f32 = 200 }) !?Self {
+            try self.ensureEpoch();
+            const k = ids.normalizeKey(key);
+            const target = widget.childPath(pathOf(self, self.parent_index), k);
+            try react(self, self.parent_index, .on_secondary, .open_here, target, 0);
+            const s = stateOf(self, target);
+            if (!s.open) return null;
+            return try hangingList(self, k, target, .{
+                .anchor = .point,
+                .x = s.x,
+                .y = s.y,
+                .gap = 2,
+                .flags = .{ .modal = false, .scrim = false, .menu = true },
+            }, .menu, opts.min_width);
+        }
+
+        /// A row of `menu` buttons. Once one is open the pointer and the arrow
+        /// keys move between them.
+        pub fn menuBar(self: *Self, key: anytype, opts: ListOptions) !Self {
+            var o = opts.container;
+            if (o.align_items == null) o.align_items = .center;
+            var w = try self.row(key, o);
+            w.setRole(.menu_bar);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            try w.arrowKeys(.horizontal);
+            return w;
+        }
+
+        /// A row of buttons the arrow keys move between.
+        pub fn toolbar(self: *Self, key: anytype, opts: ListOptions) !Self {
+            const w = try menuBar(self, key, opts);
+            self.staged.nodes.items[w.parent_index].role = .toolbar;
+            return w;
+        }
+
+        /// A column of rows the arrow keys and typed letters move between.
+        pub fn list(self: *Self, key: anytype, opts: ListOptions) !Self {
+            var w = try self.column(key, opts.container);
+            w.setRole(.list);
+            if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
+            try w.arrowKeys(.vertical);
+            return w;
+        }
+
+        const Face = struct {
+            label: []const u8,
+            detail: []const u8 = "",
+            glyph: ?widget.Glyph = null,
+            mark: ?widget.Glyph = null,
+            /// Keep room for a mark even when there is none.
+            marks: bool = false,
+            arrow: bool = false,
+            enabled: bool = true,
+            danger: bool = false,
+            selected: bool = false,
+            focusable: bool = true,
+        };
+
+        /// One line of a menu or list.
+        fn line_item(self: *Self, key: anytype, role: semantics.Role, f: Face) !u32 {
+            var w = try self.interactive(key, .{
+                .height = .{ .px = 30 },
+                .flex_shrink = 0,
+                .corner_radius = 5,
+                .padding = .symmetric(10, 0),
+                .states = .{
+                    .hover = .{ .background = .theme(.surface_raised) },
+                    .focused = .{ .background = .theme(.surface_raised) },
+                    .selected = .{ .background = .theme(.surface_raised) },
+                },
+            }, .{ .accessible_name = f.label, .enabled = .val(f.enabled), .selected = .val(f.selected), .focusable = f.focusable });
+            w.setRole(role);
+            const ink: Input(Rgba) = .theme(if (!f.enabled) .disabled else if (f.danger) .danger else .foreground);
+            var row = try w.row(.face, .{ .gap = 8, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
+            if (f.mark) |m| {
+                try row.glyph(.mark, m, .{ .size = 14, .color = .theme(if (f.enabled) .accent else .disabled) });
+            } else if (f.marks) _ = try row.panel(.mark, .{ .width = .{ .px = 14 }, .flex_shrink = 0 });
+            if (f.glyph) |g| try row.glyph(.glyph, g, .{ .color = ink });
+            try row.label(.text, f.label, .{ .color = ink, .flex_grow = 1, .overflow = .ellipsis, .pointer_transparent = true });
+            if (f.detail.len > 0) try row.label(.detail, f.detail, .{ .color = .theme(.muted), .font_size = 13, .pointer_transparent = true, .margin = .{ .left = 16 } });
+            if (f.arrow) try row.glyph(.arrow, .chevron_right, .{ .size = 14, .color = .theme(.muted) });
+            return w.parent_index;
+        }
+
+        pub fn menuItem(self: *Self, key: anytype, opts: MenuItemOptions(Action)) !void {
+            const idx = try line_item(self, key, if (opts.checked != null) .menu_item_check else .menu_item, .{
+                .label = opts.label,
+                .detail = opts.shortcut,
+                .glyph = opts.glyph,
+                .mark = if (opts.checked == true) .check else null,
+                .marks = opts.checked != null,
+                .enabled = opts.enabled,
+                .danger = opts.danger,
+            });
+            if (opts.checked) |c| nodeOf(self, idx).checked = c;
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+            if (!opts.keep_open) try react(self, idx, .on_activate, .close_menus, 0, 0);
+        }
+
+        pub fn menuDivider(self: *Self, key: anytype) !void {
+            try self.divider(key, .{ .margin = .symmetric(6, 4) });
+        }
+
+        /// A small title above a group of items.
+        pub fn menuHeading(self: *Self, key: anytype, text: []const u8) !void {
+            try self.label(key, text, .{ .font_size = 12, .weight = 600, .color = .theme(.muted), .margin = .{ .left = 10, .top = 6, .bottom = 4 } });
+        }
+
+        /// An item that opens another menu beside it.
+        pub fn submenu(self: *Self, key: anytype, opts: struct { label: []const u8, glyph: ?widget.Glyph = null, enabled: bool = true, min_width: f32 = 180 }) !?Self {
+            const k = ids.normalizeKey(key);
+            const idx = try line_item(self, k, .menu_item, .{ .label = opts.label, .glyph = opts.glyph, .arrow = true, .enabled = opts.enabled });
+            const target = pathOf(self, idx);
+            const open = stateOf(self, target).open;
+            try flag(self, idx, .expanded, open);
+            try react(self, idx, .on_activate, .open, target, 0);
+            try react(self, idx, .on_hover, .open, target, 0);
+            if (!open) return null;
+            return try hangingList(self, subKey(k, "menu"), target, .{
+                .anchor = .previous,
+                .side = .right,
+                .gap = 2,
+                .flags = .{ .modal = false, .scrim = false, .menu = true },
+            }, .menu, opts.min_width);
+        }
+
+        /// A button showing the chosen option, which opens the list of them.
+        ///
+        /// ```zig
+        /// try v.select(.size, .{ .options = &.{ "Small", "Large" }, .selected = app.size, .change = .to(.size_picked) });
+        /// ```
+        pub fn select(self: *Self, key: anytype, opts: SelectOptions(Action)) !void {
+            const k = ids.normalizeKey(key);
+            const chosen: ?usize = if (opts.selected) |i| if (i < opts.options.len) i else null else null;
+            const text = if (chosen) |i| opts.options[i] else opts.placeholder;
+            const idx = try faceButton(self, k, text, opts.accessible_name orelse opts.placeholder, .{
+                .chevron = true,
+                .enabled = opts.enabled,
+                .height = opts.height,
+                .width = opts.width,
+                .flex_grow = opts.flex_grow,
+                .margin = opts.margin,
+                .muted = chosen == null,
+            });
+            const target = pathOf(self, idx);
+            const open = stateOf(self, target).open;
+            nodeOf(self, idx).role = .combobox;
+            nodeOf(self, idx).label_slice = nodeOf(self, idx).label_slice orelse try self.staged.copyString(text);
+            try flag(self, idx, .expanded, open);
+            try react(self, idx, .on_activate, .toggle, target, 0);
+            try react(self, idx, .on_hover, .open, target, 0);
+            if (!open) return;
+            var items = try hangingList(self, subKey(k, "list"), target, .{
+                .anchor = .previous,
+                .flags = .{ .modal = false, .scrim = false, .match_width = true, .menu = true },
+            }, .listbox, 80);
+            for (opts.options, 0..) |o, i| {
+                const at = try line_item(&items, i, .option, .{ .label = o, .mark = if (chosen == i) .check else null, .marks = true, .selected = chosen == i });
+                if (filled(opts.change, i)) |act| try items.recordAction(at, .activate, act);
+                try react(&items, at, .on_activate, .close_menus, 0, 0);
+            }
+        }
+
+        /// A text field that offers completions while typing. Up and Down mark
+        /// one, Enter or a click puts it into the field.
+        pub fn autocomplete(self: *Self, key: anytype, opts: AutocompleteOptions(Action)) !void {
+            const k = ids.normalizeKey(key);
+            const target = widget.childPath(pathOf(self, self.parent_index), k);
+            const s = stateOf(self, target);
+            const open = s.open and opts.options.len > 0;
+            const marked: usize = if (open) @intCast(@mod(s.value, @as(i64, @intCast(opts.options.len)))) else 0;
+            try self.textField(k, .{
+                .placeholder = opts.placeholder,
+                .accessible_name = opts.accessible_name,
+                .value = opts.value,
+                .enabled = opts.enabled,
+                .width = opts.width,
+                .height = opts.height,
+                .change = opts.change,
+                .submit = if (open) filled(opts.choose, marked) else opts.submit,
+            });
+            const idx = self.lastIndex().?;
+            nodeOf(self, idx).role = .combobox;
+            try flag(self, idx, .expanded, open);
+            try react(self, idx, .on_text_change, .restart, target, 0);
+            if (!open) {
+                if (opts.options.len > 0) try react(self, idx, .on_nav_down, .restart, target, 0);
+                return;
+            }
+            try react(self, idx, .on_nav_down, .add_value, target, 1);
+            try react(self, idx, .on_nav_up, .add_value, target, -1);
+            try react(self, idx, .on_submit, .choose, target, 0);
+            var items = try hangingList(self, subKey(k, "list"), target, .{
+                .anchor = .previous,
+                .flags = .{ .modal = false, .scrim = false, .match_width = true, .takes_focus = false },
+            }, .listbox, 80);
+            for (opts.options, 0..) |o, i| {
+                const at = try line_item(&items, i, .option, .{ .label = o, .selected = i == marked, .focusable = false });
+                if (filled(opts.choose, i)) |act| try items.recordAction(at, .activate, act);
+                try react(&items, at, .on_activate, .choose, target, 0);
+            }
+        }
+
+        /// A heading that opens and closes the content below it, or null while
+        /// that is closed. Several under each other make an accordion.
+        pub fn disclosure(self: *Self, key: anytype, opts: DisclosureOptions) !?Self {
+            const k = ids.normalizeKey(key);
+            var w = try self.interactive(k, .{
+                .height = .{ .px = 34 },
+                .corner_radius = 6,
+                .padding = .symmetric(4, 0),
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) } },
+                .transition_ms = 90,
+            }, .{ .accessible_name = opts.title, .enabled = .val(opts.enabled) });
+            const idx = w.parent_index;
+            const target = pathOf(self, idx);
+            const open = try openState(self, target, opts.initially_open);
+            var face = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
+            try face.glyph(.arrow, if (open) .chevron_down else .chevron_right, .{ .size = 14, .color = .theme(.muted) });
+            try face.label(.title, opts.title, .{ .weight = 600, .flex_grow = 1, .overflow = .ellipsis, .color = .theme(if (opts.enabled) .foreground else .disabled), .pointer_transparent = true });
+            try flag(self, idx, .expanded, open);
+            try react(self, idx, .on_activate, .toggle, target, 0);
+            if (!open) return null;
+            return try self.column(subKey(k, "body"), opts.container);
+        }
+
+        pub const Split = struct { first: Self, second: Self };
+
+        /// Two panes with a divider the user can drag, or move with the arrow
+        /// keys. The library remembers where it was left.
+        pub fn split(self: *Self, key: anytype, opts: SplitOptions) !Split {
+            const across = opts.axis == .horizontal;
+            var box = if (across) try self.row(key, opts.container) else try self.column(key, opts.container);
+            const target = pathOf(self, box.parent_index);
+            const s = stateOf(self, target);
+            const size: f32 = if (s.has_value) @floatFromInt(s.value) else opts.initial;
+            const first = try box.column(.first, .{
+                .width = if (across) .{ .px = size } else null,
+                .height = if (across) null else .{ .px = size },
+                .flex_shrink = 0,
+                .clip = .bounds,
+            });
+            var bar = try box.interactive(.divider, .{
+                .width = if (across) .{ .px = 7 } else null,
+                .height = if (across) null else .{ .px = 7 },
+                .flex_shrink = 0,
+                .cursor = if (across) .ew_resize else .ns_resize,
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .focused = .{ .background = .theme(.surface_raised) }, .pressed = .{ .background = .theme(.accent) } },
+                .transition_ms = 90,
+            }, .{ .accessible_name = opts.accessible_name });
+            bar.setRole(.separator);
+            _ = try bar.panel(.line, .{
+                .width = if (across) .{ .px = 1 } else null,
+                .height = if (across) .{ .percent = 1 } else .{ .px = 1 },
+                .margin = if (across) .{ .left = 3 } else .{ .top = 3 },
+                .background = .theme(.border),
+                .pointer_transparent = true,
+            });
+            try react(&box, bar.parent_index, .on_drag, if (across) .resize_x else .resize_y, target, widget.packLimits(opts.min_first, opts.min_second));
+            const second = try box.column(.second, .{ .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 }, .clip = .bounds });
+            return .{ .first = first, .second = second };
+        }
+
+        /// A few options side by side, one of them chosen.
+        pub fn segmented(self: *Self, key: anytype, opts: SegmentedOptions(Action)) !void {
+            var box = try self.row(key, .{
+                .height = .{ .px = opts.height },
+                .align_self = .start,
+                .padding = .all(3),
+                .gap = 2,
+                .corner_radius = 8,
+                .background = .theme(.track),
+            });
+            if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
+            try box.arrowKeys(.horizontal);
+            for (opts.options, 0..) |o, i| {
+                const on = i == opts.selected;
+                try box.button(i, .{
+                    .label = o,
+                    .variant = .bare,
+                    .height = .{ .px = opts.height - 6 },
+                    .corner_radius = 6,
+                    .font_size = 14,
+                    .enabled = .val(opts.enabled),
+                    .style = .{
+                        .background = if (on) .theme(.surface) else null,
+                        .foreground = .theme(if (on) .foreground else .muted),
+                        .transition_ms = 110,
+                    },
+                    .activate = filled(opts.change, i),
+                });
+                const n = nodeOf(&box, box.lastIndex().?);
+                n.role = .radio;
+                n.checked = on;
+            }
+        }
+
+        /// Turns for as long as it is shown. Put it beside what is loading.
+        pub fn spinner(self: *Self, key: anytype, opts: struct { size: f32 = 20, accessible_name: []const u8 = "Loading", color: ?Input(Rgba) = null }) !void {
+            try self.glyph(key, .spinner, .{ .size = opts.size, .accessible_name = opts.accessible_name, .color = opts.color });
+            nodeOf(self, self.lastIndex().?).role = .progressbar;
+        }
+
+        const bare_field: view.ControlStyle = .{ .background = .val(.transparent), .border = .val(.transparent), .border_width = 0 };
+
+        fn fieldBox(self: *Self, key: anytype, width: ?props.Length, grow: f32) !Self {
+            return self.row(key, .{
+                .width = width,
+                .flex_grow = grow,
+                .height = .{ .px = 36 },
+                .align_items = .center,
+                .corner_radius = 8,
+                .border_width = 1,
+                .border_color = .theme(.border),
+                .background = .theme(.input),
+                .states = .{ .focused = .{ .border = .theme(.focus_ring) } },
+            });
+        }
+
+        /// A text field with a magnifier and a button that empties it.
+        pub fn searchField(self: *Self, key: anytype, opts: SearchOptions(Action)) !void {
+            var box = try fieldBox(self, key, opts.width, opts.flex_grow);
+            try box.glyph(.icon, .search, .{ .color = .theme(.muted), .margin = .{ .left = 10 } });
+            try box.textField(.query, .{
+                .placeholder = opts.placeholder,
+                .accessible_name = opts.accessible_name,
+                .value = opts.value,
+                .flex_grow = 1,
+                .height = .{ .px = 34 },
+                .style = bare_field,
+                .change = opts.change,
+                .submit = opts.submit,
+                .cancel = opts.cancel,
+            });
+            const field = pathOf(&box, box.lastIndex().?);
+            if (opts.value) |v| if (v.len > 0) {
+                try box.iconButton(.clear, .{ .glyph = .close, .size = 26, .accessible_name = "Clear", .margin = .{ .right = 4 } });
+                try react(&box, box.lastIndex().?, .on_activate, .clear_field, field, 0);
+            };
+        }
+
+        /// A field for a number, with buttons and the Up and Down keys to step it.
+        pub fn numberField(self: *Self, key: anytype, opts: NumberFieldOptions(Action)) !void {
+            var box = try fieldBox(self, key, opts.width, 0);
+            var buf: [64]u8 = undefined;
+            const text = widget.formatNumber(&buf, opts.value, opts.step);
+            const k: ids.Key = .name("value");
+            const Field = view.TextFieldOptions(Action);
+            var f: Field = .{
+                .accessible_name = opts.accessible_name,
+                .enabled = .val(opts.enabled),
+                .value = text,
+                .flex_grow = 1,
+                .width = .{ .px = 0 },
+                .height = .{ .px = 34 },
+                .style = bare_field,
+                .submit = opts.submit,
+            };
+            if (opts.change) |c| f.change = .{ .action = c.action };
+            try box.textField(k, f);
+            const idx = box.lastIndex().?;
+            const target = pathOf(&box, idx);
+            nodeOf(&box, idx).role = .spin_button;
+            inline for (.{ .slider_value, .slider_min, .slider_max, .slider_step }, .{ opts.value, opts.min, opts.max, opts.step }) |tag, v| {
+                try box.addLateProp(idx, .{ .tag = tag, .value = .{ .f32_val = @floatCast(v) } });
+            }
+            try box.iconButton(.less, .{ .glyph = .minus, .size = 28, .accessible_name = "Decrease", .enabled = .val(opts.enabled and opts.value > opts.min) });
+            try react(&box, box.lastIndex().?, .on_activate, .step_field, target, -1);
+            try box.iconButton(.more, .{ .glyph = .plus, .size = 28, .accessible_name = "Increase", .enabled = .val(opts.enabled and opts.value < opts.max), .margin = .{ .right = 3 } });
+            try react(&box, box.lastIndex().?, .on_activate, .step_field, target, 1);
+        }
+
+        /// Text that does something when clicked, such as opening a page.
+        pub fn link(self: *Self, key: anytype, text: []const u8, opts: LinkOptions(Action)) !void {
+            var w = try self.interactive(key, .{ .align_self = .start, .margin = opts.margin, .corner_radius = 3 }, .{ .accessible_name = text, .enabled = .val(opts.enabled), .activate = opts.activate });
+            w.setRole(.link);
+            try w.label(.text, text, .{ .color = .theme(if (opts.enabled) .accent else .disabled), .font_size = opts.font_size, .pointer_transparent = true });
+            _ = try w.panel(.underline, .{ .height = .{ .px = 1 }, .background = .theme(if (opts.enabled) .accent else .disabled), .opacity = .val(0.5), .pointer_transparent = true });
+        }
+
+        /// A question in the middle of the window that has to be answered first.
+        /// Call it while the app has something to ask.
+        pub fn confirm(self: *Self, key: anytype, opts: ConfirmOptions(Action)) !void {
+            var o = onSurface(.{ .width = .{ .px = opts.width }, .padding = .all(20), .gap = 10, .corner_radius = 12, .shadow_radius = 24 });
+            o.enter = .{ .scale = 0.97, .duration_ms = 130 };
+            var w = try self.floating(key, o, .{ .flags = .{ .outside_click = false } }, opts.cancel);
+            try w.setName(opts.title);
+            try w.heading(.title, opts.title, .{ .font_size = 18, .weight = 600, .wrap = .word });
+            if (opts.message.len > 0) try w.label(.message, opts.message, .{ .wrap = .word, .color = .theme(.muted) });
+            var buttons = try w.row(.buttons, .{ .gap = 8, .justify_content = .end, .margin = .{ .top = 8 } });
+            if (opts.cancel_label.len > 0) try buttons.button(.cancel, .{ .label = opts.cancel_label, .variant = .quiet, .activate = opts.cancel });
+            try buttons.button(.confirm, .{ .label = opts.confirm_label, .variant = if (opts.danger) .destructive else .primary, .activate = opts.confirm });
+        }
+
+        /// Holds `treeItem`s. Up and Down move between them, Right opens one and
+        /// Left closes it or goes to the item it is in.
+        pub fn tree(self: *Self, key: anytype, opts: ListOptions) !Self {
+            var w = try list(self, key, opts);
+            w.setRole(.tree);
+            return w;
+        }
+
+        /// One item of a tree. Returns where to put the items under it while it
+        /// is open.
+        pub fn treeItem(self: *Self, key: anytype, opts: TreeItemOptions(Action)) !?Self {
+            const k = ids.normalizeKey(key);
+            var w = try self.interactive(k, .{
+                .height = .{ .px = 28 },
+                .flex_shrink = 0,
+                .corner_radius = 5,
+                .padding = .symmetric(6, 0),
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .selected = .{ .background = .theme(.surface_raised) } },
+            }, .{ .accessible_name = opts.label, .enabled = .val(opts.enabled), .selected = .val(opts.selected), .activate = opts.activate });
+            w.setRole(.tree_item);
+            const idx = w.parent_index;
+            const target = pathOf(self, idx);
+            const open = opts.expandable and try openState(self, target, opts.initially_open);
+            const ink: Input(Rgba) = .theme(if (opts.enabled) .foreground else .disabled);
+            var face = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 } });
+            if (opts.expandable) {
+                // The arrow opens the item without choosing it.
+                var arrow = try face.interactive(.arrow, .{ .width = .{ .px = 16 }, .height = .{ .px = 20 }, .flex_shrink = 0, .justify_content = .center }, .{ .focusable = false, .accessible_name = if (open) "Close" else "Open" });
+                arrow.setRole(.none);
+                try arrow.glyph(.glyph, if (open) .chevron_down else .chevron_right, .{ .size = 14, .color = .theme(.muted) });
+                try react(&face, arrow.parent_index, .on_activate, .toggle, target, 0);
+                try flag(self, idx, .expanded, open);
+                // Also what the arrow keys use, see `navKey`.
+                if (opts.activate == null) {
+                    try react(self, idx, .on_activate, .toggle, target, 0);
+                } else try react(self, idx, .on_expand, .toggle, target, 0);
+            } else _ = try face.panel(.arrow, .{ .width = .{ .px = 16 }, .flex_shrink = 0, .pointer_transparent = true });
+            if (opts.glyph) |g| try face.glyph(.glyph, g, .{ .color = ink });
+            try face.label(.text, opts.label, .{ .color = ink, .flex_grow = 1, .overflow = .ellipsis, .pointer_transparent = true });
+            if (!open) return null;
+            var under = try self.column(subKey(k, "items"), .{ .gap = 2, .padding = .{ .left = 16 }, .flex_shrink = 0 });
+            under.setRole(.group);
+            return under;
+        }
+
+        fn cellOptions(c: Column) view.ContainerOptions {
+            return .{
+                .width = switch (c.width) {
+                    .px => |w| .{ .px = w },
+                    .share => null,
+                },
+                .flex_grow = switch (c.width) {
+                    .px => 0,
+                    .share => |s| s,
+                },
+                .flex_shrink = switch (c.width) {
+                    .px => 0,
+                    .share => 1,
+                },
+                .flex_basis = switch (c.width) {
+                    .px => null,
+                    .share => .{ .px = 0 },
+                },
+                .padding = .symmetric(10, 0),
+                .height = .{ .percent = 1 },
+                .align_items = .center,
+                .justify_content = switch (c.alignment) {
+                    .start => .start,
+                    .center => .center,
+                    .end => .end,
+                },
+                .clip = .bounds,
+            };
+        }
+
+        /// The titles above a table's rows. `table` adds it by itself.
+        pub fn tableHeader(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize)) !void {
+            var row = try self.row(key, .{ .height = .{ .px = 34 }, .flex_shrink = 0, .background = .theme(.surface) });
+            row.setRole(.table_row);
+            for (columns, 0..) |c, i| {
+                const sorted = if (sort) |s| s.column == i else false;
+                const act = if (c.sortable) filled(change, i) else null;
+                var o = cellOptions(c);
+                if (act != null) o.states = .{ .hover = .{ .background = .theme(.surface_raised) } };
+                var cell = if (act) |a| blk: {
+                    const w = try row.interactive(i, o, .{ .accessible_name = c.title, .activate = a });
+                    break :blk try @constCast(&w).row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .flex_grow = 1, .justify_content = o.justify_content, .pointer_transparent = true });
+                } else try row.row(i, o);
+                const at = row.lastIndex().?;
+                nodeOf(&row, at).role = .column_header;
+                try cell.label(.title, c.title, .{ .font_size = 13, .weight = 600, .color = .theme(if (sorted) .foreground else .muted), .overflow = .ellipsis, .pointer_transparent = act != null });
+                if (sorted) try cell.glyph(.order, if (sort.?.descending) .arrow_down else .arrow_up, .{ .size = 12, .color = .theme(.muted) });
+            }
+        }
+
+        /// One row of a table. Fill it with `cell`, once per column in order.
+        pub const TableRow = struct {
+            view: Self,
+            columns: []const Column,
+            next: usize = 0,
+
+            pub fn cell(r: *TableRow) !Self {
+                const i = r.next;
+                r.next += 1;
+                var w = try r.view.row(i, cellOptions(if (i < r.columns.len) r.columns[i] else .{ .title = "" }));
+                w.setRole(.table_cell);
+                return w;
+            }
+
+            /// A cell with one line of text.
+            pub fn text(r: *TableRow, value: []const u8) !void {
+                var c = try r.cell();
+                try c.label(.text, value, .{ .overflow = .ellipsis, .pointer_transparent = true });
+            }
+        };
+
+        pub fn tableRow(self: *Self, key: anytype, opts: TableRowOptions(Action)) !TableRow {
+            const o: view.ContainerOptions = .{
+                .height = .{ .px = opts.height },
+                .width = .{ .percent = 1 },
+                .flex_shrink = 0,
+                .background = if (opts.striped and opts.index % 2 == 1) .theme(.surface) else null,
+                .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .selected = .{ .background = .theme(.surface_raised) } },
+            };
+            var w = if (opts.activate != null or opts.secondary_activate != null) try self.interactive(key, o, .{
+                .accessible_name = if (opts.accessible_name.len > 0) opts.accessible_name else null,
+                .selected = .val(opts.selected),
+                .activate = opts.activate,
+                .secondary_activate = opts.secondary_activate,
+            }) else try self.row(key, o);
+            nodeOf(self, w.parent_index).selected = opts.selected;
+            w.setRole(.table_row);
+            // The row lays its cells out side by side, whichever kind it is.
+            const inner = try w.row(.cells, .{ .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .pointer_transparent = opts.activate != null });
+            self.staged.nodes.items[inner.parent_index].role = .none;
+            return .{ .view = inner, .columns = opts.columns };
+        }
+
+        /// A header and as many rows as there are, of which only those in sight
+        /// are built. `build` adds row `i` with `tableRow`. `ctx` must outlive
+        /// the view, as for `virtualList`.
+        pub fn table(
+            self: *Self,
+            key: anytype,
+            opts: TableOptions(Action),
+            ctx: anytype,
+            comptime build: fn (@TypeOf(ctx), *Self, usize) anyerror!void,
+        ) !void {
+            var box = try self.column(key, opts.container);
+            box.setRole(.table);
+            if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
+            try tableHeader(&box, .header, opts.columns, opts.sort, opts.sort_change);
+            try box.divider(.line, .{});
+            try box.virtualList(.rows, .{
+                .container = .{ .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 }, .min_height = .{ .px = 0 } },
+                .rows = .{ .uniform = .{ .count = opts.count, .height = opts.row_height } },
+            }, ctx, build);
+            const at = box.lastIndex().?;
+            nodeOf(&box, at).role = .none;
+            try box.addLateProp(at, .{ .tag = .nav, .value = .{ .nav_val = .vertical } });
+        }
+
+        /// A month of days to choose from.
+        pub fn calendar(self: *Self, key: anytype, opts: CalendarOptions(Action)) !void {
+            var box = try self.column(key, .{ .gap = 6, .width = .{ .px = 252 } });
+            try calendarBody(&box, opts, null);
+        }
+
+        fn calendarBody(box: *Self, opts: CalendarOptions(Action), close: ?widget.PathId) !void {
+            const target = pathOf(box, box.parent_index);
+            const s = stateOf(box, target);
+            const start = opts.value orelse opts.today orelse Date{ .year = 2000, .month = 1, .day = 1 };
+            // The state counts months away from the one that would be shown.
+            const month_index = @as(i64, start.year) * 12 + start.month - 1 + s.value;
+            const year: i32 = @intCast(@divFloor(month_index, 12));
+            const month: u8 = @intCast(@mod(month_index, 12) + 1);
+
+            var head = try box.row(.head, .{ .align_items = .center, .gap = 4 });
+            var buf: [32]u8 = undefined;
+            const title = std.fmt.bufPrint(&buf, "{s} {d}", .{ month_names[month - 1], year }) catch "";
+            try head.label(.title, title, .{ .weight = 600, .flex_grow = 1, .margin = .{ .left = 8 } });
+            try head.iconButton(.before, .{ .glyph = .chevron_left, .accessible_name = "Previous month", .size = 30 });
+            try react(&head, head.lastIndex().?, .on_activate, .add_value, target, -1);
+            try head.iconButton(.after, .{ .glyph = .chevron_right, .accessible_name = "Next month", .size = 30 });
+            try react(&head, head.lastIndex().?, .on_activate, .add_value, target, 1);
+
+            var names = try box.row(.names, .{});
+            for (0..7) |i| try names.label(i, weekday_names[(i + opts.first_weekday) % 7], .{ .width = .{ .px = 36 }, .text_align = .center, .font_size = 12, .color = .theme(.muted) });
+
+            var days = try box.column(.days, .{});
+            try days.arrowKeys(.both);
+            const first: Date = .{ .year = year, .month = month, .day = 1 };
+            const lead = (first.weekday() + 7 - opts.first_weekday % 7) % 7;
+            for (0..6) |w| {
+                var week = try days.row(w, .{});
+                for (0..7) |i| {
+                    const d = first.addDays(@as(i64, @intCast(w * 7 + i)) - lead);
+                    const chosen = if (opts.value) |v| v.eql(d) else false;
+                    const is_today = if (opts.today) |t| t.eql(d) else false;
+                    const allowed = (opts.min == null or d.order(opts.min.?) != .lt) and (opts.max == null or d.order(opts.max.?) != .gt);
+                    var num: [4]u8 = undefined;
+                    var name: [40]u8 = undefined;
+                    try week.button(i, .{
+                        .label = std.fmt.bufPrint(&num, "{d}", .{d.day}) catch "",
+                        .accessible_name = std.fmt.bufPrint(&name, "{d} {s} {d}", .{ d.day, month_names[d.month - 1], d.year }) catch "",
+                        .variant = .bare,
+                        .width = .{ .px = 36 },
+                        .height = .{ .px = 32 },
+                        .corner_radius = 6,
+                        .font_size = 14,
+                        .enabled = .val(allowed),
+                        .style = .{
+                            .background = if (chosen) .theme(.accent) else null,
+                            .foreground = .theme(if (chosen) .background else if (d.month != month) .disabled else if (is_today) .accent else .foreground),
+                            .border = if (is_today) .theme(.accent) else null,
+                            .border_width = if (is_today) 1 else null,
+                        },
+                        .activate = filled(opts.change, d),
+                    });
+                    const at = week.lastIndex().?;
+                    if (close) |c| {
+                        try react(&week, at, .on_activate, .close, c, 0);
+                    } else if (d.month != month) try react(&week, at, .on_activate, .set_value, target, 0);
+                }
+            }
+        }
+
+        /// A button showing the chosen day, which opens a calendar.
+        pub fn datePicker(self: *Self, key: anytype, opts: DatePickerOptions(Action)) !void {
+            const k = ids.normalizeKey(key);
+            var buf: [16]u8 = undefined;
+            const text = if (opts.calendar.value) |v| std.fmt.bufPrint(&buf, "{f}", .{v}) catch "" else opts.placeholder;
+            _ = try faceButton(self, k, text, opts.accessible_name orelse opts.placeholder, .{
+                .glyph = .calendar,
+                .width = opts.width,
+                .enabled = opts.enabled,
+                .height = 36,
+                .muted = opts.calendar.value == null,
+            });
+            const target = pathOf(self, self.lastIndex().?);
+            if (try popover(self, subKey(k, "calendar"), .{ .accessible_name = opts.placeholder, .container = .{ .padding = .all(10) } })) |panel| {
+                var p = panel;
+                var box = try p.column(.month, .{ .gap = 6, .width = .{ .px = 252 } });
+                try calendarBody(&box, opts.calendar, target);
+            }
+        }
+
+        /// Sliders for hue, saturation and brightness, and a field for the code.
+        pub fn colorPicker(self: *Self, key: anytype, opts: ColorPickerOptions(Action)) !void {
+            var box = try self.column(key, .{ .gap = 8, .width = .{ .px = 240 } });
+            const c = opts.value.clamp();
+            var hsv = core.color.toHsv(c);
+            // Greys have no hue of their own, so remember the last one.
+            if (box.staged.widgets) |store| {
+                const s = try store.ptr(pathOf(&box, box.parent_index));
+                if (hsv.s > 0.001 and hsv.v > 0.001) s.x = hsv.h else hsv.h = s.x;
+            }
+            // Zero saturation would lose the hue on the way back to the app.
+            const base = core.color.fromHsv(.{ .h = hsv.h, .s = @max(hsv.s, 0.002), .v = @max(hsv.v, 0.002) }, c.a);
+            const Row = struct { name: []const u8, channel: ColorChannel, value: f32 };
+            const rows = [_]Row{
+                .{ .name = "Hue", .channel = .hue, .value = hsv.h },
+                .{ .name = "Saturation", .channel = .saturation, .value = hsv.s },
+                .{ .name = "Brightness", .channel = .value, .value = hsv.v },
+                .{ .name = "Opacity", .channel = .alpha, .value = c.a },
+            };
+            for (rows) |r| {
+                if (r.channel == .alpha and !opts.alpha) continue;
+                var line = try box.row(@backingInt(r.channel), .{ .align_items = .center, .gap = 8 });
+                try line.label(.name, r.name, .{ .font_size = 13, .width = .{ .px = 76 }, .color = .theme(.muted) });
+                const Slider = view.SliderOptions(Action);
+                var s: Slider = .{ .accessible_name = r.name, .value = .val(r.value), .step = 0.005, .width = null, .flex_grow = 1 };
+                if (opts.change) |h| s.change = .{ .action = h.action };
+                try line.slider(.slider, s);
+                try channel(&line, r.channel, base);
+            }
+            var last = try box.row(.code, .{ .align_items = .center, .gap = 8 });
+            _ = try last.panel(.sample, .{ .width = .{ .px = 32 }, .height = .{ .px = 32 }, .corner_radius = 6, .border_width = 1, .border_color = .theme(.border), .background = .val(c) });
+            const b = c.toBytes();
+            var buf: [12]u8 = undefined;
+            const code = if (opts.alpha)
+                std.fmt.bufPrint(&buf, "#{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ b[0], b[1], b[2], b[3] }) catch ""
+            else
+                std.fmt.bufPrint(&buf, "#{x:0>2}{x:0>2}{x:0>2}", .{ b[0], b[1], b[2] }) catch "";
+            const Field = view.TextFieldOptions(Action);
+            var f: Field = .{ .accessible_name = "Colour code", .value = code, .max_bytes = 9, .flex_grow = 1, .height = .{ .px = 32 } };
+            if (opts.change) |h| f.change = .{ .action = h.action };
+            try last.textField(.hex, f);
+            try channel(&last, .hex, base);
+            if (opts.swatches.len > 0) {
+                var sw = try box.row(.swatches, .{ .gap = 6, .flex_wrap = .wrap });
+                try sw.arrowKeys(.horizontal);
+                for (opts.swatches, 0..) |colour, i| {
+                    const cb = colour.toBytes();
+                    var name: [8]u8 = undefined;
+                    try sw.button(i, .{
+                        .label = "",
+                        .accessible_name = std.fmt.bufPrint(&name, "#{x:0>2}{x:0>2}{x:0>2}", .{ cb[0], cb[1], cb[2] }) catch "",
+                        .variant = .bare,
+                        .width = .{ .px = 22 },
+                        .height = .{ .px = 22 },
+                        .corner_radius = 5,
+                        .style = .{ .background = .val(colour), .border = .theme(.border), .border_width = 1 },
+                        .activate = filled(opts.change, colour),
+                    });
+                }
+            }
+        }
+
+        fn channel(self: *Self, which: ColorChannel, base: Rgba) !void {
+            const idx = self.lastIndex().?;
+            try self.addLateProp(idx, .{ .tag = .color_channel, .value = .{ .u32_val = @backingInt(which) } });
+            try self.addLateProp(idx, .{ .tag = .channel_base, .value = .{ .color = base } });
+        }
+
+        /// A caption above a control, with help or what is wrong with it below.
+        /// Add the control to the writer it returns, then nothing else.
+        pub fn formField(self: *Self, key: anytype, opts: FormFieldOptions) !Self {
+            var box = try self.column(key, opts.container);
+            var head = try box.row(.caption, .{ .gap = 4 });
+            try head.label(.text, opts.label, .{ .font_size = 14, .weight = 600 });
+            if (opts.required) try head.label(.required, "*", .{ .font_size = 14, .color = .theme(.danger), .accessible_name = "required" });
+            const slot = try box.column(.control, .{});
+            if (opts.problem.len > 0) {
+                try box.label(.problem, opts.problem, .{ .font_size = 13, .wrap = .word, .color = .theme(.danger) });
+                nodeOf(&box, box.lastIndex().?).role = .alert;
+            } else if (opts.help.len > 0) try box.label(.help, opts.help, .{ .font_size = 13, .wrap = .word, .color = .theme(.muted) });
+            return slot;
+        }
+
+        /// A key as printed on the keyboard, such as "Ctrl".
+        pub fn keyHint(self: *Self, key: anytype, text: []const u8) !void {
+            var w = try self.row(key, .{ .padding = .symmetric(6, 2), .corner_radius = 4, .border_width = 1, .border_color = .theme(.border), .background = .theme(.surface_raised), .align_self = .start });
+            try w.label(.text, text, .{ .font_size = 12, .color = .theme(.muted) });
+        }
+    };
+}
+
+test "dates convert both ways and know their weekday" {
+    const d: Date = .{ .year = 2026, .month = 12, .day = 30 };
+    try std.testing.expectEqual(@as(u8, 2), d.weekday());
+    try std.testing.expect(Date.fromDays(d.toDays()).eql(d));
+    try std.testing.expectEqual(@as(i64, 0), (Date{ .year = 1970, .month = 1, .day = 1 }).toDays());
+    try std.testing.expect((Date{ .year = 2024, .month = 2, .day = 28 }).addDays(2).eql(.{ .year = 2024, .month = 3, .day = 1 }));
+    try std.testing.expectEqual(@as(u8, 29), Date.daysInMonth(2000, 2));
+    try std.testing.expectEqual(@as(u8, 28), Date.daysInMonth(1900, 2));
+    try std.testing.expect(Date.fromUnix(-1, 0).eql(.{ .year = 1969, .month = 12, .day = 31 }));
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("2026-12-30", try std.fmt.bufPrint(&buf, "{f}", .{d}));
+}
+
+test "one channel of a colour changes and the others stay" {
+    const c = Rgba.init(0.8, 0.2, 0.2, 0.5);
+    const a = withChannel(c, .alpha, 1);
+    try std.testing.expect(a.r == c.r and a.a == 1);
+    const h = withChannel(c, .hue, 1.0 / 3.0);
+    try std.testing.expect(h.g > 0.79 and h.r < 0.21 and h.a == 0.5);
+}
+
+const TestAction = union(enum) {
+    pick: usize,
+    text: []const u8,
+    number: f64,
+    day: Date,
+    colour: Rgba,
+    go,
+    back,
+};
+
+fn testRow(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
+    var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size", .width = .{ .px = 80 } } }, .index = i, .activate = .go });
+    try r.text("a");
+    try r.text("b");
+}
+
+/// Every widget once, with everything open that `store` says is.
+fn testBuild(v: *view.View(TestAction)) !void {
+    var ctx: u8 = 0;
+    var bar = try v.menuBar(.bar, .{});
+    if (try bar.menu(.file, .{ .label = "File" })) |menu| {
+        var m = menu;
+        try m.menuHeading(.head, "Recent");
+        try m.menuItem(.open, .{ .label = "Open", .shortcut = "Ctrl+O", .activate = .go });
+        try m.menuDivider(.line);
+        if (try m.submenu(.more, .{ .label = "More" })) |s| {
+            var sub = s;
+            try sub.menuItem(.wrap, .{ .label = "Wrap", .checked = true, .keep_open = true });
+        }
+    }
+    try v.button(.filters, .{ .label = "Filters" });
+    if (try v.popover(.panel, .{ .accessible_name = "Filters" })) |p| {
+        var w = p;
+        try w.label(.text, "Inside", .{});
+    }
+    if (try v.contextMenu(.context, .{})) |m| {
+        var w = m;
+        try w.menuItem(.copy, .{ .label = "Copy" });
+    }
+    try v.select(.size, .{ .options = &.{ "Small", "Large" }, .selected = 1, .change = .to(.pick) });
+    try v.autocomplete(.city, .{ .options = &.{ "Oslo", "Osaka" }, .value = "Os", .change = .to(.text), .choose = .to(.pick), .submit = .go });
+    if (try v.disclosure(.details, .{ .title = "Details", .initially_open = true })) |b| {
+        var w = b;
+        try w.label(.text, "Shown", .{});
+    }
+    var panes = try v.split(.panes, .{});
+    try panes.first.label(.a, "a", .{});
+    try panes.second.label(.b, "b", .{});
+    try v.segmented(.range, .{ .options = &.{ "Day", "Week" }, .change = .to(.pick) });
+    try v.spinner(.busy, .{});
+    try v.searchField(.search, .{ .value = "x", .change = .to(.text) });
+    try v.numberField(.count, .{ .value = 2, .min = 0, .max = 9, .change = .to(.number) });
+    try v.link(.link, "Read more", .{ .activate = .go });
+    var tree = try v.tree(.tree, .{});
+    if (try tree.treeItem(.root, .{ .label = "Root", .expandable = true, .initially_open = true, .activate = .go })) |u| {
+        var under = u;
+        _ = try under.treeItem(.leaf, .{ .label = "Leaf" });
+    }
+    try v.table(.table, .{
+        .columns = &.{ .{ .title = "Name", .sortable = true }, .{ .title = "Size", .width = .{ .px = 80 } } },
+        .count = 3,
+        .sort = .{ .column = 0 },
+        .sort_change = .to(.pick),
+    }, &ctx, testRow);
+    try testRow(&ctx, v, 1);
+    try v.calendar(.month, .{ .value = .{ .year = 2026, .month = 2, .day = 3 }, .change = .to(.day) });
+    try v.datePicker(.date, .{ .calendar = .{ .change = .to(.day) } });
+    try v.colorPicker(.paint, .{ .value = .init(1, 0, 0, 1), .alpha = true, .swatches = &.{.black}, .change = .to(.colour) });
+    var field = try v.formField(.name, .{ .label = "Name", .problem = "Required", .required = true });
+    try field.textField(.value, .{});
+    try v.keyHint(.key, "Ctrl");
+    try v.confirm(.ask, .{ .title = "Delete?", .message = "This cannot be undone.", .danger = true, .confirm = .go, .cancel = .back });
+}
+
+test "every widget builds, closed and open" {
+    const a = std.testing.allocator;
+    var g = @import("../reactive/root.zig").Graph.init(a);
+    defer g.deinit();
+    var store = widget.Store.init(a);
+    defer store.deinit();
+    var staged = descriptor.StagedTree.init(a);
+    defer staged.deinit();
+    staged.widgets = &store;
+    var diag: @import("errors.zig").Diagnostic = .{};
+
+    var closed: usize = 0;
+    // Opening what exists shows more to open: a menu, then its submenu.
+    for (0..4) |round| {
+        try staged.begin(round + 1);
+        var v = view.View(TestAction).root(&staged, &g, &diag, .{});
+        try testBuild(&v);
+        staged.end();
+        if (round == 0) closed = staged.nodes.items.len;
+        for (staged.nodes.items) |n| {
+            for (staged.props.items[n.props_start..][0..n.props_count]) |p| switch (p.tag) {
+                .on_activate, .on_secondary, .on_text_change => switch (p.value.intent.op) {
+                    .toggle, .open, .open_here, .restart => try store.setOpen(p.value.intent.target, true),
+                    else => {},
+                },
+                else => {},
+            };
+        }
+    }
+    try std.testing.expect(staged.nodes.items.len > closed + 40);
+    // Properties of a node stay together, whatever was added late.
+    for (staged.nodes.items) |n| try std.testing.expect(n.props_start + n.props_count <= staged.props.items.len);
+}

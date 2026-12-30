@@ -219,6 +219,36 @@ pub const PropTag = enum(ids.PropId) {
     glyph = 96,
     /// Whether what this control opens is open. Absent when it opens nothing.
     expanded = 97,
+    /// Reaction to dragging, for dividers.
+    on_drag = 102,
+    /// What Left and Right do, when a click does something else.
+    on_expand = 109,
+    /// How long colours take to follow a state change, in milliseconds.
+    transition = 103,
+    /// Fade and movement when the node first shows: opacity, x, y, scale.
+    enter_from = 104,
+    enter_ms = 105,
+    /// The field shows the app's value, not only its first one.
+    controlled = 106,
+    /// What a slider or hex field changes about `channel_base`.
+    color_channel = 107,
+    channel_base = 108,
+    /// Colours per interaction state. The order is what `StateColors` relies on.
+    hover_background = 110,
+    hover_foreground = 111,
+    hover_border = 112,
+    pressed_background = 113,
+    pressed_foreground = 114,
+    pressed_border = 115,
+    focused_background = 116,
+    focused_foreground = 117,
+    focused_border = 118,
+    selected_background = 119,
+    selected_foreground = 120,
+    selected_border = 121,
+    disabled_background = 122,
+    disabled_foreground = 123,
+    disabled_border = 124,
 
     /// Narrowest conservative dirty set required when this property changes
     /// (spec/07-invalidation.md).
@@ -244,6 +274,25 @@ pub const PropTag = enum(ids.PropId) {
             .gradient_axis,
             .track_color,
             .glyph,
+            .transition,
+            .enter_from,
+            .enter_ms,
+            .controlled,
+            .hover_background,
+            .hover_foreground,
+            .hover_border,
+            .pressed_background,
+            .pressed_foreground,
+            .pressed_border,
+            .focused_background,
+            .focused_foreground,
+            .focused_border,
+            .selected_background,
+            .selected_foreground,
+            .selected_border,
+            .disabled_background,
+            .disabled_foreground,
+            .disabled_border,
             => {
                 mask.insert(.paint);
             },
@@ -311,7 +360,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.semantics);
                 mask.insert(.paint);
             },
-            .on_activate, .on_secondary, .on_hover, .on_dismiss, .on_nav_up, .on_nav_down, .on_submit, .on_text_change, .nav => {},
+            .on_activate, .on_secondary, .on_hover, .on_dismiss, .on_nav_up, .on_nav_down, .on_submit, .on_text_change, .on_drag, .on_expand, .color_channel, .channel_base, .nav => {},
             .overlay => {
                 mask.insert(.measure);
                 mask.insert(.layout);

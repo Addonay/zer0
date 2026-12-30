@@ -453,6 +453,20 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
         .set_value => try w.setValue(in.target, in.arg),
         .add_value => try w.setValue(in.target, w.get(in.target).value +| in.arg),
         .close_toast => closeToast(rt, @intCast(in.arg)),
+        .restart => {
+            try w.setValue(in.target, 0);
+            try w.setOpen(in.target, true);
+        },
+        .choose => {
+            const field = rt.host.tree.findPath(in.target) orelse return;
+            const from = if (mount.eql(field)) highlighted(rt) orelse mount else mount;
+            if (!from.eql(field)) try rt.replaceFieldText(field, accessibleText(&rt.host.tree, from));
+            _ = rt.host.focus.setFocus(&rt.host.tree, field);
+            rt.updateImeFocusFlag();
+            try w.setOpen(in.target, false);
+        },
+        // Only by dragging, see `dragTo`.
+        .resize_x, .resize_y => {},
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
         .clear_field => if (rt.host.tree.findPath(in.target)) |m| {
             try rt.replaceFieldText(m, "");
@@ -461,8 +475,64 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
             rt.updateImeFocusFlag();
         },
     }
-    _ = mount;
     if (w.changed) rt.needs_paint = true;
+}
+
+/// The marked row of the surface in front.
+fn highlighted(rt: anytype) ?MountId {
+    const top = rt.host.overlays.top() orelse return null;
+    return findSelected(&rt.host.tree, top.mount);
+}
+
+fn findSelected(tree: *const ui.MountTree, mount: MountId) ?MountId {
+    const hn = tree.resolveConst(mount) orelse return null;
+    if ((hn.flags & HotNode.flag_selected) != 0) return mount;
+    var slot = hn.first_child;
+    while (slot != none_slot) {
+        const n = tree.hot.items[slot];
+        if (findSelected(tree, MountId.init(slot, n.generation))) |m| return m;
+        slot = n.next_sibling;
+    }
+    return null;
+}
+
+// ---- dividers ----
+
+pub const Drag = struct {
+    mount: MountId = MountId.invalid(),
+    start: core.geometry.Point = .zero,
+    size: f32 = 0,
+};
+
+/// A press on a divider starts resizing. True when it did.
+pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) bool {
+    const v = rt.host.tree.propOf(mount, .on_drag) orelse return false;
+    rt.divider = .{ .mount = mount, .start = at, .size = sizeBefore(rt, mount, v.intent.op) orelse return false };
+    return true;
+}
+
+pub fn dragTo(rt: anytype, at: core.geometry.Point) !void {
+    const v = rt.host.tree.propOf(rt.divider.mount, .on_drag) orelse return;
+    const moved = if (v.intent.op == .resize_x) at.x - rt.divider.start.x else at.y - rt.divider.start.y;
+    try resizeTo(rt, rt.divider.mount, v.intent, rt.divider.size + moved);
+}
+
+fn sizeBefore(rt: anytype, divider: MountId, op: Intent.Op) ?f32 {
+    const m = anchorOf(&rt.host.tree, divider, .previous) orelse return null;
+    const s = (rt.host.tree.resolveConst(m) orelse return null).rect.size;
+    return if (op == .resize_x) s.width else s.height;
+}
+
+fn resizeTo(rt: anytype, divider: MountId, in: Intent, want: f32) !void {
+    const tree = &rt.host.tree;
+    const hn = tree.resolveConst(divider) orelse return;
+    if (hn.parent == none_slot) return;
+    const box = tree.hot.items[hn.parent].rect.size;
+    const total = if (in.op == .resize_x) box.width - hn.rect.size.width else box.height - hn.rect.size.height;
+    const least = ui.widget.unpackLimits(in.arg);
+    const size = @max(least.before, @min(want, total - least.after));
+    try rt.widgets.setValue(in.target, @intFromFloat(@round(size)));
+    rt.needs_paint = true;
 }
 
 // ---- keys ----
@@ -514,7 +584,49 @@ fn focusByKey(rt: anytype, m: MountId) void {
 /// Arrow keys, Home and End inside a menu, list, toolbar or radio group.
 pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !bool {
     const tree = &rt.host.tree;
+    if (tree.propOf(focused, .on_drag)) |v| {
+        const across = v.intent.op == .resize_x;
+        const by: f32 = switch (code) {
+            .arrow_left => if (across) -16 else return false,
+            .arrow_right => if (across) 16 else return false,
+            .arrow_up => if (across) return false else -16,
+            .arrow_down => if (across) return false else 16,
+            else => return false,
+        };
+        try resizeTo(rt, focused, v.intent, (sizeBefore(rt, focused, v.intent.op) orelse return false) + by);
+        return true;
+    }
+    if (tree.propOf(focused, .expanded)) |exp| if (tree.propOf(focused, .on_expand) orelse tree.propOf(focused, .on_activate)) |v| {
+        const open = exp.bool_val;
+        if (tree.propOf(focused, .on_hover) != null) {
+            // A menu button or select opens downwards.
+            if (code == .arrow_down and !open and overlayOf(tree, focused) == null) {
+                try perform(rt, focused, .{ .op = .open, .target = v.intent.target });
+                return true;
+            }
+        } else if (code == .arrow_right and !open or code == .arrow_left and open) {
+            try perform(rt, focused, v.intent);
+            return true;
+        }
+    };
     const box = navContainer(tree, focused) orelse return false;
+    if (code == .arrow_left and tree.getPropsConst(focused).?.role == .tree_item) {
+        // From a leaf or closed item to the item it is under.
+        var slot = tree.resolveConst(focused).?.parent;
+        while (slot != none_slot and slot != box.mount.slot) {
+            const n = tree.hot.items[slot];
+            const before = n.prev_sibling;
+            if (before != none_slot) {
+                const m = MountId.init(before, tree.hot.items[before].generation);
+                if (tree.getPropsConst(m)) |np| if (np.role == .tree_item) {
+                    focusByKey(rt, m);
+                    return true;
+                };
+            }
+            slot = n.parent;
+        }
+        return true;
+    }
     const surface = overlayOf(tree, focused);
     const in_menu = if (surface) |s| if (recordOf(rt, s)) |r| r.config.flags.menu else false else false;
 
@@ -568,7 +680,13 @@ pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !boo
     else if (box.nav == .both and (code == .arrow_up or code == .arrow_down))
         nearestInRow(rt, items, focused, step) orelse return true
     else
-        items[@intCast(@mod(at + step, @as(isize, @intCast(items.len))))];
+        items[
+            @intCast(if (tree.resolveConst(box.mount).?.kindId() == .virtual_list)
+                // Rows past the edge are not built yet, so the ends do not meet.
+                std.math.clamp(at + step, 0, @as(isize, @intCast(items.len - 1)))
+            else
+                @mod(at + step, @as(isize, @intCast(items.len))))
+        ];
     focusByKey(rt, target);
     return true;
 }
@@ -731,9 +849,20 @@ fn hoverTip(rt: anytype, target: MountId) !void {
     try startTimer(rt, .{ .id = tip_timer, .delay_ns = if (warm) 0 else 500 * ms, .what = .tip });
 }
 
-/// Keyboard users get the tip of what they land on.
+/// Keyboard users get the tip of what they land on, and lists hanging from a
+/// field they left close.
 pub fn focusTip(rt: anytype) !void {
     const m = rt.host.focus.current();
+    if (rt.host.overlays.top()) |top| if (recordOf(rt, top.mount)) |rec| {
+        const f = rec.config.flags;
+        if (!f.takes_focus and f.escape and !f.passive and !rt.isDescendantOf(m, top.mount)) {
+            const at = anchorOf(&rt.host.tree, top.mount, rec.config.anchor);
+            if (at == null or !rt.isDescendantOf(m, at.?)) {
+                _ = rt.host.overlays.close(top.id);
+                _ = try rt.dispatchAction(top.mount, .dismiss);
+            }
+        }
+    };
     if (rt.host.tree.tipOf(m) == null) return hideTip(rt);
     if (m.eql(rt.tip.mount)) return;
     hideTip(rt);

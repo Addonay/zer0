@@ -156,7 +156,7 @@ pub const Core = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         defer self.next_timer += 1;
-        return @enumFromInt(self.next_timer);
+        return @fromBackingInt(@intCast(self.next_timer));
     }
 };
 

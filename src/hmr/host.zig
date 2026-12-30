@@ -702,6 +702,8 @@ pub const HmrHostApp = struct {
         const s = act.slice();
         const status = switch (@TypeOf(value)) {
             f32 => (self.guest.vtable.on_value_change orelse return)(self.guest_app, s.ptr, s.len, value),
+            f64 => (self.guest.vtable.on_number_change orelse return)(self.guest_app, s.ptr, s.len, value),
+            core.color.Rgba => (self.guest.vtable.on_color_change orelse return)(self.guest_app, s.ptr, s.len, &.{ value.r, value.g, value.b, value.a }),
             []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
             else => @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
         };

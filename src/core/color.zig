@@ -44,6 +44,20 @@ pub const Rgba = struct {
         };
     }
 
+    /// Read "#rgb", "#rrggbb" or "#rrggbbaa", with or without the "#".
+    pub fn parseHex(text: []const u8) ?Rgba {
+        const t = std.mem.trim(u8, text, " ");
+        const s = if (std.mem.startsWith(u8, t, "#")) t[1..] else t;
+        for (s) |ch| if (!std.ascii.isHex(ch)) return null;
+        const v = std.fmt.parseInt(u32, s, 16) catch return null;
+        return switch (s.len) {
+            3 => fromBytes(@intCast((v >> 8 & 15) * 17), @intCast((v >> 4 & 15) * 17), @intCast((v & 15) * 17), 255),
+            6 => fromBytes(@intCast(v >> 16), @intCast(v >> 8 & 255), @intCast(v & 255), 255),
+            8 => fromBytes(@intCast(v >> 24), @intCast(v >> 16 & 255), @intCast(v >> 8 & 255), @intCast(v & 255)),
+            else => null,
+        };
+    }
+
     pub fn toBytes(self: Rgba) [4]u8 {
         const c = self.clamp();
         return .{ toByte(c.r), toByte(c.g), toByte(c.b), toByte(c.a) };

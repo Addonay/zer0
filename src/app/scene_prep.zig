@@ -562,7 +562,67 @@ pub const EmitContext = struct {
     frame_num: u64,
     target_is_srgb: bool,
     virtual_row_offsets: ?*const std.AutoHashMapUnmanaged(ui.ids.MountId, f32) = null,
+    looks: *Looks,
+    now_ns: i64 = 0,
+    reduce_motion: bool = false,
 };
+
+/// Colours on their way to a new interaction state, and nodes on their way in.
+pub const Looks = struct {
+    allocator: std.mem.Allocator,
+    map: std.AutoHashMapUnmanaged(ui.ids.MountId, Look) = .empty,
+    /// Something is still moving, so the next frame must be drawn too.
+    moving: bool = false,
+
+    const Look = struct {
+        from: [3]LinearPremul = @splat(.transparent),
+        to: [3]LinearPremul = @splat(.transparent),
+        since: i64 = 0,
+        shown_at: i64 = 0,
+        frame: u64 = 0,
+    };
+
+    pub fn deinit(self: *Looks) void {
+        self.map.deinit(self.allocator);
+    }
+
+    /// Forget nodes that were not drawn in the last frame.
+    pub fn prune(self: *Looks, frame: u64) void {
+        var it = self.map.iterator();
+        while (it.next()) |e| if (e.value_ptr.frame != frame) {
+            const gone = e.key_ptr.*;
+            _ = self.map.remove(gone);
+            it = self.map.iterator();
+        };
+    }
+
+    fn get(self: *Looks, mount: ui.ids.MountId, now: i64, frame: u64) !struct { look: *Look, fresh: bool } {
+        const e = try self.map.getOrPut(self.allocator, mount);
+        if (!e.found_existing) e.value_ptr.* = .{ .shown_at = now };
+        e.value_ptr.frame = frame;
+        return .{ .look = e.value_ptr, .fresh = !e.found_existing };
+    }
+
+    fn eased(since: i64, now: i64, dur_ms: f32) f32 {
+        const t = @as(f32, @floatFromInt(@max(0, now - since))) / (dur_ms * std.time.ns_per_ms);
+        const k = 1 - std.math.clamp(t, 0, 1);
+        return 1 - k * k * k;
+    }
+};
+
+fn mix(a: LinearPremul, b: LinearPremul, t: f32) LinearPremul {
+    return .{ .r = a.r + (b.r - a.r) * t, .g = a.g + (b.g - a.g) * t, .b = a.b + (b.b - a.b) * t, .a = a.a + (b.a - a.a) * t };
+}
+
+fn focusWithin(ec: *const EmitContext, mount: ui.ids.MountId) bool {
+    var cur = ec.focus.current();
+    while (ec.tree.resolveConst(cur)) |n| {
+        if (cur.eql(mount)) return true;
+        if ((n.flags & ui.hot_node.HotNode.flag_portal) != 0 or n.parent == ui.hot_node.none_slot) return false;
+        cur = ui.ids.MountId.init(n.parent, ec.tree.hot.items[n.parent].generation);
+    }
+    return false;
+}
 
 fn zIndexOf(tree: *const ui.tree.MountTree, mount: ui.ids.MountId) i32 {
     const np = tree.getPropsConst(mount) orelse return 0;
@@ -614,6 +674,8 @@ pub fn emitTree(
 pub fn emitGlyph(
     snap: *scene.snapshot.SceneSnapshot,
     g: ui.widget.Glyph,
+    /// Which stroke of a spinner is brightest.
+    turn: f32,
     tx: scene.ids.TransformId,
     clip: scene.ids.ClipId,
     eff: scene.ids.EffectId,
@@ -625,7 +687,8 @@ pub fn emitGlyph(
     if (s <= 0) return;
     const dots = g == .more or g == .dot or g == .info or g == .warning;
     const w = @max(1.25, s * @as(f32, if (dots) 0.14 else 0.1));
-    for (ui.widget.glyphStrokes(g)) |st| {
+    for (ui.widget.glyphStrokes(g), 0..) |st, i| {
+        const c = if (g != .spinner) col else col.scaleAlpha(1 - 0.11 * @mod(turn - @as(f32, @floatFromInt(i)) + 8, 8));
         const x0 = box.origin.x + st.x0 * s;
         const y0 = box.origin.y + st.y0 * s;
         const dx = (st.x1 - st.x0) * s;
@@ -635,7 +698,7 @@ pub fn emitGlyph(
         try snap.paint.emitRoundedRect(t, clip, eff, .{
             .rect = scene.geometry.Rect.init(-w * 0.5, -w * 0.5, len + w, w),
             .radii = scene.geometry.CornerRadii.uniform(w * 0.5),
-        }, col, mount);
+        }, c, mount);
     }
 }
 
@@ -713,18 +776,36 @@ fn emitTreeWithTheme(
     var track_col_override: ?LinearPremul = null;
     var indeterminate = false;
     var glyph: ?ui.widget.Glyph = null;
+    // Background, foreground and border the app asked for, per state.
+    var own: [3]?LinearPremul = @splat(null);
+    var by_state: [5][3]?LinearPremul = @splat(@splat(null));
+    var has_states = false;
+    var transition_ms: f32 = 0;
+    var enter_from: ?[4]f32 = null;
+    var enter_ms: f32 = 0;
+    var own_border_w: ?f32 = null;
 
     if (ec.tree.getPropsConst(mount)) |np| {
         for (np.items.items) |prop| {
             switch (prop.tag) {
-                .background_color => bg_col = palette.color(prop.value),
+                .background_color => {
+                    bg_col = palette.color(prop.value);
+                    own[0] = bg_col;
+                },
                 .foreground_color => {
                     fg_col = palette.color(prop.value);
+                    own[1] = fg_col;
                     has_explicit_fg = true;
                 },
-                .border_color => border_col = palette.color(prop.value),
+                .border_color => {
+                    border_col = palette.color(prop.value);
+                    own[2] = border_col;
+                },
                 .track_color => track_col_override = palette.color(prop.value),
-                .border_width => border_w = prop.value.f32_val,
+                .border_width => {
+                    border_w = prop.value.f32_val;
+                    own_border_w = border_w;
+                },
                 .corner_radius => radius = prop.value.f32_val,
                 .corner_radii => {
                     const r = prop.value.radii;
@@ -758,10 +839,32 @@ fn emitTreeWithTheme(
                 .progress_value => progress_val = prop.value.f32_val,
                 .indeterminate => indeterminate = prop.value.bool_val,
                 .glyph => glyph = prop.value.glyph_val,
-                else => {},
+                .transition => transition_ms = prop.value.f32_val,
+                .enter_from => enter_from = prop.value.f32x4,
+                .enter_ms => enter_ms = prop.value.f32_val,
+                else => {
+                    const first = @backingInt(ui.props.PropTag.hover_background);
+                    const at = @backingInt(prop.tag);
+                    if (at >= first and at < first + 15) {
+                        by_state[(at - first) / 3][(at - first) % 3] = palette.color(prop.value);
+                        has_states = true;
+                    }
+                },
             }
         }
     }
+
+    if (enter_from) |from| if (enter_ms > 0 and !ec.reduce_motion) {
+        const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
+        const t = Looks.eased(l.look.shown_at, ec.now_ns, enter_ms);
+        if (t < 1) {
+            ec.looks.moving = true;
+            opacity *= from[0] + (1 - from[0]) * t;
+            prop_tx += from[1] * (1 - t);
+            prop_ty += from[2] * (1 - t);
+            prop_scale *= from[3] + (1 - from[3]) * t;
+        }
+    };
 
     if (prop_tx != 0 or prop_ty != 0 or prop_scale != 1.0 or prop_rot != 0.0) {
         local_x += prop_tx;
@@ -868,6 +971,55 @@ fn emitTreeWithTheme(
         if (bg_col.a <= 0) bg_col = palette.subtle_border;
     } else if (kind == .checkbox or kind == .toggle_switch or kind == .radio) {
         if (!hn.isEnabled()) fg_col = palette.text_disabled;
+    }
+
+    if (kind == .button or kind == .option_row or kind == .input or kind == .tab) {
+        if (hn.isEnabled()) {
+            if (own[0]) |c| if (!is_selected) {
+                bg_col = c;
+                // A custom fill still answers the pointer.
+                if (kind != .input and by_state[0][0] == null and is_hovered) bg_col = mix(c, palette.text_primary, if (is_pressed) 0.2 else 0.1);
+            };
+            if (own[1]) |c| fg_col = c;
+            if (own[2]) |c| border_col = c;
+        }
+        if (own_border_w) |w| border_w = w;
+    }
+    if (has_states) {
+        const on = [5]bool{
+            hn.isEnabled() and is_hovered,
+            hn.isEnabled() and is_pressed,
+            hn.isEnabled() and (is_focused or (hn.first_child != ui.hot_node.none_slot and focusWithin(ec, mount))),
+            hn.isEnabled() and is_selected,
+            !hn.isEnabled(),
+        };
+        // Selection and focus are states of rest, the pointer goes on top.
+        for ([_]usize{ 3, 2, 0, 1, 4 }) |s| if (on[s]) {
+            if (by_state[s][0]) |c| bg_col = c;
+            if (by_state[s][1]) |c| fg_col = c;
+            if (by_state[s][2]) |c| {
+                border_col = c;
+                if (border_w == 0) border_w = 1;
+            }
+        };
+    }
+    if (transition_ms > 0 and !ec.reduce_motion) {
+        const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
+        const want = [3]LinearPremul{ bg_col, fg_col, border_col };
+        const t = if (l.fresh) 1 else Looks.eased(l.look.since, ec.now_ns, transition_ms);
+        var shown: [3]LinearPremul = undefined;
+        for (&shown, l.look.from, l.look.to) |*out, a, b| out.* = mix(a, b, t);
+        if (l.fresh) {
+            l.look.from = want;
+            l.look.to = want;
+            shown = want;
+        } else if (!std.meta.eql(want, l.look.to)) {
+            l.look.from = shown;
+            l.look.to = want;
+            l.look.since = ec.now_ns;
+            ec.looks.moving = true;
+        } else if (t < 1) ec.looks.moving = true;
+        bg_col, fg_col, border_col = shown;
     }
 
     const radii = explicit_radii orelse scene.geometry.CornerRadii.uniform(radius);
@@ -1314,7 +1466,9 @@ fn emitTreeWithTheme(
     if (glyph) |g| {
         const side = if (kind == .button) @min(16.0, @min(hn.rect.size.width, hn.rect.size.height)) else @min(hn.rect.size.width, hn.rect.size.height);
         const col = if (kind == .icon and !has_explicit_fg and !hn.isEnabled()) palette.text_disabled else fg_col;
-        try emitGlyph(snap, g, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
+        if (g == .spinner and !ec.reduce_motion) ec.looks.moving = true;
+        const turn: f32 = if (g == .spinner and !ec.reduce_motion) @floatFromInt(@mod(@divFloor(ec.now_ns, 90 * std.time.ns_per_ms), 8)) else 0;
+        try emitGlyph(snap, g, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
     }
 
     if (kind == .input) {

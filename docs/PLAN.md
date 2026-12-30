@@ -1,4 +1,561 @@
-# zer0: what landed on `os-subsystem`, and the plan for the rest
+# zer0: everything done, everything planned
+
+Updated 2026-12-30. This file is the full hand-off: what was asked for, what we
+agreed, what is written, what has been checked and what has not, what is still
+to write and how, and every trap found on the way. Someone with no other
+context should be able to pick the work up from here.
+
+- Part A: the goal and what we agreed
+- Part B: where things stand
+- Part C: how the new widget layer works
+- Part D: what is left to write, in order
+- Part E: testing and debugging, once the code is written
+- Part F: optimization, last
+- Part G: how to work in this repo
+- Part H: the earlier plan from the `os-subsystem` branch, with its status
+
+---
+
+# Part A: the goal and what we agreed
+
+## A.1 What was asked for
+
+1. Merge the `os-subsystem` branch into `main`. Done.
+2. Fix the known bugs, look for others, fix those too, and make the API
+   complete: "like complete complete, we can come to optimizations later".
+3. Then the scope widened. This is not only about windowing: zer0 is a UI
+   framework, and a lot was missing from the library itself. Write all the
+   remaining functionality first, with its tests.
+4. Then test and debug, and only when the code and the API are completely done,
+   optimize hard.
+5. The reason for that order: so that zer0 can be used in real desktop apps as
+   early as possible, and bugs found there come back early.
+6. Commit everything, push it to `main`, and write this file.
+
+## A.2 The way of working we settled on
+
+- We talked about whether all the code could be written up front and run later.
+  Yes, with one limit: while writing, compile and run the unit tests, because
+  they take seconds and catch mistakes before more code is built on them.
+- Everything slow waits for one big pass at the end: the desktop suites, the
+  examples, stress runs.
+- After that pass: fix what it finds. Then optimize.
+- Commit each piece separately.
+
+## A.3 What is out of scope for now
+
+- Windows and macOS backends (plan in H, M6). zer0 draws only on Linux today.
+- Tray icons, global hotkeys, screen capture, printing.
+
+## A.4 Still open
+
+- Which app will use zer0 first? Knowing that would change the order in part D:
+  an editor needs D.2 (multi-line text) first, a file tool needs D.6 (file
+  dialogs) first.
+
+---
+
+# Part B: where things stand
+
+## B.1 Commits since `main` was at `1999c07`
+
+| Commit | What it did |
+|---|---|
+| `a7925f7` | Verify scripts run on newer distributions and stay away from the real desktop |
+| `ceec877` | Desktop appearance (accent, contrast, reduced motion) is public; input methods can edit surrounding text |
+| `cc0d17c` | `verify_os_x11` is isolated from the session bus for the whole run |
+| `906e54f` | Window icons, pointer images, every cursor shape; Wayland windows can hide and show |
+| `8e5cb86` | Dragging data out of windows; clipboard data produced on request |
+| `1bf6b40` | Several windows in one app (`Application`, `AppWindow`) |
+| `b9fa799` | On X11 the GPU driver has its own connection; the check client waits for the server |
+| `c72f182` | D-Bus can pass file descriptors |
+| `b2d9636` | Groundwork for richer widgets: anchored surfaces, menus, timers, tooltips, toasts, `zer0.Ui` |
+| the commit with this file | The widget set, per-state styles, transitions, dividers, controlled fields, this plan |
+
+## B.2 What has been checked
+
+At the commit that adds this file:
+
+| Check | Result |
+|---|---|
+| `zig build test-lib` | 495 passed |
+| `zig build check` (library, tests, demos) | clean |
+| `zig build test-hmr` | 4 of 4, no leaks |
+
+## B.3 What has NOT been checked
+
+This matters most to anyone who uses `main` right now.
+
+- **The new widgets have never been seen on a screen.** They compile, and a
+  test builds every one of them closed and open. Nobody has clicked one.
+  Layout, colours, focus and menu behaviour are unproven. Expect bugs.
+- **The desktop suites have not run since `b9fa799`.** The last full results,
+  from before it, were: Wayland 42 of 42, X11 56 of 56, D-Bus 37, window frame
+  44, accessibility 62, counter 10, interact 10, quick open 10, motion routing
+  1, examples 6. The runs of `verify_windows_x11.py` after its fix were clean
+  24 times out of 24.
+- `zig build examples` has not run since the widget work began.
+- Nothing has been measured for speed.
+
+## B.4 Known weak spots in the new code
+
+Written down while they are fresh. Look here first when something is off.
+
+1. Any change to widget state (opening a menu, dragging a divider) rebuilds the
+   whole view. It is correct but slow for big views. See F.3.
+2. `Looks.prune` restarts its walk after each removal, which is quadratic when
+   many animated nodes go away at once.
+3. `autocomplete`: a press on the field itself while its list is open counts as
+   a press outside, so it closes the list and is swallowed.
+4. `table` rows: Up and Down move between built rows only. Whether reveal then
+   builds the next rows in time is unproven.
+5. The scroll area inside menus depends on the layout engine giving it its
+   content height up to a limit. If menus show up empty or too tall, start in
+   `hangingList` in `src/ui/widgets.zig`.
+6. Right click bubbles up to the nearest container that reacts. A nested
+   container without a reaction of its own passes it on, which is intended.
+7. A press on text or a picture inside a control now counts as one on the
+   control (`controlAround` in `src/app/runtime.zig`). That is new behaviour
+   for existing apps too.
+8. `announce` queues text, but nothing sends it to screen readers yet (D.7).
+9. Exit animations do not exist. A closed popup disappears at once.
+10. `Ui.setOpen(key, …)` uses the path of the node with that key. For
+    `contextMenu` and `autocomplete` the state is stored under a different
+    path, so it does not reach them.
+11. Number and colour values cross the hot-reload boundary now, but
+    `src/guest_root.zig` has no stand-ins for `Application`, `AppWindow`, `Ui`
+    or `TimerId`, and `onStart` is not called for a hot-reloaded guest.
+
+---
+
+# Part C: how the new widget layer works
+
+## C.1 The idea
+
+`View` still emits plain nodes. Three things were added so rich widgets need no
+state in the app:
+
+- **Widget state by path.** `src/ui/widget.zig` has a `Store` that maps a
+  `PathId` (a hash of the keys from the root down) to a small `State`: `open`,
+  `value`, and a position. A path is known while the view is being built, and
+  survives the node going away and coming back. A `MountId` does neither.
+- **Intents.** A node can carry a built-in reaction as a property: open that
+  menu, step that number, close every menu. The runtime runs it, then the app's
+  own action.
+- **Anchored surfaces.** `View.floating` stages a portal with an `Overlay`
+  configuration: what it hangs from, which side, and what closes it.
+
+The rule for what lives where: state only the widget cares about (is the menu
+open) is the library's. State the app cares about (which row is chosen) is the
+app's: it passes it in and hears about changes through an action.
+
+## C.2 Files
+
+| File | What is in it |
+|---|---|
+| `src/ui/widget.zig` | `PathId`, `State`, `Store`, `Intent`, `Nav`, `Overlay`, `Glyph` and its strokes, number formatting |
+| `src/ui/widgets.zig` | Every composed widget, `Date`, colour channels, and the test that builds them all |
+| `src/ui/view.zig` | `floating`, `tip`, `reaction`, `arrowKeys`, `iconButton`, `glyph`, `StateStyles`, `ControlStyle`, `Enter`, and the widgets as methods |
+| `src/ui/props.zig` | The new property tags. The order of the per-state colours matters to `scene_prep.zig` |
+| `src/app/widget_host.zig` | The runtime side: placing, opening and closing surfaces, keys, hover, dividers, timers, tooltips, toasts, commands |
+| `src/app/ui_handle.zig` | `zer0.Ui`: the queue of calls an app can make from any thread |
+| `src/app/scene_prep.zig` | Per-state colours, transitions (`Looks`), enter animations, glyph painting |
+| `src/app/runtime.zig` | Owns all of it and calls into `widget_host` |
+
+## C.3 The widgets that exist
+
+| Group | Methods on `View` |
+|---|---|
+| Popups | `popover`, `menu`, `submenu`, `contextMenu`, `menuBar`, `menuItem`, `menuDivider`, `menuHeading`, `confirm`, `floating`, `tip` |
+| Choosing | `select`, `autocomplete`, `segmented`, `calendar`, `datePicker`, `colorPicker` |
+| Fields | `searchField`, `numberField`, `formField`, and `value` on `textField` for fields the app controls |
+| Structure | `disclosure` (several make an accordion), `split`, `tree`, `treeItem`, `table`, `tableHeader`, `tableRow`, `toolbar`, `list` |
+| Small ones | `spinner`, `link`, `keyHint`, `iconButton`, `glyph` |
+
+```zig
+if (try v.menu(.file, .{ .label = "File" })) |menu| {
+    var m = menu;
+    try m.menuItem(.open, .{ .label = "Open…", .shortcut = "Ctrl+O", .activate = .open });
+    try m.menuDivider(.line);
+    try m.menuItem(.quit, .{ .label = "Quit", .activate = .quit });
+}
+try v.select(.size, .{ .options = &.{ "Small", "Large" }, .selected = app.size, .change = .to(.size_picked) });
+try v.button(.save, .{ .label = "Save", .activate = .save });
+try v.tip("Save the file");
+```
+
+A closed popup returns null, so its content costs nothing.
+
+## C.4 `zer0.Ui`, the app's handle
+
+An app that has `pub fn onStart(self: *App, handle: zer0.Ui(Action)) !void`
+gets a handle it can keep and call from any thread:
+
+`send`, `focus`, `focusNext`, `focusPrevious`, `blur`, `reveal`, `scrollTo`,
+`setText`, `selectText`, `after`, `every`, `cancel`, `toast`, `closeToasts`,
+`announce`, `setOpen`, `closeMenus`, `repaint`, and `run(work, args, done)` for
+work in the background.
+
+Calls are queued and carried out after the next build, so focusing something
+that the current action is about to create works.
+
+## C.5 How one frame goes
+
+1. `Application.tick` calls `runtime.pump(now)`: due timers fire, dirty scopes
+   rebuild, queued commands run, and what they changed rebuilds.
+2. `prepareFrame` re-opens surfaces the app was asked to close but kept.
+3. Layout runs. `limitOverlays` works out how much room each anchored surface
+   has, and layout runs once more if a limit changed.
+4. `placeOverlays` positions the surfaces, parents before the ones that hang
+   from them. This runs every frame because anchors move with scrolling.
+5. The tree is painted, then the surfaces in opening order, then the tooltip.
+6. If a transition, an enter animation or a spinner is running, another frame
+   is asked for.
+
+## C.6 Behaviour that is meant to hold
+
+These are the claims the tests in E.2 have to prove.
+
+- Escape closes the front surface. A press outside closes a whole menu chain
+  and is swallowed.
+- A dialog keeps Tab inside it, and focus returns to what opened it.
+- In a menu: Up, Down, Home and End move and wrap. Right opens a submenu, Left
+  closes it. Left and Right at the top level move along the menu bar. Typing
+  letters jumps to an item.
+- Resting on an item for 180 ms opens its submenu and closes its siblings.
+- While one menu of a bar is open, moving to another title switches at once.
+- A tooltip shows after 500 ms, at once if another was just showing, and hides
+  on a press, a key or the wheel. Keyboard focus shows it too.
+- At most four toasts show. The oldest goes first.
+- A field with `value` follows the app, but "1." is left alone while someone is
+  on the way to typing "1.5".
+
+---
+
+# Part D: what is left to write, in order
+
+Each item says what to build, where, and when it is done. While writing, only
+compile and run the unit tests.
+
+## D.1 A test harness for apps
+
+Do this first, because everything after it is tested with it.
+`src/tests/platform_input.zig` already runs a whole `UiRuntime` on the dummy GPU
+backend, with no window.
+
+- New `src/testing.zig`, exported as `zer0.testing`.
+- `Harness(App)`: `init(allocator, io, size)`, `deinit`, `frame()`,
+  `advance(ms)`, `click(key)`, `rightClick(key)`, `hover(key)`, `moveTo(point)`,
+  `drag(from, to)`, `scroll(key, dy)`, `key(code, mods)`, `typeText(text)`,
+  `textOf(key)`, `rectOf(key)`, `isShown(key)`, `focusedKey()`,
+  `expectShown(key)`, `accessTree()`.
+- A clock the test controls, so timers and tooltips need no waiting.
+- Done when: the new widgets are driven through it (E.2), and the README shows
+  an app test of about ten lines.
+
+## D.2 Text
+
+- **Multi-line editor**, `textArea`. `src/ui/text_field.zig` is single line.
+  Needs: line breaks, soft wrap, Up and Down that keep the column, PageUp and
+  PageDown, Home and End per visual line, selection painted per line, vertical
+  scrolling that follows the caret, Tab as a character or as focus (an option),
+  read-only mode, undo that groups typing, and input method support across
+  lines. The Wayland and X11 caret rectangle must follow the line.
+- **Rich text**, `richText(key, spans, opts)`: weight, italic, colour, size,
+  family, underline, strike and links inside a paragraph. `LabelConfig.spans`
+  and `RichSpan` already exist in the renderer, so this is mostly plumbing from
+  `View` through the text store.
+- **Selectable labels**: `selectable = true` on `label`, with drag, double and
+  triple click, Ctrl+C and the X11 primary selection.
+- Done when: each has unit tests for editing at the ends, with multi-byte text
+  and with combining characters, and works in the harness.
+
+## D.3 Layout
+
+- **Grid**: `grid(key, .{ .columns, .rows, .gap, … })` and `column_span` and
+  `row_span` on children. The layout engine already supports grid templates;
+  `zafi_bridge.buildStyle` has to pass them on.
+- **Draggable scrollbars.** They are painted, but thin and not interactive.
+  Dragging the thumb, a press on the track to page, and a wider thumb on hover.
+- **Smooth wheel scrolling** as an option that respects reduced motion.
+- Sticky headers in lists.
+
+## D.4 Motion
+
+- **Exit animations**: `exit` beside `enter`. `src/ui/exit_layer.zig` keeps
+  snapshots of nodes that left, but does not paint them. Keep the last painted
+  ops of a leaving subtree and fade those.
+- `animate` on layout changes, from `src/experimental/motion/layout_transition.zig`.
+- Stagger and keyframes, from the same folder.
+
+## D.5 App-level pieces
+
+- **Commands and shortcuts**: a registry where an action has a name, a shortcut
+  and an enabled state. Menus show the shortcut from it and the command palette
+  lists it. `src/ui/shortcuts.zig` (chords, sequences, conflicts) and
+  `src/ui/command_palette.zig` exist and are not wired to the runtime.
+- **Forms**: values, touched and dirty flags, rules, submit only when valid.
+  Start from `src/experimental/reactive/form.zig` and connect it to `formField`.
+- **Settings**: load at start, save after a pause, in the XDG config directory,
+  written to a temporary file and renamed. See `experimental/reactive/persist.zig`.
+- **Undo history** for app state, from `experimental/ui/undo_history.zig`.
+- **Drag and drop inside a window**: reorder a list, move between lists, with a
+  drop indicator and a keyboard way to do it. `experimental/ui/drag_drop.zig`.
+- **Images**: `image` from a file path, from memory and later from a URL, with
+  decoding in the background, a placeholder and a cache. `icon` with an image
+  id is still not painted; only glyphs are.
+- **Custom theme tokens**: publish an app's own names beside the built-in ones.
+- **`Ui.setOpen` for every widget** (B.4 item 10).
+- Resizable and reorderable table columns, multiple selection in `list`, `tree`
+  and `table`, and range selection with Shift.
+- Go through `src/experimental` (about 10,000 lines, tested but not exported).
+  Promote what is good, delete what the new code replaces: its menu, tooltip,
+  toast, tree and table models overlap with C.3.
+
+## D.6 Desktop services
+
+New `src/os/linux/portal.zig`. It shares the session bus connection held by
+`System` in `system.zig`, which passes on messages it does not know. A dropped
+bus fails every outstanding request.
+
+**Portal requests.** Send a random `handle_token`. Subscribe to `Response`
+(`ua{sv}`) on `/org/freedesktop/portal/desktop/request/SENDER/TOKEN` before
+calling. If the reply names another path, use that one. Cancel with
+`Request.Close`, then push the cancelled event ourselves.
+
+**File dialogs.** `Platform.showFileDialog(options) !u32`, answered by a
+`.file_dialog` event with the request, `accepted`, `cancelled` or `failed`, the
+paths, the chosen filter and the choices.
+- Kinds: open, save, folder.
+- Options: `title`, `accept_label`, `multiple`, `modal`, `filters` (`a(sa(us))`),
+  `current_filter`, starting directory (`current_folder` is `ay` ending in NUL),
+  file name, `choices` (`a(ssa(ss)s)`).
+- Results come as `uris` and go through `uri_list.parse`.
+
+**Opening things.** `openUri(uri, parent)` and `openPath(path, open or
+show_in_folder, parent)`. Files need `OpenURI.OpenFile` or `OpenDirectory` with
+a descriptor, sent with `sendFds` (that part exists). A `file:` URI goes to
+`openPath`. Answered by `.open_result`. Then `link` can take a `url`.
+
+**Notifications.** `notify(Notification) !u32` and `closeNotification(id)`, with
+a `.notification` event for actions, closing and failure, carrying the
+activation token.
+- `org.freedesktop.Notifications` first: `Notify` is `susssasa{sv}i` returning
+  `u`. Ask `GetCapabilities` first without blocking, hold notifications until it
+  answers, and escape the body when the server has `body-markup`.
+- Fall back to the portal's `AddNotification` and `RemoveNotification`.
+
+**Keeping the machine awake.** `Window.setInhibit(.{ idle, suspend, logout },
+reason)`.
+- Wayland idle: `zwp_idle_inhibit_manager_v1`.
+- Portal `Inhibit`: 1 is logout, 4 suspend, 8 idle. Release with `Request.Close`.
+- Fallback: `org.freedesktop.ScreenSaver.Inhibit` and `UnInhibit`.
+- X11 can also use `XScreenSaverSuspend` when libXss is there.
+
+**Parent windows**, so dialogs stay on top of the right window.
+- X11: `x11:` and the window id in hex.
+- Wayland: `wayland:` and a handle from `zxdg_exporter_v2`, exported in
+  `Window.show` and dropped in `dropRole`. Add it to `Globals` and `wl_proto.zig`.
+
+**The rest.** `Window.activateWith(token)`, and an app hook `onOsEvent(event)`
+for events the runtime does not use. That hook must not force a repaint for
+every pointer motion.
+
+## D.7 Accessibility
+
+Tooltips are descriptions, expandable controls say so, dialogs are modal, and
+the new roles map to AT-SPI ones. Still missing:
+
+- Send `announce` and changes in `alert` and `status` nodes to screen readers.
+  The queue is `runtime.announcements`; nothing empties it.
+- Interfaces: EditableText, `SetCaretOffset`, Selection, Table and TableCell,
+  Collection. Orca uses Collection for quick navigation.
+- `pos_in_set` and `set_size`, heading levels, and labelled-by and described-by,
+  so `formField` ties its caption and problem to its control.
+- Bounds ignore scroll offsets. `widget_host.windowRect` has the right maths.
+- Real screen coordinates on X11.
+- Check that a table's inner row and the unnamed groups do not get in the way.
+- Try Orca on a real desktop, not only the C client.
+
+## D.8 Known bugs
+
+1. Wayland lays a window out twice at scale 1.5, and its first scale is a guess.
+   Hold the first size in `Window.show` until `preferred_scale` or
+   `preferred_buffer_scale` arrives, with a short cap.
+2. `src/os/linux/wl_frame.zig` imports `ui/window_icons.zig`. The window layer
+   should not reach into the UI. Move the icon paths into `os`.
+3. The Escape release is swallowed after a cancelled X11 drag.
+4. The accessibility script has no check for a changed window title.
+5. Hot reload stand-ins and hooks (B.4 item 11). The vtable needs an entry that
+   passes the handle's `*Core` to the guest.
+6. `zig build test-vulkan` fails with `FileNotFound`, on old `main` too. It looks
+   like the environment. Find out.
+7. Many old files fail `zig fmt --check`. Fix them in a commit of their own.
+
+## D.9 Documentation
+
+- README: still mentions wio and "six examples", and names a hook
+  `onNativeEvent` that is not called that.
+- `src/os/BACKENDS.md`: add everything new in the contract.
+- An example, `examples/widgets.zig`, that shows every widget on one page. It is
+  also the quickest way to see what looks wrong. Write it early.
+- A guide: a first app, state, layout, styling, menus and dialogs, background
+  work, testing an app.
+
+---
+
+# Part E: testing and debugging
+
+Starts when part D is written. This is the big pass we agreed on.
+
+## E.1 Look at it
+
+Run `examples/widgets.zig` on a real desktop, in the dark and the light theme, at
+scale 1, 1.5 and 2, and at a very small window size. Most layout and colour bugs
+show in a minute of looking and in no unit test.
+
+## E.2 Harness tests
+
+One test per claim in C.6, plus:
+
+- a menu near each edge of the window flips or slides to stay inside;
+- a list longer than the window scrolls;
+- a menu whose button disappears closes and forgets it was open;
+- a dialog opened from a menu gets focus, and gives it back to the right place;
+- a popup inside a scrolled container follows it;
+- a timer that starts itself again does not hold up the frame;
+- a sleeping app wakes for a timer, and an idle one draws nothing;
+- background work that ends after the window closed is dropped safely;
+- out-of-memory at every allocation in `testBuild`, with
+  `std.testing.checkAllAllocationFailures`.
+
+## E.3 The desktop suites
+
+`verify_os_x11.sh`, `verify_os_wayland.sh`, `verify_os_dbus.sh`,
+`verify_os_csd.sh`, `verify_os_a11y.sh`, and the Python ones for counter,
+interact, quick open, motion routing, examples and windows.
+
+- Add a probe flag and a line for each new `os` feature. For D.6 that means modes
+  in `dbus_probe.zig` with a fake portal in `verify_os_dbus.sh`.
+- They do not depend on each other, so run several at once, but not so many that
+  timing checks fail from load.
+- The examples suite needs `zig build install examples` first.
+- The Wayland drag-out check expects exactly 29 bytes.
+
+## E.4 Rule for flaky checks
+
+Do not rerun until green. Find the cause. The windows check failed now and then
+because its test client exited right after `XFlush`; with `XSync` it passed 24
+times in a row.
+
+---
+
+# Part F: optimization, last
+
+Not before the code and API are done. Measure first, change one thing, measure
+again, and drop what gains nothing. Sections M2, M3 and M8 in part H have the
+details on frames, batching, layout, SIMD and benchmarks. New since then:
+
+1. **A profile flag** in the host: time per frame for events, build, layout, scene,
+   upload and submit, with counts of layouts, nodes and batches. Everything else
+   here depends on it.
+2. **Menus and dividers.** Dragging a divider rebuilds the view for every pointer
+   event. Handle at most one per frame, and let the divider change only the size
+   of the pane.
+3. **Widget state should dirty the scope it is in**, not the root. The path tells
+   which scope that is.
+4. **Popups** lay out twice when their limit changes. Remember the last limit.
+5. **`syncPortalRecords`, `findPath` and `resolveMountByKey`** walk every node.
+   Keep a list of portals and a map from path to mount.
+6. **`select` and `autocomplete`** build a node for every option. Use the virtual
+   list above about 50.
+7. **`paletteFor`** walks up the tree for each portal and builds a palette.
+   Cache one per theme revision.
+8. **Glyphs** are drawn as one rounded rectangle per stroke, each with its own
+   transform. Put them in the atlas.
+9. **`Looks.prune`** (B.4 item 2).
+10. **Property lookup.** `propOf` scans a node's properties. It is called several
+    times per key press and per hover, which is fine, but not in painting.
+
+---
+
+# Part G: how to work in this repo
+
+## G.1 Fast loops
+
+- `zig build test-lib` takes 5 to 10 seconds once warm. Use it while writing.
+- `zig build check` builds nine programs. Run it before a commit.
+- After changing anything a view stages, or an app hook, run `zig build test-hmr`.
+- Widgets are generic, so nothing compiles them until something calls them. Add
+  every new one to `testBuild` in `src/ui/widgets.zig`.
+
+## G.2 Rules
+
+- Keep probes away from the real desktop: their own display, their own session
+  bus, and no inherited `WAYLAND_DISPLAY` or `SWAYSOCK`. A probe once connected
+  to the real session because of an inherited variable.
+- Commit in pieces. Do not commit `.zig-cache` or `zig-pkg`.
+- Every backend function goes into both `wayland.zig` and `x11.zig`.
+- System libraries are opened with `dlopen`, never linked.
+
+## G.3 Zig 0.17 traps
+
+- No `std.fs.cwd()`; use `std.Io.Dir.cwd()` and an `io`.
+- `bufPrintSentinel`, not `bufPrintZ`. `dupeSentinel`, not `dupeZ`.
+- No `**` on arrays; use `@splat`.
+- `ArrayList` is unmanaged and starts as `.empty`.
+- `@backingInt` and `@fromBackingInt` for enums.
+- `@typeInfo(T).@"struct"` has `field_names` and `field_types`.
+- A capture may not have the name of a declaration around it.
+- `@reduce(.Max, …)` gives wrong answers in Debug builds.
+
+## G.4 Hot reload
+
+The guest works on the host's own staged tree, so widget state works for guests.
+`abi_hash` covers the struct layouts. A new app hook or a new kind of value needs
+changes in `src/hmr/abi.zig`, `guest.zig` and `host.zig`, and
+`src/guest_root.zig` has to mirror what the root exports.
+
+## G.5 The next steps, in one list
+
+1. `zer0.testing` (D.1).
+2. `examples/widgets.zig` (D.9), and look at it.
+3. Harness tests for the widgets (E.2), and fix what they find.
+4. Text (D.2), then layout (D.3).
+5. App-level pieces (D.5).
+6. Desktop services (D.6).
+7. Accessibility (D.7) and the known bugs (D.8).
+8. Exit animations (D.4) and the documentation.
+9. The big test pass (rest of E).
+10. Optimization (F).
+
+Steps 2 and 3 come this early because the widgets are already on `main`.
+
+---
+
+# Part H: the earlier plan
+
+What follows was written at the end of the `os-subsystem` work and is kept for
+its details. Where it disagrees with the parts above, the parts above are right.
+What has changed since:
+
+| Section | Status now |
+|---|---|
+| 2.1, items 1 and 2 (typed keys quit the app, `SWAYSOCK`) | Fixed |
+| 2.1, items 3 and 4 (double layout, guessed scale) | Open, see D.8 |
+| 2.2, hiding Wayland windows, `delete_surrounding_text` | Done |
+| 2.2, D-Bus descriptors, appearance getters and event | Done |
+| 2.2, several windows in one app | Done |
+| 2.2, `wl_frame` importing from `ui` | Open, see D.8 |
+| M1, release 0.7.0 | Merged; version, changelog and tag are open |
+| M2, M3, M8, speed, SIMD, benchmarks | Open, see F |
+| M4, accessibility | Partly done, see D.7 |
+| M5, appearance, windows, drag source, lazy clipboard, icons, cursors | Done |
+| M5, portals | Open, see D.6 |
+| M6, Windows and macOS | Open, out of scope for now |
+| M7, CI | Open |
+
+## zer0: what landed on `os-subsystem`, and the plan for the rest
 
 Written 2026-12-30 at the end of the `os-subsystem` work. The branch was cut
 from `main` at `4adc32d`. This file is the hand-off: section 1 says what is
@@ -8,9 +565,9 @@ Each milestone names the files to touch and the test that says it is done.
 
 ---
 
-## 1. State today
+### 1. State today
 
-### 1.1 What the branch did
+#### 1.1 What the branch did
 
 - **wio is gone.** `src/platform/` (about 16.7k lines of wio and its
   translate-c headers) is deleted, along with the `win32`, `wio_unix_headers`,
@@ -31,7 +588,7 @@ Each milestone names the files to touch and the test that says it is done.
   (`window.requestFrame()` then the `.frame` event); X11 uses FIFO. When
   nothing is dirty the loop blocks in `poll` with no timeout.
 
-### 1.2 Layout of `src/os/`
+#### 1.2 Layout of `src/os/`
 
 | File | What it is |
 |---|---|
@@ -49,7 +606,7 @@ Each milestone names the files to touch and the test that says it is done.
 | `linux/dbus.zig` | A native D-Bus client: wire codec, SASL EXTERNAL, method calls, signals, and a small server API. |
 | `linux/atspi.zig`, `atspi_proto.zig` | The AT-SPI2 bridge, built on the D-Bus client. |
 
-### 1.3 Numbers at the hand-off commit
+#### 1.3 Numbers at the hand-off commit
 
 All of these ran green on the merged branch before the push:
 
@@ -71,7 +628,7 @@ All of these ran green on the merged branch before the push:
 | `zig build test-platform` (X11) | PASS |
 | every example with `--smoke` | presents 3 frames on X11; nine also checked on headless sway |
 
-### 1.4 How to set up a machine to run all of that
+#### 1.4 How to set up a machine to run all of that
 
 The sandbox I used blocked ziglang.org and codeberg.org, so:
 
@@ -100,7 +657,7 @@ Zig 0.17 notes that bit me, so you don't trip on them: there is no
 `@reduce(.Max, …)` gives wrong answers in Debug builds, so avoid it or test
 in ReleaseSafe.
 
-### 1.5 Reference clones and their licences
+#### 1.5 Reference clones and their licences
 
 I studied these while writing `os`. Ideas were borrowed; no code was copied.
 
@@ -114,11 +671,11 @@ I studied these while writing `os`. Ideas were borrowed; no code was copied.
 
 ---
 
-## 2. Known bugs and limits
+### 2. Known bugs and limits
 
 None of these are fixed. Each is small enough to pick up on its own.
 
-### 2.1 Bugs
+#### 2.1 Bugs
 
 1. **Any key quits on Wayland when typed through a virtual keyboard.**
    `escape_quits` in `src/app/platform.zig` checks `k.physical == .escape`.
@@ -136,7 +693,7 @@ None of these are fixed. Each is small enough to pick up on its own.
 4. **The first frame's scale on Wayland is a guess** (the output's integer
    scale). Same fix as 3.
 
-### 2.2 Gaps in what `os` supports
+#### 2.2 Gaps in what `os` supports
 
 - Wayland: `Window.setVisible(false)` is unsupported (xdg-shell has no hide;
   the usual answer is to destroy and recreate the role). `text-input-v3`
@@ -158,7 +715,7 @@ None of these are fixed. Each is small enough to pick up on its own.
   The accessibility bridge publishes one window and does not republish the
   title when it changes.
 
-### 2.3 Repo hygiene
+#### 2.3 Repo hygiene
 
 - `zig build test-vulkan` fails with `error: FileNotFound` after
   `B_move_updates_old_and_new`. It fails the same way on `main` at `4adc32d`,
@@ -169,7 +726,7 @@ None of these are fixed. Each is small enough to pick up on its own.
 
 ---
 
-## 3. M1: Release 0.7.0 (needs you)
+### 3. M1: Release 0.7.0 (needs you)
 
 This is yours because it publishes and merges to `main`.
 
@@ -186,7 +743,7 @@ This is yours because it publishes and merges to `main`.
 **Done when:** the PR is merged, `v0.7.0` is tagged, and CI (M7) is green on
 the tag.
 
-### 3.1 PR description draft
+#### 3.1 PR description draft
 
 > Before: windows, input, clipboard and displays came from wio, which pulled
 > in translate-c, C headers and about 16.7k lines of vendored code.
@@ -201,12 +758,12 @@ the tag.
 > dependencies are deleted. 479 library tests pass, plus the X11, Wayland,
 > D-Bus, frame and accessibility scripts listed in `docs/PLAN.md`.
 
-### 3.2 Changelog draft
+#### 3.2 Changelog draft
 
 ```
-## 0.7.0
+### 0.7.0
 
-### Added
+#### Added
 - zer0.os: native windowing with Wayland, X11 and headless backends
   (ZER0_BACKEND overrides the choice).
 - Wayland: xdg-decoration with a zer0-drawn fallback frame, fractional
@@ -218,24 +775,24 @@ the tag.
 - AT-SPI2 accessibility bridge.
 - core.keys.Key shared by the os layer and the input router.
 
-### Changed
+#### Changed
 - The app host paces frames from the compositor instead of sleeping 8 ms.
 
-### Removed
+#### Removed
 - wio and its dependencies (win32, wio_unix_headers, rc, translate_c).
 - The root `platform` facade; use `zer0.os`.
 ```
 
 ---
 
-## 4. M2: Speed fixes
+### 4. M2: Speed fixes
 
 Don's December 26 session found three problems: frames that are prepared and
 then thrown away, no draw batching, and full relayouts. Here is where each
 one lives and what to do. **Profile before and after each change** (see
 4.4), and land them one at a time.
 
-### 4.1 Thrown-away frames
+#### 4.1 Thrown-away frames
 
 Where: `src/app/platform.zig`, the block that starts at
 `const active = runtime.needs_paint or …` (around line 450).
@@ -263,7 +820,7 @@ Where: `src/app/platform.zig`, the block that starts at
 it), a hover over a button presents exactly the frames its transition needs,
 and `extent_mismatches` is 0 during an interactive resize on sway and X11.
 
-### 4.2 Draw batching
+#### 4.2 Draw batching
 
 Where: `src/renderer/gpu_renderer.zig` (`prepareSnapshot` at about line 959,
 `executePass` further down) and `src/scene/batcher.zig`.
@@ -301,7 +858,7 @@ Plan, following gpui's scene and zgx's renderer:
 only its damage rect, and pixels match the current output in the existing
 renderer tests (`src/scene/cpu_oracle.zig` is the reference).
 
-### 4.3 Full relayouts
+#### 4.3 Full relayouts
 
 Where: `src/ui/zafi_bridge.zig` `computeLayout` (about line 426) and its
 caller in `runtime.prepareFrame`.
@@ -326,7 +883,7 @@ live node in `tree.hot` to copy rects back.
 edited line's ancestors (add a counter of nodes laid out to `stats`), and a
 hover never increments `layout_runs`.
 
-### 4.4 How to measure
+#### 4.4 How to measure
 
 Add a `--profile` flag to the host that prints, per frame, the time spent in
 event handling, rebuild, layout, scene prep, upload and submit, plus
@@ -337,7 +894,7 @@ now.
 
 ---
 
-## 5. M3: SIMD
+### 5. M3: SIMD
 
 Don asked for SIMD where it pays. Profile first (4.4) and only vectorise what
 shows up. `@Vector` is used today in `images/swizzle.zig`, the shader helpers
@@ -372,7 +929,7 @@ the `--profile` numbers; anything without a gain is reverted.
 
 ---
 
-## 6. M4: Finish accessibility
+### 6. M4: Finish accessibility
 
 What exists: an AT-SPI2 bridge (`os/linux/atspi.zig`) that publishes the
 widget tree from `runtime.accessNodes`, with roles, names, values, states,
@@ -408,7 +965,7 @@ and operates every widget in the editor example.
 
 ---
 
-## 7. M5: API polish
+### 7. M5: API polish
 
 Each item is small and independent.
 
@@ -434,14 +991,14 @@ Each item is small and independent.
 
 ---
 
-## 8. M6: Windows and macOS
+### 8. M6: Windows and macOS
 
 zer0 can only render on Linux today. This was already true with wio: the gpu
 package's `NativeSurface` has only `wayland` and `x11`, so wio's Windows and
 macOS code could open a window but never draw into it. Two parts are needed
 per platform.
 
-### 8.1 The gpu side
+#### 8.1 The gpu side
 
 - Windows: add `win32: { hinstance, hwnd }` to the gpu package's
   `NativeSurface` and create the surface with `VK_KHR_win32_surface`
@@ -452,7 +1009,7 @@ per platform.
   `docs/gpu-gemini.md` already discuss the backend options.
 - Load `vulkan-1.dll` and `libMoltenVK.dylib` at run time, as Linux does.
 
-### 8.2 The os side
+#### 8.2 The os side
 
 Follow `src/os/BACKENDS.md` exactly: every backend implements the same
 functions, returns the same events and passes the same probe checks.
@@ -479,7 +1036,7 @@ pass.
 
 ---
 
-## 9. M7: CI
+### 9. M7: CI
 
 Add `.github/workflows/ci.yml`:
 
@@ -501,7 +1058,7 @@ artifacts so a failure shows which check broke.
 
 ---
 
-## 10. M8: Benchmarks (last)
+### 10. M8: Benchmarks (last)
 
 Don asked for benchmarks only once the library is complete, so this comes
 after M2 to M6. Plan:
@@ -530,7 +1087,7 @@ command.
 
 ---
 
-## 11. Suggested order
+### 11. Suggested order
 
 1. M1 with the escape fix (merge and release what works).
 2. M7 (CI), so every later change is checked.

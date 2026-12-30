@@ -14,6 +14,7 @@ const descriptor = @import("descriptor.zig");
 const payload = @import("payload.zig");
 const style_tokens = @import("style_tokens.zig");
 const widget = @import("widget.zig");
+const widgets = @import("widgets.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -44,7 +45,7 @@ pub fn Input(comptime T: type) type {
             return .{ .cell = if (@TypeOf(source) == reactive.Read(T)) source else source.readOnly() };
         }
 
-        fn current(self: @This(), graph: *reactive.Graph) !T {
+        pub fn current(self: @This(), graph: *reactive.Graph) !T {
             return switch (self) {
                 .fixed => |v| v,
                 .cell => |src| src.peek(graph),
@@ -97,6 +98,47 @@ pub const ContainerOptions = struct {
     visible: bool = true,
     pointer_transparent: bool = false,
     cursor: ?props_mod.CursorShape = null,
+    /// Colours while the pointer is over it, it is pressed, and so on.
+    states: StateStyles = .{},
+    /// Milliseconds its colours take to follow a state change.
+    transition_ms: f32 = 0,
+    /// How it appears when it is first shown.
+    enter: ?Enter = null,
+};
+
+/// Colours that replace the usual ones in one interaction state.
+pub const StateStyle = struct {
+    background: ?Input(core.color.Rgba) = null,
+    /// Text and glyph colour, for controls that draw their own.
+    foreground: ?Input(core.color.Rgba) = null,
+    border: ?Input(core.color.Rgba) = null,
+};
+
+pub const StateStyles = struct {
+    hover: StateStyle = .{},
+    pressed: StateStyle = .{},
+    focused: StateStyle = .{},
+    selected: StateStyle = .{},
+    disabled: StateStyle = .{},
+};
+
+/// The look of one control. What is left out follows the theme.
+pub const ControlStyle = struct {
+    background: ?Input(core.color.Rgba) = null,
+    foreground: ?Input(core.color.Rgba) = null,
+    border: ?Input(core.color.Rgba) = null,
+    border_width: ?f32 = null,
+    states: StateStyles = .{},
+    transition_ms: f32 = 0,
+};
+
+/// Where a widget starts from when it first shows.
+pub const Enter = struct {
+    opacity: f32 = 0,
+    x: f32 = 0,
+    y: f32 = 0,
+    scale: f32 = 1,
+    duration_ms: f32 = 140,
 };
 
 pub const LabelOptions = struct {
@@ -154,6 +196,7 @@ pub fn ButtonOptions(comptime Action: type) type {
         cursor: ?props_mod.CursorShape = null,
         offset_x: ?Input(f32) = null,
         offset_y: ?Input(f32) = null,
+        style: ControlStyle = .{},
         activate: ?Action = null,
         secondary_activate: ?Action = null,
         hover_enter: ?Action = null,
@@ -384,6 +427,10 @@ pub fn TextFieldOptions(comptime Action: type) type {
         height: ?props_mod.Length = null,
         font_size: ?f32 = null,
         initial_text: []const u8 = "",
+        /// Keep the field showing this text. Pass what `change` last sent to
+        /// let the user type, or something else to correct them.
+        value: ?[]const u8 = null,
+        style: ControlStyle = .{},
         /// `.change = .to(.query_changed)` sends `.{ .query_changed = text }`.
         /// The text is borrowed: copy it if it must outlive `onAction`.
         change: ?Handler(Action, []const u8) = null,
@@ -501,7 +548,39 @@ pub fn View(comptime Action: type) type {
             };
         }
 
-        fn ensureEpoch(self: *const Self) errors.Error!void {
+        const W = widgets.Widgets(Self, Action);
+        pub const popover = W.popover;
+        pub const menu = W.menu;
+        pub const contextMenu = W.contextMenu;
+        pub const menuBar = W.menuBar;
+        pub const menuItem = W.menuItem;
+        pub const menuDivider = W.menuDivider;
+        pub const menuHeading = W.menuHeading;
+        pub const submenu = W.submenu;
+        pub const select = W.select;
+        pub const autocomplete = W.autocomplete;
+        pub const disclosure = W.disclosure;
+        pub const split = W.split;
+        pub const segmented = W.segmented;
+        pub const spinner = W.spinner;
+        pub const searchField = W.searchField;
+        pub const numberField = W.numberField;
+        pub const link = W.link;
+        pub const confirm = W.confirm;
+        pub const tree = W.tree;
+        pub const treeItem = W.treeItem;
+        pub const tableHeader = W.tableHeader;
+        pub const tableRow = W.tableRow;
+        pub const table = W.table;
+        pub const calendar = W.calendar;
+        pub const datePicker = W.datePicker;
+        pub const colorPicker = W.colorPicker;
+        pub const toolbar = W.toolbar;
+        pub const list = W.list;
+        pub const formField = W.formField;
+        pub const keyHint = W.keyHint;
+
+        pub fn ensureEpoch(self: *const Self) errors.Error!void {
             if (!self.staged.active or self.staged.epoch != self.epoch) {
                 self.diagnostic.recordEscapedBuilder(self.staged.epoch, self.epoch);
                 return error.EscapedBuilder;
@@ -557,7 +636,7 @@ pub fn View(comptime Action: type) type {
         }
 
         /// Stage the current value of an `Input` and, if it is bound, its binding.
-        fn setProp(self: *Self, idx: u32, tag: props_mod.PropTag, value: anytype) !void {
+        pub fn setProp(self: *Self, idx: u32, tag: props_mod.PropTag, value: anytype) !void {
             if (value == .themed) return self.staged.addProp(idx, .{ .tag = tag, .value = .{ .token = @backingInt(value.themed) } });
             const now = try value.current(self.graph);
             const T = @TypeOf(now);
@@ -621,7 +700,29 @@ pub fn View(comptime Action: type) type {
             if (opts.rotation) |value| try self.setProp(node_idx, .rotation, value);
             if (opts.cursor) |cur| try self.staged.addProp(node_idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             if (opts.pointer_transparent) try self.staged.addProp(node_idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+            try self.applyStates(node_idx, opts.states, opts.transition_ms);
+            if (opts.enter) |e| {
+                try self.staged.addProp(node_idx, .{ .tag = .enter_from, .value = .{ .f32x4 = .{ e.opacity, e.x, e.y, e.scale } } });
+                try self.staged.addProp(node_idx, .{ .tag = .enter_ms, .value = .{ .f32_val = e.duration_ms } });
+            }
             self.staged.nodes.items[node_idx].visible = opts.visible;
+        }
+
+        fn applyStates(self: *Self, idx: u32, states: StateStyles, transition_ms: f32) !void {
+            inline for (.{ "hover", "pressed", "focused", "selected", "disabled" }) |state| {
+                inline for (.{ "background", "foreground", "border" }) |slot| {
+                    if (@field(@field(states, state), slot)) |c| try self.setProp(idx, @field(props_mod.PropTag, state ++ "_" ++ slot), c);
+                }
+            }
+            if (transition_ms > 0) try self.staged.addProp(idx, .{ .tag = .transition, .value = .{ .f32_val = transition_ms } });
+        }
+
+        fn applyStyle(self: *Self, idx: u32, style: ControlStyle) !void {
+            if (style.background) |c| try self.setProp(idx, .background_color, c);
+            if (style.foreground) |c| try self.setProp(idx, .foreground_color, c);
+            if (style.border) |c| try self.setProp(idx, .border_color, c);
+            if (style.border_width) |w| try self.staged.addProp(idx, .{ .tag = .border_width, .value = .{ .f32_val = w } });
+            try self.applyStates(idx, style.states, style.transition_ms);
         }
 
         fn emitContainer(self: *Self, kind: ids.ComponentKindId, key: anytype, opts: ContainerOptions, loc: source_loc.SourceLoc) !Self {
@@ -756,7 +857,7 @@ pub fn View(comptime Action: type) type {
 
         /// Add a property to a node that already has children or later siblings.
         /// Properties of one node are stored together, so they move to the end.
-        fn addLateProp(self: *Self, idx: u32, prop: props_mod.PropEntry) !void {
+        pub fn addLateProp(self: *Self, idx: u32, prop: props_mod.PropEntry) !void {
             const st = self.staged;
             const node = st.nodes.items[idx];
             const end: usize = node.props_start + node.props_count;
@@ -880,6 +981,7 @@ pub fn View(comptime Action: type) type {
             if (opts.cursor) |cur| try self.staged.addProp(idx, .{ .tag = .cursor_shape, .value = .{ .cursor_val = cur } });
             try self.bindFlag(idx, .enabled, opts.enabled);
             try self.bindFlag(idx, .selected, opts.selected);
+            try self.applyStyle(idx, opts.style);
             if (opts.draggable) try self.staged.addProp(idx, .{ .tag = .draggable, .value = .{ .bool_val = true } });
             if (opts.offset_x) |value| try self.setProp(idx, .translate_x, value);
             if (opts.offset_y) |value| try self.setProp(idx, .translate_y, value);
@@ -1192,6 +1294,11 @@ pub fn View(comptime Action: type) type {
                 if (opts.accessible_name) |an| node.accessible_name_slice = try self.staged.copyString(an);
                 if (opts.initial_text.len > 0) node.label_slice = try self.staged.copyString(opts.initial_text);
             }
+            if (opts.value) |text| {
+                node.label_slice = try self.staged.copyString(text);
+                try self.staged.addProp(idx, .{ .tag = .controlled, .value = .{ .bool_val = true } });
+            }
+            try self.applyStyle(idx, opts.style);
             try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
             if (opts.read_only) try self.staged.addProp(idx, .{ .tag = .read_only, .value = .{ .bool_val = true } });
@@ -1453,7 +1560,8 @@ pub fn View(comptime Action: type) type {
             };
         }
 
-        fn recordAction(self: *Self, node_idx: u32, event: descriptor.HandlerEvent, action: Action) !void {
+        /// Attach an action to a staged node. For writing new widgets.
+        pub fn recordAction(self: *Self, node_idx: u32, event: descriptor.HandlerEvent, action: Action) !void {
             if (self.recorder.record_fn) |rec_fn| {
                 const bytes = if (@sizeOf(Action) > 0) std.mem.asBytes(&action) else &.{};
                 try rec_fn(self.recorder.ctx, node_idx, event, bytes);
