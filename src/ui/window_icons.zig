@@ -1,4 +1,6 @@
-//! Default window-control icons: minimize, maximize and close.
+//! Default window-control icons: minimize, maximize and close. The glyphs
+//! themselves live in `os/window_icons.zig`, because zer0.os draws them in its
+//! own Wayland frame; this file adds what application chrome needs on top.
 //!
 //! The glyphs share one 13x13 grid with a 1.2 stroke and round caps/joins so a
 //! window chrome can mix and match them at any size. They are plain geometry
@@ -10,34 +12,15 @@ const std = @import("std");
 const core = @import("../core/root.zig");
 const custom_paint = @import("custom_paint.zig");
 
-pub const Pt = core.geometry.Point;
+const glyphs = @import("../os/window_icons.zig");
 
-pub const Primitive = union(enum) {
-    line: struct { from: Pt, to: Pt },
-    /// Rounded-rectangle outline. `radius` describes the path; the stroke
-    /// extends half its width outside and inside of it.
-    round_rect: struct { rect: core.geometry.Rect, radius: f32 },
-};
-
-pub const Icon = struct {
-    primitives: []const Primitive,
-    /// Logical grid the primitives are authored in (13x13 for the defaults).
-    extent: f32 = 13,
-    stroke: f32 = 1.2,
-};
-
-pub const minimize: Icon = .{ .primitives = &.{
-    .{ .line = .{ .from = .{ .x = 1.5, .y = 6.5 }, .to = .{ .x = 11.5, .y = 6.5 } } },
-} };
-
-pub const maximize: Icon = .{ .primitives = &.{
-    .{ .round_rect = .{ .rect = core.geometry.Rect.init(1.5, 1.5, 10, 10), .radius = 1.6 } },
-} };
-
-pub const close: Icon = .{ .primitives = &.{
-    .{ .line = .{ .from = .{ .x = 2, .y = 2 }, .to = .{ .x = 11, .y = 11 } } },
-    .{ .line = .{ .from = .{ .x = 11, .y = 2 }, .to = .{ .x = 2, .y = 11 } } },
-} };
+pub const Pt = glyphs.Pt;
+pub const Primitive = glyphs.Primitive;
+pub const Icon = glyphs.Icon;
+pub const minimize = glyphs.minimize;
+pub const maximize = glyphs.maximize;
+pub const restore = glyphs.restore;
+pub const close = glyphs.close;
 
 /// Caption-button geometry shared by window chrome implementations. The
 /// defaults follow the Windows 11 style: 28px targets with 8px corners, 2px

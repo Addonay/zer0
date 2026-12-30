@@ -7,7 +7,7 @@
 //! the window's scale. The top part carries the title bar: the title in a
 //! built-in vector font (wl_frame_font.zig), and close, maximize/restore and
 //! minimize buttons drawn from zer0's window-control glyphs
-//! (src/ui/window_icons.zig). Around the visible 1-point border sits an
+//! (src/os/window_icons.zig). Around the visible 1-point border sits an
 //! invisible margin with a soft shadow that resizes the window.
 //!
 //! Everything here is in the content surface's coordinates: the content's
@@ -19,8 +19,7 @@ const types = @import("../types.zig");
 const sys = @import("sys.zig");
 const wl = @import("wl_proto.zig");
 const font = @import("wl_frame_font.zig");
-const icons = @import("../../ui/window_icons.zig");
-const geometry = @import("../../core/geometry.zig");
+const icons = @import("../window_icons.zig");
 
 pub const wl_subcompositor = wl.ProtocolIn(@This(), "wl_subcompositor", 1, "destroy: get_subsurface:n[wl_subsurface]oo", "");
 pub const wl_subsurface = wl.ProtocolIn(@This(), "wl_subsurface", 1, "destroy: set_position:ii place_above:o place_below:o set_sync: set_desync:", "");
@@ -552,12 +551,6 @@ fn paintBackground(c: Canvas, outer: RRect, inner: RRect, reach: f32, pal: Palet
     }
 }
 
-const restore_icon: icons.Icon = .{ .primitives = &.{
-    .{ .round_rect = .{ .rect = geometry.Rect.init(1.5, 4, 7.5, 7.5), .radius = 1.4 } },
-    .{ .line = .{ .from = .{ .x = 4, .y = 1.5 }, .to = .{ .x = 11.5, .y = 1.5 } } },
-    .{ .line = .{ .from = .{ .x = 11.5, .y = 1.5 }, .to = .{ .x = 11.5, .y = 9 } } },
-} };
-
 fn paintButtons(c: Canvas, m: Map, look: Look, pal: Palette) void {
     const l = look.layout;
     const cy = -@as(f32, @floatFromInt(l.titleHeight())) / 2;
@@ -571,7 +564,7 @@ fn paintButtons(c: Canvas, m: Map, look: Look, pal: Palette) void {
         }
         const icon = switch (kind) {
             .close => icons.close,
-            .maximize => if (l.mode == .maximized) restore_icon else icons.maximize,
+            .maximize => if (l.mode == .maximized) icons.restore else icons.maximize,
             else => icons.minimize,
         };
         var segs: [8][4]f32 = undefined;
