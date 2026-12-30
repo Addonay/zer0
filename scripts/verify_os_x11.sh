@@ -32,6 +32,7 @@ CLIENT="$TMP/client"
 Xvfb "$DPY" -screen 0 1280x800x24 -nolisten tcp >"$TMP/xvfb.log" 2>&1 &
 XVFB_PID=$!
 export DISPLAY="$DPY" LC_ALL=C.UTF-8
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/zer0-no-bus # not the real desktop's
 for _ in $(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep 0.1; done
 xrdb -load /dev/null
 # Xvfb starts with its CRTC unconfigured; configure it so RandR reports a monitor.
@@ -123,7 +124,6 @@ probe "$TMP/corelock.log" 1500 --lock locked
 xdotool mousemove_relative 10 5
 finish
 unset ZER0_X11_XINPUT2
-export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/zer0-no-bus # not the real desktop's
 check "core pointer fallback (no XInput2): motion, clicks, wheel, leave" bash -c "grep -q 'event pointer_motion 100.0,100.0' $TMP/core.log && grep -q 'clicks 2 at 100.0,100.0' $TMP/core.log && test \$(grep -c 'event scroll' $TMP/core.log) -eq 2 && grep -q 'event pointer_leave' $TMP/core.log && test \$(grep -c 'event pointer_enter' $TMP/core.log) -eq 1"
 check "core pointer fallback: locked pointer gives relative motion" bash -c "grep -q 'lock locked true' $TMP/corelock.log && grep -q 'event relative_motion' $TMP/corelock.log && ! grep -q 'event pointer_motion' $TMP/corelock.log"
 
