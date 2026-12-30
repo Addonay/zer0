@@ -756,3 +756,68 @@ test "a form shows each field's problem once touched and submits only when valid
     try std.testing.expectEqual(@as(u32, 1), h.app().sent);
     try std.testing.expectEqualStrings("ada@x.dev", try h.app().form.get(.email));
 }
+
+// ---- settings ----
+
+const Prefs = struct { theme: []const u8 = "dark", size: f32 = 14 };
+const settings_dir = ".zig-cache/tmp/zer0-settings-harness";
+
+const Preferences = struct {
+    pub const Action = union(enum) { bigger, light };
+    prefs: app_mod.settings.Settings(Prefs),
+    buf: [32]u8 = undefined,
+
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, io: std.Io) !Preferences {
+        return .{ .prefs = try .load(allocator, io, graph, "zer0-test", .{}, .{ .dir = settings_dir, .save_after_ms = 20 }) };
+    }
+    pub fn onStart(self: *Preferences, handle: app_mod.Ui(Action)) !void {
+        self.prefs.autosave(handle);
+    }
+    pub fn deinit(self: *Preferences) void {
+        self.prefs.deinit();
+    }
+    pub fn view(self: *Preferences, v: *ui.View(Action)) !void {
+        const p = try self.prefs.read(v);
+        var col = try v.column(.root, .{});
+        try col.label(.size, std.fmt.bufPrint(&self.buf, "{s} {d}", .{ p.theme, p.size }) catch "", .{});
+        try col.button(.bigger, .{ .label = "Bigger", .activate = .bigger });
+        try col.button(.light, .{ .label = "Light", .activate = .light });
+    }
+    pub fn onAction(self: *Preferences, act: Action) !void {
+        var p = self.prefs.get();
+        switch (act) {
+            .bigger => p.size += 1,
+            .light => p.theme = "light",
+        }
+        try self.prefs.set(p);
+    }
+};
+
+test "settings show in the view, save after a pause in the background, and load next time" {
+    const io = std.testing.io;
+    std.Io.Dir.cwd().deleteTree(io, settings_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, settings_dir) catch {};
+    {
+        var h = try Harness(Preferences).initWith(std.testing.allocator, io, .init(300, 200), io);
+        defer h.deinit();
+        try std.testing.expectEqualStrings("dark 14", try h.textOf(.size));
+        try h.click(.bigger);
+        try h.click(.bigger);
+        try h.click(.light);
+        try h.frame();
+        try std.testing.expectEqualStrings("light 16", try h.textOf(.size));
+        try h.rt.handle_core.tasks.group.await(io);
+        try h.frame();
+        try std.testing.expect(!h.app().prefs.isDirty());
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, settings_dir ++ "/settings.json", std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "\"light\"") != null);
+        // The temporary file was renamed away.
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, settings_dir ++ "/settings.json.tmp", .{}));
+        // A change still waiting when the window closes is written on the way out.
+        try h.click(.bigger);
+    }
+    var h = try Harness(Preferences).initWith(std.testing.allocator, io, .init(300, 200), io);
+    defer h.deinit();
+    try std.testing.expectEqualStrings("light 17", try h.textOf(.size));
+}

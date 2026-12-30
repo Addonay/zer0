@@ -215,7 +215,7 @@ pub const Tx = struct {
 
         try self.commands.append(self.graph.allocator, .{
             .request_id = request_id,
-            .payload = boxed,
+            .payload = @ptrCast(boxed),
             .dispatch_fn = struct {
                 fn dispatch(raw: *anyopaque, req_id: ids.RequestId) void {
                     const typed: *P = @ptrCast(@alignCast(raw));

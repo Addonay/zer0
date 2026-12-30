@@ -53,6 +53,8 @@ pub const Owner = ui.Owner;
 pub const Task = reactive.Task;
 /// Form fields with rules, touched and dirty flags, and gated submit.
 pub const Form = reactive.Form;
+/// Preferences saved in the XDG config directory: `Settings(Prefs).load`.
+pub const Settings = app.settings.Settings;
 
 // Subsystems
 pub const app = @import("app.zig");
