@@ -1,13 +1,13 @@
 //! Composable typed lenses (`Lens(S, A)`) and fine-grained `StructStore(S)`
 //! records so updating one field only wakes observers reading that field.
 const std = @import("std");
-const equality = @import("../../reactive/equality.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const reads_mod = @import("../../reactive/reads.zig");
-const cell_mod = @import("../../reactive/cell.zig");
-const memo_mod = @import("../../reactive/memo.zig");
-const tx_mod = @import("../../reactive/tx.zig");
-const scope_mod = @import("../../reactive/scope.zig");
+const equality = @import("equality.zig");
+const graph_mod = @import("graph.zig");
+const reads_mod = @import("reads.zig");
+const cell_mod = @import("cell.zig");
+const memo_mod = @import("memo.zig");
+const tx_mod = @import("tx.zig");
+const scope_mod = @import("scope.zig");
 
 /// Functional optic projecting field `A` out of immutable value `S`.
 pub fn Lens(comptime S: type, comptime A: type) type {
@@ -101,12 +101,12 @@ pub fn StructStore(comptime S: type) type {
     return struct {
         graph: *graph_mod.Graph,
         /// Stores raw typed cell IDs indexed identically to `info.field_names`.
-        node_ids: [field_count]@import("../../reactive/ids.zig").CellId,
+        node_ids: [field_count]@import("ids.zig").CellId,
 
         const Self = @This();
 
         pub fn init(scope: scope_mod.Scope, initial: S) !Self {
-            var node_ids: [field_count]@import("../../reactive/ids.zig").CellId = undefined;
+            var node_ids: [field_count]@import("ids.zig").CellId = undefined;
             inline for (info.field_names, info.field_types, 0..) |name, F, idx| {
                 const c = try scope.cell(F, @field(initial, name));
                 node_ids[idx] = c.id;
@@ -198,7 +198,7 @@ test "composed lens reads and writes nested immutable structs" {
 }
 
 test "struct store isolates field notifications cleanly" {
-    const batch = @import("../../reactive/batch.zig");
+    const batch = @import("batch.zig");
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
     var scopes = scope_mod.ScopeTree.init(&g);
@@ -219,7 +219,7 @@ test "struct store isolates field notifications cleanly" {
         }
     };
     const fx = try root.effect(Obs{ .zoom = store.readField("zoom"), .runs = &zoom_runs }, Obs.run);
-    _ = try g.runEffectIfNeeded(@import("../../reactive/ids.zig").toNodeId(fx));
+    _ = try g.runEffectIfNeeded(@import("ids.zig").toNodeId(fx));
     try std.testing.expectEqual(@as(usize, 1), zoom_runs);
 
     // Updating `theme` must NOT wake the `zoom` observer!

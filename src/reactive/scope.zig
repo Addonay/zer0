@@ -168,6 +168,19 @@ pub const ScopeTree = struct {
         }
     }
 
+    /// Run `run_fn(ctx)` when scope `id` is disposed, then `destroy_fn` on
+    /// `ctx`, for owners whose context lives on the heap.
+    pub fn addCleanup(
+        self: *ScopeTree,
+        id: ids.ScopeId,
+        ctx: *anyopaque,
+        run_fn: *const fn (*anyopaque) void,
+        destroy_fn: ?*const fn (std.mem.Allocator, *anyopaque) void,
+    ) !void {
+        const rec = self.resolve(id) orelse return error.InvalidScope;
+        try rec.cleanups.append(self.graph.allocator, .{ .ctx = ctx, .run_fn = run_fn, .destroy_fn = destroy_fn });
+    }
+
     /// Dispose a scope and all descendants iteratively (children first, LIFO
     /// cleanups, then owned reactive nodes), severing every subscription.
     pub fn disposeScope(self: *ScopeTree, root_id: ids.ScopeId) void {
@@ -294,6 +307,14 @@ pub const Scope = struct {
         return c;
     }
 
+    /// `cell` with an explicit equality policy.
+    pub fn cellWithPolicy(self: Scope, comptime T: type, initial: T, policy: equality.ErasedPolicy) !cell_mod.Cell(T) {
+        if (!self.isAlive()) return error.InvalidScope;
+        const c = try cell_mod.Cell(T).createWithPolicy(self.tree.graph, initial, policy);
+        try self.trackNode(c.nodeId());
+        return c;
+    }
+
     /// Allocate a derived `Memo(T)` owned by this scope.
     pub fn memo(
         self: Scope,
@@ -393,7 +414,7 @@ pub const Scope = struct {
         errdefer self.tree.graph.allocator.destroy(payload);
 
         const id = try self.tree.graph.createEffect(
-            payload,
+            @ptrCast(payload),
             struct {
                 fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
                     const typed: *Ctx = @ptrCast(@alignCast(raw));
@@ -414,6 +435,8 @@ pub const Scope = struct {
             }.call,
         );
         try self.trackNode(ids.toNodeId(id));
+        // A new effect runs once at the next flush, then whenever what it read changes.
+        try self.tree.graph.scheduleEffect(id);
         return id;
     }
 
@@ -430,7 +453,7 @@ pub const Scope = struct {
         errdefer self.tree.graph.allocator.destroy(payload);
 
         const id = try self.tree.graph.createEffect(
-            payload,
+            @ptrCast(payload),
             struct {
                 fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
                     const typed: *Ctx = @ptrCast(@alignCast(raw));
@@ -451,6 +474,8 @@ pub const Scope = struct {
             }.call,
         );
         try self.trackNode(ids.toNodeId(id));
+        // A new effect runs once at the next flush, then whenever what it read changes.
+        try self.tree.graph.scheduleEffect(id);
         return id;
     }
 
@@ -469,7 +494,7 @@ pub const Scope = struct {
         errdefer self.tree.graph.allocator.destroy(payload);
 
         const id = try self.tree.graph.createBinding(
-            payload,
+            @ptrCast(payload),
             struct {
                 fn destroy(allocator: std.mem.Allocator, raw: *anyopaque) void {
                     const typed: *Ctx = @ptrCast(@alignCast(raw));

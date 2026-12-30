@@ -1,7 +1,7 @@
 //! Incremental derived list projection (`DerivedList(T, U)`) consuming
 //! `ListCell(T)` edit ranges so unchanged elements are never remapped.
 const std = @import("std");
-const list_signal = @import("../../reactive/list_signal.zig");
+const list_signal = @import("list_signal.zig");
 
 pub fn DerivedList(comptime T: type, comptime U: type) type {
     return struct {
@@ -114,7 +114,7 @@ pub fn DerivedList(comptime T: type, comptime U: type) type {
 }
 
 test "derived list updates incrementally without remapping unchanged items" {
-    const graph_mod = @import("../../reactive/graph.zig");
+    const graph_mod = @import("graph.zig");
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
 

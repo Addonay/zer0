@@ -27,6 +27,8 @@ const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 
 const types = @import("types.zig");
+const log = std.log.scoped(.zer0);
+const debug = @import("debug.zig");
 pub const MotionRequest = types.MotionRequest;
 pub const OsDropEvent = types.OsDropEvent;
 pub const TouchEventKind = types.TouchEventKind;
@@ -59,6 +61,11 @@ pub const RuntimeStats = struct {
     displayed_promotions: u64 = 0,
     motions_pruned: u64 = 0,
     scopes_pruned: u64 = 0,
+    /// Effects run after commits, and those that failed.
+    effect_runs: u64 = 0,
+    effect_failures: u64 = 0,
+    /// App hooks whose writes were dropped because they returned an error.
+    hooks_rolled_back: u64 = 0,
 };
 
 const PendingActionKey = struct {
@@ -98,8 +105,22 @@ pub fn UiRuntime(comptime App: type) type {
         allocator: std.mem.Allocator,
         io: std.Io,
         dev: *gpu.Device,
-        graph: reactive.Graph,
+        /// The window's reactive graph, or the application's when windows
+        /// share one (`createInGraph`), so one cell can feed several windows.
+        graph: *reactive.Graph,
+        /// True when `graph` was made by and for this runtime alone.
+        owns_graph: bool,
+        /// `graph.revision` at the last `pump`: a commit from another
+        /// window on a shared graph shows up as a change here.
+        seen_revision: u64 = 0,
+        /// Tags the nodes the app makes in `init` and its hooks, so closing
+        /// the window frees them from a shared graph.
+        window_scope: reactive.ids.ScopeId = reactive.ids.ScopeId.invalid(),
         scopes: reactive.ScopeTree,
+        /// Owners of `View.scope`s: remembered state and mount hooks.
+        owners: ui.owner.Store,
+        /// Commands declared with `View.command`, and their shortcuts.
+        commands: ui.commands.Registry,
         scheduler: structural_mod.StructuralScheduler,
         host: ui.WindowHost,
         motions: motion.engine.MotionEngine,
@@ -172,6 +193,14 @@ pub fn UiRuntime(comptime App: type) type {
         last_target_is_srgb: bool = false,
         /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
         last_rebuild_error: ?anyerror = null,
+        /// The last error an effect returned.
+        last_effect_error: ?anyerror = null,
+        /// The report of the last failed build or commit (`lastDiagnostic`).
+        diagnostic_buf: [1024]u8 = undefined,
+        diagnostic_len: usize = 0,
+        /// Why the last rebuild ran, kept while `zer0.debug.rebuilds` is on.
+        rebuild_reason_buf: [256]u8 = undefined,
+        rebuild_reason_len: usize = 0,
         /// The focused field's caret blink; the window's own focus gates it.
         caret_blink: caret_mod.Blink = .{},
         window_focused: bool = true,
@@ -196,20 +225,53 @@ pub fn UiRuntime(comptime App: type) type {
             viewport: core.geometry.Size,
             init_ctx: anytype,
         ) !*Self {
+            return createInGraph(allocator, io, dev, namespace, viewport, init_ctx, null);
+        }
+
+        /// `createWith` on `shared`, a graph that outlives the runtime and
+        /// that other windows may use too; null makes the runtime its own.
+        pub fn createInGraph(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            dev: *gpu.Device,
+            namespace: ui.ids.Namespace,
+            viewport: core.geometry.Size,
+            init_ctx: anytype,
+            shared: ?*reactive.Graph,
+        ) !*Self {
             const self = try allocator.create(Self);
             errdefer allocator.destroy(self);
 
             self.allocator = allocator;
             self.io = io;
             self.dev = dev;
-            self.graph = reactive.Graph.init(allocator);
-            errdefer self.graph.deinit();
-            self.scopes = reactive.ScopeTree.init(&self.graph);
+            if (shared) |g| {
+                self.graph = g;
+                self.owns_graph = false;
+            } else {
+                self.graph = try allocator.create(reactive.Graph);
+                self.graph.* = reactive.Graph.init(allocator);
+                self.owns_graph = true;
+            }
+            errdefer if (self.owns_graph) {
+                self.graph.deinit();
+                allocator.destroy(self.graph);
+            };
+            self.seen_revision = self.graph.currentRevision();
+            self.scopes = reactive.ScopeTree.init(self.graph);
             errdefer self.scopes.deinit();
             self.scheduler = structural_mod.StructuralScheduler.init(allocator);
-            errdefer self.scheduler.deinit(&self.graph);
-            self.host = try ui.WindowHost.init(allocator, namespace, &self.graph, &self.scopes);
+            errdefer self.scheduler.deinit(self.graph);
+            self.host = try ui.WindowHost.init(allocator, namespace, self.graph, &self.scopes);
             errdefer self.host.deinit();
+            self.owners = ui.owner.Store.init(allocator, self.graph, &self.scopes);
+            errdefer self.owners.deinit();
+            self.owners.on_error_ctx = self;
+            self.owners.on_error = onOwnerError;
+            self.host.staged.owners = &self.owners;
+            self.commands = ui.commands.Registry.init(allocator);
+            errdefer self.commands.deinit();
+            self.host.staged.commands = &self.commands;
             self.host.setViewport(viewport);
             self.motions = motion.engine.MotionEngine.init(allocator);
             errdefer self.motions.deinit();
@@ -263,6 +325,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.divider = .{};
             self.handle_core = ui_handle.Core.init(allocator, io);
             errdefer self.handle_core.deinit();
+            self.handle_core.bindTasks();
+            self.owners.tasks = &self.handle_core.tasks;
             self.command_scratch = .empty;
             errdefer self.command_scratch.deinit(self.allocator);
             self.services = .{};
@@ -313,20 +377,29 @@ pub fn UiRuntime(comptime App: type) type {
             self.ime_area_dirty = false;
             self.last_target_is_srgb = false;
             self.last_rebuild_error = null;
+            self.last_effect_error = null;
+            self.diagnostic_len = 0;
+            self.rebuild_reason_len = 0;
+            if (self.owns_graph) self.graph.setErrorHandler(self, onGraphError);
             self.caret_blink = .{};
             self.window_focused = true;
             self.label_selection = .{};
 
             self.loadDefaultFonts();
+            self.window_scope = (try self.scopes.createRoot()).id;
+            const prev_scope = self.graph.active_scope;
+            self.graph.active_scope = self.window_scope;
+            errdefer self.graph.active_scope = prev_scope;
             self.app = if (@hasDecl(App, "initWith"))
-                try App.initWith(allocator, &self.graph, init_ctx)
+                try App.initWith(allocator, self.graph, init_ctx)
             else
-                try App.init(&self.graph);
+                try App.init(self.graph);
             errdefer if (@hasDecl(App, "deinit")) self.app.deinit();
             // Work started below may still be running when a later step fails.
             errdefer self.handle_core.stopTasks();
             if (@hasDecl(App, "onStart")) try self.app.onStart(self.handle());
-            _ = try self.scheduler.ensureScope(&self.graph, self.host.tree.root_id, true, null, null);
+            self.graph.active_scope = prev_scope;
+            _ = try self.scheduler.ensureScope(self.graph, self.host.tree.root_id, true, null, null);
             try self.rebuildAndCommit();
             return self;
         }
@@ -335,7 +408,12 @@ pub fn UiRuntime(comptime App: type) type {
             // Background work may use the app, so it ends first.
             self.handle_core.stopTasks();
             if (@hasDecl(App, "onBeforeDestroy")) self.app.onBeforeDestroy(self);
+            // Unmount hooks may use the app, so owners go before it.
+            self.owners.deinit();
+            self.commands.deinit();
             if (@hasDecl(App, "deinit")) self.app.deinit();
+            // On a shared graph, what this window's app made goes with it.
+            if (!self.owns_graph) _ = self.graph.disposeByScope(self.window_scope);
             if (self.recycle_snap) |*s| s.deinit();
             if (self.candidate_snap) |*s| s.deinit();
             if (self.displayed_snap) |*s| s.deinit();
@@ -375,11 +453,14 @@ pub fn UiRuntime(comptime App: type) type {
             self.renderer.deinit();
             self.motion_host.deinit();
             self.motions.deinit();
-            self.scheduler.deinit(&self.graph);
+            self.scheduler.deinit(self.graph);
             self.host.deinit();
             self.scopes.deinit();
-            self.graph.deinit();
             const alloc = self.allocator;
+            if (self.owns_graph) {
+                self.graph.deinit();
+                alloc.destroy(self.graph);
+            }
             alloc.destroy(self);
         }
 
@@ -409,17 +490,30 @@ pub fn UiRuntime(comptime App: type) type {
         /// through `zer0.Ui`. The window host does this on every turn of its
         /// loop, also for a window that is not being drawn.
         pub fn pump(self: *Self, now: core.time.Instant) !void {
+            // Another window's commit on a shared graph may have changed
+            // what this one shows; its bindings were applied there.
+            if (self.graph.currentRevision() != self.seen_revision) {
+                self.seen_revision = self.graph.currentRevision();
+                _ = try self.graph.flushBindings();
+                self.needs_paint = true;
+            }
+            self.owners.pollResources(now.ns);
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
             try self.flushDirtyScopes();
             self.updateCaretBlink(now.ns);
+            self.runEffects();
         }
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
         pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
             if (self.handle_core.pending()) return 0;
-            const timers = widgets_mod.nextWake(self, now.ns);
+            var timers = widgets_mod.nextWake(self, now.ns);
+            if (self.owners.nextDeadline()) |d| {
+                const left: u64 = @intCast(@max(0, d - now.ns));
+                timers = if (timers) |t| @min(t, left) else left;
+            }
             const blink = self.caret_blink.nextWake(now.ns);
             if (timers == null) return blink;
             if (blink == null) return timers;
@@ -695,7 +789,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
 
             errdefer {
-                self.scheduler.rollbackAppended(prev_scope_len, &self.graph);
+                self.scheduler.rollbackAppended(prev_scope_len, self.graph);
                 self.virtual_host.lists.clearRetainingCapacity();
                 self.virtual_host.lists.appendSliceAssumeCapacity(self.virtual_host.backup_lists.items);
             }
@@ -776,8 +870,8 @@ pub fn UiRuntime(comptime App: type) type {
                         try self.reusable_sreads.append(self.allocator, sr.entry);
                     }
                 }
-                const bsc = try self.scheduler.ensureScope(&self.graph, sm, false, ss.ctx, ss.build_fn);
-                try self.scheduler.commitReads(&self.graph, bsc, self.reusable_sreads.items);
+                const bsc = try self.scheduler.ensureScope(self.graph, sm, false, ss.ctx, ss.build_fn);
+                try self.scheduler.commitReads(self.graph, bsc, self.reusable_sreads.items);
                 bsc.build_runs += 1;
                 bsc.commits += 1;
             }
@@ -843,7 +937,8 @@ pub fn UiRuntime(comptime App: type) type {
             }
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
-            self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, &self.graph);
+            self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, self.graph);
+            self.owners.pruneDead();
             self.stats.motions_pruned += self.motions.pruneDeadMounts(&self.host.tree, struct {
                 fn alive(tree: *const ui.tree.MountTree, m: ui.ids.MountId) bool {
                     return tree.isAlive(m);
@@ -900,27 +995,45 @@ pub fn UiRuntime(comptime App: type) type {
         ///   edges remain completely intact.
         /// - Drag cancel action is captured before swapping `actions` and fired afterward.
         pub fn rebuildAndCommit(self: *Self) !void {
+            var diag: ui.errors.Diagnostic = .{};
+            self.rebuildAndCommitWith(&diag) catch |err| {
+                self.reportFailure(err, &diag);
+                return err;
+            };
+        }
+
+        fn rebuildAndCommitWith(self: *Self, diag: *ui.errors.Diagnostic) !void {
             if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
             var rctx: RecorderCtx = .{ .alloc = self.allocator };
             defer rctx.pending.deinit(self.allocator);
 
-            var diag: ui.errors.Diagnostic = .{};
+            self.host.reconciler.diagnostic.clear();
+            self.graph.diagnostic.clear();
             self.host.staged.base_path = ui.widget.root_path;
             self.widgets.changed = false;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
             errdefer self.host.staged.end();
+            self.owners.beginBuild();
+            errdefer self.owners.abortBuild();
+            self.commands.beginBuild();
+            errdefer self.commands.abortBuild();
 
-            var v = ui.View(Action).root(&self.host.staged, &self.graph, &diag, .{
+            var v = ui.View(Action).root(&self.host.staged, self.graph, diag, .{
                 .ctx = &rctx,
                 .record_fn = RecorderCtx.record,
             });
             self.stats.builder_runs += 1;
-            self.app.view(&v) catch |err| {
-                self.last_rebuild_error = err;
-                if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
-                return err;
-            };
-            try widgets_mod.buildToasts(self, &v);
+            {
+                // Writing a cell while building is a mistake the graph reports.
+                const build_phase = reactive.phase.Guard.enter(&self.graph.phase, .build);
+                defer build_phase.exit();
+                self.app.view(&v) catch |err| {
+                    self.last_rebuild_error = err;
+                    if (self.scheduler.rootScopeMut()) |rs| rs.failed_commits += 1;
+                    return err;
+                };
+                try widgets_mod.buildToasts(self, &v);
+            }
             self.host.staged.end();
 
             var next_actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty;
@@ -987,14 +1100,14 @@ pub fn UiRuntime(comptime App: type) type {
                     self.stats.drags_cancelled += 1;
                     if (@hasDecl(App, "onDragEvent")) {
                         if (cp.act) |act| {
-                            try self.app.onDragEvent(act, .{
+                            try self.runHook(void, App.onDragEvent, .{ &self.app, act, input_mod.DragEvent{
                                 .phase = .cancel,
                                 .gesture_id = cp.gid,
                                 .total_dx = 0,
                                 .total_dy = 0,
                                 .dx = 0,
                                 .dy = 0,
-                            });
+                            } });
                         }
                     }
                 }
@@ -1002,7 +1115,7 @@ pub fn UiRuntime(comptime App: type) type {
 
             // Commit structural reads for root and transactionally register child scopes / virtual lists.
             if (self.scheduler.rootScopeMut()) |rs| {
-                self.scheduler.commitReads(&self.graph, rs, self.host.reconciler.committed_reads.items) catch |err| {
+                self.scheduler.commitReads(self.graph, rs, self.host.reconciler.committed_reads.items) catch |err| {
                     self.last_rebuild_error = err;
                     rs.failed_commits += 1;
                     return err;
@@ -1014,10 +1127,13 @@ pub fn UiRuntime(comptime App: type) type {
 
             try self.sanitizeAfterTopologyChange();
             self.syncPortalRecords();
+            self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
+            try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
             self.stats.commits += 1;
             self.needs_rebuild = false;
             self.needs_paint = true;
             self.last_rebuild_error = null;
+            self.diagnostic_len = 0;
         }
 
         /// Flush every guest-owned reactive node, scope callback, canvas paint
@@ -1026,12 +1142,16 @@ pub fn UiRuntime(comptime App: type) type {
         /// `FieldRegistry`, `Focus`, `MotionEngine`, `TextEngine`, `LabelCache`,
         /// `Themes`, and `GpuRenderer` 100% alive in the host.
         pub fn prepareForGuestSwap(self: *Self) void {
+            // Background work and owners hold the guest's code and contexts.
+            self.handle_core.dropTasks();
+            self.owners.abortBuild();
+            self.owners.disposeAll();
             self.actions.clearRetainingCapacity();
             self.action_owner.clearRetainingCapacity();
             self.canvases.clearRetainingCapacity();
             self.virtual_host.resetForHmr();
             self.host.tree.detachReactiveAndHandlers();
-            self.scheduler.resetForHmr(&self.graph);
+            self.scheduler.resetForHmr(self.graph);
             self.scopes.resetForHmr();
             self.graph.resetForHmr();
             self.drag = .{};
@@ -1044,7 +1164,8 @@ pub fn UiRuntime(comptime App: type) type {
         /// `view()` against the preserved `MountTree` (preserving keyed `MountId`s,
         /// scroll offsets, `TextField` buffers/selections, focus, and springs).
         pub fn finishGuestSwap(self: *Self) !void {
-            _ = try self.scheduler.ensureScope(&self.graph, self.host.tree.root_id, true, null, null);
+            if (self.owns_graph) self.graph.setErrorHandler(self, onGraphError);
+            _ = try self.scheduler.ensureScope(self.graph, self.host.tree.root_id, true, null, null);
             try self.rebuildAndCommit();
             self.needs_paint = true;
         }
@@ -1085,24 +1206,42 @@ pub fn UiRuntime(comptime App: type) type {
         /// Rebuild ONLY one dirty child `v.scope(...)` without rerunning root or
         /// unrelated sibling scopes. Pre-reserves all swap maps before commit.
         fn rebuildChildScope(self: *Self, anchor: ui.ids.MountId) !void {
+            var diag: ui.errors.Diagnostic = .{};
+            self.rebuildChildScopeWith(anchor, &diag) catch |err| {
+                self.reportFailure(err, &diag);
+                return err;
+            };
+        }
+
+        fn rebuildChildScopeWith(self: *Self, anchor: ui.ids.MountId, diag: *ui.errors.Diagnostic) !void {
             const sc_ptr = self.scheduler.findByAnchorMut(anchor) orelse return;
             const build_fn = sc_ptr.build_fn orelse return;
             const ctx = sc_ptr.ctx;
 
             var rctx: RecorderCtx = .{ .alloc = self.allocator };
             defer rctx.pending.deinit(self.allocator);
-            var diag: ui.errors.Diagnostic = .{};
+            self.host.reconciler.diagnostic.clear();
+            self.graph.diagnostic.clear();
+            if (debug.rebuilds) self.noteRebuild(anchor, self.changedRead(sc_ptr.reads.items));
 
             self.host.staged.base_path = if (self.host.tree.getPropsConst(anchor)) |np| np.path else ui.widget.root_path;
             try self.host.staged.begin(self.host.reconciler.nextEpoch());
             errdefer self.host.staged.end();
+            self.owners.beginBuild();
+            errdefer self.owners.abortBuild();
+            self.commands.beginBuild();
+            errdefer self.commands.abortBuild();
 
             self.stats.scope_builder_runs += 1;
-            build_fn(ctx, &self.host.staged, &self.graph, @ptrCast(&diag), 0, &rctx, RecorderCtx.record) catch |err| {
-                sc_ptr.failed_commits += 1;
-                self.last_rebuild_error = err;
-                return err;
-            };
+            {
+                const build_phase = reactive.phase.Guard.enter(&self.graph.phase, .build);
+                defer build_phase.exit();
+                build_fn(ctx, &self.host.staged, self.graph, @ptrCast(diag), 0, &rctx, RecorderCtx.record) catch |err| {
+                    sc_ptr.failed_commits += 1;
+                    self.last_rebuild_error = err;
+                    return err;
+                };
+            }
             self.host.staged.end();
 
             try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(self.host.staged.nodes.items.len));
@@ -1131,15 +1270,18 @@ pub fn UiRuntime(comptime App: type) type {
             self.applyPreparedScopeActions(anchor, &rctx);
 
             if (self.scheduler.findByAnchorMut(anchor)) |refreshed| {
-                try self.scheduler.commitReads(&self.graph, refreshed, self.host.staged.reads.items);
+                try self.scheduler.commitReads(self.graph, refreshed, self.host.staged.reads.items);
                 refreshed.build_runs += 1;
                 refreshed.commits += 1;
             }
             try self.registerStagedScopesAndVirtualLists(&self.host.staged, anchor);
             try self.sanitizeAfterTopologyChange();
             self.syncPortalRecords();
+            self.owners.commitBuild(&OwnerMounts{ .rt = self, .root = anchor });
+            try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = anchor });
             self.stats.commits += 1;
             self.needs_paint = true;
+            self.diagnostic_len = 0;
         }
 
         fn flushDirtyScopes(self: *Self) !void {
@@ -1148,6 +1290,12 @@ pub fn UiRuntime(comptime App: type) type {
             }
             if (self.widgets.changed) self.needs_rebuild = true;
             if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
+                if (debug.rebuilds) self.noteRebuild(null, if (self.widgets.changed)
+                    "a widget's own state changed"
+                else if (self.needs_rebuild)
+                    "a rebuild was asked for"
+                else
+                    self.changedRead(self.scheduler.rootScopeMut().?.reads.items));
                 try self.rebuildAndCommit();
                 return;
             }
@@ -1188,7 +1336,7 @@ pub fn UiRuntime(comptime App: type) type {
                     try self.scroll.virtual_totals.put(self.allocator, vl.mount, total_h);
                 }
 
-                const eff = virtual_host_mod.VirtualHost.resolveSelectionAndReveal(&self.graph, vl);
+                const eff = virtual_host_mod.VirtualHost.resolveSelectionAndReveal(self.graph, vl);
                 const max_s = @max(0.0, total_h - view_h);
                 const raw_scroll_y = self.scroll.getOffset(vl.mount);
                 var scroll_y = std.math.clamp(raw_scroll_y, 0.0, max_s);
@@ -1255,7 +1403,7 @@ pub fn UiRuntime(comptime App: type) type {
                     try self.host.staged.begin(self.host.reconciler.nextEpoch());
                     errdefer self.host.staged.end();
                     for (range.start..range.end) |row_idx| {
-                        try vl.build_row_fn(vl.ctx, &self.host.staged, &self.graph, @ptrCast(&diag), 0, row_idx, &rctx, RecorderCtx.record);
+                        try vl.build_row_fn(vl.ctx, &self.host.staged, self.graph, @ptrCast(&diag), 0, row_idx, &rctx, RecorderCtx.record);
                         self.stats.virtual_row_builds += 1;
                         self.virtual_host.row_builds += 1;
                     }
@@ -1577,8 +1725,7 @@ pub fn UiRuntime(comptime App: type) type {
             const reacted = try widgets_mod.react(self, mount, event);
             const act = found orelse return reacted;
             self.stats.actions_dispatched += 1;
-            try self.app.onAction(act);
-            _ = try self.graph.flushBindings();
+            try self.deliverAction(act);
             if (self.scheduler.hasDirty()) self.needs_rebuild = false; // scopes handle themselves
             self.needs_paint = true;
             return true;
@@ -1587,8 +1734,8 @@ pub fn UiRuntime(comptime App: type) type {
         /// Deliver a control's new value inside its action. The HMR host only
         /// holds opaque guest actions, so it forwards the value to the guest.
         fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
-            if (comptime @hasDecl(App, "forwardPayload")) return self.app.forwardPayload(act, value);
-            try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
+            if (comptime @hasDecl(App, "forwardPayload")) return self.runHook(void, App.forwardPayload, .{ &self.app, act, value });
+            try self.deliverAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
 
         /// Send a rich text's `link` action with the clicked run's link text.
@@ -1742,7 +1889,7 @@ pub fn UiRuntime(comptime App: type) type {
         fn dispatchDragEvent(self: *Self, mount: ui.ids.MountId, ev: input_mod.DragEvent) !void {
             if (!@hasDecl(App, "onDragEvent")) return;
             const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
-            try self.app.onDragEvent(act, ev);
+            try self.runHook(void, App.onDragEvent, .{ &self.app, act, ev });
             _ = try self.graph.flushBindings();
             self.needs_paint = true;
         }
@@ -1874,7 +2021,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleOsDrop(self: *Self, ev: OsDropEvent) !void {
             if (@hasDecl(App, "onDropEvent")) {
-                try self.app.onDropEvent(ev);
+                try self.runHook(void, App.onDropEvent, .{ &self.app, ev });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
                 return;
@@ -1888,7 +2035,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// false to keep it open, for instance to ask about unsaved work.
         pub fn handleCloseRequested(self: *Self) !bool {
             if (!@hasDecl(App, "onCloseRequested")) return true;
-            const close = try self.app.onCloseRequested();
+            const close = try self.runHook(bool, App.onCloseRequested, .{&self.app});
             _ = try self.graph.flushBindings();
             self.needs_paint = true;
             return close;
@@ -1897,7 +2044,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// A drag out of the window ended, see `os.Window.startDrag`.
         pub fn handleDragFinished(self: *Self, action: os.DragAction) !void {
             if (@hasDecl(App, "onDragFinished")) {
-                try self.app.onDragFinished(action);
+                try self.runHook(void, App.onDragFinished, .{ &self.app, action });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1905,7 +2052,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleTouch(self: *Self, ev: TouchEvent) !void {
             if (@hasDecl(App, "onTouchEvent")) {
-                try self.app.onTouchEvent(ev);
+                try self.runHook(void, App.onTouchEvent, .{ &self.app, ev });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1913,7 +2060,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handlePen(self: *Self, ev: os.PenEvent) !void {
             if (@hasDecl(App, "onPenEvent")) {
-                try self.app.onPenEvent(ev);
+                try self.runHook(void, App.onPenEvent, .{ &self.app, ev });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1921,7 +2068,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleGesture(self: *Self, ev: GestureEvent) !void {
             if (@hasDecl(App, "onGestureEvent")) {
-                try self.app.onGestureEvent(ev);
+                try self.runHook(void, App.onGestureEvent, .{ &self.app, ev });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1929,7 +2076,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleSystemThemeChanged(self: *Self, theme: os.Theme) !void {
             if (@hasDecl(App, "onSystemThemeChanged")) {
-                try self.app.onSystemThemeChanged(theme);
+                try self.runHook(void, App.onSystemThemeChanged, .{ &self.app, theme });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1940,7 +2087,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handleAppearanceChanged(self: *Self, appearance: os.Appearance, always_reduce: bool) !void {
             self.setReduceMotion(always_reduce or appearance.reduce_motion);
             if (@hasDecl(App, "onAppearanceChanged")) {
-                try self.app.onAppearanceChanged(appearance);
+                try self.runHook(void, App.onAppearanceChanged, .{ &self.app, appearance });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1948,7 +2095,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleClipboardChanged(self: *Self, update: os.ClipboardTarget) !void {
             if (@hasDecl(App, "onClipboardChanged")) {
-                try self.app.onClipboardChanged(update);
+                try self.runHook(void, App.onClipboardChanged, .{ &self.app, update });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -1956,7 +2103,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleDisplayEvent(self: *Self, event: os.Event) !void {
             if (@hasDecl(App, "onDisplayEvent")) {
-                try self.app.onDisplayEvent(event);
+                try self.runHook(void, App.onDisplayEvent, .{ &self.app, event });
                 _ = try self.graph.flushBindings();
                 self.needs_paint = true;
             }
@@ -2274,7 +2421,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
-                    if (try self.app.onKeyEvent(ev)) {
+                    if (try self.runHook(bool, App.onKeyEvent, .{ &self.app, ev })) {
                         _ = try self.graph.flushBindings();
                         if (self.scheduler.hasDirty()) self.needs_rebuild = false;
                         self.needs_paint = true;
@@ -2287,7 +2434,7 @@ pub fn UiRuntime(comptime App: type) type {
                 return;
             }
             if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
-                if (try self.app.onKeyEvent(ev)) {
+                if (try self.runHook(bool, App.onKeyEvent, .{ &self.app, ev })) {
                     _ = try self.graph.flushBindings();
                     if (self.scheduler.hasDirty()) self.needs_rebuild = false;
                     self.needs_paint = true;
@@ -2340,6 +2487,25 @@ pub fn UiRuntime(comptime App: type) type {
                     .ignored => {},
                 }
             }
+
+            // Commands' shortcuts, after a focused field had its turn.
+            if (!self.isComposing()) switch (self.commands.match(.{
+                .code = ev.code,
+                .ctrl = ev.ctrl,
+                .shift = ev.shift,
+                .alt = ev.alt,
+                .super = ev.super,
+                .repeat = ev.repeat,
+                .in_text_field = self.isInputFocused(),
+                .timestamp_ns = ev.timestamp_ns,
+            })) {
+                .none => {},
+                .pending => return,
+                .run => |e| {
+                    _ = try self.runCommand(e.mount);
+                    return;
+                },
+            };
 
             // Never let Space activate or scroll a focused text input; Wio `.char`
             // delivers `' '` exactly once when text input is enabled.
@@ -2826,6 +2992,160 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.frames_presented += 1;
             self.promoteCandidate();
         }
+
+        // ---- App hooks in transactions, effects after commit (spec 40) ----
+
+        /// Run an app hook inside one transaction: its cell writes publish
+        /// together when it returns, or not at all when it fails. A hook
+        /// called from inside another one joins the outer transaction.
+        pub fn runHook(self: *Self, comptime R: type, comptime hook: anytype, args: anytype) anyerror!R {
+            var tx = try reactive.Tx.begin(self.graph);
+            defer tx.deinit();
+            const prev = self.graph.ambient;
+            self.graph.ambient = &tx;
+            const prev_scope = self.graph.active_scope;
+            self.graph.active_scope = self.window_scope;
+            defer self.graph.active_scope = prev_scope;
+            const result = @call(.auto, hook, args) catch |err| {
+                self.graph.ambient = prev;
+                self.stats.hooks_rolled_back += 1;
+                return err;
+            };
+            self.graph.ambient = prev;
+            const res = try tx.commit();
+            if (tx.parent == null) {
+                _ = try self.graph.flushBindings();
+                if (res.changed_cells > 0) self.needs_paint = true;
+            }
+            return result;
+        }
+
+        /// Run the command declared at `mount`, unless it is disabled.
+        pub fn runCommand(self: *Self, mount: ui.ids.MountId) !bool {
+            const e = self.commands.byMount(mount) orelse return false;
+            if (!e.enabled) return false;
+            const m = e.mount;
+            // Its own reactions, such as opening the palette, then its action.
+            const reacted = try widgets_mod.react(self, m, .activate);
+            return try self.dispatchActionOnly(m) or reacted;
+        }
+
+        fn dispatchActionOnly(self: *Self, mount: ui.ids.MountId) !bool {
+            const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return false;
+            self.stats.actions_dispatched += 1;
+            try self.deliverAction(act);
+            if (self.scheduler.hasDirty()) self.needs_rebuild = false;
+            self.needs_paint = true;
+            return true;
+        }
+
+        /// Run `act` through `App.onAction` as one transaction.
+        pub fn deliverAction(self: *Self, act: Action) !void {
+            try self.runHook(void, App.onAction, .{ &self.app, act });
+        }
+
+        /// Run the effects queued by commits so far. Called once the UI has
+        /// published, at the end of `pump`. An effect that fails is reported
+        /// and the others still run.
+        pub fn runEffects(self: *Self) void {
+            if (!self.graph.hasDirtyWork()) return;
+            _ = self.graph.flushBindings() catch |err| self.reportGraphError(reactive.ids.NodeId.invalid(), err);
+            self.stats.effect_runs += self.graph.flushEffectsGuarded();
+        }
+
+        // ---- diagnostics ----
+
+        /// The report of the last failed build or commit, empty when the
+        /// last build succeeded.
+        pub fn lastDiagnostic(self: *const Self) []const u8 {
+            return self.diagnostic_buf[0..self.diagnostic_len];
+        }
+
+        /// Why the last rebuild ran, while `zer0.debug.rebuilds` is on.
+        pub fn lastRebuildReason(self: *const Self) []const u8 {
+            return self.rebuild_reason_buf[0..self.rebuild_reason_len];
+        }
+
+        /// Turn a failed build or commit into a report for a person and log
+        /// it: the view's diagnostic, the reconciler's or the graph's,
+        /// whichever recorded something.
+        fn reportFailure(self: *Self, err: anyerror, view_diag: *const ui.errors.Diagnostic) void {
+            var path_buf: [256]u8 = undefined;
+            const text = blk: {
+                inline for (.{ view_diag, &self.host.reconciler.diagnostic }) |d| {
+                    if (d.kind != .none) {
+                        const path = if (d.parent.isValid()) self.host.tree.formatPath(d.parent, &path_buf) else "";
+                        break :blk ui.errors.render(d, err, path, &self.diagnostic_buf);
+                    }
+                }
+                if (self.graph.diagnostic.kind != .none) break :blk self.graph.diagnostic.render(err, &self.diagnostic_buf);
+                break :blk ui.errors.render(&.{}, err, "", &self.diagnostic_buf);
+            };
+            self.diagnostic_len = text.len;
+            log.warn("{s}", .{text});
+        }
+
+        /// The first value a scope read whose revision moved, as a reason.
+        fn changedRead(self: *Self, reads: []const reactive.ids.ReadEntry) []const u8 {
+            for (reads) |r| {
+                const rec = self.graph.resolveNodeConst(r.producer) orelse continue;
+                if (rec.value_rev == r.observed_rev) continue;
+                const name = self.graph.getDebugName(r.producer) orelse @tagName(rec.kind);
+                return std.fmt.bufPrint(&self.rebuild_reason_buf, "{s} #{d} changed (revision {d} -> {d})", .{ name, r.producer.slot, r.observed_rev, rec.value_rev }) catch "a value it read changed";
+            }
+            return "a value it read changed";
+        }
+
+        fn noteRebuild(self: *Self, anchor: ?ui.ids.MountId, why: []const u8) void {
+            var path_buf: [192]u8 = undefined;
+            const where = if (anchor) |a| self.host.tree.formatPath(a, &path_buf) else "root";
+            var tmp: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&tmp, "rebuild {s}: {s}", .{ where, why }) catch "rebuild";
+            @memcpy(self.rebuild_reason_buf[0..line.len], line);
+            self.rebuild_reason_len = line.len;
+            std.debug.print("zer0: {s}\n", .{line});
+        }
+
+        /// Where a committed build's new owners find their mounts.
+        const OwnerMounts = struct {
+            rt: *Self,
+            /// The mount the build hangs under: staged node 0.
+            root: ui.ids.MountId,
+
+            pub fn mountOf(m: *const @This(), staged_index: u32) ?ui.ids.MountId {
+                if (staged_index == 0) return m.root;
+                return m.rt.staged_to_mount.get(staged_index);
+            }
+
+            pub fn adopt(m: *const @This(), mount: ui.ids.MountId, scope: reactive.ids.ScopeId) bool {
+                return m.rt.host.tree.adoptScope(mount, scope);
+            }
+
+            pub fn alive(m: *const @This(), mount: ui.ids.MountId) bool {
+                return m.rt.host.tree.isAlive(mount);
+            }
+
+            pub fn pathOf(m: *const @This(), mount: ui.ids.MountId) ui.widget.PathId {
+                return if (m.rt.host.tree.getPropsConst(mount)) |np| np.path else 0;
+            }
+        };
+
+        fn onOwnerError(raw: ?*anyopaque, err: anyerror) void {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            self.reportGraphError(reactive.ids.NodeId.invalid(), err);
+        }
+
+        fn onGraphError(raw: ?*anyopaque, node: reactive.ids.NodeId, err: anyerror) void {
+            const self: *Self = @ptrCast(@alignCast(raw.?));
+            self.reportGraphError(node, err);
+        }
+
+        fn reportGraphError(self: *Self, node: reactive.ids.NodeId, err: anyerror) void {
+            self.stats.effect_failures += 1;
+            self.last_effect_error = err;
+            const name = self.graph.getDebugName(node) orelse "effect";
+            log.warn("{s} failed: {s}", .{ name, @errorName(err) });
+        }
     };
 }
 
@@ -2907,10 +3227,10 @@ test "accessibility nodes mirror the semantic tree and requests are validated" {
 
     const snap = rt.host.a11y.snapshot_version;
     try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.accepted, try rt.handleAccessibilityRequest(.{ .node = b.id, .snapshot = snap, .action = .activate }));
-    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(rt.graph));
     try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.stale_snapshot, try rt.handleAccessibilityRequest(.{ .node = b.id, .snapshot = snap -% 1, .action = .activate }));
     try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.stale_mount, try rt.handleAccessibilityRequest(.{ .node = b.id +% 0x100000000, .snapshot = snap, .action = .focus }));
-    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(&rt.graph));
+    try std.testing.expectEqual(@as(i64, 1), try rt.app.count.peek(rt.graph));
     try std.testing.expectEqual(ui.accessibility_bridge.A11yActionResult.accepted, try rt.handleAccessibilityRequest(.{ .node = b.id, .snapshot = snap, .action = .focus }));
     try std.testing.expect(rt.host.focus.current().eql(mountOfAccessId(b.id)));
 

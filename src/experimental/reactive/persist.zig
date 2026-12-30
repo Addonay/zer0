@@ -1,8 +1,8 @@
 //! Versioned state persistence envelopes with FNV-1a integrity checksums,
-//! ordered schema migrations (`v1 -> v2 -> v3`), corruption fallback, and a
-//! durable debounced autosave queue that survives view unmount (spec/41-async.md).
+//! ordered schema migrations (`v1 -> v2 -> v3`) and corruption fallback.
+//! Saving after a pause, to a temporary file renamed into place, is
+//! `zer0.Settings` (src/app/settings.zig).
 const std = @import("std");
-const core = @import("../../core/root.zig");
 const utils = @import("../../utils/root.zig");
 
 pub const SchemaVersion = u32;
@@ -98,56 +98,6 @@ pub fn migratePayload(
     return current;
 }
 
-/// Debounced durable autosave queue owned by an application service rather than
-/// a transient tab/view scope (spec/41-async.md).
-pub const AutosaveQueue = struct {
-    debounce: core.time.Duration,
-    dirty: bool = false,
-    pending_revision: u64 = 0,
-    last_saved_revision: u64 = 0,
-    deadline: ?core.time.Instant = null,
-    saves_completed: u64 = 0,
-    saves_failed: u64 = 0,
-
-    pub fn init(debounce: core.time.Duration) AutosaveQueue {
-        return .{ .debounce = debounce };
-    }
-
-    pub fn markDirty(self: *AutosaveQueue, revision: u64, now: core.time.Instant) void {
-        if (revision <= self.last_saved_revision and !self.dirty) return;
-        self.dirty = true;
-        self.pending_revision = @max(self.pending_revision, revision);
-        self.deadline = now.plus(self.debounce);
-    }
-
-    /// Returns the revision to flush when the debounce window has elapsed.
-    pub fn pollDueRevision(self: *const AutosaveQueue, now: core.time.Instant) ?u64 {
-        if (!self.dirty) return null;
-        const d = self.deadline orelse return null;
-        if (now.ns < d.ns) return null;
-        return self.pending_revision;
-    }
-
-    /// Force an immediate flush revision (e.g. app shutdown or explicit Save).
-    pub fn flushRevision(self: *const AutosaveQueue) ?u64 {
-        return if (self.dirty) self.pending_revision else null;
-    }
-
-    pub fn markSaved(self: *AutosaveQueue, saved_revision: u64) void {
-        self.last_saved_revision = @max(self.last_saved_revision, saved_revision);
-        self.saves_completed += 1;
-        if (self.pending_revision <= self.last_saved_revision) {
-            self.dirty = false;
-            self.deadline = null;
-        }
-    }
-
-    pub fn markFailed(self: *AutosaveQueue, now: core.time.Instant, retry_delay: core.time.Duration) void {
-        self.saves_failed += 1;
-        self.deadline = now.plus(retry_delay);
-    }
-};
-
 test "persist envelope detects tampering and runs ordered schema migrations" {
     const raw = try encodeEnvelope(std.testing.allocator, 1, "v1data");
     defer std.testing.allocator.free(raw);
@@ -185,27 +135,4 @@ test "persist envelope detects tampering and runs ordered schema migrations" {
     const upgraded = try migratePayload(std.testing.allocator, 1, 3, ok.payload, &migrations);
     defer std.testing.allocator.free(upgraded);
     try std.testing.expectEqualStrings("v1data->v2->v3", upgraded);
-}
-
-test "autosave queue debounces edits and retries failures cleanly" {
-    var q = AutosaveQueue.init(core.time.Duration.fromMs(200));
-    const ms = struct {
-        fn t(v: i64) core.time.Instant {
-            return core.time.Instant.fromNs(v * core.time.ns_per_ms);
-        }
-    }.t;
-
-    q.markDirty(1, ms(0));
-    q.markDirty(2, ms(100));
-    try std.testing.expect(q.pollDueRevision(ms(250)) == null);
-    try std.testing.expectEqual(@as(?u64, 2), q.pollDueRevision(ms(300)));
-
-    q.markFailed(ms(300), core.time.Duration.fromMs(500));
-    try std.testing.expect(q.pollDueRevision(ms(700)) == null);
-    try std.testing.expectEqual(@as(?u64, 2), q.pollDueRevision(ms(800)));
-
-    q.markSaved(2);
-    try std.testing.expect(!q.dirty);
-    try std.testing.expectEqual(@as(u64, 1), q.saves_completed);
-    try std.testing.expectEqual(@as(u64, 1), q.saves_failed);
 }

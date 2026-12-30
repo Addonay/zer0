@@ -99,6 +99,10 @@ pub fn ResourceController(comptime T: type) type {
         pending_domain: DomainKey = 0,
         request_gen: core.ids.Generator = .{},
         destructor: ?*const fn (std.mem.Allocator, T) void = null,
+        /// Like `destructor`, with a context, for owners that keep the
+        /// value's destroy function themselves.
+        destroy_ctx: ?*anyopaque = null,
+        destroy_with: ?*const fn (?*anyopaque, T) void = null,
         allocator: std.mem.Allocator,
         destroyed_payloads: usize = 0,
 
@@ -130,7 +134,10 @@ pub fn ResourceController(comptime T: type) type {
         }
 
         fn destroyPayload(self: *Self, value: T) void {
-            if (self.destructor) |destroy| {
+            if (self.destroy_with) |destroy| {
+                destroy(self.destroy_ctx, value);
+                self.destroyed_payloads += 1;
+            } else if (self.destructor) |destroy| {
                 destroy(self.allocator, value);
                 self.destroyed_payloads += 1;
             }

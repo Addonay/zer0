@@ -102,6 +102,10 @@ pub const Intent = struct {
         resize_y,
         /// Open the address in the node's tooltip with the desktop (`link`).
         open_url,
+        /// Run the command whose node is at `target`, closing the palette.
+        run_command,
+        /// The palette's field changed: filter by its text.
+        palette_query,
     };
 
     pub fn eql(a: Intent, b: Intent) bool {

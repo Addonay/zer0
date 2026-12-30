@@ -8,6 +8,8 @@ const props_mod = @import("props.zig");
 const semantics_mod = @import("semantics.zig");
 const custom_paint = @import("custom_paint.zig");
 const widget = @import("widget.zig");
+const owner_mod = @import("owner.zig");
+const commands_mod = @import("commands.zig");
 const reactive = @import("../reactive/root.zig");
 
 pub const none_index: u32 = std.math.maxInt(u32);
@@ -141,6 +143,8 @@ pub const StagedNode = struct {
     theme_id: ids.ThemeId = ids.ThemeId.invalid(),
     /// Optional explicit component vtable index for stateful user components.
     component_desc_id: u32 = none_index,
+    /// A `View.scope` node: the owner of what its builder remembers.
+    is_scope: bool = false,
 };
 
 /// Flat arena-backed description built during one epoch and consumed by the reconciler.
@@ -173,6 +177,10 @@ pub const StagedTree = struct {
     /// Widget state kept by the runtime. Null in bare tests, where every
     /// widget is in its initial state.
     widgets: ?*widget.Store = null,
+    /// Owners of scopes, kept by the runtime (`View.owner`). Null in bare tests.
+    owners: ?*owner_mod.Store = null,
+    /// The window's commands (`View.command`). Null in bare tests.
+    commands: ?*commands_mod.Registry = null,
     /// Path of the node this build hangs under: the scope or list being rebuilt.
     base_path: widget.PathId = widget.root_path,
 

@@ -105,7 +105,7 @@ pub fn advance(rt: anytype, now: core.time.Instant) !void {
         } else _ = rt.timers.orderedRemove(i);
         switch (t.what) {
             .action => |a| {
-                try rt.app.onAction(a);
+                try rt.deliverAction(a);
                 _ = try rt.graph.flushBindings();
                 if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
             },
@@ -477,6 +477,15 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
+        .run_command => if (rt.host.tree.findPath(in.target)) |m| {
+            if (rt.commands.palette_path != 0) try w.setOpen(rt.commands.palette_path, false);
+            _ = try rt.runCommand(m);
+        },
+        .palette_query => if (rt.fields.getConst(mount)) |entry| {
+            try rt.commands.setQuery(entry.field.text());
+            try w.setValue(in.target, 0);
+            w.changed = true;
+        },
         .clear_field => if (rt.host.tree.findPath(in.target)) |m| {
             try rt.replaceFieldText(m, "");
             try rt.dispatchTextChange(m);
@@ -1170,8 +1179,8 @@ pub fn runCommands(rt: anytype) !void {
     while (i < rt.command_scratch.items.len) {
         const c = rt.command_scratch.items[i];
         i += 1;
-        // A toast keeps its strings.
-        defer if (c != .toast) c.deinit(rt.allocator);
+        // A toast keeps its strings; finished work frees itself.
+        defer if (c != .toast and c != .task_done) c.deinit(rt.allocator);
         try runCommand(rt, c);
     }
 }
@@ -1186,8 +1195,18 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
     rt.needs_paint = true;
     switch (c) {
         .action => |bytes| {
-            try rt.app.onAction(Rt.decodeAction(bytes));
+            try rt.deliverAction(Rt.decodeAction(bytes));
             _ = try rt.graph.flushBindings();
+            if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+        },
+        .task_done => |st| {
+            const Sink = struct {
+                fn dispatch(raw: *anyopaque, bytes: []const u8) anyerror!void {
+                    const r: @TypeOf(rt) = @ptrCast(@alignCast(raw));
+                    try r.deliverAction(Rt.decodeAction(bytes));
+                }
+            };
+            try st.registry.finish(st, &.{ .ctx = rt, .dispatch = Sink.dispatch });
             if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
         },
         .focus => |k| if (find(rt, k)) |m| {

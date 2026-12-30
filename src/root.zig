@@ -15,6 +15,8 @@ pub const Application = app.Application;
 pub const AppWindow = app.AppWindow;
 pub const Ui = app.Ui;
 pub const TimerId = app.ui_handle.TimerId;
+/// Background work started with `Ui.spawn`: `cancel`, `isRunning`.
+pub const TaskHandle = app.ui_handle.TaskHandle;
 pub const FileDialogResult = app.services.FileDialogResult;
 pub const OpenResult = app.services.OpenResult;
 pub const NotificationId = app.services.NotificationId;
@@ -45,6 +47,16 @@ pub const Memo = reactive.Memo;
 pub const Read = reactive.Read;
 pub const Reads = reactive.Reads;
 pub const Tx = reactive.Tx;
+/// A scope's owner: `v.owner()` or `v.component(...)`.
+pub const Owner = ui.Owner;
+/// What background work sees of itself: `checkpoint`, `isCancelled`.
+pub const Task = reactive.Task;
+/// Form fields with rules, touched and dirty flags, and gated submit.
+pub const Form = reactive.Form;
+/// Preferences saved in the XDG config directory: `Settings(Prefs).load`.
+pub const Settings = app.settings.Settings;
+/// Undo and redo for app state, with Ctrl+Z and Ctrl+Shift+Z commands.
+pub const History = reactive.History;
 
 // Subsystems
 pub const app = @import("app.zig");
@@ -63,6 +75,8 @@ pub const surface = @import("surface/root.zig");
 
 /// Allocation counters for tests and benchmarks.
 pub const metrics = utils.metrics;
+/// Switches for watching the runtime: `zer0.debug.rebuilds = true`.
+pub const debug = @import("app/debug.zig");
 /// Drive an app in a test without a window: `zer0.testing.Harness(App)`.
 pub const testing = @import("testing.zig");
 
@@ -88,6 +102,7 @@ test {
     _ = @import("tests/widgets_behaviour.zig");
     _ = @import("tests/text_editing.zig");
     _ = @import("tests/motion.zig");
+    _ = @import("tests/authoring.zig");
     _ = os;
     _ = testing;
 }

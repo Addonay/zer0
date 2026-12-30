@@ -11,6 +11,7 @@ const equality = @import("equality.zig");
 const stats_mod = @import("stats.zig");
 const edges_mod = @import("edges.zig");
 const value_store = @import("value_store.zig");
+const tx_mod = @import("tx.zig");
 
 pub const ComputeFn = *const fn (graph: *Graph, node: ids.NodeId, ctx: ?*anyopaque, reads: *ReadCollector, out_box: *?value_store.Box) anyerror!void;
 pub const EffectFn = *const fn (graph: *Graph, node: ids.NodeId, ctx: ?*anyopaque, reads: *ReadCollector) anyerror!?CleanupFn;
@@ -178,6 +179,11 @@ pub const Graph = struct {
     /// Optional error handler invoked when an effect or binding fails during flush.
     on_error: ?*const fn (?*anyopaque, ids.NodeId, anyerror) void = null,
     on_error_ctx: ?*anyopaque = null,
+    /// The transaction an app hook runs inside. While set and the phase is
+    /// `.transaction`, `Cell.set` stages into it, `Cell.get` reads through it
+    /// and `Tx.begin` opens a nested transaction that merges into it, so one
+    /// hook publishes once or not at all.
+    ambient: ?*tx_mod.Tx = null,
 
     pub fn init(allocator: std.mem.Allocator) Graph {
         return .{
@@ -847,6 +853,17 @@ pub const Graph = struct {
             self.stats.effect_cleanups += 1;
         }
         return false;
+    }
+
+    /// Queue an effect to run on the next flush, as a new one must: nothing
+    /// it reads has changed yet, so no commit would queue it.
+    pub fn scheduleEffect(self: *Graph, id: ids.EffectId) !void {
+        const nid = ids.toNodeId(id);
+        const rec = self.resolveNode(nid) orelse return error.StaleHandle;
+        if (rec.kind != .effect) return error.TypeMismatch;
+        rec.state = .dirty;
+        for (self.pending_effects.items) |p| if (p.eql(nid)) return;
+        try self.pending_effects.append(self.allocator, nid);
     }
 
     /// Flush all queued effects from the latest commit wave.

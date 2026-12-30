@@ -2,14 +2,14 @@
 //! `Memo`, and `Scope`: `map`, `combine2`, `combine3`, `select`, `distinct`,
 //! `previous`, `fold`, `clamp`, `toggle`, `when`, and `switchMap`.
 const std = @import("std");
-const ids = @import("../../reactive/ids.zig");
-const equality = @import("../../reactive/equality.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const reads_mod = @import("../../reactive/reads.zig");
-const cell_mod = @import("../../reactive/cell.zig");
-const memo_mod = @import("../../reactive/memo.zig");
-const tx_mod = @import("../../reactive/tx.zig");
-const scope_mod = @import("../../reactive/scope.zig");
+const ids = @import("ids.zig");
+const equality = @import("equality.zig");
+const graph_mod = @import("graph.zig");
+const reads_mod = @import("reads.zig");
+const cell_mod = @import("cell.zig");
+const memo_mod = @import("memo.zig");
+const tx_mod = @import("tx.zig");
+const scope_mod = @import("scope.zig");
 
 /// Transform a `Read(A)` into a derived `Memo(B)` with `map_fn`.
 pub fn map(
@@ -182,7 +182,7 @@ pub fn toggle(graph: *graph_mod.Graph, flag: cell_mod.Cell(bool)) !bool {
     defer tx.deinit();
     const next = !(try tx.get(flag));
     try tx.set(flag, next);
-    _ = try tx.commit();
+    try tx.apply();
     return next;
 }
 
@@ -363,7 +363,7 @@ pub fn isNodeAlive(graph: *const graph_mod.Graph, id: ids.NodeId) bool {
 }
 
 test "map, combine2, selectField, clamp, toggle, and distinctBy compose cleanly" {
-    const batch = @import("../../reactive/batch.zig");
+    const batch = @import("batch.zig");
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
     var scopes = scope_mod.ScopeTree.init(&g);
@@ -407,7 +407,7 @@ test "map, combine2, selectField, clamp, toggle, and distinctBy compose cleanly"
 }
 
 test "previous, scan, switchMap, and gate track history and switch subscriptions" {
-    const batch = @import("../../reactive/batch.zig");
+    const batch = @import("batch.zig");
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
     var scopes = scope_mod.ScopeTree.init(&g);

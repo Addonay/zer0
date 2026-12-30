@@ -2,10 +2,10 @@
 //! granular edit deltas and supporting per-key watch cells so updating one key
 //! never invalidates observers subscribed to unrelated keys.
 const std = @import("std");
-const equality = @import("../../reactive/equality.zig");
-const graph_mod = @import("../../reactive/graph.zig");
-const cell_mod = @import("../../reactive/cell.zig");
-const tx_mod = @import("../../reactive/tx.zig");
+const equality = @import("equality.zig");
+const graph_mod = @import("graph.zig");
+const cell_mod = @import("cell.zig");
+const tx_mod = @import("tx.zig");
 
 pub const MapEditKind = enum {
     insert,
@@ -115,7 +115,7 @@ pub fn MapCell(comptime K: type, comptime V: type) type {
             if (self.watchers.get(key)) |watch_cell| {
                 try tx.set(watch_cell, value);
             }
-            _ = try tx.commit();
+            try tx.apply();
             return true;
         }
 
@@ -132,7 +132,7 @@ pub fn MapCell(comptime K: type, comptime V: type) type {
             if (self.watchers.get(key)) |watch_cell| {
                 try tx.set(watch_cell, null);
             }
-            _ = try tx.commit();
+            try tx.apply();
             return removed.value;
         }
 
@@ -151,7 +151,7 @@ pub fn MapCell(comptime K: type, comptime V: type) type {
             while (it.next()) |watch_cell| {
                 try tx.set(watch_cell.*, null);
             }
-            _ = try tx.commit();
+            try tx.apply();
         }
     };
 }
@@ -203,7 +203,7 @@ pub fn SetCell(comptime K: type) type {
 }
 
 test "map cell isolates per-key watchers and suppresses equal updates" {
-    const reads_mod = @import("../../reactive/reads.zig");
+    const reads_mod = @import("reads.zig");
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
 
@@ -231,16 +231,16 @@ test "map cell isolates per-key watchers and suppresses equal updates" {
             }
         }.destroy,
         struct {
-            fn call(gr: *graph_mod.Graph, _: @import("../../reactive/ids.zig").NodeId, raw: ?*anyopaque, c: *graph_mod.ReadCollector) anyerror!?graph_mod.CleanupFn {
+            fn call(gr: *graph_mod.Graph, _: @import("ids.zig").NodeId, raw: ?*anyopaque, c: *graph_mod.ReadCollector) anyerror!?graph_mod.CleanupFn {
                 const o: *Obs = @ptrCast(@alignCast(raw.?));
                 var r = reads_mod.Reads.init(gr, c);
                 return Obs.run(&r, o.*);
             }
         }.call,
     );
-    const rec = g.resolveNode(@import("../../reactive/ids.zig").toNodeId(fx)).?;
+    const rec = g.resolveNode(@import("ids.zig").toNodeId(fx)).?;
     @as(*Obs, @ptrCast(@alignCast(rec.ctx.?))).* = .{ .src = w1, .runs = &w1_runs };
-    _ = try g.runEffectIfNeeded(@import("../../reactive/ids.zig").toNodeId(fx));
+    _ = try g.runEffectIfNeeded(@import("ids.zig").toNodeId(fx));
     try std.testing.expectEqual(@as(usize, 1), w1_runs);
 
     // Updating key 2 must NOT wake key 1's watcher!

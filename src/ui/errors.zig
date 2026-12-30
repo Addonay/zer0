@@ -138,6 +138,70 @@ pub const Diagnostic = struct {
     }
 };
 
+/// One line saying what went wrong, for the head of a report.
+pub fn title(kind: DiagnosticKind) []const u8 {
+    return switch (kind) {
+        .none => "the build failed",
+        .duplicate_key => "two siblings have the same key",
+        .escaped_builder => "a View was used after its build ended",
+        .write_during_build => "a cell was written while the view was being built",
+        .unnamed_actionable => "a control has no name",
+        .token_cycle => "theme tokens refer to each other in a cycle",
+        .layout_track_disallowed => "an animation track is bound to a layout property",
+        .stale_destination => "an action was sent to something that is gone",
+        .stale_mount => "a handle refers to a node that is gone",
+        .kind_mismatch => "a node changed kind under the same key",
+    };
+}
+
+/// How to fix it (spec 39's table of mistakes).
+pub fn remedy(kind: DiagnosticKind) []const u8 {
+    return switch (kind) {
+        .none => "",
+        .duplicate_key => "key each item by a persistent id: `zer0.Key.item(item.id)`",
+        .escaped_builder => "keep a model handle instead of the View; build only inside view()",
+        .write_during_build => "send an action, or derive the value with a Memo",
+        .unnamed_actionable => "give it a visible label or an accessible_name",
+        .token_cycle => "make one of the tokens a literal value",
+        .layout_track_disallowed => "animate a transform instead, or opt in to live layout",
+        .stale_destination => "usually harmless; check that work owned by the closed part was cancelled",
+        .stale_mount => "look the node up again by key instead of keeping its id",
+        .kind_mismatch => "give the new kind of node its own key",
+    };
+}
+
+/// A report for a person: what went wrong, under which parent, where it
+/// was declared, and how to fix it. `path` is the parent's key path
+/// (`MountTree.formatPath`), empty when unknown.
+pub fn render(d: *const Diagnostic, err: anyerror, path: []const u8, buf: []u8) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    renderTo(d, err, path, &w) catch {};
+    return w.buffered();
+}
+
+fn renderTo(d: *const Diagnostic, err: anyerror, path: []const u8, w: *std.Io.Writer) !void {
+    try w.print("zer0: {s} ({s})\n", .{ title(d.kind), @errorName(err) });
+    if (path.len > 0) try w.print("  under:  {s}\n", .{path});
+    var b: [160]u8 = undefined;
+    if (d.first_loc.isSet()) try w.print("  first:  {s}\n", .{d.first_loc.formatBuf(&b)});
+    if (d.second_loc.isSet()) try w.print("  again:  {s}\n", .{d.second_loc.formatBuf(&b)});
+    if (d.message_len > 0) try w.print("  detail: {s}\n", .{d.message()});
+    if (d.kind == .escaped_builder) try w.print("  epochs: expected {d}, observed {d}\n", .{ d.expected_epoch, d.observed_epoch });
+    const fix = remedy(d.kind);
+    if (fix.len > 0) try w.print("  fix:    {s}\n", .{fix});
+}
+
+test "a diagnostic renders as a report with the parent path and a remedy" {
+    var d: Diagnostic = .{};
+    d.recordDuplicateKey(ids.MountId.init(3, 1), ids.Key.name("row"), .{ .file = "inbox.zig", .line = 12, .column = 8 }, .{ .file = "inbox.zig", .line = 29, .column = 8 });
+    var buf: [512]u8 = undefined;
+    const text = render(&d, error.DuplicateKey, ".root/.list", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, text, "two siblings have the same key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "under:  .root/.list") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "again:  inbox.zig:29:8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "zer0.Key.item") != null);
+}
+
 test "diagnostics capture duplicate sibling keys with both source locations" {
     var d: Diagnostic = .{};
     const l1: source_loc.SourceLoc = .{ .file = "inbox.zig", .line = 12, .column = 8 };

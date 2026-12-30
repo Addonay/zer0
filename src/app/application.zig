@@ -13,14 +13,22 @@ const runtime_mod = @import("runtime.zig");
 const platform = @import("platform.zig");
 const services = @import("services.zig");
 const printTrace = platform.printTrace;
+const reactive = @import("../reactive/root.zig");
 
-/// One process's windows. Each window has its own `App`, state and runtime,
-/// and its own GPU device; they share the event loop.
+/// One process's windows. Each window has its own `App`, runtime and GPU
+/// device; they share the event loop and one reactive graph, so a cell made
+/// on `graph` (or by one window and passed to another) feeds every window
+/// that reads it. Cells an `App` makes in `init` and its hooks belong to its
+/// window and are freed when it closes; make cells that outlive a window on
+/// `graph` before opening it.
 pub const Application = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     platform: *os.Platform,
     windows: std.ArrayList(*AppWindow) = .empty,
+    graph: *reactive.Graph,
+    /// Effects that failed, in any window.
+    effect_failures: u64 = 0,
 
     pub const Options = struct {
         /// Desktop-file id, for windows that do not name one.
@@ -31,16 +39,29 @@ pub const Application = struct {
     pub fn init(allocator: std.mem.Allocator, io: std.Io, options: Options) !*Application {
         const plat = try os.Platform.init(.{ .allocator = allocator, .app_id = options.app_id, .backend = options.backend });
         errdefer plat.deinit();
+        const graph = try allocator.create(reactive.Graph);
+        errdefer allocator.destroy(graph);
+        graph.* = reactive.Graph.init(allocator);
+        errdefer graph.deinit();
         const self = try allocator.create(Application);
-        self.* = .{ .allocator = allocator, .io = io, .platform = plat };
+        self.* = .{ .allocator = allocator, .io = io, .platform = plat, .graph = graph };
+        graph.setErrorHandler(self, onGraphError);
         return self;
     }
 
     pub fn deinit(self: *Application) void {
         while (self.windows.pop()) |w| w.vtable.destroy(w);
         self.windows.deinit(self.allocator);
+        self.graph.deinit();
+        self.allocator.destroy(self.graph);
         self.platform.deinit();
         self.allocator.destroy(self);
+    }
+
+    fn onGraphError(raw: ?*anyopaque, node: reactive.ids.NodeId, err: anyerror) void {
+        const self: *Application = @ptrCast(@alignCast(raw.?));
+        self.effect_failures += 1;
+        std.log.scoped(.zer0).warn("{s} failed: {s}", .{ self.graph.getDebugName(node) orelse "effect", @errorName(err) });
     }
 
     /// Open a window hosting `App`, before `run` or at any time from inside
@@ -288,7 +309,7 @@ pub fn WindowHost(comptime App: type) type {
             }
 
             const logical = window.logicalSize();
-            const runtime = try RuntimeT.createWith(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx);
+            const runtime = try RuntimeT.createInGraph(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx, application.graph);
             self.runtime = runtime;
             errdefer runtime.destroy();
             if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);

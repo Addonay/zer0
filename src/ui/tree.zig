@@ -332,6 +332,18 @@ pub const MountTree = struct {
         return null;
     }
 
+    /// Make `scope` this mount's reactive scope, so releasing the mount
+    /// disposes it. A scope the mount already had is disposed first.
+    pub fn adoptScope(self: *MountTree, id: ids.MountId, scope: ids.ScopeId) bool {
+        if (!self.isAlive(id)) return false;
+        const np = self.props_store.get(id) orelse return false;
+        if (np.scope_id.eql(scope)) return true;
+        if (np.scope_id.isValid()) self.scopes.disposeScope(np.scope_id);
+        np.scope_id = scope;
+        if (self.resolve(id)) |node| node.flags |= hot_node.HotNode.flag_has_scope;
+        return true;
+    }
+
     /// Ensure this mount has a dedicated reactive `Scope` for `remember` state.
     pub fn ensureScope(self: *MountTree, id: ids.MountId) !reactive.Scope {
         if (!self.isAlive(id)) return error.StaleMount;

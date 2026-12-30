@@ -16,9 +16,8 @@ const tx_mod = @import("tx.zig");
 const batch = @import("batch.zig");
 const scope_mod = @import("scope.zig");
 const binding = @import("binding.zig");
-const window_view = @import("../experimental/reactive/window_view.zig");
 const resource = @import("resource.zig");
-const delivery = @import("../experimental/reactive/delivery.zig");
+const task_mod = @import("task.zig");
 const snapshot = @import("snapshot.zig");
 
 test "dirty does not mean changed: free-shipping badge skips update" {
@@ -355,136 +354,116 @@ test "deterministic async race test from spec 41" {
     const Payload = struct {
         tag: u32,
     };
-    const destroyPayload = struct {
-        fn run(alloc: std.mem.Allocator, ptr: *Payload) void {
-            alloc.destroy(ptr);
+    const alloc = std.testing.allocator;
+    var destroyed: usize = 0;
+    const Ctrl = resource.ResourceController(*Payload);
+    var ctrl = Ctrl.init(alloc, 301, 7, .latest, core.time.Duration.fromMs(90), false);
+    ctrl.destroy_ctx = &destroyed;
+    ctrl.destroy_with = struct {
+        fn run(raw: ?*anyopaque, p: *Payload) void {
+            const n: *usize = @ptrCast(@alignCast(raw.?));
+            n.* += 1;
+            std.testing.allocator.destroy(p);
         }
     }.run;
-    const destroyRaw = struct {
-        fn run(alloc: std.mem.Allocator, raw: *anyopaque) void {
-            const p: *Payload = @ptrCast(@alignCast(raw));
-            alloc.destroy(p);
-        }
-    }.run;
-
-    var ctrl = resource.ResourceController(*Payload).init(
-        std.testing.allocator,
-        301,
-        7,
-        .latest,
-        core.time.Duration.fromMs(90),
-        false,
-    );
-    ctrl.destructor = destroyPayload;
     defer ctrl.deinit();
 
-    var ch = try delivery.DeliveryChannel.init(std.testing.allocator, 4);
-    defer ch.deinit();
-
+    // Tasks as the window's registry sees them, finished by hand so the
+    // order of arrival is the test's.
+    var reg = task_mod.Registry.init(alloc, std.testing.io);
+    defer reg.deinit();
+    const Attempt = struct {
+        base: task_mod.State,
+        ctrl: *Ctrl,
+        owner_slot: u32,
+        owner_gen: u32,
+        request: ids.RequestId,
+        payload: *Payload,
+        destroyed: *usize,
+        const vtable: task_mod.VTable = .{ .deliver = deliver, .discard = discard, .free = free };
+        fn deliver(s: *task_mod.State, _: *const task_mod.Sink) anyerror!void {
+            const a: *@This() = @alignCast(@fieldParentPtr("base", s));
+            // A stale delivery is destroyed by the controller.
+            _ = a.ctrl.completeSuccess(a.owner_slot, a.owner_gen, a.request, a.payload);
+        }
+        fn discard(s: *task_mod.State) void {
+            const a: *@This() = @alignCast(@fieldParentPtr("base", s));
+            a.destroyed.* += 1;
+            std.testing.allocator.destroy(a.payload);
+        }
+        fn free(s: *task_mod.State) void {
+            const a: *@This() = @alignCast(@fieldParentPtr("base", s));
+            std.testing.allocator.destroy(a);
+        }
+    };
+    const palette_key: u64 = 0x301;
+    const start = struct {
+        fn run(r: *task_mod.Registry, c: *Ctrl, d: *usize, adm: resource.AdmittedRequest, tag: u32) !*Attempt {
+            const a = try std.testing.allocator.create(Attempt);
+            const p = try std.testing.allocator.create(Payload);
+            p.* = .{ .tag = tag };
+            a.* = .{
+                .base = .{ .registry = r, .id = r.nextId(), .key = palette_key, .owner = adm.owner_generation, .vtable = &Attempt.vtable },
+                .ctrl = c,
+                .owner_slot = adm.owner_slot,
+                .owner_gen = adm.owner_generation,
+                .request = adm.request_id,
+                .payload = p,
+                .destroyed = d,
+            };
+            try r.admit(&a.base);
+            return a;
+        }
+    }.run;
     const ms = struct {
         fn at(v: i64) core.time.Instant {
             return core.time.Instant.fromNs(v * core.time.ns_per_ms);
         }
     }.at;
 
-    // t=0 open palette gen 7, type query 1.
+    // t=0 open palette gen 7, type query 1; t=90 attempt 44 starts.
     _ = ctrl.request(ms(0), 1, 1);
-    // t=90 attempt 44 starts.
-    const a1 = ctrl.pollDebounce(ms(90)).?;
-    const s1 = try ch.reserveSlot(.{
-        .owner_slot = a1.owner_slot,
-        .owner_generation = a1.owner_generation,
-        .effect_generation = a1.effect_generation,
-        .attempt = a1.request_id,
-        .input_revision = a1.input_revision,
-    });
-    // t=101 typing supersedes it.
+    const a44 = try start(&reg, &ctrl, &destroyed, ctrl.pollDebounce(ms(90)).?, 1);
+    // t=101 typing supersedes it; t=191 attempt 45 starts and wins the key.
     _ = ctrl.request(ms(101), 1, 2);
-    // t=191 attempt 45 starts.
-    const a2 = ctrl.pollDebounce(ms(191)).?;
-    const s2 = try ch.reserveSlot(.{
-        .owner_slot = a2.owner_slot,
-        .owner_generation = a2.owner_generation,
-        .effect_generation = a2.effect_generation,
-        .attempt = a2.request_id,
-        .input_revision = a2.input_revision,
-    });
-    // t=195 old palette closes; t=196 slot 301 reused as generation 8.
+    const a45 = try start(&reg, &ctrl, &destroyed, ctrl.pollDebounce(ms(191)).?, 2);
+    try std.testing.expect(a44.base.cancelled.load(.acquire));
+    // t=195 the palette closes: its work is cancelled. t=196 slot 301 is
+    // reused as generation 8 and a new query starts.
+    reg.cancelOwner(7);
     ctrl.resetForOwner(301, 8);
-    // New query for gen 8.
     _ = ctrl.request(ms(196), 1, 3);
-    const a3 = ctrl.pollDebounce(ms(286)).?;
-    const s3 = try ch.reserveSlot(.{
-        .owner_slot = a3.owner_slot,
-        .owner_generation = a3.owner_generation,
-        .effect_generation = a3.effect_generation,
-        .attempt = a3.request_id,
-        .input_revision = a3.input_revision,
-    });
+    const a46 = try start(&reg, &ctrl, &destroyed, ctrl.pollDebounce(ms(286)).?, 3);
 
-    // Allocate 3 payloads (even superseded ones must be destroyed!).
-    const p1 = try std.testing.allocator.create(Payload);
-    p1.* = .{ .tag = 1 };
-    const p2 = try std.testing.allocator.create(Payload);
-    p2.* = .{ .tag = 2 };
-    const p3 = try std.testing.allocator.create(Payload);
-    p3.* = .{ .tag = 3 };
-
-    // t=200 attempt 45 succeeds despite cancellation.
-    ch.postTerminal(s2, .{ .success = p2 }, destroyRaw);
-    // t=201 attempt 44 returns payload/error.
-    ch.postTerminal(s1, .{ .success = p1 }, destroyRaw);
-    // t=210 (logical) gen 8 succeeds.
-    ch.postTerminal(s3, .{ .success = p3 }, destroyRaw);
-
-    var accepted_tags: [4]u32 = undefined;
-    var accepted_len: usize = 0;
-    const DeliverCtx = struct {
-        ctrl: *resource.ResourceController(*Payload),
-        tags: *[4]u32,
-        len: *usize,
-        fn deliver(raw: *anyopaque, outcome: delivery.Outcome, meta: *const delivery.EnvelopeMeta) bool {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            switch (outcome) {
-                .success => |ptr| {
-                    const p: *Payload = @ptrCast(@alignCast(ptr));
-                    const matches = meta.owner_slot == self.ctrl.owner_slot and
-                        meta.owner_generation == self.ctrl.owner_generation and
-                        self.ctrl.active_request != null and
-                        self.ctrl.active_request.? == meta.attempt;
-                    if (!matches) return false;
-                    self.tags[self.len.*] = p.tag;
-                    self.len.* += 1;
-                    self.ctrl.active_request = null;
-                    return true;
-                },
-                .failure => |reason| {
-                    return self.ctrl.completeFailure(meta.owner_slot, meta.owner_generation, meta.attempt, reason);
-                },
-            }
-        }
-    };
-    var dctx = DeliverCtx{ .ctrl = &ctrl, .tags = &accepted_tags, .len = &accepted_len };
-    try std.testing.expectEqual(@as(usize, 3), ch.drain(&dctx, DeliverCtx.deliver));
-    // Only the last value (tag 3 from gen 8) was accepted; zero stale announcements!
-    try std.testing.expectEqualSlices(u32, &.{3}, accepted_tags[0..accepted_len]);
-    try std.testing.expectEqual(@as(usize, 2), ch.stale_count);
-    // All 3 payloads destroyed cleanly by the delivery channel!
-    try std.testing.expectEqual(@as(usize, 3), ch.destroyed_count);
+    // t=200 attempt 45 returns despite cancellation, t=201 attempt 44, then
+    // generation 8's attempt.
+    const sink: task_mod.Sink = .{ .ctx = undefined, .dispatch = undefined };
+    for ([_]*Attempt{ a45, a44, a46 }) |a| {
+        reg.complete(&a.base);
+        try reg.finish(&a.base, &sink);
+    }
+    // Only the last value is shown; the two stale ones were destroyed and
+    // never announced.
+    try std.testing.expectEqual(@as(u32, 3), ctrl.state.ready.tag);
+    try std.testing.expectEqual(@as(u64, 2), reg.dropped);
+    try std.testing.expectEqual(@as(usize, 2), destroyed);
+    ctrl.deinit();
+    // The third payload goes with the controller: three destroyed in all.
+    try std.testing.expectEqual(@as(usize, 3), destroyed);
 }
 
-test "multi-window workspace deletion reconciles hidden window cleanly" {
+test "deleting a workspace in one window while another shares the graph" {
     var g = graph_mod.Graph.init(std.testing.allocator);
     defer g.deinit();
-    var scopes = scope_mod.ScopeTree.init(&g);
-    defer scopes.deinit();
+    // Each window keeps its own scope tree on the application's graph.
+    var scopes_a = scope_mod.ScopeTree.init(&g);
+    defer scopes_a.deinit();
+    var scopes_b = scope_mod.ScopeTree.init(&g);
+    defer scopes_b.deinit();
+    var model = scope_mod.ScopeTree.init(&g);
+    defer model.deinit();
 
-    const active_ws = try (try scopes.createRoot()).cell(?u32, 89);
-    var win_a = try window_view.WindowView.init(&scopes, 1);
-    defer win_a.deinit();
-    var win_b = try window_view.WindowView.init(&scopes, 2);
-    defer win_b.deinit();
-
+    const active_ws = try (try model.createRoot()).cell(?u32, 89);
     var view_a: ?u32 = null;
     var view_b: ?u32 = null;
     const Obs = struct {
@@ -495,23 +474,23 @@ test "multi-window workspace deletion reconciles hidden window cleanly" {
             return null;
         }
     };
-    const fx_a = try win_a.scope.effect(Obs{ .ws = active_ws, .out = &view_a }, Obs.run);
-    const fx_b = try win_b.scope.effect(Obs{ .ws = active_ws, .out = &view_b }, Obs.run);
-    try win_a.trackNode(ids.toNodeId(fx_a));
-    try win_b.trackNode(ids.toNodeId(fx_b));
-    _ = try g.runEffectIfNeeded(ids.toNodeId(fx_a));
-    _ = try g.runEffectIfNeeded(ids.toNodeId(fx_b));
-
-    win_b.hide();
-    // Window A deletes the active workspace.
-    _ = try batch.setAndFlush(&g, active_ws, null);
-    win_b.markStaleIfHidden();
-    try std.testing.expectEqual(@as(?u32, null), view_a);
+    const win_a = try scopes_a.createRoot();
+    const win_b = try scopes_b.createRoot();
+    _ = try win_a.effect(Obs{ .ws = active_ws, .out = &view_a }, Obs.run);
+    _ = try win_b.effect(Obs{ .ws = active_ws, .out = &view_b }, Obs.run);
+    _ = try g.flushEffects();
     try std.testing.expectEqual(@as(?u32, 89), view_b);
 
-    // Hidden Window B resumes and reconciles against null safely.
-    try std.testing.expect(try win_b.show());
+    // Window A deletes the active workspace; B sees it on the same flush.
+    _ = try batch.setAndFlush(&g, active_ws, null);
+    try std.testing.expectEqual(@as(?u32, null), view_a);
     try std.testing.expectEqual(@as(?u32, null), view_b);
+
+    // Window A closes; the model and window B are untouched.
+    win_a.dispose();
+    _ = try batch.setAndFlush(&g, active_ws, 90);
+    try std.testing.expectEqual(@as(?u32, null), view_a);
+    try std.testing.expectEqual(@as(?u32, 90), view_b);
     g.verifyInvariants();
 }
 
