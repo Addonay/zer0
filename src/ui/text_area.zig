@@ -350,6 +350,9 @@ pub const Layout = struct {
     fn appendHardLine(self: *Layout, allocator: std.mem.Allocator, line: *const cozmic.BufferLine, base: usize) !bool {
         const rows = line.layoutOpt() orelse return false;
         const text = line.textSlice();
+        // The first character start after the last stop.
+        var characters = cozmic.unicode.graphemeIndices(text);
+        var ahead: usize = 0;
         var from: usize = 0;
         for (rows, 0..) |*row, i| {
             const glyphs = row.glyphs.items;
@@ -366,7 +369,8 @@ pub const Layout = struct {
                 widest = @max(widest, x);
                 try self.stops.append(allocator, .{ .offset = @intCast(off - from), .x = x });
                 if (off >= to) break;
-                off = @min(to, cozmic.unicode.nextGraphemeEnd(text, off));
+                while (ahead <= off) ahead = characters.next() orelse text.len;
+                off = @min(to, ahead);
             }
             const lh = row.line_height_opt orelse 0;
             try self.lines.append(allocator, .{

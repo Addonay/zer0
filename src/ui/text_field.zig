@@ -607,15 +607,29 @@ pub const TextField = struct {
     }
 };
 
+/// The nearest place at or before `offset` where a character surely starts:
+/// after a line feed, or between two printable ASCII bytes. Searching from
+/// there keeps moving the caret as quick at the end of a long text.
+fn knownBoundary(bytes: []const u8, offset: usize) usize {
+    var i = offset;
+    while (i > 0) : (i -= 1) {
+        if (bytes[i - 1] == '\n') break;
+        if (i < bytes.len and std.ascii.isPrint(bytes[i - 1]) and std.ascii.isPrint(bytes[i])) break;
+    }
+    return i;
+}
+
 fn prevGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset == 0) return 0;
     const clamped = @min(offset, bytes.len);
-    return cozmic.unicode.prevGraphemeStart(bytes, clamped);
+    const from = knownBoundary(bytes, clamped - 1);
+    return from + cozmic.unicode.prevGraphemeStart(bytes[from..], clamped - from);
 }
 
 fn nextGraphemeBoundary(bytes: []const u8, offset: usize) usize {
     if (offset >= bytes.len) return bytes.len;
-    return cozmic.unicode.nextGraphemeEnd(bytes, offset);
+    const from = knownBoundary(bytes, offset);
+    return from + cozmic.unicode.nextGraphemeEnd(bytes[from..], offset - from);
 }
 
 /// The run of word characters, punctuation or white space around byte
@@ -642,13 +656,7 @@ pub fn wordAt(bytes: []const u8, offset: usize) struct { start: usize, end: usiz
 /// The largest grapheme boundary at or below `limit`.
 fn graphemeFloor(bytes: []const u8, limit: usize) usize {
     if (limit >= bytes.len) return bytes.len;
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        const next = cozmic.unicode.nextGraphemeEnd(bytes, pos);
-        if (next > limit) break;
-        pos = next;
-    }
-    return pos;
+    return prevGraphemeBoundary(bytes, limit + 1);
 }
 
 /// Turn every line break (CR LF, CR, LF) into LF, or into a space for a
@@ -940,4 +948,21 @@ test "editing at both ends with combining marks and emoji" {
     f.moveLeft(true);
     try std.testing.expectEqual(2, f.caret);
     try std.testing.expectEqual(1, f.anchor);
+}
+
+test "moving by character finds the same places as a search from the start" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    const pieces = [_][]const u8{ "a", " ", "\n", "\r", "\r\n", "\t", "e\u{301}", "\u{301}", "\u{5e9}", "\u{65e5}", "1\u{fe0f}\u{20e3}", "\u{1f1eb}", "\u{1f468}\u{200d}\u{1f469}", "\u{200d}", "\u{600}" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(std.testing.allocator);
+    for (0..300) |_| {
+        text.clearRetainingCapacity();
+        for (0..rng.uintAtMost(usize, 14)) |_| try text.appendSlice(std.testing.allocator, pieces[rng.uintLessThan(usize, pieces.len)]);
+        for (0..text.items.len + 1) |at| {
+            const next = if (at == text.items.len) at else cozmic.unicode.nextGraphemeEnd(text.items, at);
+            try std.testing.expectEqual(next, nextGraphemeBoundary(text.items, at));
+            try std.testing.expectEqual(cozmic.unicode.prevGraphemeStart(text.items, at), prevGraphemeBoundary(text.items, at));
+        }
+    }
 }

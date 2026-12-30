@@ -8,18 +8,18 @@ const zer0 = @import("zer0");
 const Harness = zer0.testing.Harness(doc.DocumentApp);
 const rounds = 9;
 
-fn us(io: std.Io, since: std.Io.Timestamp) i64 {
+fn us(io: std.Io, since: std.Io.Timestamp) u64 {
     return @intCast(@divTrunc(since.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds(), 1000));
 }
 
-fn median(io: std.Io, h: *Harness, comptime step: fn (*Harness, usize) anyerror!void) !i64 {
-    var times: [rounds]i64 = undefined;
+fn median(io: std.Io, h: *Harness, comptime step: fn (*Harness, usize) anyerror!void) !u64 {
+    var times: [rounds]u64 = undefined;
     for (&times, 0..) |*t, i| {
         const from = std.Io.Clock.awake.now(io);
         try step(h, i);
         t.* = us(io, from);
     }
-    std.mem.sort(i64, &times, {}, std.sort.asc(i64));
+    std.mem.sort(u64, &times, {}, std.sort.asc(u64));
     return times[rounds / 2];
 }
 
@@ -32,6 +32,9 @@ const Steps = struct {
     }
     fn arrow(h: *Harness, _: usize) !void {
         try h.key(.arrow_right, .{});
+    }
+    fn arrowBack(h: *Harness, _: usize) !void {
+        try h.key(.arrow_left, .{});
     }
     fn paint(h: *Harness, _: usize) !void {
         h.rt.needs_paint = true;
@@ -63,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
         sizes[0..3].* = .{ 100, 1000, 10_000 };
         n = 3;
     }
-    std.debug.print("{s:>7} {s:>6} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>9}\n", .{ "lines", "KB", "open", "type", "enter", "undo", "arrow", "paint", "page", "resize", "clear all" });
+    std.debug.print("{s:>7} {s:>6} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>8} {s:>9}\n", .{ "lines", "KB", "open", "type", "enter", "undo", "arrow", "paint", "page", "resize", "at end", "clear all" });
     for (sizes[0..n]) |lines| {
         const from = std.Io.Clock.awake.now(io);
         var h = try Harness.initWith(std.heap.smp_allocator, io, .init(1100, 800), doc.Options{ .io = io, .lines = lines });
@@ -81,10 +84,12 @@ pub fn main(init: std.process.Init) !void {
         const paint = try median(io, &h, Steps.paint);
         const page = try median(io, &h, Steps.page);
         const resized = try median(io, &h, Steps.resize);
+        try h.key(.end, .{ .ctrl = true });
+        const at_end = try median(io, &h, Steps.arrowBack);
         try h.key(.key_a, .{ .ctrl = true });
         const clear_from = std.Io.Clock.awake.now(io);
         try h.key(.delete, .{});
         const cleared = us(io, clear_from);
-        std.debug.print("{d:>7} {d:>6} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>9}\n", .{ lines, kb, open, typed, entered, undone, arrow, paint, page, resized, cleared });
+        std.debug.print("{d:>7} {d:>6} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>8} {d:>9}\n", .{ lines, kb, open, typed, entered, undone, arrow, paint, page, resized, at_end, cleared });
     }
 }
