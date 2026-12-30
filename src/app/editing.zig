@@ -44,6 +44,8 @@ pub const FieldEntry = struct {
     // Multi-line editing (`View.textArea`).
     /// Visual lines of the display text, rebuilt after every reshape.
     layout: ui.text_area.Layout = .{},
+    /// The `shape_count` of `shaped` that `layout` was built from, zero for none.
+    layout_shape: u64 = 0,
     /// Soft-wrap at the field's width; off, long lines scroll sideways.
     soft_wrap: bool = true,
     /// Tab types a tab character instead of moving focus.
@@ -893,11 +895,21 @@ pub const FieldRegistry = struct {
         const lh = font_size * 1.25;
         if (disp.len == 0) {
             entry.layout.clear();
+            entry.layout_shape = 0;
             entry.layout.line_height = lh;
-            try entry.layout.appendLine(allocator, .{ .start = 0, .end = 0, .top = 0, .height = lh, .baseline = font_size, .hard = true }, &.{.{ .offset = 0, .x = 0 }});
+            try entry.layout.appendLine(allocator, .{ .start = 0, .end = 0, .top = 0, .height = lh, .hard = true }, &.{.{ .offset = 0, .x = 0 }});
             return;
         }
-        try entry.layout.fromBuffer(allocator, &entry.shaped.?.buffer, disp, lh);
+        const shaped = &entry.shaped.?;
+        const follows = entry.layout_shape != 0 and entry.layout_shape + 1 == shaped.shape_count;
+        entry.layout_shape = 0;
+        switch (shaped.change) {
+            .lines => |c| if (follows and entry.layout.line_height == lh) {
+                try entry.layout.replaceLines(allocator, &shaped.buffer, c.first, c.old_end, c.new_end);
+            } else try entry.layout.fromBuffer(allocator, &shaped.buffer, disp, lh),
+            .all => try entry.layout.fromBuffer(allocator, &shaped.buffer, disp, lh),
+        }
+        entry.layout_shape = shaped.shape_count;
     }
 };
 

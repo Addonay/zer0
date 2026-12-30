@@ -25,7 +25,8 @@ pub const Caret = struct {
 
 /// A place the caret can stand on a line, at a grapheme boundary.
 pub const Stop = struct {
-    offset: usize,
+    /// Bytes after the line's start, so lines can move without touching this.
+    offset: u32,
     x: f32,
 };
 
@@ -35,7 +36,6 @@ pub const Line = struct {
     end: usize,
     top: f32,
     height: f32,
-    baseline: f32,
     /// Widest point of the line's glyphs.
     width: f32,
     stops_start: u32,
@@ -78,13 +78,12 @@ pub const Layout = struct {
         end: usize,
         top: f32,
         height: f32,
-        baseline: f32,
         width: f32 = 0,
         hard: bool,
     };
 
-    /// Add the next line. Stops must be in offset order and cover
-    /// `spec.start` and `spec.end`.
+    /// Add the next line. Stops must be in offset order and cover the whole
+    /// line, from its start (0) to its end.
     pub fn appendLine(self: *Layout, allocator: std.mem.Allocator, spec: LineSpec, line_stops: []const Stop) !void {
         try self.stops.ensureUnusedCapacity(allocator, line_stops.len);
         try self.lines.ensureUnusedCapacity(allocator, 1);
@@ -97,7 +96,6 @@ pub const Layout = struct {
             .end = spec.end,
             .top = spec.top,
             .height = spec.height,
-            .baseline = spec.baseline,
             .width = widest,
             .stops_start = first,
             .stops_len = @intCast(line_stops.len),
@@ -142,14 +140,14 @@ pub const Layout = struct {
     pub fn caretX(self: *const Layout, caret: Caret) f32 {
         if (self.lines.items.len == 0) return 0;
         const line = self.lines.items[self.lineIndexOf(caret)];
-        return xInLine(self.stopsOf(line), caret.offset);
+        return xInLine(self.stopsOf(line), caret.offset -| line.start);
     }
 
     /// Caret rectangle, one unit wide, in layout coordinates.
     pub fn caretRect(self: *const Layout, caret: Caret) Rect {
         if (self.lines.items.len == 0) return .{ .x = 0, .y = 0, .width = 1, .height = self.line_height };
         const line = self.lines.items[self.lineIndexOf(caret)];
-        return .{ .x = xInLine(self.stopsOf(line), caret.offset), .y = line.top, .width = 1, .height = line.height };
+        return .{ .x = xInLine(self.stopsOf(line), caret.offset -| line.start), .y = line.top, .width = 1, .height = line.height };
     }
 
     /// The caret nearest to `x` on line `index`.
@@ -163,7 +161,7 @@ pub const Layout = struct {
             const d = @abs(s.x - x);
             if (d < best_d) {
                 best_d = d;
-                best = s.offset;
+                best = line.start + s.offset;
             }
         }
         return self.caretAtLineOffset(line, best);
@@ -182,10 +180,14 @@ pub const Layout = struct {
         const lines = self.lines.items;
         if (lines.len == 0) return 0;
         if (y < lines[0].top) return 0;
-        for (lines, 0..) |line, i| {
-            if (y < line.top + line.height) return i;
+        // The last line that starts at or above `y`.
+        var lo: usize = 0;
+        var hi: usize = lines.len;
+        while (hi - lo > 1) {
+            const mid = lo + (hi - lo) / 2;
+            if (lines[mid].top <= y) lo = mid else hi = mid;
         }
-        return lines.len - 1;
+        return lo;
     }
 
     /// The caret for a point in layout coordinates.
@@ -248,15 +250,22 @@ pub const Layout = struct {
     /// Selection rectangles, one per visual line the range touches. A range
     /// that runs on past a hard break shows a little of the break selected.
     pub fn selectionRects(self: *const Layout, allocator: std.mem.Allocator, start: usize, end: usize, out: *std.ArrayList(Rect)) !void {
-        if (end <= start) return;
-        for (self.lines.items, 0..) |line, i| {
+        return self.visibleSelectionRects(allocator, start, end, .{ 0, std.math.inf(f32) }, out);
+    }
+
+    /// `selectionRects` for the lines between two heights only.
+    pub fn visibleSelectionRects(self: *const Layout, allocator: std.mem.Allocator, start: usize, end: usize, visible: [2]f32, out: *std.ArrayList(Rect)) !void {
+        if (end <= start or self.lines.items.len == 0) return;
+        const from = @max(self.lineAtY(visible[0]), self.lineIndexOf(.{ .offset = start }) -| 1);
+        for (self.lines.items[from..], from..) |line, i| {
+            if (line.top > visible[1]) break;
             if (line.end < start) continue;
             if (line.start > end or (line.start == end and end > start)) break;
             const line_stops = self.stopsOf(line);
             const a = @max(start, line.start);
             const b = @min(end, line.end);
-            var x0 = xInLine(line_stops, a);
-            var x1 = xInLine(line_stops, b);
+            var x0 = xInLine(line_stops, a - line.start);
+            var x1 = xInLine(line_stops, b -| line.start);
             if (x1 < x0) std.mem.swap(f32, &x0, &x1);
             const runs_on = end > line.end and i + 1 < self.lines.items.len;
             if (runs_on and line.hard) x1 += line.height * 0.3;
@@ -268,71 +277,115 @@ pub const Layout = struct {
     /// Build the layout from a shaped cozmic buffer of `text`.
     pub fn fromBuffer(self: *Layout, allocator: std.mem.Allocator, buffer: *const cozmic.Buffer, text: []const u8, line_height: f32) !void {
         self.clear();
+        errdefer self.clear();
         self.line_height = line_height;
-        var line_starts: std.ArrayList(usize) = .empty;
-        defer line_starts.deinit(allocator);
-        var line_ends: std.ArrayList(usize) = .empty;
-        defer line_ends.deinit(allocator);
-        // Hard lines exactly as cozmic splits them.
-        var li = cozmic.line_ending.LineIter.init(text);
-        while (li.next()) |l| {
-            try line_starts.append(allocator, l.start);
-            try line_ends.append(allocator, l.end);
-        }
-        if (line_starts.items.len == 0) {
-            try line_starts.append(allocator, 0);
-            try line_ends.append(allocator, 0);
-        }
-
-        var stops: std.ArrayList(Stop) = .empty;
-        defer stops.deinit(allocator);
-        var it = buffer.layoutRuns();
-        var pending: ?cozmic.LayoutRun = it.next();
-        var prev_hard_line: usize = std.math.maxInt(usize);
-        var prev_end: usize = 0;
-        while (pending) |run| {
-            const next = it.next();
-            pending = next;
-            const hard_i = @min(run.line_i, line_starts.items.len - 1);
-            const base = line_starts.items[hard_i];
-            const hard_len = line_ends.items[hard_i] - base;
-            const last_of_line = next == null or next.?.line_i != run.line_i;
-            var rel_start: usize = if (prev_hard_line == hard_i) prev_end else 0;
-            var rel_end: usize = rel_start;
-            for (run.glyphs) |g| rel_end = @max(rel_end, @min(g.end, hard_len));
-            if (last_of_line) rel_end = hard_len;
-            rel_start = @min(rel_start, rel_end);
-            prev_hard_line = hard_i;
-            prev_end = rel_end;
-
-            stops.clearRetainingCapacity();
-            const line_text = text[base..][0..hard_len];
-            var off = rel_start;
-            while (true) {
-                try stops.append(allocator, .{ .offset = base + off, .x = runCaretX(run, off) });
-                if (off >= rel_end) break;
-                off = @min(rel_end, cozmic.unicode.nextGraphemeEnd(line_text, off));
-            }
-            const height = if (run.line_height > 0) run.line_height else line_height;
-            try self.appendLine(allocator, .{
-                .start = base + rel_start,
-                .end = base + rel_end,
-                .top = run.line_top,
-                .height = height,
-                .baseline = run.line_y,
-                .width = run.line_w,
-                .hard = last_of_line,
-            }, stops.items);
+        try self.lines.ensureTotalCapacity(allocator, buffer.lines.items.len);
+        try self.stops.ensureTotalCapacity(allocator, text.len + buffer.lines.items.len);
+        var start: usize = 0;
+        for (buffer.lines.items) |*line| {
+            if (!try self.appendHardLine(allocator, line, start)) break;
+            start += line.textSlice().len + line.ending.asStr().len;
         }
         // Lines cozmic did not lay out (nothing shaped yet) still need a
         // place for the caret.
         if (self.lines.items.len == 0) {
-            try self.appendLine(allocator, .{ .start = 0, .end = 0, .top = 0, .height = line_height, .baseline = line_height * 0.8, .hard = true }, &.{.{ .offset = 0, .x = 0 }});
+            try self.appendLine(allocator, .{ .start = 0, .end = 0, .top = 0, .height = line_height, .hard = true }, &.{.{ .offset = 0, .x = 0 }});
         }
+        self.settle(0);
+    }
+
+    /// Follow an edit that turned hard lines `[first, old_end)` of the buffer
+    /// this was built from into `[first, new_end)`, leaving the others alone.
+    /// The result is what `fromBuffer` gives.
+    pub fn replaceLines(self: *Layout, allocator: std.mem.Allocator, buffer: *const cozmic.Buffer, first: usize, old_end: usize, new_end: usize) !void {
+        const lines = self.lines.items;
+        // The visual lines of the hard lines that go.
+        var hard: usize = 0;
+        var a: usize = 0;
+        while (a < lines.len and hard < first) : (a += 1) hard += @intFromBool(lines[a].hard);
+        var b = a;
+        while (b < lines.len and hard < old_end) : (b += 1) hard += @intFromBool(lines[b].hard);
+        if (first == old_end and first == new_end) return;
+
+        var start: usize = 0;
+        for (buffer.lines.items[0..first]) |*l| start += l.textSlice().len + l.ending.asStr().len;
+        var fresh: Layout = .{ .line_height = self.line_height };
+        defer fresh.deinit(allocator);
+        for (buffer.lines.items[first..new_end]) |*line| {
+            _ = try fresh.appendHardLine(allocator, line, start);
+            start += line.textSlice().len + line.ending.asStr().len;
+        }
+
+        const stops_a: u32 = if (a < lines.len) lines[a].stops_start else @intCast(self.stops.items.len);
+        const stops_b: u32 = if (b < lines.len) lines[b].stops_start else @intCast(self.stops.items.len);
+        const old_start = if (b < lines.len) lines[b].start else start;
+        const new_stops: u32 = @intCast(fresh.stops.items.len);
+        try self.lines.ensureUnusedCapacity(allocator, fresh.lines.items.len);
+        try self.stops.ensureUnusedCapacity(allocator, new_stops);
+        for (fresh.lines.items) |*l| l.stops_start += stops_a;
+        self.stops.replaceRangeAssumeCapacity(stops_a, stops_b - stops_a, fresh.stops.items);
+        self.lines.replaceRangeAssumeCapacity(a, b - a, fresh.lines.items);
+        for (self.lines.items[a + fresh.lines.items.len ..]) |*l| {
+            l.start = l.start - old_start + start;
+            l.end = l.end - old_start + start;
+            l.stops_start = l.stops_start - stops_b + stops_a + new_stops;
+        }
+        self.settle(a);
+    }
+
+    /// Stack the lines from `from` on, and measure the whole.
+    fn settle(self: *Layout, from: usize) void {
+        var top: f32 = if (from > 0) self.lines.items[from - 1].top + self.lines.items[from - 1].height else 0;
+        for (self.lines.items[from..]) |*l| {
+            l.top = top;
+            top += l.height;
+        }
+        self.height = top;
+        self.width = 0;
+        for (self.lines.items) |l| self.width = @max(self.width, l.width);
+    }
+
+    /// Add the visual lines of one hard line that starts at byte `base`.
+    /// `settle` places them. False when the line has no layout.
+    fn appendHardLine(self: *Layout, allocator: std.mem.Allocator, line: *const cozmic.BufferLine, base: usize) !bool {
+        const rows = line.layoutOpt() orelse return false;
+        const text = line.textSlice();
+        var from: usize = 0;
+        for (rows, 0..) |*row, i| {
+            const glyphs = row.glyphs.items;
+            const last = i + 1 == rows.len;
+            var to = from;
+            for (glyphs) |g| to = @max(to, @min(g.end, text.len));
+            if (last) to = text.len;
+            const first_stop: u32 = @intCast(self.stops.items.len);
+            var widest = row.w;
+            var off = from;
+            var near: usize = 0;
+            while (true) {
+                const x = glyphCaretX(glyphs, off, &near);
+                widest = @max(widest, x);
+                try self.stops.append(allocator, .{ .offset = @intCast(off - from), .x = x });
+                if (off >= to) break;
+                off = @min(to, cozmic.unicode.nextGraphemeEnd(text, off));
+            }
+            const lh = row.line_height_opt orelse 0;
+            try self.lines.append(allocator, .{
+                .start = base + from,
+                .end = base + to,
+                .top = 0,
+                .height = if (lh > 0) lh else self.line_height,
+                .width = widest,
+                .stops_start = first_stop,
+                .stops_len = @intCast(self.stops.items.len - first_stop),
+                .hard = last,
+            });
+            from = to;
+        }
+        return true;
     }
 };
 
-/// The x of `offset` on a line, interpolating inside a grapheme.
+/// The x of `offset`, counted from the line's start, interpolating inside a grapheme.
 fn xInLine(line_stops: []const Stop, offset: usize) f32 {
     if (line_stops.len == 0) return 0;
     if (offset <= line_stops[0].offset) return line_stops[0].x;
@@ -348,31 +401,35 @@ fn xInLine(line_stops: []const Stop, offset: usize) f32 {
     return line_stops[line_stops.len - 1].x;
 }
 
-/// The x of byte `rel` (relative to the hard line) in a shaped run, taking
-/// right-to-left glyphs into account and splitting ligatures evenly.
-fn runCaretX(run: cozmic.LayoutRun, rel: usize) f32 {
-    for (run.glyphs) |g| {
+/// The x of byte `rel` (relative to the hard line) among a visual line's
+/// glyphs, taking right-to-left ones into account and splitting ligatures
+/// evenly. `near` is where the last call found its glyph: callers go through
+/// the text in order, so the next one is usually there or right after it.
+fn glyphCaretX(glyphs: []const cozmic.LayoutGlyph, rel: usize, near: *usize) f32 {
+    for (0..glyphs.len) |n| {
+        const i = if (near.* + n < glyphs.len) near.* + n else near.* + n - glyphs.len;
+        const g = &glyphs[i];
         if (g.start <= rel and rel < g.end) {
+            near.* = i;
             const span: f32 = @floatFromInt(g.end - g.start);
             const frac: f32 = @as(f32, @floatFromInt(rel - g.start)) / span;
-            const rtl = g.level % 2 == 1;
-            return if (rtl) g.x + g.w * (1 - frac) else g.x + g.w * frac;
+            return if (g.level % 2 == 1) g.x + g.w * (1 - frac) else g.x + g.w * frac;
         }
     }
     // The end of the run: after the logically last glyph.
     var found = false;
     var x: f32 = 0;
-    for (run.glyphs) |g| {
+    for (glyphs) |g| {
         if (g.end != rel) continue;
         const edge = if (g.level % 2 == 1) g.x else g.x + g.w;
         x = if (found) @max(x, edge) else edge;
         found = true;
     }
     if (found) return x;
-    if (run.glyphs.len == 0) return 0;
+    if (glyphs.len == 0) return 0;
     // An offset before every glyph (a wrapped line's start).
     var min_x: f32 = std.math.inf(f32);
-    for (run.glyphs) |g| min_x = @min(min_x, g.x);
+    for (glyphs) |g| min_x = @min(min_x, g.x);
     return min_x;
 }
 
@@ -411,13 +468,13 @@ pub fn layoutMonospace(allocator: std.mem.Allocator, out: *Layout, text: []const
             var o = start;
             var col: f32 = 0;
             while (true) {
-                try stops.append(allocator, .{ .offset = o, .x = col * adv });
+                try stops.append(allocator, .{ .offset = @intCast(o - start), .x = col * adv });
                 if (o >= end) break;
                 o += std.unicode.utf8ByteSequenceLength(text[o]) catch 1;
                 col += 1;
             }
             const hard = end >= para_end;
-            try out.appendLine(allocator, .{ .start = start, .end = end, .top = top, .height = line_height, .baseline = top + line_height * 0.8, .hard = hard }, stops.items);
+            try out.appendLine(allocator, .{ .start = start, .end = end, .top = top, .height = line_height, .hard = hard }, stops.items);
             top += line_height;
             if (hard) break;
             start = end;

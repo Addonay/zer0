@@ -567,6 +567,19 @@ pub const ShapedLabel = struct {
     /// The size with no width to keep to, while it is known for this text.
     /// Narrowing the label does not change it.
     natural: ?Natural = null,
+    /// `buffer` holds `text_buf`, shaped with the fields above. Off while an
+    /// update is under way, so one that fails is done in full next time.
+    settled: bool = false,
+    /// What the last update changed, in hard lines of the buffer.
+    change: Change = .all,
+
+    pub const Change = union(enum) {
+        /// Every line may differ.
+        all,
+        /// Lines `[first, old_end)` became `[first, new_end)`. The others are
+        /// as they were, up to where they start.
+        lines: struct { first: usize, old_end: usize, new_end: usize },
+    };
 
     pub const Natural = struct {
         width: f32,
@@ -597,11 +610,9 @@ pub const ShapedLabel = struct {
 
     /// Everything but the width to keep to, and the alignment within it.
     fn contentMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
-        const same_fam = (!self.has_family and cfg.family == null) or
-            (self.has_family and cfg.family != null and std.mem.eql(u8, self.family_buf.items, cfg.family.?));
         const same_h = (self.max_height == null and cfg.max_height == null) or
             (self.max_height != null and cfg.max_height != null and self.max_height.? == cfg.max_height.?);
-        return !self.rich and cfg.spans.len == 0 and self.shape_count > 0 and same_h and
+        return !self.rich and cfg.spans.len == 0 and self.settled and same_h and
             self.faceMatches(cfg) and
             self.max_lines == cfg.max_lines and self.overflow == cfg.overflow and
             std.mem.eql(u8, self.text_buf.items, cfg.text) and
@@ -609,7 +620,12 @@ pub const ShapedLabel = struct {
             self.font_size == cfg.font_size and
             self.line_height == cfg.line_height and
             self.wrap == cfg.wrap and
-            same_fam;
+            self.familyMatches(cfg);
+    }
+
+    fn familyMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
+        return (!self.has_family and cfg.family == null) or
+            (self.has_family and cfg.family != null and std.mem.eql(u8, self.family_buf.items, cfg.family.?));
     }
 
     fn faceMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
@@ -652,6 +668,15 @@ pub const ShapedLabel = struct {
         defer attrs.deinit();
         const alignment: ?cozmic.Align = if (cfg.alignment) |a| sameTag(cozmic.Align, a) else null;
 
+        // The lines already shaped stay when only the text around them changed.
+        const keeps_lines = self.settled and !self.rich and cfg.spans.len == 0 and
+            self.alignment == cfg.alignment and self.faceMatches(cfg) and self.familyMatches(cfg) and
+            self.weight == cfg.weight and self.style == cfg.style and self.letter_spacing == cfg.letter_spacing;
+        const relaid = !self.settled or self.font_size != cfg.font_size or self.line_height != cfg.line_height or
+            self.wrap != cfg.wrap or self.max_width != cfg.max_width or self.max_height != cfg.max_height or
+            self.overflow != cfg.overflow or self.max_lines != cfg.max_lines;
+        self.settled = false;
+
         try self.buffer.setMetrics(cozmic.Metrics.new(cfg.font_size, cfg.line_height));
         self.buffer.setWrap(sameTag(cozmic.Wrap, cfg.wrap));
         self.buffer.setSize(cfg.max_width orelse 10_000.0, cfg.max_height);
@@ -659,7 +684,11 @@ pub const ShapedLabel = struct {
             .{ .end = .{ .lines = cfg.max_lines orelse 1 } }
         else
             .{ .none = {} });
-        if (cfg.spans.len == 0) {
+        self.change = .all;
+        if (keeps_lines) {
+            const change = try self.replaceLines(cfg.text, &attrs, alignment);
+            if (!relaid) self.change = change;
+        } else if (cfg.spans.len == 0) {
             try self.buffer.setText(cfg.text, &attrs, .advanced, alignment);
         } else {
             const spans = try self.allocator.alloc(cozmic.Buffer.RichSpan, cfg.spans.len);
@@ -718,7 +747,77 @@ pub const ShapedLabel = struct {
         self.line_count = lines;
         self.natural = if (cfg.max_width == null) .{ .width = max_w, .height = self.measured_height, .limit = null } else natural;
         self.shape_count += 1;
+        self.settled = true;
         return true;
+    }
+
+    /// Put `text` in the buffer in place of `text_buf`, keeping the lines both
+    /// have at the start and at the end with everything shaped for them.
+    fn replaceLines(self: *ShapedLabel, text: []const u8, attrs: *const cozmic.Attrs, alignment: ?cozmic.Align) !Change {
+        const old = self.text_buf.items;
+        const lines = &self.buffer.lines;
+        self.buffer.setScroll(.{});
+        // Makes the buffer look for lines without a layout.
+        self.buffer.dirty.scroll = true;
+        self.buffer.redraw = true;
+        const same_head = std.mem.findDiff(u8, old, text) orelse {
+            const all = lines.items.len;
+            return .{ .lines = .{ .first = all, .old_end = all, .new_end = all } };
+        };
+        const shortest = @min(old.len, text.len);
+        var same_tail: usize = 0;
+        while (same_tail < shortest - @min(same_head, shortest) and old[old.len - 1 - same_tail] == text[text.len - 1 - same_tail]) same_tail += 1;
+
+        // A line stays when the byte after its break is the same too, because
+        // that byte can belong to the break ("\r" and "\r\n").
+        var first: usize = 0;
+        var at: usize = 0;
+        while (first < lines.items.len) : (first += 1) {
+            const end = at + lineBytes(&lines.items[first]);
+            if (end >= same_head) break;
+            at = end;
+        }
+
+        // New lines until one starts where an old line did, with only text
+        // both have after it.
+        var made: std.ArrayList(cozmic.BufferLine) = .empty;
+        defer made.deinit(self.allocator);
+        errdefer for (made.items) |*l| l.deinit();
+        var old_end = first;
+        var old_at = at;
+        var it = cozmic.LineIter{ .string = text, .pos = at };
+        var last_ending: cozmic.LineEnding = .lf;
+        while (true) {
+            // A line without a break is the last one.
+            if (last_ending == .none) {
+                old_end = lines.items.len;
+                break;
+            }
+            const start = it.pos;
+            if (start + same_tail >= text.len) {
+                const want = old.len - (text.len - start);
+                while (old_end < lines.items.len and old_at < want) : (old_end += 1) old_at += lineBytes(&lines.items[old_end]);
+                if (old_at == want and old_end < lines.items.len) break;
+            }
+            // After a last break, and in an empty text, there is an empty line.
+            const next: cozmic.Line = it.next() orelse .{ .start = text.len, .end = text.len, .ending = .none };
+            last_ending = next.ending;
+            try made.ensureUnusedCapacity(self.allocator, 1);
+            var line = try cozmic.BufferLine.init(self.allocator, text[next.start..next.end], next.ending, attrs, .advanced);
+            _ = line.setAlign(alignment);
+            made.appendAssumeCapacity(line);
+        }
+
+        try lines.ensureUnusedCapacity(self.allocator, made.items.len);
+        for (lines.items[first..old_end]) |*l| l.deinit();
+        lines.replaceRangeAssumeCapacity(first, old_end - first, made.items);
+        const new_end = first + made.items.len;
+        made.clearRetainingCapacity();
+        return .{ .lines = .{ .first = first, .old_end = old_end, .new_end = new_end } };
+    }
+
+    fn lineBytes(line: *const cozmic.BufferLine) usize {
+        return line.textSlice().len + line.ending.asStr().len;
     }
 
     /// The width of the widest piece that never breaks over two lines: a word,
@@ -893,6 +992,25 @@ pub const ShapedLabel = struct {
         mount: scene.ids.MountId,
         frame_num: u64,
     ) !usize {
+        return self.emitLines(engine, snap, transform, clip, effect, origin_x, origin_y, color, mount, frame_num, null);
+    }
+
+    /// As `emitToSnapshot`, leaving out lines that are above `visible[0]` or
+    /// below `visible[1]` in the label's own coordinates.
+    pub fn emitLines(
+        self: *const ShapedLabel,
+        engine: *TextEngine,
+        snap: *scene.snapshot.SceneSnapshot,
+        transform: scene.ids.TransformId,
+        clip: scene.ids.ClipId,
+        effect: scene.ids.EffectId,
+        origin_x: f32,
+        origin_y: f32,
+        color: scene.color_space.LinearPremul,
+        mount: scene.ids.MountId,
+        frame_num: u64,
+        visible: ?[2]f32,
+    ) !usize {
         const scale: f32 = @floatCast(snap.scale_factor);
         var emitted: usize = 0;
         var it = self.buffer.layoutRuns();
@@ -900,6 +1018,11 @@ pub const ShapedLabel = struct {
         while (it.next()) |run| {
             if (remaining == 0) break;
             remaining -= 1;
+            // A line's glyphs may reach a little into the lines around it.
+            if (visible) |v| {
+                if (run.line_top + run.line_height * 2 < v[0]) continue;
+                if (run.line_top - run.line_height > v[1]) break;
+            }
             for (run.glyphs) |g| {
                 if (g.w <= 0 or g.glyph_id == 0) continue;
                 const pg = g.physical(origin_x * scale, (origin_y + run.line_y) * scale, scale);

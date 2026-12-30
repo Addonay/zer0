@@ -366,7 +366,7 @@ pub const TextField = struct {
         const prev = prevGraphemeBoundary(self.buffer.items, self.caret);
         try self.saveUndo();
         const remove_len = self.caret - prev;
-        for (0..remove_len) |_| _ = self.buffer.orderedRemove(prev);
+        self.buffer.replaceRangeAssumeCapacity(prev, remove_len, &.{});
         self.caret = prev;
         self.anchor = prev;
         self.revision += 1;
@@ -384,7 +384,7 @@ pub const TextField = struct {
         const next = nextGraphemeBoundary(self.buffer.items, self.caret);
         try self.saveUndo();
         const remove_len = next - self.caret;
-        for (0..remove_len) |_| _ = self.buffer.orderedRemove(self.caret);
+        self.buffer.replaceRangeAssumeCapacity(self.caret, remove_len, &.{});
         self.revision += 1;
         return true;
     }
@@ -394,7 +394,7 @@ pub const TextField = struct {
         const sel = self.selectionRange();
         try self.saveUndo();
         const count = sel.end - sel.start;
-        for (0..count) |_| _ = self.buffer.orderedRemove(sel.start);
+        self.buffer.replaceRangeAssumeCapacity(sel.start, count, &.{});
         self.caret = sel.start;
         self.anchor = sel.start;
         self.revision += 1;

@@ -564,3 +564,77 @@ test "selectable label: drag, double and triple click, Ctrl+C and the primary se
     try rt.handlePointer(.{ .kind = .up, .position = .init(b.origin.x + 5, b.origin.y + 5) });
     try std.testing.expect(rt.label_selection.isEmpty());
 }
+
+test "random edits keep the shaped lines and the line map equal to a cold start" {
+    const a = std.testing.allocator;
+    var fsys = (try renderer_mod.text_system.testFontSystem(a, std.testing.io)) orelse return error.SkipZigTest;
+    defer fsys.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rng = prng.random();
+    const pieces = [_][]const u8{
+        "a",          "word ",                                 "\n", "\r\n", "\r", "\n\r", "\n\n", "\t",
+        "שלום ",
+        "e\u{301}",
+        "日本語",
+        "two\nlines", "a long run of words that has to wrap ", "",   "x\n",
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    var warm = try renderer_mod.ShapedLabel.init(a, 14, 17.5);
+    defer warm.deinit();
+    var map: ui.text_area.Layout = .{};
+    defer map.deinit(a);
+    var in_place: usize = 0;
+    for (0..600) |round| {
+        // Replace a random stretch, cut at character boundaries.
+        var from = rng.uintAtMost(usize, text.items.len);
+        while (from > 0 and from < text.items.len and text.items[from] & 0xc0 == 0x80) from -= 1;
+        var to = @min(text.items.len, from + if (round % 50 == 49) text.items.len else rng.uintAtMost(usize, 12));
+        while (to < text.items.len and text.items[to] & 0xc0 == 0x80) to += 1;
+        const many = if (rng.uintLessThan(u8, 3) == 0) @as(usize, 0) else rng.uintAtMost(usize, 4);
+        try text.replaceRange(a, from, to - from, "");
+        for (0..many) |_| try text.insertSlice(a, from, pieces[rng.uintLessThan(usize, pieces.len)]);
+
+        const cfg: renderer_mod.text_system.LabelConfig = .{
+            .text = text.items,
+            .font_size = 14,
+            .line_height = 17.5,
+            .max_width = if (round % 40 < 20) 160 else 220,
+            .wrap = .word_or_glyph,
+            .family = "Test Sans",
+            .max_height = null,
+        };
+        const before = warm.shape_count;
+        if (!try warm.updateWith(&fsys, cfg)) continue;
+        try std.testing.expectEqual(before + 1, warm.shape_count);
+        switch (warm.change) {
+            .all => try map.fromBuffer(a, &warm.buffer, text.items, 17.5),
+            .lines => |c| {
+                in_place += 1;
+                try map.replaceLines(a, &warm.buffer, c.first, c.old_end, c.new_end);
+            },
+        }
+
+        var cold = try renderer_mod.ShapedLabel.init(a, 14, 17.5);
+        defer cold.deinit();
+        _ = try cold.updateWith(&fsys, cfg);
+        var cold_map: ui.text_area.Layout = .{};
+        defer cold_map.deinit(a);
+        try cold_map.fromBuffer(a, &cold.buffer, text.items, 17.5);
+
+        errdefer std.debug.print("round {d}, text {f}\n", .{ round, std.ascii.hexEscape(text.items, .lower) });
+        try std.testing.expectEqual(cold.buffer.lines.items.len, warm.buffer.lines.items.len);
+        for (cold.buffer.lines.items, warm.buffer.lines.items) |*c, *w| {
+            try std.testing.expectEqualStrings(c.textSlice(), w.textSlice());
+            try std.testing.expectEqual(c.ending, w.ending);
+        }
+        try std.testing.expectEqual(cold.measured_width, warm.measured_width);
+        try std.testing.expectEqual(cold.measured_height, warm.measured_height);
+        try std.testing.expectEqual(cold.line_count, warm.line_count);
+        try std.testing.expectEqualSlices(ui.text_area.Line, cold_map.lines.items, map.lines.items);
+        try std.testing.expectEqualSlices(ui.text_area.Stop, cold_map.stops.items, map.stops.items);
+        try std.testing.expectEqual(cold_map.height, map.height);
+        try std.testing.expectEqual(cold_map.width, map.width);
+    }
+    try std.testing.expect(in_place > 400);
+}

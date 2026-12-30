@@ -328,6 +328,7 @@ pub const LabelCache = struct {
     fn reuseOldest(self: *LabelCache) renderer_mod.ShapedLabel {
         var reused = self.free_labels.orderedRemove(0);
         reused.shape_count = 0;
+        reused.settled = false;
         reused.cached_quads_shape = 0;
         return reused;
     }
@@ -706,18 +707,19 @@ fn emitTextArea(
     const ox = entry.pad_x - entry.scroll_x;
     const oy = entry.pad_y - entry.scroll_y;
     const has_content = entry.display_buf.items.len > 0;
+    const visible: [2]f32 = .{ entry.scroll_y, entry.scroll_y + inner_rect.size.height };
     var rects: std.ArrayList(ui.text_area.Rect) = .empty;
     defer rects.deinit(ec.frame_arena);
     if (has_content and entry.field.hasSelection()) {
         const sel = entry.field.selectionRange();
-        try entry.layout.selectionRects(ec.frame_arena, entry.displayOffsetFor(sel.start), entry.displayOffsetFor(sel.end), &rects);
+        try entry.layout.visibleSelectionRects(ec.frame_arena, entry.displayOffsetFor(sel.start), entry.displayOffsetFor(sel.end), visible, &rects);
         for (rects.items) |r| {
             try snap.paint.emitSolidRect(tx, text_clip, eff_id, .init(ox + r.x, oy + r.y, r.width, r.height), encodeForTarget(palette.selection_bg, ec.target_is_srgb), mount);
         }
     }
     if (entry.shaped) |sh| {
         const txt_col = if (!hn.isEnabled()) palette.text_disabled else if (has_content) palette.text_primary else palette.text_muted;
-        _ = try sh.emitToSnapshot(ec.text, snap, tx, text_clip, eff_id, ox, oy, encodeForTarget(txt_col, ec.target_is_srgb), mount, ec.frame_num);
+        _ = try sh.emitLines(ec.text, snap, tx, text_clip, eff_id, ox, oy, encodeForTarget(txt_col, ec.target_is_srgb), mount, ec.frame_num, visible);
     }
     if (entry.field.composing and entry.display_preedit_end > entry.display_preedit_start) {
         rects.clearRetainingCapacity();
