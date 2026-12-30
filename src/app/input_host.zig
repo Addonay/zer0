@@ -120,6 +120,8 @@ pub const InputHost = struct {
     pointer_in_window: bool = false,
     /// `displayed_frame_seq` when the pointer last picked what it is over.
     picked_seq: u64 = 0,
+    /// What the last pick for a still pointer found; null once it moves.
+    picked: ?MountId = null,
     /// A pick made because content moved, not the pointer: no move handlers run.
     synthetic: bool = false,
     /// The left button is down (whoever took the press).
@@ -903,6 +905,18 @@ pub const InputHost = struct {
 
     // ---- picking again ----
 
+    /// Whether the frame just shown put something else under the still pointer.
+    /// The next frame picks it, so there has to be one, even when nothing else
+    /// changes. What the last pick found does not count again: it may not be
+    /// hoverable, and asking for frames over it would never end.
+    pub fn wantsRepick(self: *const InputHost, rt: anytype) bool {
+        if (!self.pointer_in_window or self.buttons_held != 0 or rt.displayed_snap == null) return false;
+        if (rt.host.input.captured.isValid() or rt.hasActiveDrag()) return false;
+        const under = rt.hoverTargetAt(self.pointer);
+        if (under.eql(rt.host.input.hovered)) return false;
+        return if (self.picked) |p| !p.eql(under) else true;
+    }
+
     /// When a new frame showed since the pointer last picked, and what is
     /// under the still pointer is not what is hovered, pick again: content
     /// that scrolled, moved or appeared under it hears the pointer arrive,
@@ -913,6 +927,7 @@ pub const InputHost = struct {
         self.picked_seq = rt.displayed_frame_seq;
         if (rt.host.input.captured.isValid() or rt.hasActiveDrag()) return;
         const under = rt.hoverTargetAt(self.pointer);
+        self.picked = under;
         const chain_top: MountId = if (self.hover_len > 0) self.hover_chain[0] else MountId.invalid();
         if (under.eql(rt.host.input.hovered) and (self.hover_len == 0 or rt.isDescendantOf(under, chain_top))) return;
         self.stats.repicks += 1;
@@ -931,7 +946,10 @@ pub const InputHost = struct {
         if (ev.kind != .wheel) {
             self.pointer = ev.position;
             if (ev.kind == .move or ev.kind == .down) self.pointer_in_window = ev.in_window;
-            if (!self.synthetic) self.picked_seq = rt.displayed_frame_seq;
+            if (!self.synthetic) {
+                self.picked_seq = rt.displayed_frame_seq;
+                self.picked = null;
+            }
             if (ev.button == ui.input_router.PointerButton.left) switch (ev.kind) {
                 .down => self.pressed = true,
                 .up, .cancel => self.pressed = false,

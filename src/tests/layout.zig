@@ -482,6 +482,8 @@ test "content scrolled or pushed under a still pointer is hovered without a move
 
     try h.rt.scrollMountTo(try h.find(.list), null, 60);
     try h.frame();
+    // An idle window would show no other frame, so this one asks for it.
+    try expect(h.rt.needs_paint);
     try h.frame();
     try expectEqual(@as(?u32, 2), h.app().entered);
     try expectEqual(@as(?u32, 0), h.app().left);
@@ -493,6 +495,14 @@ test "content scrolled or pushed under a still pointer is hovered without a move
     try h.frame();
     try expectEqual(@as(?u32, 1), h.app().entered);
     try expect(h.rt.input_host.stats.repicks >= 2);
+
+    // And it comes to rest, also with nothing hoverable under the pointer.
+    for (0..3) |_| try h.frame();
+    try expect(!h.rt.needs_paint);
+    try h.rt.scrollMountTo(try h.find(.list), null, 0);
+    for (0..4) |_| try h.frame();
+    try expectEqual(@as(?u32, 1), h.app().left);
+    try expect(!h.rt.needs_paint);
 }
 
 // ---- virtual list v2 ----

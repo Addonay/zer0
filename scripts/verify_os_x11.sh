@@ -275,6 +275,8 @@ ZER0_SCALE=2 "$PROBE" --backend x11 --ms 300 >"$TMP/env.log" 2>&1
 check "ZER0_SCALE overrides the scale" has "$TMP/env.log" "event resized 480x320 px 960x640 scale 2.00"
 
 # ---- Vulkan on the native handles (Mesa lavapipe) ------------------------------
+# The machine's own driver cannot present to Xvfb.
+for f in /usr/share/vulkan/icd.d/lvp_icd*.json; do [ -f "$f" ] && export VK_ICD_FILENAMES=$f VK_DRIVER_FILES=$f; done
 if vulkaninfo --summary 2>/dev/null | grep -q VK_KHR_xlib_surface; then
     "$PROBE" --backend x11 --ms 2000 --vulkan >"$TMP/vk.log" 2>&1
     check "Vulkan swapchain from nativeSurface" has "$TMP/vk.log" "vulkan swapchain opaque"

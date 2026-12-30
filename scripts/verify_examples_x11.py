@@ -37,7 +37,7 @@ def exercise(name, folder):
     exe = ROOT / "zig-out/bin" / ("zer0-" + name)
     proc = sp.Popen([exe], cwd=folder)
     try:
-        wid = xdo("search", "--sync", "--onlyvisible", "--class", "^zer0(-example)?$").splitlines()[-1]
+        wid = xdo("search", "--sync", "--onlyvisible", "--class", "^zer0(-[a-z-]+)?$").splitlines()[-1]
         xdo("windowfocus", "--sync", wid)
 
         def move(x, y):

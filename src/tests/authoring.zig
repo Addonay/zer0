@@ -760,15 +760,16 @@ test "a form shows each field's problem once touched and submits only when valid
 // ---- settings ----
 
 const Prefs = struct { theme: []const u8 = "dark", size: f32 = 14 };
-const settings_dir = ".zig-cache/tmp/zer0-settings-harness";
+/// Its own directory: several test runs may be going at once.
+const Place = struct { io: std.Io, dir: []const u8 };
 
 const Preferences = struct {
     pub const Action = union(enum) { bigger, light };
     prefs: app_mod.settings.Settings(Prefs),
     buf: [32]u8 = undefined,
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, io: std.Io) !Preferences {
-        return .{ .prefs = try .load(allocator, io, graph, "zer0-test", .{}, .{ .dir = settings_dir, .save_after_ms = 20 }) };
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, at: Place) !Preferences {
+        return .{ .prefs = try .load(allocator, at.io, graph, "zer0-test", .{}, .{ .dir = at.dir, .save_after_ms = 20 }) };
     }
     pub fn onStart(self: *Preferences, handle: app_mod.Ui(Action)) !void {
         self.prefs.autosave(handle);
@@ -795,10 +796,12 @@ const Preferences = struct {
 
 test "settings show in the view, save after a pause in the background, and load next time" {
     const io = std.testing.io;
-    std.Io.Dir.cwd().deleteTree(io, settings_dir) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, settings_dir) catch {};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [64]u8 = undefined;
+    const at: Place = .{ .io = io, .dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path}) };
     {
-        var h = try Harness(Preferences).initWith(std.testing.allocator, io, .init(300, 200), io);
+        var h = try Harness(Preferences).initWith(std.testing.allocator, io, .init(300, 200), at);
         defer h.deinit();
         try std.testing.expectEqualStrings("dark 14", try h.textOf(.size));
         try h.click(.bigger);
@@ -809,15 +812,15 @@ test "settings show in the view, save after a pause in the background, and load 
         try h.rt.handle_core.tasks.group.await(io);
         try h.frame();
         try std.testing.expect(!h.app().prefs.isDirty());
-        const text = try std.Io.Dir.cwd().readFileAlloc(io, settings_dir ++ "/settings.json", std.testing.allocator, .limited(4096));
+        const text = try tmp.dir.readFileAlloc(io, "settings.json", std.testing.allocator, .limited(4096));
         defer std.testing.allocator.free(text);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"light\"") != null);
         // The temporary file was renamed away.
-        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, settings_dir ++ "/settings.json.tmp", .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "settings.json.tmp", .{}));
         // A change still waiting when the window closes is written on the way out.
         try h.click(.bigger);
     }
-    var h = try Harness(Preferences).initWith(std.testing.allocator, io, .init(300, 200), io);
+    var h = try Harness(Preferences).initWith(std.testing.allocator, io, .init(300, 200), at);
     defer h.deinit();
     try std.testing.expectEqualStrings("light 17", try h.textOf(.size));
 }

@@ -1987,7 +1987,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.candidate_h = 0;
             self.displayed_frame_seq += 1;
             self.stats.displayed_promotions += 1;
-            self.needs_paint = self.looks.moving;
+            self.needs_paint = self.looks.moving or self.input_host.wantsRepick(self);
             self.updatePortalOverlayBoundsFromDisplayed();
         }
 

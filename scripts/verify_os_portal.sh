@@ -54,7 +54,22 @@ client() { # log, scenario, extra args...
 }
 start_bus() {
     rm -f "$DIR/bus" "$DIR/address"
-    dbus-daemon --session --address="$ADDR" --nofork --print-address >"$DIR/address" 2>"$DIR/daemon.log" &
+    # Not --session: that would start this machine's own portal and
+    # notification services on the test's bus.
+    cat >"$DIR/bus.conf" <<'CONF'
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+CONF
+    dbus-daemon --config-file="$DIR/bus.conf" --address="$ADDR" --nofork --print-address >"$DIR/address" 2>"$DIR/daemon.log" &
     BUS_PID=$!
     PIDS+=($BUS_PID)
     wait_for "$DIR/address" "unix:" 5

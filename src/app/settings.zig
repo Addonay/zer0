@@ -324,9 +324,13 @@ pub fn configDir(allocator: std.mem.Allocator, app_name: []const u8) ![]u8 {
 test "settings load defaults, merge a partial file, save atomically and reload" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const dir = ".zig-cache/tmp/zer0-settings-unit";
-    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    // Its own directory: several test runs may be going at once.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/settings", .{tmp.sub_path});
+    defer a.free(dir);
+    const file = try std.fmt.allocPrint(a, "{s}/settings.json", .{dir});
+    defer a.free(file);
     var g = reactive.Graph.init(a);
     defer g.deinit();
     const Prefs = struct { theme: []const u8 = "dark", size: f32 = 14, wrap: bool = true };
@@ -349,7 +353,7 @@ test "settings load defaults, merge a partial file, save atomically and reload" 
         try std.testing.expect(!s.isDirty());
     }
     // A file written by hand with a key missing and one unknown.
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/settings.json", .data = "{\"theme\":\"solar\",\"extra\":1}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "{\"theme\":\"solar\",\"extra\":1}" });
     {
         var s = try Settings(Prefs).load(a, io, &g, "unused", .{ .size = 11 }, .{ .dir = dir });
         defer s.deinit();
@@ -357,7 +361,7 @@ test "settings load defaults, merge a partial file, save atomically and reload" 
         try std.testing.expectEqual(@as(f32, 11), s.get().size);
         try std.testing.expect(!s.load_failed);
     }
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/settings.json", .data = "{not json" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "{not json" });
     {
         var s = try Settings(Prefs).load(a, io, &g, "unused", .{}, .{ .dir = dir });
         defer s.deinit();
