@@ -557,7 +557,13 @@ times in a row.
 
 Not before the code and API are done. Measure first, change one thing, measure
 again, and drop what gains nothing. Sections M2, M3 and M8 in part H have the
-details on frames, batching, layout, SIMD and benchmarks. New since then:
+details on frames, batching, layout, SIMD and benchmarks.
+
+Done so far (after v0.7.0, which is published): text areas, see
+`docs/benchmarks.md`. Left there: laying out only the visible lines when a text
+opens or its width changes.
+
+New since part H:
 
 1. **A profile flag** in the host: time per frame for events, build, layout, scene,
    upload and submit, with counts of layouts, nodes and batches. Everything else

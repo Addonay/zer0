@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+- Text areas: an edit reshapes only the lines it touches, and only the visible lines are painted. With
+  10,000 lines a key press takes 4 ms instead of 319, and a repaint 0.5 ms instead of 53.
+- Opening, resizing, deleting a selection and moving the caret in long texts.
+- `zig build bench-text` measures all of this; the results are in `docs/benchmarks.md`.
+
 ## 0.7.0
 
 ### Added
