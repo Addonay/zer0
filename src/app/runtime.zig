@@ -24,6 +24,8 @@ const scene_prep = @import("scene_prep.zig");
 const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
 const access_host = @import("access_host.zig");
+const inspector_host = @import("inspector_host.zig");
+const profile_mod = @import("profile.zig");
 const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 
@@ -168,6 +170,10 @@ pub fn UiRuntime(comptime App: type) type {
         opened_by_hover: bool = false,
         pending_reveal: ui.ids.MountId = ui.ids.MountId.invalid(),
         announcements: std.ArrayList(Announcement) = .empty,
+        /// The Ctrl+Shift+I overlay and the clock it can pause.
+        inspector: inspector_host.Inspector = .{},
+        /// Per-frame timings for `--profile`, owned by the window host.
+        profile: ?*profile_mod.Profile = null,
         staged_to_mount: std.AutoHashMapUnmanaged(u32, ui.ids.MountId) = .empty,
         reusable_to_remove: std.ArrayList(ActionKey) = .empty,
         reusable_sreads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
@@ -303,6 +309,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.opened_by_hover = false;
             self.pending_reveal = ui.ids.MountId.invalid();
             self.announcements = .empty;
+            self.inspector = .{};
+            self.profile = null;
             self.staged_to_mount = .empty;
             errdefer self.staged_to_mount.deinit(self.allocator);
             self.reusable_to_remove = .empty;
@@ -367,6 +375,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.reusable_to_remove.deinit(self.allocator);
             self.staged_to_mount.deinit(self.allocator);
             for (self.announcements.items) |an| self.allocator.free(an.text);
+            self.inspector.deinit(self.allocator);
             self.announcements.deinit(self.allocator);
             if (self.tip.label) |*l| l.deinit();
             for (self.toasts.items) |t| t.data.deinit(self.allocator);
@@ -426,7 +435,14 @@ pub fn UiRuntime(comptime App: type) type {
         /// Fire due timers, rebuild what changed and carry out the calls queued
         /// through `zer0.Ui`. The window host does this on every turn of its
         /// loop, also for a window that is not being drawn.
-        pub fn pump(self: *Self, now: core.time.Instant) !void {
+        pub fn pump(self: *Self, real_now: core.time.Instant) !void {
+            return self.pumpAt(self.inspector.mapInstant(real_now));
+        }
+
+        /// `pump` on the app's clock, which the inspector may hold.
+        fn pumpAt(self: *Self, now: core.time.Instant) !void {
+            const t = profile_mod.mark(self.profile);
+            defer profile_mod.add(self.profile, .build, t);
             try widgets_mod.advance(self, now);
             try self.flushDirtyScopes();
             try widgets_mod.runCommands(self);
@@ -435,8 +451,9 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         /// Nanoseconds until `pump` has something to do, null when it does not.
-        pub fn nextWake(self: *Self, now: core.time.Instant) ?u64 {
+        pub fn nextWake(self: *Self, real_now: core.time.Instant) ?u64 {
             if (self.handle_core.pending()) return 0;
+            const now = self.inspector.mapInstant(real_now);
             const timers = widgets_mod.nextWake(self, now.ns);
             const blink = self.caret_blink.nextWake(now.ns);
             if (timers == null) return blink;
@@ -1174,8 +1191,11 @@ pub fn UiRuntime(comptime App: type) type {
             if (@hasDecl(App, "consumeNeedsRebuild") and self.app.consumeNeedsRebuild()) {
                 self.needs_rebuild = true;
             }
+            const by_widgets = self.widgets.changed;
             if (self.widgets.changed) self.needs_rebuild = true;
             if (self.needs_rebuild or (self.scheduler.rootScopeMut() != null and self.scheduler.rootScopeMut().?.dirty)) {
+                const reason: inspector_host.RebuildReason = if (by_widgets) .widget_state else if (self.needs_rebuild) .app_request else .root_read;
+                self.inspector.noteRebuild(reason, self.host.tree.root_id, self.host.frame_number);
                 try self.rebuildAndCommit();
                 return;
             }
@@ -1188,6 +1208,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
             for (self.reusable_dirty_anchors.items) |anchor| {
                 if (!self.host.tree.isAlive(anchor)) continue;
+                self.inspector.noteRebuild(.scope_read, anchor, self.host.frame_number);
                 try self.rebuildChildScope(anchor);
             }
         }
@@ -2291,6 +2312,7 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
+            if (inspector_host.handleKey(self, ev)) return;
             if (ev.down) {
                 self.last_input_key = true;
                 if (self.tip.visible) {
@@ -2681,20 +2703,22 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn prepareFrame(
             self: *Self,
-            now: core.time.Instant,
-            dt_s: f64,
+            real_now: core.time.Instant,
+            real_dt_s: f64,
             scale_factor: f64,
             target_sig: renderer_mod.gpu_renderer.TargetSignature,
             viewport_w: u32,
             viewport_h: u32,
             clear_color: scene.color_space.LinearPremul,
         ) !renderer_mod.gpu_renderer.PreparedFrame {
+            const now = self.inspector.mapInstant(real_now);
+            const dt_s = self.inspector.mapDt(real_dt_s);
             const target_is_srgb_pre = scene_prep.isSrgbFormat(target_sig.color_format);
             if (self.last_target_is_srgb != target_is_srgb_pre) {
                 self.last_target_is_srgb = target_is_srgb_pre;
                 if (self.hasOpenOverlay()) self.needs_rebuild = true;
             }
-            try self.pump(now);
+            try self.pumpAt(now);
             widgets_mod.restoreKept(self);
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);
@@ -2714,6 +2738,8 @@ pub fn UiRuntime(comptime App: type) type {
 
             const root_dirty = if (self.host.tree.resolveConst(self.host.tree.root_id)) |r| r.dirtySet() else core.flags.DirtySet.empty;
             const needs_layout = root_dirty.contains(.measure) or root_dirty.contains(.layout) or self.host.layout.stats.layout_runs == 0;
+            const layout_t = profile_mod.mark(self.profile);
+            const layouts_before = self.host.layout.stats.layout_runs;
             if (needs_layout) {
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
                 self.scroll.invalidateExtents();
@@ -2725,6 +2751,8 @@ pub fn UiRuntime(comptime App: type) type {
                 }
                 widgets_mod.placeOverlays(self);
             }
+            profile_mod.add(self.profile, .layout, layout_t);
+            if (self.profile) |p| p.layouts += self.host.layout.stats.layout_runs - layouts_before;
             _ = self.host.exits.retireFinished(now);
             access_host.syncActiveDescendant(self);
             const needs_a11y = !self.host.a11y.has_published or
@@ -2755,6 +2783,7 @@ pub fn UiRuntime(comptime App: type) type {
             try text_select.refresh(self);
             if (try self.fields.reflowMultiline(&self.text, &self.host.tree, self.primary_family)) self.labels.text_reshapes += 1;
 
+            const scene_t = profile_mod.mark(self.profile);
             var snap: scene.snapshot.SceneSnapshot = if (self.recycle_snap) |rec| blk: {
                 self.recycle_snap = null;
                 var reused = rec;
@@ -2828,6 +2857,7 @@ pub fn UiRuntime(comptime App: type) type {
                 try renderer_mod.frame_driver.applyMotionToSnapshot(&self.motions, &snap);
             }
             try self.motion_host.endFrame(&self.host.tree, &snap, &self.looks);
+            try inspector_host.paint(self, &ec, &snap);
 
             if (self.candidate_snap) |*old| {
                 old.deinit();
@@ -2839,8 +2869,10 @@ pub fn UiRuntime(comptime App: type) type {
             self.candidate_w = viewport_w;
             self.candidate_h = viewport_h;
             errdefer self.discardCandidate();
+            profile_mod.add(self.profile, .scene, scene_t);
 
-            return self.renderer.prepareSnapshot(
+            const upload_t = profile_mod.mark(self.profile);
+            const prepared = try self.renderer.prepareSnapshot(
                 &self.candidate_snap.?,
                 target_sig,
                 viewport_w,
@@ -2848,6 +2880,9 @@ pub fn UiRuntime(comptime App: type) type {
                 scene_prep.encodeForTarget(clear_color, target_is_srgb),
                 self.combinedTextureResolver(),
             );
+            profile_mod.add(self.profile, .upload, upload_t);
+            if (self.profile) |p| p.batches += prepared.packets.len;
+            return prepared;
         }
 
         pub fn renderOffscreen(

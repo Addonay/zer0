@@ -12,6 +12,7 @@ const vk = @import("gpu").vulkan;
 const runtime_mod = @import("runtime.zig");
 const access_host = @import("access_host.zig");
 const device_host = @import("device_host.zig");
+const profile_mod = @import("profile.zig");
 const platform = @import("platform.zig");
 const services = @import("services.zig");
 const printTrace = platform.printTrace;
@@ -200,6 +201,9 @@ pub fn WindowHost(comptime App: type) type {
         services_bridge: services.OsBridge,
         a11y_arena: std.heap.ArenaAllocator,
         a11y_stamp: ?u64 = null,
+        /// `--profile`: the runtime adds its phases, the host events,
+        /// upload and submit, and prints a line per presented frame.
+        profile: ?profile_mod.Profile = null,
         physical: os.PixelSize,
         /// The compositor paces us with frame callbacks (Wayland), so frames
         /// are drawn on `.frame` and the swapchain may use mailbox.
@@ -273,6 +277,10 @@ pub fn WindowHost(comptime App: type) type {
             const runtime = try RuntimeT.createWith(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx);
             self.runtime = runtime;
             errdefer runtime.destroy();
+            if (options.profile) {
+                self.profile = profile_mod.Profile.init(io);
+                runtime.profile = &self.profile.?;
+            }
             if (options.system_fallback) _ = try runtime.text.loadSystemFonts(io);
             runtime.fields.set_clip_ctx = &self.clip_bridge;
             runtime.fields.set_clip_fn = ClipboardBridge.setText;
@@ -364,6 +372,8 @@ pub fn WindowHost(comptime App: type) type {
             const runtime = self.runtime;
             const window = handle.window;
             if (@hasDecl(App, "onNativeEvent")) try runtime.app.onNativeEvent(window, event);
+            const events_t = profile_mod.mark(runtime.profile);
+            defer profile_mod.add(runtime.profile, .events, events_t);
             try self.dispatch(event);
             if (handle.closing) return;
             if (runtime.ime_state_changed or (self.ime_enabled and runtime.ime_area_dirty)) {
@@ -680,7 +690,10 @@ pub fn WindowHost(comptime App: type) type {
                             return 0;
                         }
                     }
+                    const upload_t = profile_mod.mark(runtime.profile);
                     runtime.text.syncAtlasToGpu();
+                    profile_mod.add(runtime.profile, .upload, upload_t);
+                    const submit_t = profile_mod.mark(runtime.profile);
                     const draws_before = runtime.renderer.stats.draws_emitted;
                     runtime.renderer.executePass(prep, .{ .swapchain = sc }, true);
                     self.surface.present() catch |err| {
@@ -693,6 +706,12 @@ pub fn WindowHost(comptime App: type) type {
                     runtime.stats.draws_emitted += (runtime.renderer.stats.draws_emitted - draws_before);
                     runtime.stats.atlas_uploads = runtime.text.atlas_uploads;
                     runtime.stats.frames_presented += 1;
+                    if (self.profile) |*p| {
+                        p.add(.submit, submit_t);
+                        var buf: [512]u8 = undefined;
+                        var w = std.Io.File.stderr().writer(io, &buf);
+                        p.finish(&w.interface, runtime.stats.frames_presented, runtime.host.tree.memoryStats().live_nodes);
+                    }
                     if (self.options.lose_device_after == runtime.stats.frames_presented) self.dev.notifyLost(-4);
                     // Promote candidate -> displayed_snap ONLY after a successful present.
                     runtime.promoteCandidate();
