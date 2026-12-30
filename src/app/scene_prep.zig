@@ -781,11 +781,8 @@ pub fn emitTree(
     return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, paletteFor(ec, mount));
 }
 
-/// Draw a glyph as round-ended strokes.
-///
-/// The renderer draws a rounded rectangle under rotation as its upright
-/// bounding box, so slanted strokes are laid down as a row of overlapping
-/// dots instead of one rotated bar.
+/// Draw a glyph as round-ended strokes. A slanted stroke is one rounded bar
+/// in its own rotated frame; the renderer draws it with its real corners.
 pub fn emitGlyph(
     snap: *scene.snapshot.SceneSnapshot,
     g: ui.widget.Glyph,
@@ -816,14 +813,11 @@ pub fn emitGlyph(
             try snap.paint.emitRoundedRect(tx, clip, eff, .{ .rect = r, .radii = round }, c, mount);
             continue;
         }
-        // Close enough together that the row reads as one smooth bar.
         const len = @sqrt(dx * dx + dy * dy);
-        const steps: usize = @intFromFloat(@ceil(len / (w * 0.3)));
-        for (0..steps + 1) |k| {
-            const t = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(steps));
-            const r = scene.geometry.Rect.init(x0 + dx * t - w * 0.5, y0 + dy * t - w * 0.5, w, w);
-            try snap.paint.emitRoundedRect(tx, clip, eff, .{ .rect = r, .radii = round }, c, mount);
-        }
+        const ang = std.math.atan2(@as(f64, dy), @as(f64, dx));
+        const stx = try snap.transforms.add(tx, scene.geometry.Mat4.translation(x0, y0, 0).mul(scene.geometry.Mat4.rotationZ(ang)));
+        const r = scene.geometry.Rect.init(-w * 0.5, -w * 0.5, len + w, w);
+        try snap.paint.emitRoundedRect(stx, clip, eff, .{ .rect = r, .radii = round }, c, mount);
     }
 }
 

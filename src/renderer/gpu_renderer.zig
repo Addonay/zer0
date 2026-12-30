@@ -730,6 +730,103 @@ pub const GpuRenderer = struct {
         return first;
     }
 
+    /// Where one op's quad lands. Axis-aligned transforms draw straight in
+    /// window pixels as before; anything rotated, sheared or projected draws
+    /// the op's own local rectangle through the transform and hands the
+    /// shaders local coordinates, so corners, borders and shadows keep their
+    /// shape instead of filling the upright bounding box.
+    const Placement = struct {
+        world: scene.geometry.Mat4,
+        scale: f32,
+        aligned: bool,
+        world_px: scene.geometry.Rect,
+        local: scene.geometry.Rect,
+        /// Device pixels per local unit in the frame the SDF is measured in.
+        unit: f32,
+
+        fn init(world: scene.geometry.Mat4, scale: f32, world_px: scene.geometry.Rect, local: scene.geometry.Rect) Placement {
+            const aligned = world.isAxisAligned2D();
+            return .{
+                .world = world,
+                .scale = scale,
+                .aligned = aligned,
+                .world_px = world_px,
+                .local = local,
+                .unit = if (aligned) scale else localUnit(world, local, scale),
+            };
+        }
+
+        /// The SDF box `(centre_x, centre_y, half_w, half_h)` in shader units.
+        fn box(self: Placement) scene.geometry.Rect {
+            if (self.aligned) return self.world_px;
+            const u = self.unit;
+            return scene.geometry.Rect.init(self.local.origin.x * u, self.local.origin.y * u, self.local.size.width * u, self.local.size.height * u);
+        }
+
+        fn sdfRect(self: Placement) [4]f32 {
+            const b = self.box();
+            return .{ b.origin.x + b.size.width * 0.5, b.origin.y + b.size.height * 0.5, b.size.width * 0.5, b.size.height * 0.5 };
+        }
+    };
+
+    /// Pixels per local unit at the centre of `local` under `world`: the
+    /// square root of the Jacobian's determinant, so antialiasing widths and
+    /// blur radii stay about one device pixel wide under rotation, scale and
+    /// moderate perspective.
+    fn localUnit(world: scene.geometry.Mat4, local: scene.geometry.Rect, scale: f32) f32 {
+        const cx: f64 = local.origin.x + local.size.width * 0.5;
+        const cy: f64 = local.origin.y + local.size.height * 0.5;
+        const c = world.projectPoint2D(cx, cy) orelse return scale;
+        const px = world.projectPoint2D(cx + 1, cy) orelse return scale;
+        const py = world.projectPoint2D(cx, cy + 1) orelse return scale;
+        const det = (px.x - c.x) * (py.y - c.y) - (px.y - c.y) * (py.x - c.x);
+        const u: f32 = @floatCast(@sqrt(@abs(det)));
+        return if (std.math.isFinite(u) and u > 1e-4) u * scale else scale;
+    }
+
+    /// Emit an op's quad, grown by `grow_px` device pixels on every side (a
+    /// shadow's halo). Returns null when part of the quad falls behind the
+    /// viewer, which culls the op rather than drawing a torn shape.
+    fn placeQuad(
+        self: *GpuRenderer,
+        pl: Placement,
+        grow_px: f32,
+        uv: scene.geometry.Rect,
+        color: scene.color_space.LinearPremul,
+        params: [4]f32,
+    ) !?u32 {
+        if (pl.aligned) {
+            const r = pl.world_px;
+            return try self.appendQuad(scene.geometry.Rect.init(r.origin.x - grow_px, r.origin.y - grow_px, r.size.width + grow_px * 2, r.size.height + grow_px * 2), uv, color, params, pl.sdfRect());
+        }
+        const g = grow_px / pl.unit;
+        const l = pl.local;
+        const first = try self.appendQuad(scene.geometry.Rect.init(l.origin.x - g, l.origin.y - g, l.size.width + g * 2, l.size.height + g * 2), uv, color, params, pl.sdfRect());
+        for (self.vertices.items[first..]) |*v| {
+            const lx = v.pos[0];
+            const ly = v.pos[1];
+            const p = pl.world.projectPoint2D(lx, ly) orelse {
+                self.vertices.shrinkRetainingCapacity(first);
+                return null;
+            };
+            v.pos = .{ @floatCast(p.x * pl.scale), @floatCast(p.y * pl.scale) };
+            v.local = .{ lx * pl.unit, ly * pl.unit, @floatCast(p.w), 1 };
+        }
+        return first;
+    }
+
+    /// A quad that samples the window behind it: its texture coordinates are
+    /// screen positions, which stay linear on screen, so it skips the
+    /// perspective divisor and keeps only the local frame for its corners.
+    fn placeScreenQuad(self: *GpuRenderer, pl: Placement, uv: scene.geometry.Rect, vp_w: f32, vp_h: f32, radii: [4]f32) !?u32 {
+        const first = (try self.placeQuad(pl, 0, uv, .white_opaque, radii)) orelse return null;
+        if (!pl.aligned) for (self.vertices.items[first..]) |*v| {
+            v.uv = .{ v.pos[0] / vp_w, v.pos[1] / vp_h };
+            v.local[2] = 1;
+        };
+        return first;
+    }
+
     fn clipToScissor(logical_clip: scene.geometry.Rect, scale: f32, vp_w: u32, vp_h: u32) ?gpu.Rect {
         const fx0 = @max(0.0, @floor(logical_clip.origin.x * scale));
         const fy0 = @max(0.0, @floor(logical_clip.origin.y * scale));
@@ -1170,13 +1267,10 @@ pub const GpuRenderer = struct {
                 continue;
             }
 
-            const cx = world_px.origin.x + world_px.size.width * 0.5;
-            const cy = world_px.origin.y + world_px.size.height * 0.5;
-            const hw = world_px.size.width * 0.5;
-            const hh = world_px.size.height * 0.5;
-
-            const corners = op.radii.normalizeFor(world_px.size.width / scale, world_px.size.height / scale);
-            const radii = [4]f32{ corners.tl * scale, corners.tr * scale, corners.br * scale, corners.bl * scale };
+            const pl = Placement.init(tw.world, scale, world_px, op.local_bounds);
+            const sdf_box = pl.box();
+            const corners = op.radii.normalizeFor(sdf_box.size.width / pl.unit, sdf_box.size.height / pl.unit);
+            const radii = [4]f32{ corners.tl * pl.unit, corners.tr * pl.unit, corners.br * pl.unit, corners.bl * pl.unit };
             switch (op.kind) {
                 .rect => {
                     const pipe = if (cached_pipe_shader == self.sh_solid and cached_pipe_blend == op.blend_mode and
@@ -1192,17 +1286,9 @@ pub const GpuRenderer = struct {
                         cached_pipe = p;
                         break :blk p;
                     };
-                    // The projected bounding box is conservative for culling. Rotated
-                    // and sheared solid fills need their actual corners for rasterization.
-                    const first = if (tw.world.isAxisAligned2D())
-                        try self.appendQuad(world_px, op.source_uv, op.color, .{ 0, 0, 0, 0 }, .{ cx, cy, hw, hh })
-                    else blk: {
-                        const start = try self.appendQuad(op.local_bounds, op.source_uv, op.color, .{ 0, 0, 0, 0 }, .{ cx, cy, hw, hh });
-                        for (self.vertices.items[start..]) |*v| {
-                            const pos = tw.world.projectPoint2D(v.pos[0], v.pos[1]) orelse return error.UnsupportedProjection;
-                            v.pos = .{ @floatCast(pos.x * scale), @floatCast(pos.y * scale) };
-                        }
-                        break :blk start;
+                    const first = (try self.placeQuad(pl, 0, op.source_uv, op.color, .{ 0, 0, 0, 0 })) orelse {
+                        culled += 1;
+                        continue;
                     };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
@@ -1233,12 +1319,12 @@ pub const GpuRenderer = struct {
                     switch (blur_res) {
                         .textured => |bind| {
                             const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, op.blend_mode, .ui_quad);
-                            const first = try self.appendQuad(world_px, uv, .white_opaque, radii, .{ cx, cy, hw, hh });
+                            const first = try self.placeScreenQuad(pl, uv, vp_w_f, vp_h_f, radii) orelse continue;
                             try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                         },
                         .vertical => |v| {
                             const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_blur, active_pb.target_sig, op.blend_mode, .ui_quad);
-                            const first = try self.appendQuad(world_px, uv, .white_opaque, radii, .{ cx, cy, hw, hh });
+                            const first = try self.placeScreenQuad(pl, uv, vp_w_f, vp_h_f, radii) orelse continue;
                             try active_pb.packets.append(self.allocator, .{
                                 .blur = v.kernel,
                                 .pipeline = pipe,
@@ -1252,7 +1338,7 @@ pub const GpuRenderer = struct {
                     }
                     if (effect.op == .glass) {
                         const glass_pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, .source_over, .ui_quad);
-                        const tint = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 1, 0, 0), effect.op.glass.tint, radii, .{ cx, cy, hw, hh });
+                        const tint = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 1, 0, 0), effect.op.glass.tint, radii)) orelse continue;
                         try self.pushOrMergePacket(&active_pb.packets, glass_pipe, scissor, op.clip, clip_ubo, tint, 6, null);
                     }
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
@@ -1304,7 +1390,10 @@ pub const GpuRenderer = struct {
                     }
                     data[10] = .{ mode, 0, 0, 0 };
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_gradient, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const first = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 0, 1, 1), op.color, radii, .{ cx, cy, hw, hh });
+                    const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 0, 1, 1), op.color, radii)) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     for (self.vertices.items[first..]) |*vertex| {
                         const uv = vertex.uv;
                         switch (fill) {
@@ -1339,7 +1428,10 @@ pub const GpuRenderer = struct {
                         cached_pipe = p;
                         break :blk p;
                     };
-                    const first = try self.appendQuad(world_px, scene.geometry.Rect.init(0, 1, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
+                    const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(0, 1, 0, 0), op.color, radii)) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
@@ -1357,15 +1449,21 @@ pub const GpuRenderer = struct {
                         cached_pipe = p;
                         break :blk p;
                     };
-                    const bw = op.border_width * scale;
-                    const first = try self.appendQuad(world_px, scene.geometry.Rect.init(bw, 2, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
+                    const bw = op.border_width * pl.unit;
+                    const first = (try self.placeQuad(pl, 0, scene.geometry.Rect.init(bw, 2, 0, 0), op.color, radii)) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
                 .shadow => {
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_shape, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const sigma: f32 = @floatCast(@max(op.blur_sigma, 0.5) * snap.scale_factor);
-                    const first = try self.appendQuad(draw_rect_px, scene.geometry.Rect.init(sigma, 3, 0, 0), op.color, radii, .{ cx, cy, hw, hh });
+                    const sigma: f32 = @as(f32, @floatCast(@max(op.blur_sigma, 0.5))) * pl.unit;
+                    const first = (try self.placeQuad(pl, @ceil(3.0 * sigma), scene.geometry.Rect.init(sigma, 3, 0, 0), op.color, radii)) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, draw_rect_px);
                 },
@@ -1381,7 +1479,10 @@ pub const GpuRenderer = struct {
                         continue;
                     };
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_textured, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const first = try self.appendQuad(world_px, op.source_uv, op.color, radii, .{ cx, cy, hw, hh });
+                    const first = (try self.placeQuad(pl, 0, op.source_uv, op.color, radii)) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
@@ -1410,8 +1511,14 @@ pub const GpuRenderer = struct {
                         break :blk p;
                     };
                     const is_srgb = active_pb.target_sig.color_format == .srgb8a8 or active_pb.target_sig.color_format == .sbgr8a8;
-                    const snapped_px = scene.geometry.Rect.init(@round(world_px.origin.x), @round(world_px.origin.y), world_px.size.width, world_px.size.height);
-                    const first = try self.appendQuad(snapped_px, op.source_uv, op.color, .{ if (is_srgb) 1.0 else 0.0, 0, 0, 5 }, .{ cx, cy, hw, hh });
+                    // Upright glyphs snap to the pixel grid for crisp stems; a
+                    // turned run follows its transform exactly.
+                    var glyph_pl = pl;
+                    if (pl.aligned) glyph_pl.world_px = scene.geometry.Rect.init(@round(world_px.origin.x), @round(world_px.origin.y), world_px.size.width, world_px.size.height);
+                    const first = (try self.placeQuad(glyph_pl, 0, op.source_uv, op.color, .{ if (is_srgb) 1.0 else 0.0, 0, 0, 5 })) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, bind);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },
@@ -1419,7 +1526,10 @@ pub const GpuRenderer = struct {
                     if (self.custom_materials) |resolver| {
                         if (try resolver.resolve(resolver.ctx, op, active_pb.target_sig)) |custom| {
                             if (custom.views.len > gpu.max_views or custom.samplers.len > gpu.max_samplers or custom.uniforms.len > 6 or custom.pipeline == .invalid) return error.InvalidMaterial;
-                            const first = try self.appendQuad(world_px, op.source_uv, op.color, radii, .{ cx, cy, hw, hh });
+                            const first = (try self.placeQuad(pl, 0, op.source_uv, op.color, radii)) orelse {
+                                culled += 1;
+                                continue;
+                            };
                             try active_pb.packets.append(self.allocator, .{
                                 .pipeline = custom.pipeline,
                                 .custom = custom,
@@ -1444,8 +1554,11 @@ pub const GpuRenderer = struct {
                         continue;
                     };
                     const pipe = try self.cache.getOrCreatePipeline(self.dev, self.sh_foil, active_pb.target_sig, op.blend_mode, .ui_quad);
-                    const r = op.radii.maxRadius() * scale;
-                    const first = try self.appendQuad(world_px, op.source_uv, op.color, .{ r, 0, 0, 6 }, .{ cx, cy, hw, hh });
+                    const r = op.radii.maxRadius() * pl.unit;
+                    const first = (try self.placeQuad(pl, 0, op.source_uv, op.color, .{ r, 0, 0, 6 })) orelse {
+                        culled += 1;
+                        continue;
+                    };
                     try self.pushPacketWithMaterial(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, fparams, first, 6, null);
                     expandGroupBounds(self.group_stack_scratch.items, world_px);
                 },

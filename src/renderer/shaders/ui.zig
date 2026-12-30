@@ -151,11 +151,13 @@ const ui_quad_vert_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 2 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 3 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 4 } });
+    const in_local = @extern(*addrspace(.input) const Vec4, .{ .name = "inLocal", .decoration = .{ .location = 5 } });
 
     const out_uv = @extern(*addrspace(.output) Vec2, .{ .name = "outUv", .decoration = .{ .location = 0 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 1 } });
     const out_params = @extern(*addrspace(.output) Vec4, .{ .name = "outParams", .decoration = .{ .location = 2 } });
     const out_rect = @extern(*addrspace(.output) Vec4, .{ .name = "outRect", .decoration = .{ .location = 3 } });
+    const out_local = @extern(*addrspace(.output) Vec2, .{ .name = "outLocal", .decoration = .{ .location = 4 } });
 
     fn main() callconv(.spirv_vertex) void {
         const pos = in_pos.*;
@@ -165,7 +167,13 @@ const ui_quad_vert_stage = struct {
         const nx = ux * 2.0 - 1.0;
         // Vulkan backend flips viewport height negative, so NDC y=+1 is top edge.
         const ny = 1.0 - uy * 2.0;
-        std.spirv.position_out.* = .{ nx, ny, 0.0, 1.0 };
+        // Multiplying through by w leaves the position where it was but makes
+        // every varying interpolate in the quad's own plane, which is what a
+        // tilted card needs for its corners and texture.
+        const loc = in_local.*;
+        const w = if (loc[2] > 0.0) loc[2] else 1.0;
+        std.spirv.position_out.* = .{ nx * w, ny * w, 0.0, w };
+        out_local.* = if (loc[3] > 0.5) Vec2{ loc[0], loc[1] } else pos;
         out_uv.* = in_uv.*;
         out_col.* = in_col.*;
         out_params.* = in_params.*;
@@ -205,6 +213,7 @@ const ui_gradient_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
@@ -228,8 +237,7 @@ const ui_gradient_frag_stage = struct {
         const mesh = mix4(top, bottom, uv[1]);
         const grad_col = if (mode > 1.5) mesh else result;
 
-        const fc = std.spirv.frag_coord;
-        const xy = Vec2{ fc[0], fc[1] };
+        const xy = in_local.*;
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
@@ -246,11 +254,11 @@ const ui_shape_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
-        const fc = std.spirv.frag_coord;
-        const fxy = Vec2{ fc[0], fc[1] };
+        const fxy = in_local.*;
         const rloc = in_rect.*;
         const radius = cornerRadius(fxy, rloc, in_params.*);
         const style = in_uv.*;
@@ -290,12 +298,12 @@ const ui_textured_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
         const texel = sampleSeparate2D(tex, smp, in_uv.*);
-        const fc = std.spirv.frag_coord;
-        const xy = Vec2{ fc[0], fc[1] };
+        const xy = in_local.*;
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
@@ -361,6 +369,7 @@ const ui_blur_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
@@ -378,8 +387,7 @@ const ui_blur_frag_stage = struct {
             sum += (s_pos + s_neg) * @as(Vec4, @splat(weights[i]));
         }
         const tinted = sum * in_col.*;
-        const fc = std.spirv.frag_coord;
-        const xy = Vec2{ fc[0], fc[1] };
+        const xy = in_local.*;
         const rect = in_rect.*;
         const r = cornerRadius(xy, rect, in_params.*);
         const cov = roundedRectCov(xy, rect, r);
@@ -433,11 +441,11 @@ const ui_foil_frag_stage = struct {
     const in_col = @extern(*addrspace(.input) const Vec4, .{ .name = "inCol", .decoration = .{ .location = 1 } });
     const in_params = @extern(*addrspace(.input) const Vec4, .{ .name = "inParams", .decoration = .{ .location = 2 } });
     const in_rect = @extern(*addrspace(.input) const Vec4, .{ .name = "inRect", .decoration = .{ .location = 3 } });
+    const in_local = @extern(*addrspace(.input) const Vec2, .{ .name = "inLocal", .decoration = .{ .location = 4 } });
     const out_col = @extern(*addrspace(.output) Vec4, .{ .name = "outCol", .decoration = .{ .location = 0 } });
 
     fn main() callconv(.{ .spirv_fragment = .{} }) void {
-        const fc = std.spirv.frag_coord;
-        const fxy = Vec2{ fc[0], fc[1] };
+        const fxy = in_local.*;
         const uv = in_uv.*;
         const col = in_col.*;
         const radius = in_params.*[0];

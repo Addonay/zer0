@@ -15,11 +15,11 @@ const gpu = @import("gpu");
 
 const golden_dir = "src/tests/goldens/";
 
-const Gpu = struct {
+pub const Gpu = struct {
     ctx: gpu.vulkan.Context,
     dev: *gpu.Device,
 
-    fn init(allocator: std.mem.Allocator) !Gpu {
+    pub fn init(allocator: std.mem.Allocator) !Gpu {
         var ctx = gpu.vulkan.Context.init(.headless, .any) catch return error.SkipZigTest;
         errdefer ctx.deinit();
         const dev = try allocator.create(gpu.Device);
@@ -28,7 +28,7 @@ const Gpu = struct {
         return .{ .ctx = ctx, .dev = dev };
     }
 
-    fn deinit(self: *Gpu, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Gpu, allocator: std.mem.Allocator) void {
         self.ctx.wait_idle();
         self.dev.deinit();
         allocator.destroy(self.dev);
@@ -36,7 +36,7 @@ const Gpu = struct {
     }
 };
 
-fn expectGolden(h: anytype, name: []const u8) !void {
+pub fn expectGolden(h: anytype, name: []const u8) !void {
     const a = std.testing.allocator;
     var img = try h.capture(a);
     defer img.deinit(a);
@@ -169,3 +169,7 @@ test "golden: a table" {
     try expectGolden(&h, "table");
 }
 
+
+test {
+    _ = @import("drawing_goldens.zig");
+}
