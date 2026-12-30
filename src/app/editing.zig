@@ -377,6 +377,8 @@ pub const FieldRegistry = struct {
                 if (np.label_text.isValid()) {
                     if (tree.texts.get(np.label_text)) |init_txt| {
                         try entry.field.setText(init_txt);
+                        // A text area opens at its beginning, a line of text at its end.
+                        if (multi) entry.field.moveTo(0, .downstream, false);
                     }
                 }
                 entry.initialized_from_mount = true;
@@ -820,6 +822,11 @@ pub const FieldRegistry = struct {
         const font_size = asked_size * self.text_scale;
         const entry = try self.ensureField(tree, mount);
         const disp = try entry.ensureDisplayText(self.allocator);
+        // Before its first layout a text area has no width to wrap at. It is
+        // shaped once it has one, see `reflowMultiline`.
+        if (entry.field.multiline and entry.shaped == null) {
+            if (tree.resolveConst(mount)) |hn| if (hn.rect.size.width <= 0) return false;
+        }
         if (entry.shaped == null) {
             entry.shaped = try renderer_mod.ShapedLabel.init(self.allocator, font_size, font_size * 1.25);
         }

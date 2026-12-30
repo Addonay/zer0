@@ -337,6 +337,18 @@ pub const LabelCache = struct {
         return self.entries.getPtr(mount);
     }
 
+    /// Keep a shaped label for the next one that needs the same, or its memory.
+    fn retire(self: *LabelCache, label: renderer_mod.ShapedLabel) void {
+        if (self.free_labels.items.len >= 64) {
+            var evicted = self.free_labels.orderedRemove(0);
+            evicted.deinit();
+        }
+        self.free_labels.append(self.allocator, label) catch {
+            var dropped = label;
+            dropped.deinit();
+        };
+    }
+
     pub fn pruneDead(self: *LabelCache, tree: *const ui.tree.MountTree) void {
         if (self.last_prune_version == tree.version) return;
         self.dead.clearRetainingCapacity();
@@ -348,14 +360,7 @@ pub const LabelCache = struct {
         }
         for (self.dead.items) |mid| {
             if (self.entries.fetchRemove(mid)) |kv| {
-                var cl = kv.value;
-                if (self.free_labels.items.len >= 64) {
-                    var evicted = self.free_labels.orderedRemove(0);
-                    evicted.deinit();
-                }
-                self.free_labels.append(self.allocator, cl.label) catch {
-                    cl.label.deinit();
-                };
+                self.retire(kv.value.label);
             }
         }
         self.last_prune_version = tree.version;
@@ -520,6 +525,39 @@ pub const LabelCache = struct {
             @max(@ceil(gop.value_ptr.label.measured_width) + 2.0, 4.0),
             @max(@ceil(gop.value_ptr.label.measured_height), 16.0),
         );
+    }
+
+    /// The size of a label with no width to keep to. The label itself stays as
+    /// it is shaped, for the width it has on screen.
+    pub fn naturalSize(
+        self: *LabelCache,
+        text_engine: *renderer_mod.TextEngine,
+        tree: *const ui.tree.MountTree,
+        mount: ui.ids.MountId,
+        default_family: ?[]const u8,
+    ) core.geometry.Size {
+        const entry = self.entries.getPtr(mount) orelse return core.geometry.Size.zero;
+        const limit: ?f32 = if (tree.propOf(mount, .max_width)) |p| switch (p.length) {
+            .px, .dp => |v| if (v > 0) v else null,
+            else => null,
+        } else null;
+        const known = if (entry.label.natural) |n| std.meta.eql(n.limit, limit) else false;
+        if (!known) {
+            var tmp_buf: [64]u8 = undefined;
+            const txt = readMountText(tree, mount, &tmp_buf) orelse return core.geometry.Size.zero;
+            var cfg = labelConfigForMount(tree, mount, txt, default_family, limit, limit);
+            cfg.max_width = limit;
+            cfg.alignment = null;
+            self.scaleText(&cfg);
+            self.applyRich(tree, mount, &cfg) catch return core.geometry.Size.zero;
+            var spare = self.acquireLabelFor(cfg) catch return core.geometry.Size.zero;
+            defer self.retire(spare);
+            const reshaped = spare.update(text_engine, cfg) catch return core.geometry.Size.zero;
+            if (reshaped) self.text_reshapes += 1;
+            entry.label.natural = .{ .width = spare.measured_width, .height = spare.measured_height, .limit = limit };
+        }
+        const n = entry.label.natural.?;
+        return core.geometry.Size.init(@max(@ceil(n.width) + 2.0, 4.0), @max(@ceil(n.height), 16.0));
     }
 
     /// Walk live visible mounts and shape any new/changed text, numbers,

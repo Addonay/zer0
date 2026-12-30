@@ -50,6 +50,8 @@ pub const LayoutStats = struct {
     intrinsic_measured: u64 = 0,
 };
 
+/// The size of a leaf's content. A `known_width` of 0 asks for the narrowest
+/// it can be without cutting anything, null for its natural width.
 pub const MeasureFn = *const fn (
     ctx: ?*anyopaque,
     mount: ids.MountId,
@@ -384,7 +386,9 @@ pub const ZafiBridge = struct {
         const cb = bundle.bridge.measure_fn orelse return .{ .width = 0, .height = 0 };
         const avail_w: ?f32 = known_dimensions.width orelse switch (available_space.width) {
             .definite => |v| v,
-            else => null,
+            // The narrowest it can be: no room at all, so it breaks where it can.
+            .min_content => 0,
+            .max_content => null,
         };
         const avail_h: ?f32 = known_dimensions.height orelse switch (available_space.height) {
             .definite => |v| v,

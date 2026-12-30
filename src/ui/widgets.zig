@@ -1282,7 +1282,12 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         /// keys. The library remembers where it was left.
         pub fn split(self: *Self, key: anytype, opts: SplitOptions) !Split {
             const across = opts.axis == .horizontal;
-            var box = if (across) try self.row(key, opts.container) else try self.column(key, opts.container);
+            // The panes cut off what does not fit, so what is in them does not
+            // keep the split from shrinking.
+            var container = opts.container;
+            if (container.min_width == null) container.min_width = .{ .px = 0 };
+            if (container.min_height == null) container.min_height = .{ .px = 0 };
+            var box = if (across) try self.row(key, container) else try self.column(key, container);
             const target = pathOf(self, box.parent_index);
             const s = stateOf(self, target);
             const size: f32 = if (s.has_value) @floatFromInt(s.value) else opts.initial;

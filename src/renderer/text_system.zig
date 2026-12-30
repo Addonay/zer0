@@ -564,6 +564,16 @@ pub const ShapedLabel = struct {
     measured_height: f32 = 0,
     first_baseline_y: f32 = 0,
     line_count: usize = 0,
+    /// The size with no width to keep to, while it is known for this text.
+    /// Narrowing the label does not change it.
+    natural: ?Natural = null,
+
+    pub const Natural = struct {
+        width: f32,
+        height: f32,
+        /// The widest the label was allowed to get then.
+        limit: ?f32,
+    };
 
     pub fn init(allocator: std.mem.Allocator, font_size: f32, line_height: f32) !ShapedLabel {
         const buf = try cozmic.Buffer.initWithAllocator(allocator, cozmic.Metrics.new(font_size, line_height));
@@ -582,19 +592,24 @@ pub const ShapedLabel = struct {
     pub fn configMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
         const same_w = (self.max_width == null and cfg.max_width == null) or
             (self.max_width != null and cfg.max_width != null and @abs(self.max_width.? - cfg.max_width.?) < 0.01);
+        return same_w and self.alignment == cfg.alignment and self.contentMatches(cfg);
+    }
+
+    /// Everything but the width to keep to, and the alignment within it.
+    fn contentMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
         const same_fam = (!self.has_family and cfg.family == null) or
             (self.has_family and cfg.family != null and std.mem.eql(u8, self.family_buf.items, cfg.family.?));
         const same_h = (self.max_height == null and cfg.max_height == null) or
             (self.max_height != null and cfg.max_height != null and self.max_height.? == cfg.max_height.?);
         return !self.rich and cfg.spans.len == 0 and self.shape_count > 0 and same_h and
             self.faceMatches(cfg) and
-            self.alignment == cfg.alignment and self.max_lines == cfg.max_lines and self.overflow == cfg.overflow and
+            self.max_lines == cfg.max_lines and self.overflow == cfg.overflow and
             std.mem.eql(u8, self.text_buf.items, cfg.text) and
             self.weight == cfg.weight and self.style == cfg.style and self.letter_spacing == cfg.letter_spacing and
             self.font_size == cfg.font_size and
             self.line_height == cfg.line_height and
             self.wrap == cfg.wrap and
-            same_w and same_fam;
+            same_fam;
     }
 
     fn faceMatches(self: *const ShapedLabel, cfg: LabelConfig) bool {
@@ -613,6 +628,7 @@ pub const ShapedLabel = struct {
     /// `update` with only the font system, for shaping without a GPU.
     pub fn updateWith(self: *ShapedLabel, fsys: *cozmic.FontSystem, cfg: LabelConfig) !bool {
         if (self.configMatches(cfg)) return false;
+        const natural = if (self.contentMatches(cfg)) self.natural else null;
 
         if (cfg.max_lines == 0) return error.InvalidLineLimit;
         if (cfg.spans.len != 0) {
@@ -700,8 +716,33 @@ pub const ShapedLabel = struct {
         self.measured_height = @max(bottom, cfg.line_height);
         self.first_baseline_y = first_base;
         self.line_count = lines;
+        self.natural = if (cfg.max_width == null) .{ .width = max_w, .height = self.measured_height, .limit = null } else natural;
         self.shape_count += 1;
         return true;
+    }
+
+    /// The width of the widest piece that never breaks over two lines: a word,
+    /// or a character when wrapping anywhere. Read from the shaped glyphs, so
+    /// nothing is shaped again.
+    pub fn narrowestWidth(self: *const ShapedLabel) f32 {
+        if (self.wrap == .none) return self.measured_width;
+        var widest: f32 = 0;
+        var it = self.buffer.layoutRuns();
+        while (it.next()) |run| {
+            var piece: f32 = 0;
+            for (run.glyphs) |g| {
+                const c = if (g.start < run.text.len) run.text[g.start] else ' ';
+                if (c == ' ' or c == '\t') {
+                    piece = 0;
+                    continue;
+                }
+                // Chinese, Japanese and Korean text breaks between characters.
+                if (self.wrap == .glyph or (c >= 0xE3 and c <= 0xED)) piece = 0;
+                piece += g.w;
+                widest = @max(widest, piece);
+            }
+        }
+        return widest;
     }
 
     /// Return the logical x position of the caret for `byte_offset` using real

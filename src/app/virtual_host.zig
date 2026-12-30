@@ -742,6 +742,22 @@ pub fn afterRegister(rt: anytype, first: usize) void {
     }
 }
 
+/// A row's height as a share means a share of the row's place in the list. Its
+/// parent in the tree is the list itself, so that is worked out here.
+pub fn sizeRowNodes(staged: *ui.descriptor.StagedTree, from: usize, height: f32) void {
+    for (staged.nodes.items[from..]) |node| {
+        if (node.parent_index != 0) continue;
+        for (staged.props.items[node.props_start..][0..node.props_count]) |*p| {
+            if (p.tag != .height) continue;
+            switch (p.value.length) {
+                .percent => |share| p.value = .{ .length = .{ .px = height * share } },
+                .fill => p.value = .{ .length = .{ .px = height } },
+                else => {},
+            }
+        }
+    }
+}
+
 /// Add a property to the top-level nodes a row's builder made, from staged
 /// index `from` on: their position in the list for assistive technology.
 pub fn tagRowNodes(staged: *ui.descriptor.StagedTree, from: usize, index: usize, count: usize) !void {

@@ -23,6 +23,15 @@ context should be able to pick the work up from here.
 
 # Part 0: where everything stands right now
 
+**Testing (Part E), 2026-12-30.** Looked at the examples on a private display and fixed what
+showed: wrapping text kept its box from shrinking; a list row with a height of 100% was as tall
+as the list; a text area was wrapped at 16 px before its first layout, so the document editor
+stayed black; a split pushed what follows it out of the window; text areas opened at their end.
+Next: rerun the desktop suites (`scripts/verify_*`) on these fixes, look at the document editor
+again, look at the examples not seen yet, then release v0.7.0. In a debug build the 10,000-line
+document still takes 5 to 10 s to appear: shaping only what is in sight is the first job of Part F.
+
+
 Updated 2026-12-30, after wave 2 was merged. Parts A to I and J to L below are
 kept as they were written; where they disagree with this part, this part is
 right.

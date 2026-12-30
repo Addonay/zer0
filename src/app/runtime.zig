@@ -1815,6 +1815,7 @@ pub fn UiRuntime(comptime App: type) type {
                         const first_node = self.host.staged.nodes.items.len;
                         try vl.build_row_fn(vl.ctx, &self.host.staged, self.graph, @ptrCast(&diag), 0, row_idx, &rctx, RecorderCtx.record);
                         // Screen readers hear "row 5 of 10,000", not "row 5 of 12".
+                        if (!vl.estimated) virtual_host_mod.sizeRowNodes(&self.host.staged, first_node, @floatCast(if (fh_opt) |fh| fh.heightAt(row_idx) else vl.row_height));
                         try virtual_host_mod.tagRowNodes(&self.host.staged, first_node, row_idx, vl.item_count);
                         self.stats.virtual_row_builds += 1;
                         self.virtual_host.row_builds += 1;
@@ -3261,13 +3262,13 @@ pub fn UiRuntime(comptime App: type) type {
                     return if (axis == .horizontal) core.geometry.Size.init(40.0, 1.0) else core.geometry.Size.init(1.0, 40.0);
                 },
                 .label, .heading => {
-                    if (known_w != null) {
+                    if (known_w) |w| {
+                        if (w <= 0) if (self.labels.get(mount)) |entry| {
+                            return core.geometry.Size.init(@ceil(entry.label.narrowestWidth()) + 2.0, @max(@ceil(entry.label.measured_height), 16.0));
+                        };
                         return self.labels.measureLabel(&self.text, &self.host.tree, mount, self.primary_family, known_w);
                     }
-                    if (self.labels.get(mount)) |entry| {
-                        return core.geometry.Size.init(@max(@ceil(entry.label.measured_width) + 2.0, 4.0), @max(@ceil(entry.label.measured_height), 16.0));
-                    }
-                    return core.geometry.Size.zero;
+                    return self.labels.naturalSize(&self.text, &self.host.tree, mount, self.primary_family);
                 },
                 .checkbox, .radio => {
                     if (self.labels.get(mount)) |entry| {

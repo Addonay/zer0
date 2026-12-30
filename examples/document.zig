@@ -404,7 +404,7 @@ pub const DocumentApp = struct {
         }
 
         // Find row.
-        var find = try page.row(.find_row, .{ .gap = 8, .align_items = .center, .padding = .symmetric(12, 6), .background = .theme(.surface) });
+        var find = try page.row(.find_row, .{ .gap = 8, .align_items = .center, .padding = .symmetric(12, 6), .background = .theme(.surface), .flex_shrink = 0 });
         try find.searchField(.find, .{ .placeholder = "Find", .value = self.query(), .accessible_name = "Find", .width = .{ .px = 260 }, .change = .to(.query), .submit = .find_next });
         try find.button(.find_prev_button, .{ .label = "Previous", .variant = .quiet, .activate = .find_prev });
         try find.button(.find_next_button, .{ .label = "Next", .variant = .quiet, .activate = .find_next });
@@ -435,8 +435,10 @@ pub const DocumentApp = struct {
             var panes = try page.split(.panes, .{ .axis = .horizontal, .initial = 240, .min_first = 160, .min_second = 320, .accessible_name = "Outline and document" });
             var side = try panes.first.scroll(.outline, .{ .flex_grow = 1, .padding = .all(8), .gap = 2, .background = .theme(.surface) });
             try side.heading(.outline_title, "Outline", .{ .font_size = 13, .weight = 600, .color = .theme(.muted) });
+            var sections = try side.tree(.sections, .{ .accessible_name = "Sections" });
             for (self.headings.items, 0..) |h, i| {
-                try side.button(@as(u32, @intCast(i)), .{ .label = self.text.items[h.offset .. h.offset + h.len], .variant = .quiet, .activate = .{ .goto = h.offset } });
+                const name = std.mem.trimStart(u8, self.text.items[h.offset .. h.offset + h.len], "# ");
+                _ = try sections.treeItem(@as(u32, @intCast(i)), .{ .label = name, .activate = .{ .goto = h.offset } });
             }
             try editor_fn.run(self, &panes.second);
         } else try editor_fn.run(self, &page);
@@ -631,6 +633,12 @@ test "the document app opens with the generated lines and the status bar says so
     try std.testing.expectEqualStrings("Lines 300", try h.textOf(.lines));
     try std.testing.expectEqualStrings("Saved", try h.textOf(.state));
     try std.testing.expectEqualStrings(h.app().text.items, try textNow(&h));
+    // At its beginning, with the status bar in the window.
+    try std.testing.expectEqualStrings("Ln 1, Col 1", try h.textOf(.caret));
+    const status = try h.rectOf(.status);
+    try std.testing.expect(status.origin.y + status.size.height <= 800);
+    const editor = h.rt.fields.get(try h.find(.doc)).?;
+    try std.testing.expectEqual(0, editor.scroll_y);
 }
 
 fn expectInserted(before: []const u8, after: []const u8, at: usize, ins: []const u8) !void {

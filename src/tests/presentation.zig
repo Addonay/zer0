@@ -307,3 +307,57 @@ test "the handle sets, replaces and removes pixels, and tells the time" {
     const t = ui_handle.now();
     try expect(!t.isAfter(ui_handle.now()));
 }
+
+const Fitting = struct {
+    pub const Action = union(enum) { none };
+
+    pub fn init(_: *reactive.Graph) !Fitting {
+        return .{};
+    }
+
+    pub fn view(self: *Fitting, v: *ui.View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var cards = try root.row(.cards, .{ .width = .fill, .gap = 10 });
+        _ = try cards.panel(.left, .{ .width = .{ .px = 200 }, .flex_shrink = 0 });
+        var right = try cards.panel(.right, .{});
+        try right.label(.words, "Some words that go on for long enough to need several lines in a narrow window", .{ .wrap = .word });
+        try root.virtualList(.list, .{
+            .container = .{ .flex_grow = 1, .flex_basis = .{ .px = 0 }, .min_height = .{ .px = 0 } },
+            .rows = .{ .uniform = .{ .count = 50, .height = 100 } },
+        }, self, row);
+    }
+
+    fn row(_: *Fitting, v: *ui.View(Action), i: usize) anyerror!void {
+        var line = try v.row(i, .{ .padding = .symmetric(0, 6), .height = .{ .percent = 1 } });
+        _ = try line.panel(.card, .{ .flex_grow = 1 });
+    }
+
+    pub fn onAction(_: *Fitting, _: Action) !void {}
+};
+
+test "wrapping text lets its box shrink to the window, and grow back" {
+    var h = try testing.Harness(Fitting).init(a, io, .init(1200, 400));
+    defer h.deinit();
+    const wide = (try h.rectOf(.words)).size;
+    try h.resize(.init(500, 400));
+    const narrow = (try h.rectOf(.words)).size;
+    try expect(narrow.width <= 290 and narrow.width > 60);
+    try expect(narrow.height > wide.height * 1.5);
+    // The card is as tall as the text it holds, also after another layout.
+    try expect((try h.rectOf(.right)).size.height >= narrow.height);
+    try h.resize(.init(501, 400));
+    try h.resize(.init(500, 400));
+    try expectEqual(narrow, (try h.rectOf(.words)).size);
+    try h.resize(.init(1200, 400));
+    try expectEqual(wide, (try h.rectOf(.words)).size);
+}
+
+test "a list row as tall as its place in the list, not as the list" {
+    var h = try testing.Harness(Fitting).init(a, io, .init(500, 400));
+    defer h.deinit();
+    const first = try h.rectOf(.{ .list, 0 });
+    const second = try h.rectOf(.{ .list, 1 });
+    try expectEqual(100, first.size.height);
+    try expectEqual(100, second.origin.y - first.origin.y);
+    try expectEqual(88, (try h.rectOf(.{ .list, 0, .card })).size.height);
+}
