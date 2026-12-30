@@ -13,6 +13,7 @@ context should be able to pick the work up from here.
 - Part F: optimization, last
 - Part G: how to work in this repo
 - Part H: the earlier plan from the `os-subsystem` branch, with its status
+- Part I: what the spec adds, and how the work is split (written 2026-12-30, later the same day)
 
 ---
 
@@ -530,6 +531,118 @@ changes in `src/hmr/abi.zig`, `guest.zig` and `host.zig`, and
 10. Optimization (F).
 
 Steps 2 and 3 come this early because the widgets are already on `main`.
+
+---
+
+# Part I: what the spec adds, and how the work is split
+
+Written after Don asked (Dec 30) for the whole library to be written up front,
+robust and complete even if unoptimized, then pushed to `main`, tested,
+released, optimized and released again. Every chapter of `spec/` was checked
+against `src/`; the full result, chapter by chapter, is in
+`docs/spec-audit.md`. This part lists what the spec asks for that parts D and
+F did not already cover, and the order the work is done in.
+
+## I.1 The main finding
+
+The low-level pieces the spec asks for mostly exist and are tested (analytic
+springs, tracks, timelines, shared elements, inertia, rubber band, snap, scene
+ops, render graph, reactive resources), but `src/app` never wires them, so an
+app cannot reach them through `View` or `Ui`. Most of the work below is wiring
+and API, not new algorithms.
+
+## I.2 Spec items not in part D
+
+Motion (spec 18, 19, 27, 47):
+1. Animate any number (opacity, translate, scale, rotation, size, colour) when
+   it changes, with a spring or a tween that keeps velocity when retargeted, and
+   follows reduced motion. `View` option plus `Ui.animate`.
+2. Timelines from the app, with completion actions, cancelled on unmount.
+3. Shared-element transitions with a `transition_key`.
+4. Kinetic scrolling, overscroll rubber band, snap points.
+5. Drag on any container, release velocity, release to snap points, keyboard
+   stops (promote `experimental/motion/gesture_spring.zig`).
+6. A phase clock for continuous animation that pauses when hidden.
+7. Particles as a view leaf (promote `experimental/motion/particles.zig`).
+
+Input and lists (spec 09, 10, 48):
+8. Per-node pointer down, move and up with a local point, per-node keys, stop
+   propagation.
+9. Pick hover again when content moves under a still pointer.
+10. Virtual list v2: estimated then measured heights, anchor kept on insert,
+    follow-end for chat, a visible-range callback, a total count for screen
+    readers. Virtual grid (promote `experimental/ui/virtual_grid.zig`).
+11. Container queries (`adaptive`) with hysteresis.
+12. Right-to-left layout and mirroring.
+
+Drawing (spec 13, 15, 16, 17):
+13. Canvas v2: paths (fill, stroke, dashes, joins), gradients, images, text,
+    a hit shape.
+14. Multi-stop and conic gradients; shadow offset, colour and spread;
+    continuous corners.
+15. Perspective and tilt on a node, with picking that follows.
+16. Custom shader materials from the view (stop nulling
+    `renderer.custom_materials` in the runtime).
+17. Image limits: maximum decoded pixels, cancelling stale decodes, sharing
+    requests, cache budgets (with D.5 images).
+
+Text (spec 11, 12, 49):
+18. Caret blink (steady under reduced motion), caret affinity, separate anchor
+    and active ends, a surrounding-text window for large buffers on Wayland.
+19. OpenType features and variable axes on labels.
+
+Authoring, state and async (spec 03, 40, 41, 51):
+20. Run post-commit effects (the runtime never calls `flushEffects`).
+21. Run `onAction` inside a transaction: a failing action keeps none of its
+    writes.
+22. `View.scope` gives an owner for `remember` and mount effects.
+23. Declarative resources per mount (`reactive/resource.zig` policies), and a
+    cancellable `Ui.run` with latest-wins and drop after unmount.
+24. One graph for the whole application, so a cell can feed two windows.
+25. Readable diagnostics printed on a failed build or commit.
+
+Theme and inclusion (spec 24, 25):
+26. Built-in high-contrast palette, reduced transparency, a text scale that is
+    separate from icons (200%), density read by widgets, non-colour tokens.
+27. Widgets: range slider, sheet, banner, toggle button, radio group with one
+    tab stop; toasts pause on hover and focus; active descendant and focus
+    options for combobox and dialog; a safe triangle for submenus.
+28. Window chrome from the view: drag regions and title-bar controls.
+
+Runtime and tooling (spec 02, 29, 35, 42):
+29. Device-loss recovery: recreate the device, pipelines, atlas and textures,
+    keep app state.
+30. `zig build test-contracts` for `spec/checks/contracts.zig` (12 tests, pass
+    today, run by nothing), golden pixel captures on lavapipe through the
+    harness, a fault suite, and an external consumer build.
+31. Inspector overlay (bounds, tokens, rebuild reason, tracks), pause and step
+    time, rebuild reasons (promote `experimental/ui/inspector.zig`).
+32. Showcase apps driven by the harness: a gallery of 7,300 items, a document
+    editor, a motion lab.
+
+The benchmark workloads and pass numbers from spec 30 and 52 are listed at the
+end of `docs/spec-audit.md`; they belong to part F.
+
+## I.3 How the work is split
+
+Eight streams. Each one is written by a helper in its own worktree and branch,
+merged into `main` by the lead after `test-lib` and `check` pass. Four run at a
+time, because they share `view.zig`, `runtime.zig`, `props.zig` and
+`scene_prep.zig`.
+
+| Stream | Covers | Wave |
+|---|---|---|
+| W1 Harness | D.1, `examples/widgets.zig` from D.9, harness tests for C.6 and E.2, I.30 pixel goldens and contracts step | 1 |
+| W2 Desktop services | D.6 (file dialogs, open, notifications, inhibit, parent windows), D.8 item 2 | 1 |
+| W3 Text | D.2, I.18, I.19 | 1 |
+| W4 Motion | D.4, I.1 to I.7 | 1 |
+| W5 Input, layout and lists | D.3, I.8 to I.12 | 2 |
+| W6 Drawing and images | D.5 images, I.13 to I.17 | 2 |
+| W7 App-level and authoring | rest of D.5, I.20 to I.28 | 2 |
+| W8 Accessibility, bugs, runtime, docs | D.7, D.8, I.29, I.31, I.32, D.9 | 2 |
+
+After both waves: push to `main`, then part E in full, fix, push, release
+`v0.7.0`; then part F, release `v0.8.0`.
 
 ---
 
