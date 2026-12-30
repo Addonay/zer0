@@ -1295,3 +1295,138 @@ test "colour picker: a swatch and the code field set the colour" {
     try expect(h.app().colour.b > 0.99);
 }
 
+
+// ---- small pieces ----
+
+const Pieces = struct {
+    pub const Action = union(enum) { tool: u8, pick: usize, wrap };
+    rev: reactive.Cell(u32),
+    wrap: bool = false,
+    picked: ?usize = null,
+    tool: ?u8 = null,
+    busy: bool = true,
+
+    pub fn init(graph: *reactive.Graph) !Pieces {
+        return .{ .rev = try .create(graph, 0) };
+    }
+
+    pub fn view(self: *Pieces, v: *View(Action)) !void {
+        _ = try v.read(self.rev);
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var tools = try root.toolbar(.tools, .{ .accessible_name = "Tools" });
+        for (0..3) |i| try tools.iconButton(i, .{ .glyph = .plus, .accessible_name = "Tool", .activate = .{ .tool = @intCast(i) } });
+        var list = try root.list(.inbox, .{ .accessible_name = "Inbox" });
+        for ([_][]const u8{ "Alpha", "Bravo", "Beta", "Charlie" }, 0..) |name, i| try list.button(10 + i, .{ .label = name, .variant = .bare, .activate = .{ .pick = i } });
+        try root.button(.filters, .{ .label = "Filters" });
+        if (try root.popover(.panel, .{ .accessible_name = "Filters" })) |p| {
+            var panel = p;
+            try panel.checkbox(.unread, .{ .label = "Unread" });
+            try panel.checkbox(.starred, .{ .label = "Starred" });
+        }
+        var bar = try root.menuBar(.bar, .{});
+        if (try bar.menu(.view, .{ .label = "View" })) |m| {
+            var menu = m;
+            try menu.menuItem(.wrap, .{ .label = "Wrap", .checked = self.wrap, .keep_open = true, .activate = .wrap });
+            try menu.menuItem(.off, .{ .label = "Off", .enabled = false });
+            try menu.menuItem(.last, .{ .label = "Last" });
+        }
+        if (self.busy) try root.spinner(.busy, .{});
+    }
+
+    pub fn onAction(self: *Pieces, act: Action) !void {
+        switch (act) {
+            .tool => |t| self.tool = t,
+            .pick => |i| self.picked = i,
+            .wrap => self.wrap = !self.wrap,
+        }
+        try self.rev.set(try self.rev.get() +% 1);
+    }
+};
+
+test "toolbar and list: arrow keys move, letters jump in lists" {
+    var h = try testing.Harness(Pieces).init(a, io, .init(480, 480));
+    defer h.deinit();
+    try h.click(.{ .tools, 0 });
+    try h.key(.arrow_right, .{});
+    try h.expectFocused(.{ .tools, 1 });
+    try h.key(.arrow_left, .{});
+    try h.key(.arrow_left, .{});
+    try h.expectFocused(.{ .tools, 2 });
+    try h.key(.enter, .{});
+    try expectEqual(@as(?u8, 2), h.app().tool);
+
+    try h.click(10);
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(11);
+    try h.typeText("c");
+    try h.expectFocused(13);
+    try h.advance(1000);
+    // Repeating the first letter goes round the items that start with it.
+    try h.typeText("b");
+    try h.expectFocused(11);
+    try h.advance(1000);
+    try h.typeText("b");
+    try h.expectFocused(12);
+    try h.key(.enter, .{});
+    try expectEqual(@as(?usize, 2), h.app().picked);
+}
+
+test "popover: opens from its button, Escape closes it and focus returns" {
+    var h = try testing.Harness(Pieces).init(a, io, .init(480, 480));
+    defer h.deinit();
+    try h.click(.filters);
+    try h.expectShown(.unread);
+    try h.expectFocused(.unread);
+    try expect((try h.accessOf(.filters)).states.expanded);
+    try h.key(.escape, .{});
+    try h.expectHidden(.unread);
+    try h.expectFocused(.filters);
+    try h.key(.enter, .{});
+    try h.expectShown(.unread);
+    // A press on its own button closes it rather than opening it again.
+    try h.click(.filters);
+    try h.expectHidden(.unread);
+}
+
+test "menus: disabled items are passed over, keep_open items stay open and show their check" {
+    var h = try testing.Harness(Pieces).init(a, io, .init(480, 480));
+    defer h.deinit();
+    try h.click(.view);
+    try h.expectFocused(.wrap);
+    try expect(!(try h.accessOf(.wrap)).states.checked);
+    try h.key(.enter, .{});
+    try h.expectShown(.wrap);
+    try expect((try h.accessOf(.wrap)).states.checked);
+    try h.key(.arrow_down, .{});
+    try h.expectFocused(.last);
+    // A disabled item ignores a click and the menu stays.
+    try h.click(.off);
+    try h.expectShown(.off);
+}
+
+test "the access tree names roles and states of menus" {
+    var h = try testing.Harness(Pieces).init(a, io, .init(480, 480));
+    defer h.deinit();
+    try h.click(.view);
+    try expectEqual(@import("../os/root.zig").AccessRole.menu_bar, (try h.accessOf(.bar)).role);
+    const item = try h.accessOf(.wrap);
+    try expectEqualStrings("Wrap", item.name);
+    try expectEqual(@import("../os/root.zig").AccessRole.menu_item_check, item.role);
+    try expect((try h.accessOf(.off)).states.disabled);
+    var menu_count: usize = 0;
+    for (try h.accessTree()) |n| {
+        if (n.role == .menu) menu_count += 1;
+    }
+    try expectEqual(@as(usize, 1), menu_count);
+}
+
+test "a spinner keeps frames coming while it is shown" {
+    var h = try testing.Harness(Pieces).init(a, io, .init(480, 480));
+    defer h.deinit();
+    try h.advance(100);
+    try expect(h.rt.needs_paint);
+    h.app().busy = false;
+    try h.app().rev.set(1);
+    try h.advance(100);
+    try expect(!h.rt.needs_paint);
+}
