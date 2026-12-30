@@ -22,7 +22,10 @@
 //! (checked against the signature as they are written, so a malformed body
 //! can never reach the bus) and read with `Reader` (every read is bounds- and
 //! signature-checked, so malformed input returns an error, never a crash).
-//! Unix file descriptor passing is not negotiated; `h` values are indices.
+//!
+//! File descriptors: a `UnixFd` in a body is an index into the descriptors
+//! sent along (`sendFds`) or received (`Message.fds`). Received ones belong
+//! to the connection and are closed with the message, see `takeFd`.
 const std = @import("std");
 const sys = @import("sys.zig");
 
@@ -71,6 +74,8 @@ pub const Error = DecodeError || EncodeError || error{
     OutputFull,
     ProtocolError,
     CallFailed,
+    /// The other side does not take file descriptors.
+    NoFdPassing,
 };
 
 // ---- types and signatures ------------------------------------------------
@@ -883,11 +888,21 @@ pub const Message = struct {
     sender: ?[]const u8 = null,
     signature: []const u8 = "",
     unix_fds: u32 = 0,
+    /// Descriptors that came along, `unix_fds` of them. Closed when the
+    /// message ends; `takeFd` keeps one.
+    fds: []sys.fd_t = &.{},
     body: []const u8 = "",
     big_endian: bool = false,
 
     pub fn reader(self: *const Message) Reader {
         return .{ .data = self.body, .end = self.body.len, .sig = self.signature, .big = self.big_endian };
+    }
+
+    /// Take ownership of the descriptor a `UnixFd` refers to.
+    pub fn takeFd(self: *const Message, h: UnixFd) ?sys.fd_t {
+        if (h.index >= self.fds.len or self.fds[h.index] < 0) return null;
+        defer self.fds[h.index] = -1;
+        return self.fds[h.index];
     }
 
     pub fn isReplyTo(self: *const Message, serial: u32) bool {
@@ -1011,6 +1026,8 @@ pub const Header = struct {
     member: ?[]const u8 = null,
     error_name: ?[]const u8 = null,
     reply_serial: u32 = 0,
+    /// Set by `Connection.sendFds`.
+    unix_fds: u32 = 0,
 };
 
 pub fn methodCall(destination: ?[]const u8, path: []const u8, interface: ?[]const u8, member: []const u8) Header {
@@ -1075,6 +1092,7 @@ pub fn encodeMessage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), h: Header,
     if (h.reply_serial != 0) {
         try w.put(.{ @backingInt(Field.reply_serial), Variant(u32){ .value = h.reply_serial } });
     }
+    if (h.unix_fds != 0) try w.put(.{ @backingInt(Field.unix_fds), Variant(u32){ .value = h.unix_fds } });
     if (sig.len > 0) try w.put(.{ @backingInt(Field.signature), Variant(Signature){ .value = .{ .sig = sig } } });
     try w.endArray();
     try w.pad(8);
@@ -1155,7 +1173,23 @@ fn busCall(member: []const u8) Header {
 }
 
 extern "c" fn socket(domain: c_uint, sock_type: c_uint, protocol: c_uint) c_int;
+extern "c" fn recvmsg(sock: c_int, msg: *std.c.msghdr, flags: c_int) isize;
+extern "c" fn dup(fd: sys.fd_t) sys.fd_t;
 extern "c" fn socketpair(domain: c_uint, sock_type: c_uint, protocol: c_uint, sv: *[2]sys.fd_t) c_int;
+
+/// Most descriptors one message may carry (the kernel's SCM_MAX_FD).
+pub const max_fds = 253;
+const cmsg_data = std.mem.alignForward(usize, @sizeOf(std.c.cmsghdr), @alignOf(usize));
+const FdControl = extern struct {
+    bytes: [cmsg_data + max_fds * @sizeOf(sys.fd_t) + @sizeOf(usize)]u8 align(@alignOf(usize)) = undefined,
+};
+
+/// Descriptors queued with the output byte their message starts at.
+const OutFds = struct { at: usize, fds: []sys.fd_t };
+
+fn closeAll(fds: []const sys.fd_t) void {
+    for (fds) |f| if (f >= 0) sys.closeFd(f);
+}
 
 pub const Connection = struct {
     gpa: std.mem.Allocator,
@@ -1167,6 +1201,14 @@ pub const Connection = struct {
     /// Messages that arrived while `waitReply` waited, kept for `dispatch`.
     backlog: std.ArrayList(u8) = .empty,
     backlog_pos: usize = 0,
+    /// Descriptors received but not yet claimed by a message, in order.
+    in_fds: std.ArrayList(sys.fd_t) = .empty,
+    backlog_fds: std.ArrayList(sys.fd_t) = .empty,
+    /// Those of the message handed out last.
+    message_fds: std.ArrayList(sys.fd_t) = .empty,
+    out_fds: std.ArrayList(OutFds) = .empty,
+    /// Both sides agreed to pass descriptors.
+    passes_fds: bool = false,
     body: Writer,
     serial: u32 = 0,
     authed: bool = true,
@@ -1219,7 +1261,7 @@ pub const Connection = struct {
     /// socket handed over by a launcher). Takes ownership of `fd`.
     pub fn fromSocket(gpa: std.mem.Allocator, fd_: sys.fd_t, options: Options) Connection {
         sys.setNonBlocking(fd_);
-        return .{ .gpa = gpa, .sock = fd_, .body = .init(gpa), .max_message = options.max_message_size };
+        return .{ .gpa = gpa, .sock = fd_, .body = .init(gpa), .max_message = options.max_message_size, .passes_fds = true };
     }
 
     /// Two connected peer-to-peer ends, for tests and in-process services.
@@ -1234,6 +1276,12 @@ pub const Connection = struct {
         self.in.deinit(self.gpa);
         self.out.deinit(self.gpa);
         self.backlog.deinit(self.gpa);
+        for ([_]*std.ArrayList(sys.fd_t){ &self.in_fds, &self.backlog_fds, &self.message_fds }) |l| {
+            closeAll(l.items);
+            l.deinit(self.gpa);
+        }
+        for (self.out_fds.items) |o| self.freeOutFds(o);
+        self.out_fds.deinit(self.gpa);
         self.body.deinit();
         self.* = undefined;
     }
@@ -1254,8 +1302,8 @@ pub const Connection = struct {
             const uid = std.fmt.bufPrint(&dec, "{d}", .{std.c.getuid()}) catch unreachable;
             var hex: [32]u8 = undefined;
             for (uid, 0..) |ch, k| _ = std.fmt.bufPrint(hex[k * 2 ..][0..2], "{x:0>2}", .{ch}) catch unreachable;
-            break :blk std.fmt.bufPrint(&auth_buf, "\x00AUTH EXTERNAL {s}\r\nBEGIN\r\n", .{hex[0 .. uid.len * 2]}) catch unreachable;
-        } else "\x00AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n";
+            break :blk std.fmt.bufPrint(&auth_buf, "\x00AUTH EXTERNAL {s}\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n", .{hex[0 .. uid.len * 2]}) catch unreachable;
+        } else "\x00AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n";
         // Pipelined like sd-bus: AUTH, BEGIN and Hello leave in one write, so
         // connecting costs a single round trip.
         try self.out.appendSlice(self.gpa, auth);
@@ -1266,6 +1314,8 @@ pub const Connection = struct {
             if (std.mem.eql(u8, line, "DATA") or std.mem.startsWith(u8, line, "DATA ")) continue;
             return error.AuthFailed;
         }
+        // AGREE_UNIX_FD, or ERROR from a bus that cannot.
+        self.passes_fds = std.mem.eql(u8, try self.readLine(deadline), "AGREE_UNIX_FD");
         self.authed = true;
         const answer = try self.waitReply(hello, deadline -| sys.nowNs());
         var r = answer.reader();
@@ -1314,6 +1364,40 @@ pub const Connection = struct {
         return serial;
     }
 
+    /// `send` with file descriptors, which `UnixFd` values in the body index.
+    /// They are duplicated: the caller keeps its own.
+    pub fn sendFds(self: *Connection, header: Header, fds: []const sys.fd_t) Error!u32 {
+        if (fds.len == 0) return self.send(header);
+        errdefer self.body.reset();
+        if (!self.passes_fds) return error.NoFdPassing;
+        if (fds.len > max_fds) return error.MessageTooLarge;
+        const own = try self.gpa.alloc(sys.fd_t, fds.len);
+        @memset(own, -1);
+        const entry: OutFds = .{ .at = self.out.items.len, .fds = own };
+        errdefer self.freeOutFds(entry);
+        for (own, fds) |*o, f| {
+            o.* = dup(f);
+            if (o.* < 0) return error.OutOfMemory;
+        }
+        try self.out_fds.append(self.gpa, entry);
+        errdefer _ = self.out_fds.pop();
+        if (self.body.depth != 0) return error.Unbalanced;
+        var h = header;
+        h.unix_fds = @intCast(fds.len);
+        const serial = self.nextSerial();
+        try encodeMessage(self.gpa, &self.out, h, serial, self.body.signature(), self.body.bytes(), self.max_message);
+        self.body.reset();
+        // The message is queued with its descriptors: a failed write is the
+        // connection's end, reported by the next call.
+        _ = self.flush() catch {};
+        return serial;
+    }
+
+    fn freeOutFds(self: *Connection, o: OutFds) void {
+        closeAll(o.fds);
+        self.gpa.free(o.fds);
+    }
+
     pub fn sendArgs(self: *Connection, header: Header, args: anytype) Error!u32 {
         try self.writer().args(args);
         return self.send(header);
@@ -1337,9 +1421,16 @@ pub const Connection = struct {
         self.releaseBacklog();
         while (true) {
             while (try self.frame()) |raw| {
-                const m = parseMessage(raw) catch continue;
-                if (m.isReplyTo(serial)) return m;
+                var m = (try self.parseIncoming(raw)) orelse continue;
+                if (m.isReplyTo(serial)) {
+                    try self.claimFds(&m, &self.in_fds);
+                    return m;
+                }
                 try self.backlog.appendSlice(self.gpa, raw);
+                if (m.unix_fds > self.in_fds.items.len) return error.ProtocolError;
+                const moved = self.in_fds.items[0..m.unix_fds];
+                try self.backlog_fds.appendSlice(self.gpa, moved);
+                self.in_fds.replaceRange(self.gpa, 0, moved.len, &.{}) catch unreachable;
             }
             const now = sys.nowNs();
             if (now >= deadline or !try self.wait(deadline - now)) return error.Timeout;
@@ -1351,26 +1442,49 @@ pub const Connection = struct {
     /// blocking; null when none is complete yet. Malformed messages and
     /// unknown message types are skipped.
     pub fn dispatch(self: *Connection) Error!?Message {
+        self.dropMessageFds();
         while (self.backlog_pos < self.backlog.items.len) {
             const rest = self.backlog.items[self.backlog_pos..];
             const len = (frameLength(rest, max_message_size) catch unreachable).?;
             self.backlog_pos += len;
-            if (parseKnown(rest[0..len])) |m| return m;
+            if (try self.receive(rest[0..len], &self.backlog_fds)) |m| return m;
         }
         self.releaseBacklog();
         _ = try self.flush();
         while (true) {
-            while (try self.frame()) |raw| if (parseKnown(raw)) |m| return m;
+            while (try self.frame()) |raw| if (try self.receive(raw, &self.in_fds)) |m| return m;
             if (!try self.fill()) return null;
         }
     }
 
-    fn parseKnown(raw: []const u8) ?Message {
-        const m = parseMessage(raw) catch return null;
+    /// Parse a message and hand it its descriptors. Null for unknown types.
+    fn receive(self: *Connection, raw: []const u8, from: *std.ArrayList(sys.fd_t)) Error!?Message {
+        var m = (try self.parseIncoming(raw)) orelse return null;
+        try self.claimFds(&m, from);
         return switch (m.kind) {
             .method_call, .method_return, .error_reply, .signal => m,
             _ => null,
         };
+    }
+
+    /// Null for a malformed message, which is skipped, unless descriptors are
+    /// waiting: then it is unknown whose they are.
+    fn parseIncoming(self: *const Connection, raw: []const u8) Error!?Message {
+        return parseMessage(raw) catch if (self.in_fds.items.len > 0) error.ProtocolError else null;
+    }
+
+    fn dropMessageFds(self: *Connection) void {
+        closeAll(self.message_fds.items);
+        self.message_fds.clearRetainingCapacity();
+    }
+
+    fn claimFds(self: *Connection, m: *Message, from: *std.ArrayList(sys.fd_t)) Error!void {
+        self.dropMessageFds();
+        if (m.unix_fds == 0) return;
+        if (m.unix_fds > from.items.len) return error.ProtocolError;
+        try self.message_fds.appendSlice(self.gpa, from.items[0..m.unix_fds]);
+        from.replaceRange(self.gpa, 0, m.unix_fds, &.{}) catch unreachable;
+        m.fds = self.message_fds.items;
     }
 
     fn releaseBacklog(self: *Connection) void {
@@ -1403,8 +1517,17 @@ pub const Connection = struct {
         try self.in.ensureUnusedCapacity(self.gpa, want);
         while (true) {
             const space = self.in.unusedCapacitySlice();
-            const n = std.c.recv(self.sock, space.ptr, space.len, std.c.MSG.DONTWAIT);
+            var control: FdControl = .{};
+            var iov = [1]std.c.iovec{.{ .base = space.ptr, .len = space.len }};
+            var msg: std.c.msghdr = std.mem.zeroes(std.c.msghdr);
+            msg.iov = &iov;
+            msg.iovlen = 1;
+            msg.control = &control.bytes;
+            msg.controllen = control.bytes.len;
+            const n = recvmsg(self.sock, &msg, std.c.MSG.DONTWAIT | std.c.MSG.CMSG_CLOEXEC);
+            if (n >= 0) try self.collectFds(control.bytes[0..@intCast(msg.controllen)]);
             if (n > 0) {
+                if (msg.flags & std.c.MSG.CTRUNC != 0) return error.ProtocolError;
                 self.in.items.len += @intCast(n);
                 return true;
             }
@@ -1416,6 +1539,49 @@ pub const Connection = struct {
         }
     }
 
+    /// Queue the descriptors in received control data.
+    fn collectFds(self: *Connection, control: []const u8) Error!void {
+        var rest = control;
+        while (rest.len >= cmsg_data) {
+            const h = std.mem.bytesToValue(std.c.cmsghdr, rest[0..@sizeOf(std.c.cmsghdr)]);
+            const len: usize = @intCast(h.len);
+            if (len < cmsg_data or len > rest.len) return;
+            if (h.level == std.c.SOL.SOCKET and h.type == std.c.SCM.RIGHTS) {
+                var failed = false;
+                var data = rest[cmsg_data..len];
+                while (data.len >= @sizeOf(sys.fd_t)) : (data = data[@sizeOf(sys.fd_t)..]) {
+                    const f = std.mem.bytesToValue(sys.fd_t, data[0..@sizeOf(sys.fd_t)]);
+                    self.in_fds.append(self.gpa, f) catch {
+                        sys.closeFd(f);
+                        failed = true;
+                    };
+                }
+                if (failed) return error.OutOfMemory;
+            }
+            rest = rest[@min(rest.len, std.mem.alignForward(usize, len, @alignOf(usize)))..];
+        }
+    }
+
+    /// Send with descriptors attached to the first byte.
+    fn sendWithFds(self: *Connection, bytes: []const u8, fds: []const sys.fd_t) isize {
+        var control: FdControl = .{};
+        const len = cmsg_data + fds.len * @sizeOf(sys.fd_t);
+        @memset(control.bytes[0..std.mem.alignForward(usize, len, @alignOf(usize))], 0);
+        var h = std.mem.zeroes(std.c.cmsghdr);
+        h.len = @intCast(len);
+        h.level = std.c.SOL.SOCKET;
+        h.type = std.c.SCM.RIGHTS;
+        @memcpy(control.bytes[0..@sizeOf(std.c.cmsghdr)], std.mem.asBytes(&h));
+        @memcpy(control.bytes[cmsg_data..len], std.mem.sliceAsBytes(fds));
+        var iov = [1]std.c.iovec_const{.{ .base = bytes.ptr, .len = bytes.len }};
+        var msg = std.mem.zeroes(std.c.msghdr_const);
+        msg.iov = &iov;
+        msg.iovlen = 1;
+        msg.control = &control.bytes;
+        msg.controllen = @intCast(std.mem.alignForward(usize, len, @alignOf(usize)));
+        return std.c.sendmsg(self.sock, &msg, std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL);
+    }
+
     pub fn wantsWrite(self: *const Connection) bool {
         return self.out_start < self.out.items.len;
     }
@@ -1423,9 +1589,19 @@ pub const Connection = struct {
     /// Write queued output without blocking. True when all of it went out.
     pub fn flush(self: *Connection) Error!bool {
         while (self.out_start < self.out.items.len) {
-            const rest = self.out.items[self.out_start..];
-            const n = std.c.send(self.sock, rest.ptr, rest.len, std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL);
+            // A message with descriptors starts its own write.
+            const next: ?OutFds = if (self.out_fds.items.len > 0) self.out_fds.items[0] else null;
+            const with_fds = if (next) |o| o.at == self.out_start else false;
+            const end = if (with_fds)
+                (if (self.out_fds.items.len > 1) self.out_fds.items[1].at else self.out.items.len)
+            else if (next) |o| o.at else self.out.items.len;
+            const rest = self.out.items[self.out_start..end];
+            const n = if (with_fds)
+                self.sendWithFds(rest, next.?.fds)
+            else
+                std.c.send(self.sock, rest.ptr, rest.len, std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL);
             if (n > 0) {
+                if (with_fds) self.freeOutFds(self.out_fds.orderedRemove(0));
                 self.out_start += @intCast(n);
                 continue;
             }
@@ -1443,6 +1619,7 @@ pub const Connection = struct {
             const rest = self.out.items.len - self.out_start;
             std.mem.copyForwards(u8, self.out.items[0..rest], self.out.items[self.out_start..]);
             self.out.shrinkRetainingCapacity(rest);
+            for (self.out_fds.items) |*o| o.at -= self.out_start;
             self.out_start = 0;
         }
         return false;
@@ -1911,13 +2088,74 @@ test "peer-to-peer calls, replies, errors and signals" {
     try testing.expect(try server.handlePeer(&ping));
 }
 
+test "file descriptors travel with their message" {
+    var ends = try Connection.pair(testing.allocator, .{});
+    defer ends[0].deinit();
+    defer ends[1].deinit();
+    const a = &ends[0];
+    const b = &ends[1];
+    const p1 = try sys.makePipe(true);
+    const p2 = try sys.makePipe(true);
+    defer for ([_]sys.fd_t{ p1[0], p2[0] }) |f| sys.closeFd(f);
+    const h = methodCall(null, "/o", "org.zer0.Test", "Take");
+    // Plain, one descriptor, plain, two descriptors; read in one go.
+    _ = try a.sendArgs(h, .{@as(u32, 1)});
+    try a.writer().args(.{ @as(u32, 2), UnixFd{ .index = 0 } });
+    _ = try a.sendFds(h, &.{p1[1]});
+    _ = try a.sendArgs(h, .{@as(u32, 3)});
+    try a.writer().args(.{ @as(u32, 4), UnixFd{ .index = 1 } });
+    const last = try a.sendFds(h, &.{ p1[1], p2[1] });
+    sys.closeFd(p1[1]);
+    sys.closeFd(p2[1]);
+    // The reply is awaited while the four calls come in: they go through the
+    // backlog with their descriptors.
+    try b.writer().put("ready");
+    const probe = try b.send(h);
+    _ = try a.wait(std.time.ns_per_s);
+    const ready = (try a.dispatch()).?;
+    try a.reply(&ready);
+    _ = try b.waitReply(probe, std.time.ns_per_s);
+    var n: u32 = 0;
+    while (n < 4) {
+        const m = (try b.dispatch()) orelse {
+            try testing.expect(try b.wait(std.time.ns_per_s));
+            continue;
+        };
+        n += 1;
+        var r = m.reader();
+        try testing.expectEqual(n, try r.uint32());
+        try testing.expectEqual(@as(usize, switch (n) {
+            2 => 1,
+            4 => 2,
+            else => 0,
+        }), m.fds.len);
+        if (n % 2 == 1) continue;
+        const f = m.takeFd(try r.read(UnixFd)).?;
+        defer sys.closeFd(f);
+        sys.writeAll(f, &.{@intCast('0' + n)});
+        try testing.expect(m.takeFd(.{ .index = 9 }) == null);
+        if (n == 4) try testing.expectEqual(last, m.serial);
+    }
+    try testing.expect((try b.dispatch()) == null);
+    var buf: [4]u8 = undefined;
+    try testing.expectEqual(@as(isize, 1), std.c.read(p1[0], &buf, buf.len));
+    try testing.expectEqual(@as(u8, '2'), buf[0]);
+    try testing.expectEqual(@as(isize, 1), std.c.read(p2[0], &buf, buf.len));
+    try testing.expectEqual(@as(u8, '4'), buf[0]);
+    // Every other copy was closed: the pipes are at their end.
+    try testing.expectEqual(@as(isize, 0), std.c.read(p1[0], &buf, buf.len));
+    try testing.expectEqual(@as(isize, 0), std.c.read(p2[0], &buf, buf.len));
+    a.passes_fds = false;
+    try testing.expectError(error.NoFdPassing, a.sendFds(h, &.{p1[0]}));
+}
+
 test "client handshake against a scripted bus" {
     var fds: [2]sys.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM | std.c.SOCK.CLOEXEC, 0, &fds));
     var bus = Connection.fromSocket(testing.allocator, fds[1], .{});
     defer bus.deinit();
     // The bus side answers before the client asks; the socket buffers it.
-    try bus.out.appendSlice(testing.allocator, "DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n");
+    try bus.out.appendSlice(testing.allocator, "DATA\r\nOK 0123456789abcdef0123456789abcdef\r\nAGREE_UNIX_FD\r\n");
     try bus.writer().put(":1.99");
     _ = try bus.send(.{ .kind = .method_return, .reply_serial = 1, .destination = ":1.99" });
     try bus.writer().put(":1.99");
@@ -1935,5 +2173,6 @@ test "client handshake against a scripted bus" {
     bus.authed = false;
     _ = try bus.fill();
     try testing.expect(std.mem.startsWith(u8, bus.in.items, "\x00AUTH EXTERNAL "));
-    try testing.expect(std.mem.indexOf(u8, bus.in.items, "\r\nBEGIN\r\nl") != null);
+    try testing.expect(std.mem.indexOf(u8, bus.in.items, "\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\nl") != null);
+    try testing.expect(c.passes_fds);
 }
