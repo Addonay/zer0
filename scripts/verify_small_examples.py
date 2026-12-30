@@ -30,6 +30,12 @@ def windows(name, env):
     return found.stdout.split()
 
 
+def picture(window, path, env):
+    """Save what the window shows. Returns whether it shows anything."""
+    sp.run(["import", "-window", window, path], env=env, check=True, timeout=15)
+    return max(ImageStat.Stat(Image.open(path).convert("RGB")).stddev) > 3
+
+
 def check(name, folder):
     server, display = xvfb.start("1280x900x24")
     log = (folder / f"{name}.log").open("w+")
@@ -53,13 +59,16 @@ def check(name, folder):
             assert app.poll() is None, f"ended with {app.returncode}"
             assert time.monotonic() < deadline, f"{len(windows(name, env))} of {wanted} windows"
             time.sleep(.1)
+        # The first frame takes seconds on a slow machine.
+        deadline = time.monotonic() + 20
+        for i, window in enumerate(windows(name, env)):
+            while not picture(window, folder / f"{name}-{i}.png", env):
+                assert time.monotonic() < deadline, f"window {i} is blank"
+                time.sleep(.1)
         # Pictures decode and entrances finish.
         time.sleep(1.2)
         for i, window in enumerate(windows(name, env)):
-            path = folder / f"{name}-{i}.png"
-            sp.run(["import", "-window", window, path], env=env, check=True, timeout=15)
-            spread = max(ImageStat.Stat(Image.open(path).convert("RGB")).stddev)
-            assert spread > 3, f"window {i} is blank"
+            assert picture(window, folder / f"{name}-{i}.png", env), f"window {i} went blank"
         if wanted > 1:
             sp.run(["import", "-window", "root", folder / f"{name}-all.png"], env=env, check=True, timeout=15)
         assert app.poll() is None, f"ended with {app.returncode}"
