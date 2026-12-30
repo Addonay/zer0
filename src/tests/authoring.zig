@@ -684,3 +684,75 @@ test "menus show a command's shortcut and state, and the palette finds and runs 
     try std.testing.expectEqual(@as(u32, 1), h.app().opens);
     try h.expectHidden(.{ .palette, .query });
 }
+
+// ---- forms ----
+
+const Signup = struct {
+    pub const Action = union(enum) { name: []const u8, email: []const u8, send };
+    const Values = struct { name: []const u8, email: []const u8 };
+    form: reactive.Form(Values),
+    sent: u32 = 0,
+
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, _: void) !Signup {
+        var form = try reactive.Form(Values).init(allocator, graph, .{ .name = "", .email = "" });
+        errdefer form.deinit();
+        try form.rule(.name, required);
+        try form.rule(.email, required);
+        try form.rule(.email, needsAt);
+        return .{ .form = form };
+    }
+    pub fn deinit(self: *Signup) void {
+        self.form.deinit();
+    }
+    fn required(v: []const u8) reactive.form.ValidationResult {
+        return if (v.len == 0) .{ .invalid = "Required" } else .valid;
+    }
+    fn needsAt(v: []const u8) reactive.form.ValidationResult {
+        return if (std.mem.indexOfScalar(u8, v, '@') == null) .{ .invalid = "Needs an @" } else .valid;
+    }
+    pub fn view(self: *Signup, v: *ui.View(Action)) !void {
+        var col = try v.column(.root, .{ .gap = 8, .padding = .all(8) });
+        var name = try self.form.formField(&col, .name_field, .name, ui.widgets.FormFieldOptions{ .label = "Name", .required = true });
+        try name.textField(.input, .{ .change = .to(.name) });
+        var email = try self.form.formField(&col, .email_field, .email, ui.widgets.FormFieldOptions{ .label = "Email" });
+        try email.textField(.input, .{ .change = .to(.email) });
+        try col.button(.send, .{ .label = "Send", .activate = .send });
+    }
+    pub fn onAction(self: *Signup, act: Action) !void {
+        switch (act) {
+            .name => |t| try self.form.set(.name, t),
+            .email => |t| try self.form.set(.email, t),
+            .send => if (try self.form.submit()) {
+                self.sent += 1;
+                try self.form.finishSubmit(null);
+            },
+        }
+    }
+};
+
+test "a form shows each field's problem once touched and submits only when valid" {
+    var h = try Harness(Signup).initWith(std.testing.allocator, std.testing.io, .init(400, 300), {});
+    defer h.deinit();
+    try h.expectHidden(.{ .email_field, .problem });
+    try h.click(.{ .email_field, .input });
+    try h.typeText("ada");
+    try h.frame();
+    try std.testing.expectEqualStrings("Needs an @", try h.textOf(.{ .email_field, .problem }));
+    // The untouched name shows nothing until a submit is tried.
+    try h.expectHidden(.{ .name_field, .problem });
+    try h.click(.send);
+    try h.frame();
+    try std.testing.expectEqual(@as(u32, 0), h.app().sent);
+    try std.testing.expectEqualStrings("Required", try h.textOf(.{ .name_field, .problem }));
+
+    try h.click(.{ .name_field, .input });
+    try h.typeText("Ada");
+    try h.click(.{ .email_field, .input });
+    try h.typeText("@x.dev");
+    try h.frame();
+    try h.expectHidden(.{ .email_field, .problem });
+    try h.click(.send);
+    try h.frame();
+    try std.testing.expectEqual(@as(u32, 1), h.app().sent);
+    try std.testing.expectEqualStrings("ada@x.dev", try h.app().form.get(.email));
+}

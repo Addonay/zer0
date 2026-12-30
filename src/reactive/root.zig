@@ -25,6 +25,7 @@ pub const list_signal = @import("list_signal.zig");
 pub const resource = @import("resource.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const task = @import("task.zig");
+pub const form = @import("form.zig");
 
 pub const Graph = graph.Graph;
 pub const Reads = reads.Reads;
@@ -46,6 +47,7 @@ pub const SerialQueue = resource.SerialQueue;
 pub const JoinCoordinator = resource.JoinCoordinator;
 pub const BoundedPool = resource.BoundedPool;
 pub const Task = task.Task;
+pub const Form = form.Form;
 pub const TaskId = task.TaskId;
 pub const Key = ids.Key;
 pub const Error = errors.Error;

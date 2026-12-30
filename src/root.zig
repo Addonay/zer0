@@ -51,6 +51,8 @@ pub const Tx = reactive.Tx;
 pub const Owner = ui.Owner;
 /// What background work sees of itself: `checkpoint`, `isCancelled`.
 pub const Task = reactive.Task;
+/// Form fields with rules, touched and dirty flags, and gated submit.
+pub const Form = reactive.Form;
 
 // Subsystems
 pub const app = @import("app.zig");

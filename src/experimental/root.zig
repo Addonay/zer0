@@ -29,7 +29,6 @@ pub const reactive = struct {
     pub const derived_slice = @import("reactive/derived_slice.zig");
     pub const entity_store = @import("reactive/entity_store.zig");
     pub const event_bus = @import("reactive/event_bus.zig");
-    pub const form = @import("reactive/form.zig");
     pub const fsm = @import("reactive/fsm.zig");
     pub const history = @import("reactive/history.zig");
     pub const journal = @import("reactive/journal.zig");
