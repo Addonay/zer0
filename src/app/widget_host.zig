@@ -65,7 +65,34 @@ pub const Extra = struct {
     /// that zone is now.
     drop_zone: MountId = MountId.invalid(),
     drop_index: u32 = 0,
+    /// What the built-in themes follow besides their palettes.
+    theme: @import("theme_host.zig").ThemeHost = .{},
+
+    pub fn deinit(self: *Extra, allocator: std.mem.Allocator) void {
+        self.theme.deinit(allocator);
+    }
 };
+
+/// Rebuild the built-in themes from what the desktop and the app ask for,
+/// and redo what depends on them: every text size, every layout, and the
+/// view, whose widgets read the density while it is built.
+pub fn applyTheme(rt: anytype) !void {
+    try rt.w9.theme.rebuild(rt.allocator, &rt.themes, rt.dark_theme_id, rt.light_theme_id);
+    const scale = rt.w9.theme.textScale();
+    rt.labels.text_scale = scale;
+    rt.fields.text_scale = scale;
+    // Every label is shaped again on the next sync.
+    rt.labels.last_sync_version = 0;
+    var mask = core.flags.DirtySet.empty;
+    inline for (.{ .text, .measure, .layout, .paint, .semantics }) |d| mask.insert(d);
+    const tree = &rt.host.tree;
+    for (tree.hot.items, 0..) |hn, slot| {
+        if (!hn.isAlive()) continue;
+        ui.invalidation.markDirty(tree, MountId.init(@intCast(slot), hn.generation), mask);
+    }
+    rt.needs_rebuild = true;
+    rt.needs_paint = true;
+}
 
 /// Ids above every timer an app can start.
 const tip_timer: u64 = std.math.maxInt(u64);
@@ -1896,5 +1923,14 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .repaint => {},
         .service => |call| try services.run(rt, call),
         .animate, .play, .stop_timeline, .burst => try rt.motion_host.runCommand(rt, c),
+        .theme => |t| {
+            switch (t) {
+                .density => |d| rt.w9.theme.density = d,
+                .text_scale => |v| rt.w9.theme.app_text_scale = v,
+                .solid => |v| rt.w9.theme.app_solid = v,
+                .tokens => |tk| try rt.w9.theme.setAppTokens(rt.allocator, tk.dark, tk.light),
+            }
+            try applyTheme(rt);
+        },
     }
 }

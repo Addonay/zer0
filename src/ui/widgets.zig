@@ -841,6 +841,11 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return &self.staged.nodes.items[idx];
         }
 
+        /// A height or padding for the density of the theme in effect.
+        fn dense(self: *const Self, base: f32) f32 {
+            return self.metrics().dense(base);
+        }
+
         fn flag(self: *Self, idx: u32, tag: props.PropTag, value: bool) !void {
             try self.addLateProp(idx, .{ .tag = tag, .value = .{ .bool_val = value } });
         }
@@ -942,7 +947,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             const on = try look.enabled.current(self.graph);
             const ink: Input(Rgba) = .theme(if (!on) .disabled else if (look.muted) .muted else fill.text);
             var w = try self.interactive(key, .{
-                .height = .{ .px = look.height },
+                .height = .{ .px = dense(self, look.height) },
                 .width = look.width,
                 .flex_grow = look.flex_grow,
                 .margin = look.margin,
@@ -1078,10 +1083,10 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         /// One line of a menu or list.
         fn line_item(self: *Self, key: anytype, role: semantics.Role, f: Face) !u32 {
             var w = try self.interactive(key, .{
-                .height = .{ .px = 30 },
+                .height = .{ .px = dense(self, 30) },
                 .flex_shrink = 0,
                 .corner_radius = 5,
-                .padding = .symmetric(10, 0),
+                .padding = .symmetric(dense(self, 10), 0),
                 .background = if (f.highlighted) .theme(.surface_raised) else null,
                 .states = .{
                     .hover = .{ .background = .theme(.surface_raised) },
@@ -1227,7 +1232,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         pub fn disclosure(self: *Self, key: anytype, opts: DisclosureOptions) !?Self {
             const k = ids.normalizeKey(key);
             var w = try self.interactive(k, .{
-                .height = .{ .px = 34 },
+                .height = .{ .px = dense(self, 34) },
                 .corner_radius = 6,
                 .padding = .symmetric(4, 0),
                 .states = .{ .hover = .{ .background = .theme(.surface_raised) } },
@@ -1284,8 +1289,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         /// A few options side by side, one of them chosen.
         pub fn segmented(self: *Self, key: anytype, opts: SegmentedOptions(Action)) !void {
+            const height = dense(self, opts.height);
             var box = try self.row(key, .{
-                .height = .{ .px = opts.height },
+                .height = .{ .px = height },
                 .align_self = .start,
                 .padding = .all(3),
                 .gap = 2,
@@ -1299,7 +1305,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 try box.button(i, .{
                     .label = o,
                     .variant = .bare,
-                    .height = .{ .px = opts.height - 6 },
+                    .height = .{ .px = height - 6 },
                     .corner_radius = 6,
                     .font_size = 14,
                     .enabled = .val(opts.enabled),
@@ -1328,7 +1334,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return self.row(key, .{
                 .width = width,
                 .flex_grow = grow,
-                .height = .{ .px = 36 },
+                .height = .{ .px = dense(self, 36) },
                 .align_items = .center,
                 .corner_radius = 8,
                 .border_width = 1,
@@ -1347,7 +1353,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .accessible_name = opts.accessible_name,
                 .value = opts.value,
                 .flex_grow = 1,
-                .height = .{ .px = 34 },
+                .height = .{ .px = dense(self, 36) - 2 },
                 .style = bare_field,
                 .change = opts.change,
                 .submit = opts.submit,
@@ -1373,7 +1379,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .value = text,
                 .flex_grow = 1,
                 .width = .{ .px = 0 },
-                .height = .{ .px = 34 },
+                .height = .{ .px = dense(self, 36) - 2 },
                 .style = bare_field,
                 .submit = opts.submit,
             };
@@ -1432,7 +1438,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         pub fn treeItem(self: *Self, key: anytype, opts: TreeItemOptions(Action)) !?Self {
             const k = ids.normalizeKey(key);
             var w = try self.interactive(k, .{
-                .height = .{ .px = 28 },
+                .height = .{ .px = dense(self, 28) },
                 .flex_shrink = 0,
                 .corner_radius = 5,
                 .padding = .symmetric(6, 0),
@@ -1503,7 +1509,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
         }
 
         fn tableHeaderWith(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize), resized: ?Handler(Action, ColumnWidth), moved: ?Handler(Action, DropMove)) !void {
-            var row = try self.row(key, .{ .height = .{ .px = 34 }, .flex_shrink = 0, .background = .theme(.surface) });
+            var row = try self.row(key, .{ .height = .{ .px = dense(self, 34) }, .flex_shrink = 0, .background = .theme(.surface) });
             row.setRole(.table_row);
             if (moved) |h| {
                 // The header is a zone of its own: its cells reorder among themselves.
@@ -1570,7 +1576,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         pub fn tableRow(self: *Self, key: anytype, opts: TableRowOptions(Action)) !TableRow {
             const o: view.ContainerOptions = .{
-                .height = .{ .px = opts.height },
+                .height = .{ .px = dense(self, opts.height) },
                 .width = .{ .percent = 1 },
                 .flex_shrink = 0,
                 .background = if (opts.striped and opts.index % 2 == 1) .theme(.stripe) else null,
@@ -1650,7 +1656,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }
             try box.virtualList(.rows, .{
                 .container = .{ .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 }, .min_height = .{ .px = 0 } },
-                .rows = .{ .uniform = .{ .count = opts.count, .height = opts.row_height } },
+                .rows = .{ .uniform = .{ .count = opts.count, .height = dense(&box, opts.row_height) } },
             }, ctx, build);
             const at = box.lastIndex().?;
             nodeOf(&box, at).role = .none;
@@ -1833,7 +1839,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             const name = opts.accessible_name orelse opts.label;
             const on = try opts.enabled.current(self.graph);
             var w = try self.interactive(k, .{
-                .height = .{ .px = opts.height },
+                .height = .{ .px = dense(self, opts.height) },
                 .width = opts.width,
                 .margin = opts.margin,
                 .gap = 6,

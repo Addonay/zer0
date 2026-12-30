@@ -229,6 +229,8 @@ pub const LabelCache = struct {
     rich_spans: std.ArrayList(renderer_mod.text_system.RichSpan) = .empty,
     rich_features: std.ArrayList(renderer_mod.text_system.Feature) = .empty,
     rich_variations: std.ArrayList(renderer_mod.text_system.Variation) = .empty,
+    /// How much larger than asked for text is drawn (the theme's text scale).
+    text_scale: f32 = 1,
 
     pub fn init(allocator: std.mem.Allocator) LabelCache {
         return .{ .allocator = allocator };
@@ -475,6 +477,12 @@ pub const LabelCache = struct {
 
     /// Dynamic parent-constrained measurement for wrapping labels invoked from
     /// `ZafiBridge`'s `compute_layout_with_measure` callback.
+    fn scaleText(self: *const LabelCache, cfg: *renderer_mod.text_system.LabelConfig) void {
+        if (self.text_scale == 1) return;
+        cfg.font_size *= self.text_scale;
+        cfg.line_height *= self.text_scale;
+    }
+
     pub fn measureLabel(
         self: *LabelCache,
         text_engine: *renderer_mod.TextEngine,
@@ -487,6 +495,7 @@ pub const LabelCache = struct {
         const txt = readMountText(tree, mount, &tmp_buf) orelse return core.geometry.Size.zero;
         const constrained_w: ?f32 = if (known_w) |w| (if (w > 0 and std.math.isFinite(w)) w else null) else null;
         var cfg = labelConfigForMount(tree, mount, txt, default_family, constrained_w, null);
+        self.scaleText(&cfg);
         self.applyRich(tree, mount, &cfg) catch return core.geometry.Size.zero;
         const gop = self.entries.getOrPut(self.allocator, mount) catch return core.geometry.Size.zero;
         if (!gop.found_existing) {
@@ -570,6 +579,7 @@ pub const LabelCache = struct {
                 if (readMountText(tree, mid, &tmp_buf)) |txt| {
                     const existing_dyn = if (self.entries.get(mid)) |cl| cl.dynamic_max_width else null;
                     var cfg = labelConfigForMount(tree, mid, txt, family, null, existing_dyn);
+                    self.scaleText(&cfg);
                     try self.applyRich(tree, mid, &cfg);
                     const gop = try self.entries.getOrPut(self.allocator, mid);
                     if (!gop.found_existing) {
@@ -672,6 +682,8 @@ pub const EmitContext = struct {
     looks: *Looks,
     now_ns: i64 = 0,
     reduce_motion: bool = false,
+    /// Draw glass as a solid surface.
+    reduce_transparency: bool = false,
     /// The selection in a selectable label, painted behind its text.
     label_selection: ?*const @import("text_select.zig").Selection = null,
     /// Motion options and `Ui` animations; null draws every value as given.
@@ -1280,6 +1292,12 @@ fn emitTreeWithTheme(
             .blur_sigma = shadow_sigma,
             .mount = mount,
         });
+    }
+    // Solid surfaces were asked for: what glass stands on, opaque.
+    if (ec.reduce_transparency and backdrop_blur > 0) {
+        backdrop_blur = 0;
+        const st = (if (bg_col.a > 0.01) bg_col else if (glass_tint) |gt| gt else palette.surface).toStraight();
+        bg_col = LinearPremul.fromLinearStraight(st[0], st[1], st[2], 1);
     }
     if (backdrop_blur > 0) {
         const blur_eff = if (glass_tint) |gt|

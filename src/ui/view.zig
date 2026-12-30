@@ -972,6 +972,34 @@ pub fn View(comptime Action: type) type {
             return if (i == descriptor.none_index) null else i;
         }
 
+        /// Density, spacing, corner radius and text scale of the theme in
+        /// effect here: the nearest `theme` above, else the default.
+        pub fn metrics(self: *const Self) style_tokens.Metrics {
+            const themes = self.staged.themes orelse return .{};
+            const id = self.themeHere();
+            const t = themes.get(id) orelse themes.get(style_tokens.default_theme) orelse return .{};
+            return style_tokens.Metrics.of(t);
+        }
+
+        /// A token of the theme in effect here, such as one of the app's own:
+        /// `v.token(style_tokens.tokenId("gutter"))`.
+        pub fn token(self: *const Self, id: ids.StyleTokenId) ?style_tokens.TokenValue {
+            const themes = self.staged.themes orelse return null;
+            const t = themes.get(self.themeHere()) orelse themes.get(style_tokens.default_theme) orelse return null;
+            return t.get(id);
+        }
+
+        fn themeHere(self: *const Self) ids.ThemeId {
+            var i = self.parent_index;
+            var guard: usize = 0;
+            while (i != descriptor.none_index and guard < 256) : (guard += 1) {
+                const n = self.staged.nodes.items[i];
+                if (n.theme_id.isValid()) return n.theme_id;
+                i = n.parent_index;
+            }
+            return style_tokens.default_theme;
+        }
+
         /// What assistive technology calls this container.
         pub fn setRole(self: *Self, role: semantics_mod.Role) void {
             self.staged.nodes.items[self.parent_index].role = role;

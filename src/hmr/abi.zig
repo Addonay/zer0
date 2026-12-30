@@ -51,6 +51,8 @@ pub const HmrAppearance = extern struct {
     high_contrast: bool = false,
     reduce_motion: bool = false,
     accent: [3]f32 = @splat(0),
+    reduce_transparency: bool = false,
+    text_scale: f32 = 1,
 };
 
 pub const ABI_VERSION: u32 = 2;

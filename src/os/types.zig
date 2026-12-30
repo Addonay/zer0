@@ -343,6 +343,12 @@ pub const Appearance = struct {
     high_contrast: bool = false,
     /// Fewer animations.
     reduce_motion: bool = false,
+    /// Solid surfaces instead of see-through ones. No portal setting says
+    /// this yet, so it follows `high_contrast`; an app can ask for it too.
+    reduce_transparency: bool = false,
+    /// How much larger to draw text, apart from icons: GNOME's text scaling
+    /// factor, 1 when the desktop does not say.
+    text_scale: f32 = 1,
 
     pub fn eql(a: Appearance, b: Appearance) bool {
         return std.meta.eql(a, b);

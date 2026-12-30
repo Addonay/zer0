@@ -781,6 +781,8 @@ pub const HmrHostApp = struct {
             .high_contrast = a.high_contrast,
             .reduce_motion = a.reduce_motion,
             .accent = a.accent orelse @splat(0),
+            .reduce_transparency = a.reduce_transparency,
+            .text_scale = a.text_scale,
         };
         _ = cb(self.guest_app, &wire);
     }

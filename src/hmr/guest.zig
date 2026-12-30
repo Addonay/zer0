@@ -232,6 +232,8 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
                 .accent = if (a.has_accent) a.accent else null,
                 .high_contrast = a.high_contrast,
                 .reduce_motion = a.reduce_motion,
+                .reduce_transparency = a.reduce_transparency,
+                .text_scale = a.text_scale,
             };
             app_ptr.onAppearanceChanged(typed) catch return @backingInt(abi.StatusCode.err);
             return @backingInt(abi.StatusCode.ok);

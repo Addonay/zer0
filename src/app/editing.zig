@@ -296,6 +296,8 @@ pub const FieldRegistry = struct {
     request_clip_fn: ?*const fn (?*anyopaque) void = null,
     set_primary_fn: ?*const fn (?*anyopaque, []const u8) void = null,
     request_primary_fn: ?*const fn (?*anyopaque) void = null,
+    /// How much larger than asked for text is drawn (the theme's text scale).
+    text_scale: f32 = 1,
 
     pub fn init(allocator: std.mem.Allocator) FieldRegistry {
         return .{ .allocator = allocator };
@@ -815,9 +817,10 @@ pub const FieldRegistry = struct {
         tree: *ui.tree.MountTree,
         mount: ui.ids.MountId,
         family: ?[]const u8,
-        font_size: f32,
+        asked_size: f32,
         inner_w: f32,
     ) !bool {
+        const font_size = asked_size * self.text_scale;
         const entry = try self.ensureField(tree, mount);
         const disp = try entry.ensureDisplayText(self.allocator);
         if (entry.shaped == null) {

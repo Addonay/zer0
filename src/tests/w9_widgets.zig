@@ -983,3 +983,108 @@ test "W9 table headers reorder by dragging and with Alt+Right" {
     try h.key(.arrow_right, .{ .alt = true });
     try expectEqual([3]u8{ 2, 1, 0 }, h.app().order);
 }
+
+// ---- theme ----
+
+const style = ui.style_tokens;
+
+const Themed = struct {
+    pub const Action = union(enum) { none };
+
+    pub fn init(_: *reactive.Graph) !Themed {
+        return .{};
+    }
+
+    pub fn view(_: *Themed, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        _ = try root.panel(.brand, .{ .width = .{ .px = 40 }, .height = .{ .px = 20 }, .background = .theme(.named("brand")) });
+        const gutter = if (root.token(style.tokenId("gutter"))) |t| t.length else 0;
+        _ = try root.panel(.gutter, .{ .width = .{ .px = gutter }, .height = .{ .px = 4 } });
+        var l = try root.list(.items, .{});
+        try l.listItem(0, .{ .label = "Row" });
+        try root.label(.text, "Text", .{ .font_size = 16 });
+        try root.glyph(.icon, .check, .{ .size = 16 });
+        _ = try root.panel(.glass, .{ .width = .{ .px = 100 }, .height = .{ .px = 40 }, .backdrop_blur = 12, .glass_tint = .val(.init(1, 1, 1, 0.2)) });
+    }
+
+    pub fn onAction(_: *Themed, _: Action) !void {}
+};
+
+test "W9 an app's own tokens sit beside the built-in ones and reach the view" {
+    var h = try testing.Harness(Themed).init(a, io, .init(400, 400));
+    defer h.deinit();
+    try h.rt.defineTokens(&.{ style.TokenDef.color("brand", .fromHex(0x7c3aedff)), style.TokenDef.length("gutter", 24) }, &.{style.TokenDef.color("brand", .fromHex(0x5b21b6ff))});
+    try h.frame();
+    const dark = h.rt.themes.get(h.rt.darkTheme()).?;
+    try expect(dark.getColor(style.tokenId("brand")).?.eql(.fromHex(0x7c3aedff)));
+    try expect(h.rt.themes.get(h.rt.lightTheme()).?.getColor(style.tokenId("brand")).?.eql(.fromHex(0x5b21b6ff)));
+    // The built-in ones are still there.
+    try expect(dark.getColor(style.builtin_tokens.accent) != null);
+    try expectEqual(@as(f32, 24), (try h.rectOf(.gutter)).size.width);
+    const bg = h.rt.host.tree.propOf(try h.find(.brand), .background_color).?;
+    try expectEqual(@as(u32, style.tokenId("brand")), @as(u32, bg.token));
+}
+
+test "W9 density changes the rows of the built-in widgets" {
+    var h = try testing.Harness(Themed).init(a, io, .init(400, 400));
+    defer h.deinit();
+    try expectEqual(@as(f32, 30), (try h.rectOf(.{ .items, 0 })).size.height);
+    try h.rt.setDensity(.compact);
+    try h.frame();
+    try expectEqual(@as(f32, 25), (try h.rectOf(.{ .items, 0 })).size.height);
+    try h.rt.setDensity(.spacious);
+    try h.frame();
+    try expectEqual(@as(f32, 36), (try h.rectOf(.{ .items, 0 })).size.height);
+    // From the app's handle, as from any thread.
+    h.handle().setDensity(.comfortable);
+    h.handle().defineTokens(&.{style.TokenDef.length("gutter", 12)}, &.{});
+    try h.frame();
+    try h.frame();
+    try expectEqual(@as(f32, 30), (try h.rectOf(.{ .items, 0 })).size.height);
+    try expectEqual(@as(f32, 12), (try h.rectOf(.gutter)).size.width);
+}
+
+test "W9 high contrast from the desktop swaps the palettes and makes glass solid" {
+    var h = try testing.Harness(Themed).init(a, io, .init(400, 400));
+    defer h.deinit();
+    const count = struct {
+        fn blurs(hh: anytype) usize {
+            var n: usize = 0;
+            for (hh.rt.displayed_snap.?.paint.ops.items) |op| {
+                if (op.kind == .backdrop_blur) n += 1;
+            }
+            return n;
+        }
+    }.blurs;
+    try expect(count(&h) > 0);
+    try h.rt.handleAppearanceChanged(.{ .theme = .dark, .high_contrast = true, .reduce_transparency = true }, false);
+    try h.frame();
+    const dark = h.rt.themes.get(h.rt.darkTheme()).?;
+    try expect(dark.getColor(style.builtin_tokens.background).?.eql(.fromHex(0x000000ff)));
+    try expect(h.rt.themes.get(h.rt.lightTheme()).?.getColor(style.builtin_tokens.background).?.eql(.fromHex(0xffffffff)));
+    try expectEqual(@as(usize, 0), count(&h));
+    try h.rt.handleAppearanceChanged(.{ .theme = .dark }, false);
+    try h.frame();
+    try expect(!h.rt.themes.get(h.rt.darkTheme()).?.getColor(style.builtin_tokens.background).?.eql(.fromHex(0x000000ff)));
+    try expect(count(&h) > 0);
+    // The app can ask for solid surfaces itself.
+    try h.rt.setReduceTransparency(true);
+    try h.frame();
+    try expectEqual(@as(usize, 0), count(&h));
+}
+
+test "W9 a text scale makes text larger and leaves icons alone" {
+    var h = try testing.Harness(Themed).init(a, io, .init(400, 400));
+    defer h.deinit();
+    const before = try h.rectOf(.{ .root, .text });
+    try h.rt.handleAppearanceChanged(.{ .theme = .dark, .text_scale = 2 }, false);
+    try h.frame();
+    const after = try h.rectOf(.{ .root, .text });
+    try expect(after.size.height >= before.size.height * 1.8);
+    try expect(after.size.width >= before.size.width * 1.6);
+    try expectEqual(@as(f32, 16), (try h.rectOf(.{ .root, .icon })).size.width);
+    // The app's own scale wins over the desktop's.
+    try h.rt.setTextScale(1);
+    try h.frame();
+    try std.testing.expectApproxEqAbs(before.size.height, (try h.rectOf(.{ .root, .text })).size.height, 0.5);
+}

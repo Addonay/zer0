@@ -72,6 +72,8 @@ pub const Command = union(enum) {
     play: struct { id: TimelineId, steps: []StepData, done: ?[]u8, cancelled: ?[]u8 },
     stop_timeline: TimelineId,
     burst: struct { key: ui.Key, count: u16 },
+    /// Density, text scale, solid surfaces or the app's own tokens.
+    theme: ThemeCall,
 
     pub fn deinit(self: Command, a: std.mem.Allocator) void {
         switch (self) {
@@ -90,6 +92,10 @@ pub const Command = union(enum) {
             .service => |c| c.destroy(),
             .animate => |c| freeKey(a, c.key),
             .burst => |c| freeKey(a, c.key),
+            .theme => |c| if (c == .tokens) {
+                a.free(c.tokens.dark);
+                a.free(c.tokens.light);
+            },
             .play => |c| {
                 for (c.steps) |st| st.deinit(a);
                 a.free(c.steps);
@@ -99,6 +105,13 @@ pub const Command = union(enum) {
             else => {},
         }
     }
+};
+
+pub const ThemeCall = union(enum) {
+    density: ui.style_tokens.Density,
+    text_scale: ?f32,
+    solid: ?bool,
+    tokens: struct { dark: []ui.style_tokens.TokenDef, light: []ui.style_tokens.TokenDef },
 };
 
 pub const ToastData = struct {
@@ -342,6 +355,33 @@ pub fn Ui(comptime Action: type) type {
 
         pub fn closeToasts(self: Self) void {
             self.core.push(.close_toasts);
+        }
+
+        /// How tightly the built-in widgets pack: row heights and paddings.
+        pub fn setDensity(self: Self, density: ui.style_tokens.Density) void {
+            self.core.push(.{ .theme = .{ .density = density } });
+        }
+
+        /// Draw text this much larger, icons as they are; null follows the desktop.
+        pub fn setTextScale(self: Self, scale: ?f32) void {
+            self.core.push(.{ .theme = .{ .text_scale = scale } });
+        }
+
+        /// Draw glass as solid surfaces; null follows the desktop.
+        pub fn setReduceTransparency(self: Self, solid: ?bool) void {
+            self.core.push(.{ .theme = .{ .solid = solid } });
+        }
+
+        /// The app's own tokens, beside the built-in ones of the dark and
+        /// light themes. They are copied.
+        pub fn defineTokens(self: Self, dark: []const ui.style_tokens.TokenDef, light: []const ui.style_tokens.TokenDef) void {
+            const a = self.core.allocator;
+            const d = a.dupe(ui.style_tokens.TokenDef, dark) catch |e| return self.core.push(e);
+            const l = a.dupe(ui.style_tokens.TokenDef, light) catch |e| {
+                a.free(d);
+                return self.core.push(e);
+            };
+            self.core.push(.{ .theme = .{ .tokens = .{ .dark = d, .light = l } } });
         }
 
         /// Have a screen reader say `text`. `urgent` interrupts what it is saying.

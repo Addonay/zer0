@@ -234,6 +234,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.light_theme_id = try self.themes.publishLight();
             std.debug.assert(self.dark_theme_id.eql(dark_theme));
             std.debug.assert(self.light_theme_id.eql(light_theme));
+            self.host.staged.themes = &self.themes;
             self.user_textures = .empty;
             errdefer self.user_textures.deinit(self.allocator);
             self.owned_textures = .empty;
@@ -352,6 +353,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.tip.label) |*l| l.deinit();
             for (self.toasts.items) |t| t.data.deinit(self.allocator);
             self.toasts.deinit(self.allocator);
+            self.w9.deinit(self.allocator);
             self.timers.deinit(self.allocator);
             self.focus_scratch.deinit(self.allocator);
             self.command_scratch.deinit(self.allocator);
@@ -521,6 +523,32 @@ pub fn UiRuntime(comptime App: type) type {
             defs: []const ui.style_tokens.TokenDef,
         ) !ui.ids.ThemeId {
             return self.themes.publish(parent, defs);
+        }
+
+        /// Add the app's own tokens to the built-in dark and light themes,
+        /// beside the built-in ones (which they may also override), such as
+        /// `TokenDef.color("brand", ...)`. Read with `.theme(.named("brand"))`.
+        pub fn defineTokens(self: *Self, dark: []const ui.style_tokens.TokenDef, light: []const ui.style_tokens.TokenDef) !void {
+            try self.w9.theme.setAppTokens(self.allocator, dark, light);
+            try widgets_mod.applyTheme(self);
+        }
+
+        /// How tightly the built-in widgets pack: row heights and paddings.
+        pub fn setDensity(self: *Self, density: ui.style_tokens.Density) !void {
+            self.w9.theme.density = density;
+            try widgets_mod.applyTheme(self);
+        }
+
+        /// Draw text this much larger, icons as they are. Null follows the desktop.
+        pub fn setTextScale(self: *Self, scale: ?f32) !void {
+            self.w9.theme.app_text_scale = scale;
+            try widgets_mod.applyTheme(self);
+        }
+
+        /// Draw glass as solid surfaces. Null follows the desktop.
+        pub fn setReduceTransparency(self: *Self, solid: ?bool) !void {
+            self.w9.theme.app_solid = solid;
+            try widgets_mod.applyTheme(self);
         }
 
         pub fn registerTexture(self: *Self, id: u32, binding: renderer_mod.gpu_renderer.TextureBinding) !void {
@@ -1946,6 +1974,7 @@ pub fn UiRuntime(comptime App: type) type {
         /// changed. Motion follows the desktop unless `always_reduce` is set.
         pub fn handleAppearanceChanged(self: *Self, appearance: os.Appearance, always_reduce: bool) !void {
             self.setReduceMotion(always_reduce or appearance.reduce_motion);
+            if (self.w9.theme.takeAppearance(appearance)) try widgets_mod.applyTheme(self);
             if (@hasDecl(App, "onAppearanceChanged")) {
                 try self.app.onAppearanceChanged(appearance);
                 _ = try self.graph.flushBindings();
@@ -2589,7 +2618,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .input => {
                     // A text area is as tall as its rows of text.
                     const rows = self.host.tree.propOf(mount, .visible_lines) orelse return core.geometry.Size.init(220.0, 38.0);
-                    const fs = if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
+                    const fs = self.labels.text_scale * if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
                     return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * fs * 1.25 + 16.0);
                 },
                 .slider => return core.geometry.Size.init(180.0, 28.0),
@@ -2768,6 +2797,7 @@ pub fn UiRuntime(comptime App: type) type {
                 .looks = &self.looks,
                 .now_ns = now.ns,
                 .reduce_motion = self.motions.prefs.reduce_motion,
+                .reduce_transparency = self.w9.theme.reduceTransparency(),
                 .label_selection = &self.label_selection,
                 .motion = &self.motion_host,
             };

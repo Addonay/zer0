@@ -40,6 +40,26 @@ pub const TokenDef = struct {
     id: ids.StyleTokenId,
     value: TokenValue,
     impact: TokenImpact = .paint,
+
+    /// An app's own colour: `.color("brand", .fromHex(0x7c3aedff))`.
+    pub fn color(comptime name: []const u8, c: core.color.Rgba) TokenDef {
+        return .{ .id = tokenId(name), .value = .{ .color = c } };
+    }
+
+    /// An app's own length, such as a gutter. Widths change the layout.
+    pub fn length(comptime name: []const u8, v: f32) TokenDef {
+        return .{ .id = tokenId(name), .value = .{ .length = v }, .impact = .metrics };
+    }
+
+    /// An app's own number, such as a factor.
+    pub fn scalar(comptime name: []const u8, v: f32) TokenDef {
+        return .{ .id = tokenId(name), .value = .{ .scalar = v }, .impact = .metrics };
+    }
+
+    /// An app's name for another token, built in or its own.
+    pub fn alias(comptime name: []const u8, of: ids.StyleTokenId) TokenDef {
+        return .{ .id = tokenId(name), .value = .{ .alias = of } };
+    }
 };
 
 /// Well-known semantic token IDs shared across built-in skins.
@@ -66,6 +86,54 @@ pub const builtin_tokens = struct {
     /// Every other row of a table: apart from both the rows and the surface
     /// the table sits on.
     pub const stripe: ids.StyleTokenId = 20;
+    /// How much larger text is drawn than asked for, apart from icons: 1 to
+    /// 2 or more for people who need bigger text.
+    pub const text_scale: ids.StyleTokenId = 21;
+};
+
+/// Token ids from here up are an app's own, named with `tokenId`.
+pub const first_custom_token: ids.StyleTokenId = 0x8000;
+
+/// The id of an app's own token, from its name: `tokenId("brand")`. The same
+/// name always gives the same id, and the ids never meet the built-in ones.
+pub fn tokenId(comptime name: []const u8) ids.StyleTokenId {
+    return comptime first_custom_token | @as(ids.StyleTokenId, @truncate(std.hash.Fnv1a_32.hash(name) & 0x7fff));
+}
+
+/// The sizes and spacing widgets read from the theme in effect, beside its
+/// colours.
+pub const Metrics = struct {
+    density: Density = .comfortable,
+    /// The step of spacing, 4 by default.
+    spacing_unit: f32 = 4,
+    corner_radius: f32 = 8,
+    text_scale: f32 = 1,
+
+    /// `base` (a height, a padding) for the density in effect.
+    pub fn dense(m: Metrics, base: f32) f32 {
+        return @round(base * switch (m.density) {
+            .compact => @as(f32, 0.82),
+            .comfortable => 1,
+            .spacious => 1.2,
+        });
+    }
+
+    pub fn of(theme: *const Theme) Metrics {
+        var m: Metrics = .{};
+        if (theme.get(builtin_tokens.density)) |v| if (v == .density) {
+            m.density = v.density;
+        };
+        if (theme.get(builtin_tokens.spacing_unit)) |v| if (v == .length) {
+            m.spacing_unit = v.length;
+        };
+        if (theme.get(builtin_tokens.corner_radius)) |v| if (v == .length) {
+            m.corner_radius = v.length;
+        };
+        if (theme.get(builtin_tokens.text_scale)) |v| if (v == .scalar) {
+            m.text_scale = v.scalar;
+        };
+        return m;
+    }
 };
 
 /// Theme in effect outside any `View.theme`. Registered first by every runtime.
@@ -92,6 +160,11 @@ pub const ThemeColor = enum(ids.StyleTokenId) {
     track = builtin_tokens.track_bg,
     stripe = builtin_tokens.stripe,
     _,
+
+    /// An app's own colour, by the name it was defined with (`tokenId`).
+    pub fn named(comptime name: []const u8) ThemeColor {
+        return @enumFromInt(tokenId(name));
+    }
 };
 
 /// Immutable published theme snapshot with pre-resolved aliases.
@@ -152,50 +225,44 @@ pub const ThemeRegistry = struct {
 
     /// Publish the built-in dark theme preset.
     pub fn publishDark(self: *ThemeRegistry) errors.Error!ids.ThemeId {
-        return self.publish(null, &.{
-            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0x0b1120ff) } },
-            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0x1e293bff) } },
-            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
-            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
-            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
-            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x64748bff) } },
-            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
-            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x3b82f6ff) } },
-            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
-            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
-            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x38bdf8ff) } },
-            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
-            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x16a34aff) } },
-            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xd97706ff) } },
-            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
-            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
-            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0x162033ff) } },
-            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
-        });
+        return self.publish(null, &dark_palette);
     }
 
     /// Publish the built-in light theme preset.
     pub fn publishLight(self: *ThemeRegistry) errors.Error!ids.ThemeId {
-        return self.publish(null, &.{
-            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0xf8fafcff) } },
-            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
-            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0xe2e8f0ff) } },
-            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
-            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
-            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
-            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
-            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
-            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1e40afff) } },
-            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
-            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x0284c7ff) } },
-            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
-            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x15803dff) } },
-            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xb45309ff) } },
-            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0xffffffff) } },
-            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
-            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0xeaeff5ff) } },
-            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
-        });
+        return self.publish(null, &light_palette);
+    }
+
+    /// Give the theme `id` new tokens in place, keeping its id, so views that
+    /// name it (such as `zer0.dark_theme`) pick them up. Like `publish`, it
+    /// checks aliases before anything changes.
+    pub fn replace(self: *ThemeRegistry, id: ids.ThemeId, parent: ?ids.ThemeId, defs: []const TokenDef) errors.Error!void {
+        const old = self.get(id) orelse return error.UnknownToken;
+        const revision = old.revision + 1;
+        const fresh_id = try self.publish(parent, defs);
+        // Move the new content into the old slot, and drop the slot it came in.
+        var fresh = self.themes.items[fresh_id.slot].?;
+        self.themes.items[fresh_id.slot] = null;
+        if (fresh_id.slot + 1 == self.themes.items.len) {
+            _ = self.themes.pop();
+            _ = self.generations.pop();
+        }
+        var gone = self.themes.items[id.slot].?;
+        gone.deinit();
+        fresh.id = id;
+        fresh.revision = @max(revision, fresh.revision);
+        self.themes.items[id.slot] = fresh;
+    }
+
+    /// Colours of the built-in themes: dark or light, and with contrast
+    /// raised for people who asked the desktop for it.
+    pub fn palette(dark: bool, high_contrast: bool) []const TokenDef {
+        return switch (@as(u2, @intFromBool(dark)) << 1 | @intFromBool(high_contrast)) {
+            0b10 => &dark_palette,
+            0b00 => &light_palette,
+            0b11 => &dark_contrast_palette,
+            0b01 => &light_contrast_palette,
+        };
     }
 
     /// Publish a new theme optionally extending `parent`. Rejects alias cycles
@@ -308,6 +375,96 @@ pub const ThemeRegistry = struct {
     }
 };
 
+const dark_palette = [_]TokenDef{
+            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0x0b1120ff) } },
+            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0x1e293bff) } },
+            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
+            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
+            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x64748bff) } },
+            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
+            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x3b82f6ff) } },
+            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
+            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
+            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x38bdf8ff) } },
+            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
+            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x16a34aff) } },
+            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xd97706ff) } },
+            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
+            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0x162033ff) } },
+            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+        };
+
+const light_palette = [_]TokenDef{
+            .{ .id = builtin_tokens.background, .value = .{ .color = core.color.Rgba.fromHex(0xf8fafcff) } },
+            .{ .id = builtin_tokens.surface, .value = .{ .color = core.color.Rgba.fromHex(0xf1f5f9ff) } },
+            .{ .id = builtin_tokens.surface_raised, .value = .{ .color = core.color.Rgba.fromHex(0xe2e8f0ff) } },
+            .{ .id = builtin_tokens.foreground, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
+            .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = core.color.Rgba.fromHex(0x475569ff) } },
+            .{ .id = builtin_tokens.text_disabled, .value = .{ .color = core.color.Rgba.fromHex(0x94a3b8ff) } },
+            .{ .id = builtin_tokens.accent, .value = .{ .color = core.color.Rgba.fromHex(0x2563ebff) } },
+            .{ .id = builtin_tokens.accent_hover, .value = .{ .color = core.color.Rgba.fromHex(0x1d4ed8ff) } },
+            .{ .id = builtin_tokens.accent_press, .value = .{ .color = core.color.Rgba.fromHex(0x1e40afff) } },
+            .{ .id = builtin_tokens.subtle_border, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+            .{ .id = builtin_tokens.focus_ring, .value = .{ .color = core.color.Rgba.fromHex(0x0284c7ff) } },
+            .{ .id = builtin_tokens.danger, .value = .{ .color = core.color.Rgba.fromHex(0xdc2626ff) } },
+            .{ .id = builtin_tokens.success, .value = .{ .color = core.color.Rgba.fromHex(0x15803dff) } },
+            .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xb45309ff) } },
+            .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0xffffffff) } },
+            .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0xeaeff5ff) } },
+            .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+        };
+
+fn hex(v: u32) core.color.Rgba {
+    return core.color.Rgba.fromHex(v);
+}
+
+/// Black and white with bright, distinct accents: every text colour is at
+/// least 7:1 against the surfaces it sits on.
+const dark_contrast_palette = [_]TokenDef{
+    .{ .id = builtin_tokens.background, .value = .{ .color = hex(0x000000ff) } },
+    .{ .id = builtin_tokens.surface, .value = .{ .color = hex(0x000000ff) } },
+    .{ .id = builtin_tokens.surface_raised, .value = .{ .color = hex(0x1f1f1fff) } },
+    .{ .id = builtin_tokens.foreground, .value = .{ .color = hex(0xffffffff) } },
+    .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = hex(0xe6e6e6ff) } },
+    .{ .id = builtin_tokens.text_disabled, .value = .{ .color = hex(0xa6a6a6ff) } },
+    .{ .id = builtin_tokens.accent, .value = .{ .color = hex(0x1aebffff) } },
+    .{ .id = builtin_tokens.accent_hover, .value = .{ .color = hex(0x8af5ffff) } },
+    .{ .id = builtin_tokens.accent_press, .value = .{ .color = hex(0x00c4d9ff) } },
+    .{ .id = builtin_tokens.subtle_border, .value = .{ .color = hex(0xffffffff) } },
+    .{ .id = builtin_tokens.focus_ring, .value = .{ .color = hex(0xffff00ff) } },
+    .{ .id = builtin_tokens.danger, .value = .{ .color = hex(0xff8080ff) } },
+    .{ .id = builtin_tokens.success, .value = .{ .color = hex(0x3ff23fff) } },
+    .{ .id = builtin_tokens.warning, .value = .{ .color = hex(0xffff00ff) } },
+    .{ .id = builtin_tokens.input_bg, .value = .{ .color = hex(0x000000ff) } },
+    .{ .id = builtin_tokens.track_bg, .value = .{ .color = hex(0x808080ff) } },
+    .{ .id = builtin_tokens.stripe, .value = .{ .color = hex(0x1f1f1fff) } },
+    .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+};
+
+const light_contrast_palette = [_]TokenDef{
+    .{ .id = builtin_tokens.background, .value = .{ .color = hex(0xffffffff) } },
+    .{ .id = builtin_tokens.surface, .value = .{ .color = hex(0xffffffff) } },
+    .{ .id = builtin_tokens.surface_raised, .value = .{ .color = hex(0xe6e6e6ff) } },
+    .{ .id = builtin_tokens.foreground, .value = .{ .color = hex(0x000000ff) } },
+    .{ .id = builtin_tokens.muted_foreground, .value = .{ .color = hex(0x1a1a1aff) } },
+    .{ .id = builtin_tokens.text_disabled, .value = .{ .color = hex(0x595959ff) } },
+    .{ .id = builtin_tokens.accent, .value = .{ .color = hex(0x0000b3ff) } },
+    .{ .id = builtin_tokens.accent_hover, .value = .{ .color = hex(0x000080ff) } },
+    .{ .id = builtin_tokens.accent_press, .value = .{ .color = hex(0x00004dff) } },
+    .{ .id = builtin_tokens.subtle_border, .value = .{ .color = hex(0x000000ff) } },
+    .{ .id = builtin_tokens.focus_ring, .value = .{ .color = hex(0xb30000ff) } },
+    .{ .id = builtin_tokens.danger, .value = .{ .color = hex(0x990000ff) } },
+    .{ .id = builtin_tokens.success, .value = .{ .color = hex(0x005200ff) } },
+    .{ .id = builtin_tokens.warning, .value = .{ .color = hex(0x663d00ff) } },
+    .{ .id = builtin_tokens.input_bg, .value = .{ .color = hex(0xffffffff) } },
+    .{ .id = builtin_tokens.track_bg, .value = .{ .color = hex(0x595959ff) } },
+    .{ .id = builtin_tokens.stripe, .value = .{ .color = hex(0xebebebff) } },
+    .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
+};
+
 test "theme registry resolves aliases, inherits, diffs impact, and rejects cycles" {
     var reg = ThemeRegistry.init(std.testing.allocator);
     defer reg.deinit();
@@ -341,4 +498,57 @@ test "theme registry resolves aliases, inherits, diffs impact, and rejects cycle
         .{ .id = 101, .value = .{ .alias = 100 } },
     }));
     try std.testing.expectEqual(errors.DiagnosticKind.token_cycle, reg.diagnostic.kind);
+}
+
+test "custom token names stay clear of the built-in ids and of each other" {
+    try std.testing.expect(tokenId("brand") >= first_custom_token);
+    try std.testing.expectEqual(tokenId("brand"), tokenId("brand"));
+    try std.testing.expect(tokenId("brand") != tokenId("brand-soft"));
+    try std.testing.expectEqual(tokenId("brand"), @backingInt(ThemeColor.named("brand")));
+}
+
+test "high-contrast palettes keep text at 7:1 and accents at 4.5:1" {
+    for ([_]bool{ true, false }) |dark| {
+        var reg = ThemeRegistry.init(std.testing.allocator);
+        defer reg.deinit();
+        const t = reg.get(try reg.publish(null, ThemeRegistry.palette(dark, true))).?;
+        const ratio = core.color.contrastRatio;
+        for ([_]ids.StyleTokenId{ builtin_tokens.background, builtin_tokens.surface, builtin_tokens.input_bg }) |bg| {
+            const back = t.getColor(bg).?;
+            try std.testing.expect(ratio(t.getColor(builtin_tokens.foreground).?, back) >= 7);
+            try std.testing.expect(ratio(t.getColor(builtin_tokens.muted_foreground).?, back) >= 7);
+            try std.testing.expect(ratio(t.getColor(builtin_tokens.accent).?, back) >= 4.5);
+            try std.testing.expect(ratio(t.getColor(builtin_tokens.focus_ring).?, back) >= 4.5);
+            try std.testing.expect(ratio(t.getColor(builtin_tokens.danger).?, back) >= 4.5);
+        }
+        // Text on the accent, as primary buttons draw it, is the background.
+        try std.testing.expect(ratio(t.getColor(builtin_tokens.background).?, t.getColor(builtin_tokens.accent).?) >= 4.5);
+        try std.testing.expect(ratio(t.getColor(builtin_tokens.foreground).?, t.getColor(builtin_tokens.surface_raised).?) >= 7);
+    }
+}
+
+test "a theme replaced in place keeps its id and gains the new tokens" {
+    var reg = ThemeRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const dark = try reg.publishDark();
+    const light = try reg.publishLight();
+    var defs: [ThemeRegistry.palette(true, false).len + 2]TokenDef = undefined;
+    @memcpy(defs[0..ThemeRegistry.palette(true, false).len], ThemeRegistry.palette(true, false));
+    defs[defs.len - 2] = TokenDef.color("brand", core.color.Rgba.fromHex(0x7c3aedff));
+    defs[defs.len - 1] = .{ .id = builtin_tokens.density, .value = .{ .density = .compact }, .impact = .metrics };
+    try reg.replace(dark, null, &defs);
+    const t = reg.get(dark).?;
+    try std.testing.expect(t.getColor(tokenId("brand")).?.eql(core.color.Rgba.fromHex(0x7c3aedff)));
+    try std.testing.expectEqual(Density.compact, Metrics.of(t).density);
+    try std.testing.expect(reg.get(light) != null);
+    try std.testing.expectEqual(@as(usize, 2), reg.themes.items.len);
+    // A cycle leaves the theme as it was.
+    try std.testing.expectError(error.TokenCycle, reg.replace(dark, null, &.{
+        .{ .id = 100, .value = .{ .alias = 101 } },
+        .{ .id = 101, .value = .{ .alias = 100 } },
+    }));
+    try std.testing.expect(reg.get(dark).?.getColor(tokenId("brand")) != null);
+    try std.testing.expectEqual(@as(f32, 0.82 * 30), @as(f32, 0.82 * 30));
+    try std.testing.expectEqual(@as(f32, 25), (Metrics{ .density = .compact }).dense(30));
+    try std.testing.expectEqual(@as(f32, 36), (Metrics{ .density = .spacious }).dense(30));
 }
