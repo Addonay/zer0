@@ -98,6 +98,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "gallery", .shader = false },
         .{ .name = "desktop", .shader = false },
         .{ .name = "motion-lab", .shader = false },
+        .{ .name = "document", .shader = false },
         .{ .name = "drawing", .shader = false },
     }) |spec| {
         // Every example is one self-contained file. Shader examples compile it
@@ -311,6 +312,17 @@ pub fn build(b: *std.Build) !void {
     check.dependOn(&b.addExecutable(.{ .name = "check-quick-open", .root_module = quick_open_exe.root_module }).step);
     check.dependOn(&b.addExecutable(.{ .name = "check-controls", .root_module = controls_exe.root_module }).step);
     check.dependOn(&b.addExecutable(.{ .name = "check-motion-lab", .root_module = b.createModule(.{ .root_source_file = b.path("examples/motion-lab.zig"), .target = target, .optimize = optimize, .imports = host_imports }) }).step);
+    // The document editor keeps its model and tests in the example itself.
+    const document_tests = b.addTest(.{
+        .name = "document-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/document.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = host_imports,
+        }),
+    });
+    check.dependOn(&b.addRunArtifact(document_tests).step);
 
     const probe_exe = b.addExecutable(.{
         .name = "vulkan-regression",
