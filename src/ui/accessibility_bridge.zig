@@ -147,6 +147,8 @@ pub const AccessibilityBridge = struct {
             var expandable = false;
             var expanded = false;
             var modal = false;
+            var pos_in_set: u32 = 0;
+            var set_size: u32 = 0;
             if (np) |p| {
                 for (p.items.items) |prop| {
                     switch (prop.tag) {
@@ -172,6 +174,10 @@ pub const AccessibilityBridge = struct {
                             expanded = prop.value.bool_val;
                         },
                         .overlay => modal = prop.value.overlay_val.flags.modal,
+                        .set_position => {
+                            pos_in_set = @truncate(@as(u64, @bitCast(prop.value.int_val)) >> 32);
+                            set_size = @truncate(@as(u64, @bitCast(prop.value.int_val)));
+                        },
                         else => {},
                     }
                 }
@@ -210,6 +216,8 @@ pub const AccessibilityBridge = struct {
                 .parent = parent,
                 .active_descendant = if (focused) focus.activeDescendant() else ids.MountId.invalid(),
                 .heading_level = if (np) |p| p.heading_level else 0,
+                .pos_in_set = pos_in_set,
+                .set_size = set_size,
             });
         }
 

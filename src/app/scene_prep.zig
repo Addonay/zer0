@@ -980,7 +980,7 @@ fn emitTreeWithTheme(
                 .sticky => if (prop.value.bool_val) {
                     prop_ty += sticky_mod.shift(ec.tree, ec.scroll, ec.motions, mount);
                 },
-                .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter => {},
+                .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter, .set_position => {},
                 else => {
                     if (@backingInt(prop.tag) >= @backingInt(ui.props.PropTag.animate)) has_motion = true;
                     const first = @backingInt(ui.props.PropTag.hover_background);

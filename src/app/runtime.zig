@@ -715,6 +715,13 @@ pub fn UiRuntime(comptime App: type) type {
                     errdefer fh.deinit();
                     try fh.buildFromF32(rh);
                     try pending_fenwicks.append(self.allocator, .{ .mount = vm, .fh = fh });
+                } else if (svl.estimated) {
+                    // Measured heights stay while the row count does.
+                    if (self.virtual_host.fenwicks.getPtr(vm)) |old| if (old.count() == svl.item_count) continue;
+                    var fh = ui.virtual_list.FenwickHeights.init(self.allocator);
+                    errdefer fh.deinit();
+                    try virtual_host_mod.buildEstimated(&self.virtual_host, vm, &fh, svl);
+                    try pending_fenwicks.append(self.allocator, .{ .mount = vm, .fh = fh });
                 }
             }
             if (pending_fenwicks.items.len > 0) {
@@ -743,9 +750,14 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
             var pf_cursor: usize = 0;
+            const first_registered = self.virtual_host.lists.items.len;
             for (staged.virtual_lists.items) |svl| {
                 const vm = self.staged_to_mount.get(svl.node_index) orelse continue;
-                const is_var = svl.row_heights != null;
+                const is_var = svl.row_heights != null or svl.estimated;
+                const kept_fenwick: ?*ui.virtual_list.FenwickHeights = if (svl.estimated and (pf_cursor >= pending_fenwicks.items.len or !pending_fenwicks.items[pf_cursor].mount.eql(vm)))
+                    self.virtual_host.fenwicks.getPtr(vm)
+                else
+                    null;
                 var entry: virtual_host_mod.VirtualListEntry = .{
                     .mount = vm,
                     .item_count = svl.item_count,
@@ -762,10 +774,15 @@ pub fn UiRuntime(comptime App: type) type {
                     .reveal_seq_source = svl.reveal_seq_source,
                     .reveal_on_resize = svl.reveal_on_resize,
                     .dirty = true,
+                    .estimated = svl.estimated,
+                    .follow_end = svl.follow_end,
+                    .row_key_fn = svl.row_key_fn,
                 };
                 virtual_host_mod.preserveExistingState(self.virtual_host.backup_lists.items, &entry);
                 const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, vm);
-                const total_h: f32 = if (is_var) blk: {
+                const total_h: f32 = if (kept_fenwick) |fh|
+                    @floatCast(fh.totalHeight() + insets.top + insets.bottom)
+                else if (is_var) blk: {
                     const th = pending_fenwicks.items[pf_cursor].fh.totalHeight();
                     pf_cursor += 1;
                     break :blk @floatCast(th + insets.top + insets.bottom);
@@ -798,6 +815,8 @@ pub fn UiRuntime(comptime App: type) type {
                 self.virtual_host.fenwicks.putAssumeCapacity(pf.mount, pf.fh);
             }
             pending_fenwicks_committed = true;
+            // Rows changed under the view: keep it on the row it showed.
+            virtual_host_mod.afterRegister(self, first_registered);
 
             if (owner_scope_mount == null) {
                 self.canvases.clearRetainingCapacity();
@@ -1197,9 +1216,10 @@ pub fn UiRuntime(comptime App: type) type {
 
                 const eff = virtual_host_mod.VirtualHost.resolveSelectionAndReveal(&self.graph, vl);
                 const max_s = @max(0.0, total_h - view_h);
-                const raw_scroll_y = self.scroll.getOffset(vl.mount);
+                // A list that follows its end stays there as it grows.
+                const raw_scroll_y = if (virtual_host_mod.following(vl, self.scroll.getOffset(vl.mount))) max_s else self.scroll.getOffset(vl.mount);
                 var scroll_y = std.math.clamp(raw_scroll_y, 0.0, max_s);
-                if (@abs(scroll_y - raw_scroll_y) > 0.01) {
+                if (@abs(scroll_y - self.scroll.getOffset(vl.mount)) > 0.01) {
                     if (self.scroll.offsets.getPtr(vl.mount)) |op| {
                         op.* = scroll_y;
                     } else {
@@ -1262,7 +1282,10 @@ pub fn UiRuntime(comptime App: type) type {
                     try self.host.staged.begin(self.host.reconciler.nextEpoch());
                     errdefer self.host.staged.end();
                     for (range.start..range.end) |row_idx| {
+                        const first_node = self.host.staged.nodes.items.len;
                         try vl.build_row_fn(vl.ctx, &self.host.staged, &self.graph, @ptrCast(&diag), 0, row_idx, &rctx, RecorderCtx.record);
+                        // Screen readers hear "row 5 of 10,000", not "row 5 of 12".
+                        try virtual_host_mod.tagRowNodes(&self.host.staged, first_node, row_idx, vl.item_count);
                         self.stats.virtual_row_builds += 1;
                         self.virtual_host.row_builds += 1;
                     }
@@ -1297,6 +1320,26 @@ pub fn UiRuntime(comptime App: type) type {
                 if (try self.virtual_host.updateOffsets(&self.host.tree, vl, range.start, range.end, scroll_y, insets.top)) {
                     self.needs_paint = true;
                 }
+                virtual_host_mod.noteAnchor(&self.virtual_host, vl, scroll_y, max_s, insets.top);
+                try virtual_host_mod.tellVisible(self, vl, scroll_y, inner_h, insets.top);
+            }
+        }
+
+        /// Scroll a list that builds only what is in sight so that row
+        /// `index` shows as `alignment` asks. A list of measured rows aims
+        /// again once the row is built and has its height.
+        pub fn scrollToIndex(self: *Self, mount: ui.ids.MountId, index: usize, alignment: ui.virtual_list.ScrollAlign) !void {
+            for (self.virtual_host.lists.items) |*vl| {
+                if (!vl.mount.eql(mount)) continue;
+                const insets = virtual_host_mod.readPaddingInsets(&self.host.tree, mount);
+                const view_h = virtual_host_mod.constrainedViewHeight(&self.host.tree, mount, self.host.viewport.height);
+                const t = virtual_host_mod.offsetForIndex(&self.virtual_host, vl, index, alignment, self.scroll.getOffset(mount), view_h, insets.top, insets.bottom);
+                try self.scroll.offsets.put(self.allocator, mount, t);
+                self.scroll.scroll_events += 1;
+                vl.at_end = false;
+                if (vl.estimated) vl.scroll_request = .{ .index = index, .alignment = alignment };
+                self.needs_paint = true;
+                return;
             }
         }
 
@@ -2687,6 +2730,15 @@ pub fn UiRuntime(comptime App: type) type {
             if (needs_layout) {
                 try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
                 self.scroll.invalidateExtents();
+            }
+            // Rows of lists built at their natural height get measured; if that
+            // changes which rows are in sight, build and lay them out again.
+            if (try virtual_host_mod.measureRows(self)) {
+                try self.syncVirtualLists();
+                try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
+                try self.host.layout.computeLayout(&self.host.tree, self.host.viewport);
+                self.scroll.invalidateExtents();
+                _ = try virtual_host_mod.measureRows(self);
             }
             if (self.portal_records.items.len > 0) {
                 if (try widgets_mod.limitOverlays(self)) {

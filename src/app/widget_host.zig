@@ -1213,6 +1213,7 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
             rt.pending_reveal = m;
         },
         .scroll => |s| if (find(rt, s.key)) |m| try rt.scrollMountTo(m, s.x, s.y),
+        .scroll_to_index => |s| if (find(rt, s.key)) |m| try rt.scrollToIndex(m, s.index, s.alignment),
         .set_text => |s| if (find(rt, s.key)) |m| try rt.replaceFieldText(m, s.text),
         .select => |s| if (find(rt, s.key)) |m| rt.selectFieldText(m, s.start, s.end),
         .timer => |t| try startTimer(rt, .{

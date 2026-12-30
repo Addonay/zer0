@@ -706,6 +706,7 @@ pub const HmrHostApp = struct {
             u32 => (self.guest.vtable.on_index_change orelse return)(self.guest_app, s.ptr, s.len, value),
             ui.node_input.PointerInfo => (self.guest.vtable.on_pointer_info orelse return)(self.guest_app, s.ptr, s.len, &value),
             ui.node_input.KeyInfo => (self.guest.vtable.on_key_info orelse return)(self.guest_app, s.ptr, s.len, &value),
+            ui.virtual_list.ListRange => (self.guest.vtable.on_list_range orelse return)(self.guest_app, s.ptr, s.len, &value),
             core.color.Rgba => (self.guest.vtable.on_color_change orelse return)(self.guest_app, s.ptr, s.len, &.{ value.r, value.g, value.b, value.a }),
             []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
             else => @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),

@@ -86,6 +86,10 @@ pub const StagedCanvas = struct {
     paint_fn: CanvasPaintFn,
 };
 
+/// The stable id of the item at a list index, so the list can find an item
+/// again after rows are inserted or removed before it.
+pub const RowKeyFn = *const fn (ctx: ?*anyopaque, index: usize) u64;
+
 pub const StagedVirtualList = struct {
     node_index: u32,
     item_count: usize,
@@ -105,6 +109,33 @@ pub const StagedVirtualList = struct {
     active_index_source: ?reactive.ids.NodeId = null,
     reveal_seq_source: ?reactive.ids.NodeId = null,
     reveal_on_resize: bool = true,
+    /// Rows are built at their natural height; `row_height` is the guess for
+    /// rows not yet built, corrected as they are.
+    estimated: bool = false,
+    /// While scrolled to the end, stay there as rows are added or grow.
+    follow_end: bool = false,
+    row_key_fn: ?RowKeyFn = null,
+};
+
+/// One cell builder of a `View.virtualGrid`.
+pub const VirtualCellBuildFn = *const fn (ctx: ?*anyopaque, staged: *StagedTree, graph: *reactive.Graph, diag: *anyopaque, parent_index: u32, row: usize, col: usize, recorder_ctx: ?*anyopaque, recorder_fn: ?*const fn (?*anyopaque, u32, HandlerEvent, []const u8) anyerror!void) anyerror!void;
+
+pub const StagedVirtualGrid = struct {
+    node_index: u32,
+    rows: usize,
+    cols: usize,
+    row_height: f32,
+    col_width: f32,
+    /// Optional sizes per row and per column, copied into `text_arena`.
+    row_heights: ?[]const f32 = null,
+    col_widths: ?[]const f32 = null,
+    /// Leading rows and columns that stay in view, like table headers.
+    sticky_rows: usize = 0,
+    sticky_cols: usize = 0,
+    overscan_rows: usize = 2,
+    overscan_cols: usize = 1,
+    ctx: ?*anyopaque = null,
+    build_cell_fn: VirtualCellBuildFn,
 };
 
 /// One transiently described UI node. Owned text is referenced by copied slice
@@ -175,6 +206,8 @@ pub const StagedTree = struct {
     virtual_lists: std.ArrayList(StagedVirtualList) = .empty,
     /// Custom canvas paint callbacks registered during this build epoch.
     canvases: std.ArrayList(StagedCanvas) = .empty,
+    /// Virtual grids registered during this build epoch.
+    virtual_grids: std.ArrayList(StagedVirtualGrid) = .empty,
     /// Active read-collection target (0 = root `reads`, >0 = index+1 into `scopes`).
     active_scope_target: usize = 0,
     /// Whether this build called a live `read(...)` creating structural dependencies.
@@ -204,6 +237,7 @@ pub const StagedTree = struct {
         self.scopes.deinit(self.allocator);
         self.virtual_lists.deinit(self.allocator);
         self.canvases.deinit(self.allocator);
+        self.virtual_grids.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -220,6 +254,7 @@ pub const StagedTree = struct {
         self.scopes.clearRetainingCapacity();
         self.virtual_lists.clearRetainingCapacity();
         self.canvases.clearRetainingCapacity();
+        self.virtual_grids.clearRetainingCapacity();
         self.active_scope_target = 0;
         self.structural_reads = 0;
 

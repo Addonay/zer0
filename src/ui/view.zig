@@ -1739,7 +1739,17 @@ pub fn View(comptime Action: type) type {
                 uniform: struct { count: usize, height: f32 },
                 /// One height per row, copied during the call.
                 heights: []const f32,
+                /// `count` rows built at their natural height. `height` is the
+                /// guess for rows not yet built; each row is measured once built
+                /// and the guess corrected, keeping what is in sight still.
+                estimated: struct { count: usize, height: f32 },
             },
+            /// While scrolled to the end, stay at the end as rows are added or
+            /// grow, as a chat log does.
+            follow_end: bool = false,
+            /// Sent with the rows in sight whenever they change, to fetch
+            /// data around them.
+            visible: ?payload.Handler(Action, @import("virtual_list.zig").ListRange) = null,
             /// Extra rows built beyond each edge of the viewport.
             overscan: usize = 2,
             /// Id passed to `Key.item` for the selected row. Bind it so that moving
@@ -1801,7 +1811,10 @@ pub fn View(comptime Action: type) type {
                 .ctx = ctx,
                 .build_row_fn = Trampoline.call,
                 .reveal_on_resize = opts.reveal_on_resize,
+                .follow_end = opts.follow_end,
+                .row_key_fn = rowKeyFn(@TypeOf(ctx)),
             };
+            if (opts.visible) |h| try self.recordAction(idx, .scroll, h.action);
             switch (opts.rows) {
                 .uniform => |rows| {
                     entry.item_count = rows.count;
@@ -1811,6 +1824,11 @@ pub fn View(comptime Action: type) type {
                     entry.item_count = heights.len;
                     entry.row_height = if (heights.len > 0) @max(heights[0], 1.0) else 32.0;
                     entry.row_heights = try self.staged.copyF32Slice(heights);
+                },
+                .estimated => |rows| {
+                    entry.item_count = rows.count;
+                    entry.row_height = @max(rows.height, 1.0);
+                    entry.estimated = true;
                 },
             }
             if (opts.active_item) |item| switch (item) {
@@ -1829,6 +1847,101 @@ pub fn View(comptime Action: type) type {
                 .themed => {},
             }
             try self.staged.virtual_lists.append(self.staged.allocator, entry);
+        }
+
+        /// When `ctx` points to a type with `pub fn rowKey(self, index: usize) u64`,
+        /// returning a stable id for the item at `index`, a list keeps the row
+        /// in sight where it is when rows are inserted or removed above it.
+        fn rowKeyFn(comptime Ctx: type) ?descriptor.RowKeyFn {
+            const info = @typeInfo(Ctx);
+            if (info != .pointer) return null;
+            const T = info.pointer.child;
+            if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "rowKey")) return null;
+            return struct {
+                fn call(raw: ?*anyopaque, index: usize) u64 {
+                    const typed: Ctx = @ptrCast(@alignCast(raw.?));
+                    return T.rowKey(typed, index);
+                }
+            }.call;
+        }
+
+        pub const VirtualGridOptions = struct {
+            container: ContainerOptions = .{},
+            rows: usize,
+            columns: usize,
+            row_height: f32 = 28,
+            column_width: f32 = 100,
+            /// One height per row, or one width per column, copied during the call.
+            row_heights: ?[]const f32 = null,
+            column_widths: ?[]const f32 = null,
+            /// Leading rows and columns that stay in view while the rest
+            /// scrolls under them: table headers.
+            sticky_rows: usize = 0,
+            sticky_columns: usize = 0,
+            /// Extra rows and columns built beyond each edge of the view.
+            overscan_rows: usize = 2,
+            overscan_columns: usize = 1,
+            accessible_name: ?[]const u8 = null,
+        };
+
+        /// A grid that scrolls both ways and builds only the cells near the
+        /// view: a spreadsheet, a large table. `build_cell_fn` fills the cell
+        /// at a row and column; the cell is sized and placed for it. `ctx`
+        /// must outlive the view, as for `virtualList`.
+        pub fn virtualGrid(
+            self: *Self,
+            key: anytype,
+            opts: VirtualGridOptions,
+            ctx: anytype,
+            comptime build_cell_fn: fn (@TypeOf(ctx), *Self, usize, usize) anyerror!void,
+        ) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .scroll, .none);
+            self.staged.nodes.items[idx].role = .table;
+            if (opts.accessible_name) |n| self.staged.nodes.items[idx].accessible_name_slice = try self.staged.copyString(n);
+            try self.applyContainerOpts(idx, opts.container);
+            try self.staged.addProp(idx, .{ .tag = .scroll_direction, .value = .{ .scroll_dir_val = .both } });
+
+            const Trampoline = struct {
+                fn call(
+                    raw_ctx: ?*anyopaque,
+                    st: *descriptor.StagedTree,
+                    g: *reactive.Graph,
+                    diag_raw: *anyopaque,
+                    parent_idx: u32,
+                    row_idx: usize,
+                    col_idx: usize,
+                    rec_ctx: ?*anyopaque,
+                    rec_fn: ?*const fn (?*anyopaque, u32, descriptor.HandlerEvent, []const u8) anyerror!void,
+                ) anyerror!void {
+                    const typed_ctx: @TypeOf(ctx) = @ptrCast(@alignCast(raw_ctx.?));
+                    const typed_diag: *errors.Diagnostic = @ptrCast(@alignCast(diag_raw));
+                    var writer: Self = .{
+                        .staged = st,
+                        .graph = g,
+                        .diagnostic = typed_diag,
+                        .parent_index = parent_idx,
+                        .epoch = st.epoch,
+                        .recorder = .{ .ctx = rec_ctx, .record_fn = rec_fn },
+                    };
+                    try build_cell_fn(typed_ctx, &writer, row_idx, col_idx);
+                }
+            };
+            try self.staged.virtual_grids.append(self.staged.allocator, .{
+                .node_index = idx,
+                .rows = opts.rows,
+                .cols = opts.columns,
+                .row_height = @max(opts.row_height, 1),
+                .col_width = @max(opts.column_width, 1),
+                .row_heights = if (opts.row_heights) |h| try self.staged.copyF32Slice(h) else null,
+                .col_widths = if (opts.column_widths) |w| try self.staged.copyF32Slice(w) else null,
+                .sticky_rows = opts.sticky_rows,
+                .sticky_cols = opts.sticky_columns,
+                .overscan_rows = opts.overscan_rows,
+                .overscan_cols = opts.overscan_columns,
+                .ctx = ctx,
+                .build_cell_fn = Trampoline.call,
+            });
         }
 
         pub fn combobox(self: *Self, key: anytype, name: []const u8) !Self {

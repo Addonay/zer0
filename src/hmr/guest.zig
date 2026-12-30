@@ -168,6 +168,13 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return @backingInt(abi.StatusCode.ok);
         }
 
+        fn onListRange(raw_app: *anyopaque, ptr: [*]const u8, len: usize, value: *const @import("../ui/virtual_list.zig").ListRange) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
+            deliver(app_ptr, act, value.*) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
         fn onKeyInfo(raw_app: *anyopaque, ptr: [*]const u8, len: usize, value: *const node_input.KeyInfo) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
@@ -328,6 +335,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             .on_index_change = onIndexChange,
             .on_pointer_info = onPointerInfo,
             .on_key_info = onKeyInfo,
+            .on_list_range = onListRange,
             .on_drag_event = if (@hasDecl(App, "onDragEvent")) onDragEvent else null,
             .on_key_event = if (@hasDecl(App, "onKeyEvent")) onKeyEvent else null,
             .on_aux_button = if (@hasDecl(App, "onAuxButton")) onAuxButton else null,

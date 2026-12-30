@@ -14,6 +14,26 @@ pub const VisibleRange = struct {
     end: usize, // exclusive
 };
 
+/// The rows of a list in sight, sent to `VirtualListOptions.visible`, so the
+/// app can fetch around them. `extern` so it crosses the hot-reload boundary.
+pub const ListRange = extern struct {
+    /// First row in sight.
+    start: u32 = 0,
+    /// One past the last row in sight.
+    end: u32 = 0,
+    /// Rows in the list.
+    count: u32 = 0,
+};
+
+/// Where a row ends up when a list scrolls to it.
+pub const ScrollAlign = enum(u8) {
+    /// As little as it takes to show the whole row.
+    nearest,
+    start,
+    center,
+    end,
+};
+
 /// Fixed-height O(1) visible range calculation rejecting nonpositive row height.
 pub fn fixedVisibleRange(
     count: usize,

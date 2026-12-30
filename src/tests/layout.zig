@@ -494,3 +494,136 @@ test "content scrolled or pushed under a still pointer is hovered without a move
     try expectEqual(@as(?u32, 1), h.app().entered);
     try expect(h.rt.input_host.stats.repicks >= 2);
 }
+
+// ---- virtual list v2 ----
+
+const Chat = struct {
+    pub const Action = union(enum) { visible: ui.virtual_list.ListRange };
+    ids: std.ArrayList(u64) = .empty,
+    next_id: u64 = 1,
+    rev: reactive.Cell(u32),
+    last_visible: ?ui.virtual_list.ListRange = null,
+    visible_calls: u32 = 0,
+
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, _: void) !Chat {
+        var self: Chat = .{ .rev = try .create(graph, 0) };
+        for (0..100) |_| try self.push(allocator, false);
+        return self;
+    }
+
+    pub fn deinit(self: *Chat) void {
+        self.ids.deinit(a);
+    }
+
+    fn push(self: *Chat, allocator: std.mem.Allocator, front: bool) !void {
+        const id = self.next_id;
+        self.next_id += 1;
+        if (front) try self.ids.insert(allocator, 0, id) else try self.ids.append(allocator, id);
+    }
+
+    fn bump(self: *Chat) !void {
+        try self.rev.set(try self.rev.get() +% 1);
+    }
+
+    /// Rows are 20 or 60 tall by their id; the list only guesses 40.
+    fn heightOf(id: u64) f32 {
+        return if (id % 2 == 0) 60 else 20;
+    }
+
+    pub fn rowKey(self: *const Chat, index: usize) u64 {
+        return self.ids.items[index];
+    }
+
+    fn row(self: *Chat, v: *View(Action), index: usize) !void {
+        const id = self.ids.items[index];
+        var r = try v.panel(id, .{ .height = .{ .px = heightOf(id) } });
+        r.setRole(.option);
+        try r.setName("Message");
+    }
+
+    pub fn view(self: *Chat, v: *View(Action)) !void {
+        _ = try v.read(self.rev);
+        try v.virtualList(.chat, .{
+            .container = .{ .width = .{ .px = 200 }, .height = .{ .px = 200 } },
+            .rows = .{ .estimated = .{ .count = self.ids.items.len, .height = 40 } },
+            .follow_end = true,
+            .visible = .to(.visible),
+            .overscan = 1,
+        }, self, row);
+    }
+
+    pub fn onAction(self: *Chat, act: Action) !void {
+        switch (act) {
+            .visible => |r| {
+                self.last_visible = r;
+                self.visible_calls += 1;
+            },
+        }
+    }
+};
+
+test "a list of estimated rows measures them and scrolls to a row by index" {
+    var h = try testing.Harness(Chat).initWith(a, io, .init(400, 400), {});
+    defer h.deinit();
+    const list = try h.rectOf(.chat);
+    // The first rows are built and measured: 20, 60, 20, ...
+    try expectApprox(@as(f32, 20), (try h.rectOf(.{ .chat, 1 })).size.height, 0.5);
+    try expectApprox(list.origin.y + 20, (try h.rectOf(.{ .chat, 2 })).origin.y, 0.5);
+
+    h.handle().scrollToIndex(.chat, 50, .start);
+    try h.frame();
+    try h.frame();
+    try expectApprox(list.origin.y, (try h.rectOf(.{ .chat, 51 })).origin.y, 0.5);
+    const r = h.app().last_visible.?;
+    try expectEqual(@as(u32, 50), r.start);
+    try expectEqual(@as(u32, 100), r.count);
+    try expect(r.end > r.start);
+
+    // Screen readers hear the row's place in the whole list.
+    const node = try h.accessOf(.{ .chat, 51 });
+    try expectEqual(@as(u32, 51), node.pos_in_set);
+    try expectEqual(@as(u32, 100), node.set_size);
+}
+
+test "rows inserted above keep the row in sight where it was" {
+    var h = try testing.Harness(Chat).initWith(a, io, .init(400, 400), {});
+    defer h.deinit();
+    h.handle().scrollToIndex(.chat, 30, .start);
+    try h.frame();
+    try h.frame();
+    const before = (try h.rectOf(.{ .chat, 31 })).origin.y;
+    for (0..5) |_| try h.app().push(a, true);
+    try h.app().bump();
+    try h.frame();
+    try h.frame();
+    try expectApprox(before, (try h.rectOf(.{ .chat, 31 })).origin.y, 0.5);
+}
+
+test "a list that follows its end stays there as rows arrive, unless scrolled away" {
+    var h = try testing.Harness(Chat).initWith(a, io, .init(400, 400), {});
+    defer h.deinit();
+    h.handle().scrollToIndex(.chat, 99, .end);
+    try h.frame();
+    try h.frame();
+    try h.frame();
+    try expectApprox(try h.rt.maxScrollOf(.chat), try h.rt.scrollOffsetOf(.chat), 0.5);
+    for (0..3) |_| try h.app().push(a, false);
+    try h.app().bump();
+    try h.frame();
+    try h.frame();
+    try expectApprox(try h.rt.maxScrollOf(.chat), try h.rt.scrollOffsetOf(.chat), 0.5);
+    const list = try h.rectOf(.chat);
+    const last = try h.rectOf(.{ .chat, 103 });
+    try expectApprox(list.origin.y + list.size.height, last.origin.y + last.size.height, 0.5);
+
+    // Scrolled away from the end, new rows do not move the view.
+    try h.scroll(.chat, -3);
+    const away = try h.rt.scrollOffsetOf(.chat);
+    const seen = (try h.rectOf(.{ .chat, 98 })).origin.y;
+    try h.app().push(a, false);
+    try h.app().bump();
+    try h.frame();
+    try h.frame();
+    try expectApprox(away, try h.rt.scrollOffsetOf(.chat), 0.5);
+    try expectApprox(seen, (try h.rectOf(.{ .chat, 98 })).origin.y, 0.5);
+}
