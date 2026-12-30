@@ -535,6 +535,20 @@ pub fn RangeSliderOptions(comptime Action: type) type {
 /// pointer position into a value.
 pub const thumb_size: f32 = 18;
 
+pub fn TabBarOptions(comptime Action: type) type {
+    return struct {
+        tabs: []const []const u8,
+        selected: usize = 0,
+        accessible_name: []const u8 = "",
+        /// Show a tab as soon as the arrow keys reach it. Off, Enter or Space
+        /// shows it, for tabs that are slow to fill.
+        follow_focus: bool = true,
+        container: view.ContainerOptions = .{ .gap = 4 },
+        /// Sends the position of the tab to show.
+        change: ?Handler(Action, usize) = null,
+    };
+}
+
 pub const ProgressRingOptions = struct {
     /// 0 to 1. Null for work whose length is not known: the ring turns.
     value: ?f32 = null,
@@ -1829,6 +1843,19 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             if (opts.change) |h| try box.recordAction(idx, .value_change, h.action);
         }
 
+        /// A row of tabs with the chosen one shown, and the panel under it for
+        /// its content. Tab reaches the row once; the arrow keys move along it.
+        pub fn tabBar(self: *Self, key: anytype, opts: TabBarOptions(Action)) !Self {
+            var box = try self.column(key, .{ .gap = 8 });
+            var row = try box.tabsWith(.tabs, opts.container, .{ .choose = opts.follow_focus });
+            if (opts.accessible_name.len > 0) try row.setName(opts.accessible_name);
+            for (opts.tabs, 0..) |t, i| try row.tab(i, .{ .label = t, .selected = .val(i == opts.selected), .activate = filled(opts.change, i) });
+            var body = try box.column(.panel, .{ .gap = 8 });
+            body.setRole(.region);
+            if (opts.selected < opts.tabs.len) try body.setName(opts.tabs[opts.selected]);
+            return body;
+        }
+
         /// A ring that fills as work gets done, or turns while nobody knows how long.
         pub fn progressRing(self: *Self, key: anytype, opts: ProgressRingOptions) !void {
             try self.icon(key, 0, .{
@@ -2051,6 +2078,8 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try v.stepper(.steps, .{ .steps = &.{ "Cart", "Address", "Pay" }, .current = 1, .change = .to(.pick) });
     try v.stepper(.steps_down, .{ .steps = &.{ "One", "Two" }, .axis = .vertical });
     try v.rangeSlider(.price, .{ .low = 0.2, .high = 0.8, .min_gap = 0.1, .change = .to(.span) });
+    var shown = try v.tabBar(.views, .{ .tabs = &.{ "One", "Two" }, .selected = 1, .change = .to(.pick) });
+    try shown.label(.in_tab, "Two", .{});
     try v.progressRing(.ring, .{ .value = 0.4 });
     try v.progressRing(.ring_busy, .{});
     var side = try v.sheet(.details_sheet, .{ .side = .right, .accessible_name = "Details", .dismiss = .back, .initial_focus = "done" });

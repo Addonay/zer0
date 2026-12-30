@@ -383,3 +383,56 @@ test "W9 dragging a range slider's thumb, and pressing its track, move the neare
     try expectEqual(@as(f32, 95), h.app().high);
     try expectEqual(@as(f32, 70), h.app().low);
 }
+
+// ---- tab bar ----
+
+const Tabbed = struct {
+    pub const Action = union(enum) { show: usize, before };
+    shown: usize = 0,
+    follow: bool = true,
+    dirty: bool = false,
+
+    pub fn consumeNeedsRebuild(self: *Tabbed) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Tabbed {
+        return .{};
+    }
+
+    pub fn view(self: *Tabbed, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .padding = .all(8), .gap = 8 });
+        try root.button(.before, .{ .label = "Before", .activate = .before });
+        var body = try root.tabBar(.views, .{ .tabs = &.{ "General", "Network", "Advanced" }, .selected = self.shown, .follow_focus = self.follow, .change = .to(.show) });
+        try body.button(.inside, .{ .label = "Inside" });
+    }
+
+    pub fn onAction(self: *Tabbed, act: Action) !void {
+        self.dirty = true;
+        if (act == .show) self.shown = act.show;
+    }
+};
+
+test "W9 a tab bar is one tab stop and shows tabs as the arrows reach them" {
+    var h = try testing.Harness(Tabbed).init(a, io, .init(500, 300));
+    defer h.deinit();
+    try h.click(.before);
+    try h.key(.tab, .{});
+    try h.expectFocused(.{ .views, .tabs, 0 });
+    try h.key(.arrow_right, .{});
+    try h.expectFocused(.{ .views, .tabs, 1 });
+    try expectEqual(@as(usize, 1), h.app().shown);
+    try h.key(.tab, .{});
+    try h.expectFocused(.{ .views, .panel, .inside });
+    try h.key(.tab, .{ .shift = true });
+    try h.expectFocused(.{ .views, .tabs, 1 });
+    // Without follow_focus the arrows only move; Enter shows.
+    h.app().follow = false;
+    h.app().dirty = true;
+    try h.frame();
+    try h.key(.arrow_right, .{});
+    try expectEqual(@as(usize, 1), h.app().shown);
+    try h.key(.enter, .{});
+    try expectEqual(@as(usize, 2), h.app().shown);
+}

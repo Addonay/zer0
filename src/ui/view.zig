@@ -709,6 +709,7 @@ pub fn View(comptime Action: type) type {
         pub const stepper = W.stepper;
         pub const progressRing = W.progressRing;
         pub const rangeSlider = W.rangeSlider;
+        pub const tabBar = W.tabBar;
         pub const sheet = W.sheet;
         pub const focusFirst = W.focusFirst;
 
@@ -1307,8 +1308,15 @@ pub fn View(comptime Action: type) type {
         }
 
         pub fn tabs(self: *Self, key: anytype, opts: ContainerOptions) !Self {
+            return self.tabsWith(key, opts, .{});
+        }
+
+        /// A tab list whose arrow keys also show the tab they reach when
+        /// `roving.choose` is set. Tab reaches it once, on the chosen tab.
+        pub fn tabsWith(self: *Self, key: anytype, opts: ContainerOptions, roving: widget.Roving) !Self {
             const child_w = try self.emitContainer(.tabs, key, opts, .none);
             self.staged.nodes.items[child_w.parent_index].role = .tab_list;
+            try self.staged.addProp(child_w.parent_index, .{ .tag = .roving, .value = .{ .u32_val = roving.toInt() } });
             return child_w;
         }
 

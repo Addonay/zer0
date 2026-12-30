@@ -1721,6 +1721,10 @@ pub fn UiRuntime(comptime App: type) type {
             _ = self.host.focus.setFocus(&self.host.tree, siblings[next_idx]);
             self.keyboard_focus_visible = true;
             self.needs_paint = true;
+            // A tab bar that shows a tab as soon as it is reached (`tabBar`).
+            if (self.host.tree.propOf(ui.ids.MountId.init(hn.parent, pn.generation), .roving)) |r| {
+                if (ui.widget.Roving.fromInt(r.u32_val).choose) _ = self.dispatchAction(siblings[next_idx], .activate) catch {};
+            }
             return true;
         }
 
