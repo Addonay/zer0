@@ -318,6 +318,23 @@ pub fn build(b: *std.Build) !void {
     const run_probe = b.addRunArtifact(probe_exe);
     b.step("test-vulkan", "Run native Vulkan pixel-readback regression suite").dependOn(&run_probe.step);
 
+    // Pixel goldens: harness apps rendered by Vulkan offscreen, compared with
+    // PNGs (`ZER0_UPDATE_GOLDENS=1` rewrites them). Skipped without a driver.
+    const goldens = b.addTest(.{
+        .name = "goldens",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/goldens.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = host_imports,
+        }),
+    });
+    const run_goldens = b.addRunArtifact(goldens);
+    run_goldens.setCwd(b.path("."));
+    run_goldens.has_side_effects = true;
+    b.step("test-goldens", "Compare rendered frames with the PNG goldens (Vulkan, e.g. lavapipe)").dependOn(&run_goldens.step);
+    check.dependOn(&goldens.step);
+
     const bench_exe = b.addExecutable(.{
         .name = "list-perf-bench",
         .root_module = b.createModule(.{

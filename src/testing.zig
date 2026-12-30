@@ -37,6 +37,11 @@ const renderer_mod = @import("renderer/root.zig");
 const runtime_mod = @import("app/runtime.zig");
 const widget_host = @import("app/widget_host.zig");
 
+/// PNG reading and writing for pixel goldens.
+pub const png = @import("testing/png.zig");
+/// Comparing captures with PNG goldens.
+pub const golden = @import("testing/golden.zig");
+
 const MountId = ui.ids.MountId;
 const Point = core.geometry.Point;
 const Rect = core.geometry.Rect;
@@ -390,6 +395,24 @@ pub fn Harness(comptime App: type) type {
             while (it.nextCodepoint()) |cp| try self.rt.handleChar(cp);
             try self.frame();
         }
+
+        // ---- pixels ----
+
+        /// Render the current frame through the real renderer and read it back
+        /// as RGBA8, rows from the top. Needs a harness made with `initOn` and a
+        /// device that renders, such as Vulkan on lavapipe. Free the pixels
+        /// with `allocator`.
+        pub fn capture(self: *Self, allocator: std.mem.Allocator) !png.Image {
+            const w: u32 = @intFromFloat(@ceil(self.size.width));
+            const h: u32 = @intFromFloat(@ceil(self.size.height));
+            var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(self.dev, w, h, .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 });
+            defer target.deinit();
+            try self.rt.renderOffscreen(self.now(), 0, 1.0, &target, scene.color_space.LinearPremul.black_opaque);
+            const pixels = try allocator.alloc(u8, @as(usize, w) * h * 4);
+            errdefer allocator.free(pixels);
+            try self.dev.readImage(target.color_img, .{}, pixels, .{});
+            return .{ .width = w, .height = h, .pixels = pixels };
+        }
     };
 }
 
@@ -562,3 +585,10 @@ test "the mixer mutes" {
     try h.expectFocused(.mute);
     try h.advance(500);
 }
+
+test {
+    _ = png;
+    _ = golden;
+}
+
+
