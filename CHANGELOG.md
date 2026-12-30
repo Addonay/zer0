@@ -8,6 +8,10 @@
 - `zer0.images`: decoding picture files to pixels, and an animation frame by frame.
 - Photos are shown the right way up, as their EXIF note says.
 
+### Changed
+- The image decoders are a package of their own, [wuffz](https://github.com/Addonay/wuffz). zer0 no longer
+  exports a module called `wuffs`; use `zer0.images`, or depend on wuffz.
+
 ### Fixed
 - Closing a window while one of its pictures was still decoding could crash.
 - Pictures set with `Ui.setTexture` came out too light on most displays.

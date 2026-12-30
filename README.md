@@ -291,5 +291,5 @@ For a Mesa software driver with `Xvfb`, see the software-driver notes in
 The repository does not yet contain a licence file. Until one is added, the
 terms of use are not stated.
 
-Third-party code is listed in [SOURCES.md](SOURCES.md). Wuffs (the image
-decoders in [src/images](src/images/README.md)) is MIT licensed.
+Third-party code is listed in [SOURCES.md](SOURCES.md). Pictures are decoded by
+[wuffz](https://github.com/Addonay/wuffz), a Zig port of Wuffs, which is MIT licensed.

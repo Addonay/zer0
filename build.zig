@@ -6,14 +6,6 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const params = .{ .target = target, .optimize = optimize };
-    const wuffs = b.addModule("wuffs", .{
-        .root_source_file = b.path("src/images/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const image_tests = b.addTest(.{ .name = "wuffs", .root_module = wuffs });
-    const test_images = b.step("test-images", "Run the standalone Wuffs tests");
-    test_images.dependOn(&b.addRunArtifact(image_tests).step);
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
     const gpu_debug = b.option(bool, "gpu-debug", "GPU validation");
     const hmr_enabled = b.option(bool, "hmr", "Enable Hot Module Reload (HMR) with sculpted error overlay for run steps (default: false)") orelse false;
@@ -32,7 +24,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "gpu", .module = gpu_dep.module("gpu") },
-            .{ .name = "wuffs", .module = wuffs },
+            .{ .name = "wuffz", .module = b.dependency("wuffz", params).module("wuffz") },
             .{ .name = "zafi", .module = b.dependency("zafi", params).module("zafi") },
             .{ .name = "cozmic", .module = b.dependency("cozmic", .{ .target = target, .optimize = optimize, .@"system-libs" = system_fonts }).module("cozmic") },
         },
@@ -294,9 +286,7 @@ pub fn build(b: *std.Build) !void {
     const test_lib = b.step("test-lib", "Run only the zer0 library tests");
     test_lib.dependOn(&run_tests.step);
     test_all.dependOn(test_lib);
-    test_all.dependOn(test_images);
     const check = b.step("check", "Check library, tests and demos");
-    check.dependOn(&image_tests.step);
     const chrome = b.addExecutable(.{
         .name = "zer0-chrome-probe",
         .root_module = b.createModule(.{

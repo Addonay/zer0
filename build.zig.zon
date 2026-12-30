@@ -15,6 +15,10 @@
             .url = "git+https://github.com/Addonay/gpu.git#9527ec429e9c8e889853e9ccbe0615199f3a6088",
             .hash = "gpu-0.1.0-ZvSp6VuDKACKQ-RYPR0hNdNwTMIkJXUOpfaanyx0pl_z",
         },
+        .wuffz = .{
+            .url = "git+https://github.com/Addonay/wuffz.git?ref=v0.1.0#daf472979a2a12b5749ac833c21fde1cb6c0feba",
+            .hash = "wuffz-0.1.0-Xe_Wf_LmLQDu65l9jj-7-yvIRYNyuM_f1YmQ5eb-6JjQ",
+        },
     },
     .paths = .{ "src", "examples", "SOURCES.md", "build.zig", "build.zig.zon" },
     .fingerprint = 0x500abdf7e61233cc,

@@ -1,7 +1,7 @@
 //! zer0: a native, retained desktop UI library.
 //!
 //! Applications need only the names in the first three groups. zer0's own
-//! dependencies (cozmic, zafi, wuffs, gpu) are implementation details and are
+//! dependencies (cozmic, zafi, wuffz, gpu) are implementation details and are
 //! deliberately not re-exported. A custom host drives windows through
 //! `zer0.os` and imports the `gpu` module from the zer0 package directly.
 const types = @import("app/types.zig");
@@ -85,7 +85,7 @@ pub const os = @import("os/root.zig");
 pub const scene = @import("scene/root.zig");
 /// Reading and writing picture files. `View.image` does this by itself; this is
 /// for apps that want the pixels, or an animation's frames.
-pub const images = @import("wuffs");
+pub const images = @import("wuffz");
 pub const renderer = @import("renderer/root.zig");
 pub const surface = @import("surface/root.zig");
 

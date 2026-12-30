@@ -10,7 +10,7 @@
 //! decode still running is cancelled and its result thrown away, a ready
 //! texture stays until the soft budget needs its room.
 const std = @import("std");
-const wuffs = @import("wuffs");
+const wuffz = @import("wuffz");
 const exif = @import("exif.zig");
 const ui = @import("../ui/root.zig");
 
@@ -95,7 +95,7 @@ pub const Job = struct {
     input: Input,
     limits: Limits,
     cancelled: std.atomic.Value(bool) = .init(false),
-    image: ?wuffs.Image = null,
+    image: ?wuffz.Image = null,
     err: ?anyerror = null,
 
     fn destroy(self: *Job) void {
@@ -132,11 +132,11 @@ pub const Job = struct {
             .static_bytes => |b| b,
         };
         if (self.cancelled.load(.acquire)) return error.Canceled;
-        const info = try wuffs.Image.info(a, bytes);
+        const info = try wuffz.Image.info(a, bytes);
         try checkSize(info.width, info.height, self.limits);
         if (self.cancelled.load(.acquire)) return error.Canceled;
         const pixel_bytes = try pixelBytes(info.width, info.height);
-        self.image = try wuffs.Image.decodeWithOptions(a, bytes, .{
+        self.image = try wuffz.Image.decodeWithOptions(a, bytes, .{
             .format = .rgba8_premultiplied,
             .max_dimension = self.limits.max_dimension,
             .max_pixel_bytes = pixel_bytes,
