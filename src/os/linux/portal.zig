@@ -25,6 +25,7 @@
 //! `Fake` stands in for all of it on the headless backend, so tests can run
 //! a whole round trip without a desktop.
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../types.zig");
 const sys = @import("sys.zig");
 const dbus = @import("dbus.zig");
@@ -103,9 +104,12 @@ const Request = struct {
     cancelled: bool = false,
     /// File dialogs: the filter names, to turn `current_filter` into an index.
     filters: [][]u8 = &.{},
+    /// Opening: what to hand to `Services.launch` when there is no portal.
+    target: ?[:0]u8 = null,
 
     fn deinit(self: *Request, gpa: std.mem.Allocator) void {
         gpa.free(self.path);
+        if (self.target) |t| gpa.free(t);
         for (self.filters) |f| gpa.free(f);
         gpa.free(self.filters);
     }
@@ -186,6 +190,8 @@ pub const Services = struct {
     note_signals: bool = false,
     /// Inhibit requests get tokens of their own, never reused.
     next_inhibit: u32 = 0,
+    /// Opens a link or a path without the portal; whether it could start.
+    launch: *const fn (target: [:0]const u8) bool = if (builtin.is_test) launchNothing else xdgOpen,
 
     pub fn init(gpa: std.mem.Allocator, bus: *?dbus.Connection, sink: Sink, app_id: []const u8, fake: bool) Services {
         return .{ .gpa = gpa, .bus = bus, .sink = sink, .app_id = app_id, .fake = if (fake) .{} else null };
@@ -370,7 +376,10 @@ pub const Services = struct {
 
     pub fn openUri(self: *Services, id: u32, window: types.WindowId, uri: []const u8, parent: []const u8) void {
         if (self.fake) |*f| return self.fakeOpen(f, id, window, uri, parent);
-        self.startOpen(id, window, parent, .{ .uri = uri }) catch self.fail(.open, id, window);
+        // Also keeps a link from being read as an option of `xdg-open`.
+        if (uri.len == 0 or !std.ascii.isAlphabetic(uri[0])) return self.fail(.open, id, window);
+        const target = self.gpa.dupeSentinel(u8, uri, 0) catch return self.fail(.open, id, window);
+        self.openTarget(id, window, parent, .{ .uri = uri }, target);
     }
 
     /// Open a local file or folder, or show it in its folder. The portal
@@ -383,7 +392,22 @@ pub const Services = struct {
         const fd = open(z.ptr, O_PATH | sys.O_CLOEXEC);
         if (fd < 0) return self.fail(.open, id, window);
         defer sys.closeFd(fd);
-        self.startOpen(id, window, parent, .{ .fd = .{ .fd = fd, .how = how } }) catch self.fail(.open, id, window);
+        // `xdg-open` cannot select an item, so it shows the folder around it.
+        const shown = if (how == .open) path else std.fs.path.dirname(path) orelse ".";
+        const target = std.fmt.allocPrintSentinel(self.gpa, "{s}{s}", .{ if (shown[0] == '/') "" else "./", shown }, 0) catch return self.fail(.open, id, window);
+        self.openTarget(id, window, parent, .{ .fd = .{ .fd = fd, .how = how } }, target);
+    }
+
+    /// Ask the portal, or `launch` when there is no session bus. Takes `target`.
+    fn openTarget(self: *Services, id: u32, window: types.WindowId, parent: []const u8, what: OpenTarget, target: [:0]u8) void {
+        self.startOpen(id, window, parent, what, target) catch {
+            self.launchTarget(id, window, target);
+            self.gpa.free(target);
+        };
+    }
+
+    fn launchTarget(self: *Services, id: u32, window: types.WindowId, target: [:0]const u8) void {
+        self.emit(window, .{ .open_result = .{ .request = id, .status = if (self.launch(target)) .accepted else .failed } });
     }
 
     const OpenTarget = union(enum) {
@@ -391,7 +415,7 @@ pub const Services = struct {
         fd: struct { fd: sys.fd_t, how: types.OpenHow },
     };
 
-    fn startOpen(self: *Services, id: u32, window: types.WindowId, parent: []const u8, target: OpenTarget) !void {
+    fn startOpen(self: *Services, id: u32, window: types.WindowId, parent: []const u8, what: OpenTarget, target: [:0]u8) !void {
         const b = self.connection() orelse return error.NoBus;
         var token_buf: [32]u8 = undefined;
         const p = try self.prepare(b, "", id, &token_buf);
@@ -403,7 +427,7 @@ pub const Services = struct {
         const w = b.writer();
         errdefer w.reset();
         try w.put(parent);
-        const serial = switch (target) {
+        const serial = switch (what) {
             .uri => |uri| blk: {
                 try w.put(uri);
                 try writeOptions(w, .{ .handle_token = p.token });
@@ -416,7 +440,7 @@ pub const Services = struct {
                 break :blk try b.sendFds(dbus.methodCall(portal_name, portal_path, open_iface, member), &.{t.fd});
             },
         };
-        self.requests.appendAssumeCapacity(.{ .id = id, .kind = .open, .window = window, .path = p.path, .serial = serial });
+        self.requests.appendAssumeCapacity(.{ .id = id, .kind = .open, .window = window, .path = p.path, .serial = serial, .target = target });
     }
 
     fn fakeOpen(self: *Services, f: *Fake, id: u32, window: types.WindowId, what: []const u8, parent: []const u8) void {
@@ -839,8 +863,12 @@ pub const Services = struct {
                 const id = r.id;
                 const window = r.window;
                 const cancelled = r.cancelled;
+                const target = r.target;
+                r.target = null;
+                defer if (target) |t| self.gpa.free(t);
                 self.dropRequest(i);
-                if (!cancelled) self.fail(kind, id, window);
+                if (cancelled) return true;
+                if (target != null and isMissing(m)) self.launchTarget(id, window, target.?) else self.fail(kind, id, window);
                 return true;
             }
             var rd = m.reader();
@@ -1199,6 +1227,40 @@ pub fn fileUri(a: std.mem.Allocator, path: []const u8) ![]u8 {
         if (plain) try out.append(a, c) else try out.print(a, "%{X:0>2}", .{c});
     }
     return out.items;
+}
+
+/// The error says nobody offers the call, not that someone refused it.
+fn isMissing(m: *const dbus.Message) bool {
+    const name = m.error_name orelse return false;
+    const prefix = "org.freedesktop.DBus.Error.";
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    for ([_][]const u8{ "ServiceUnknown", "NameHasNoOwner", "UnknownObject", "UnknownInterface", "UnknownMethod", "Spawn." }) |e| {
+        if (std.mem.startsWith(u8, name[prefix.len..], e)) return true;
+    }
+    return false;
+}
+
+fn launchNothing(_: [:0]const u8) bool {
+    return false;
+}
+
+extern "c" fn posix_spawnp(pid: *std.c.pid_t, file: [*:0]const u8, actions: ?*const anyopaque, attr: ?*const anyopaque, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn waitpid(pid: std.c.pid_t, status: *c_int, options: c_int) std.c.pid_t;
+
+/// `xdg-open target` in the background. The shell in between leaves at once,
+/// so there is no child to look after; the target is an argument to it and
+/// never part of the script.
+fn xdgOpen(target: [:0]const u8) bool {
+    const script = "command -v xdg-open >/dev/null 2>&1 || exit 1; xdg-open \"$1\" </dev/null >/dev/null 2>&1 &";
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", script, "sh", target.ptr };
+    var pid: std.c.pid_t = 0;
+    if (posix_spawnp(&pid, "sh", null, null, &argv, std.c.environ) != 0) return false;
+    var status: c_int = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        // Someone else collected it (an app that ignores SIGCHLD).
+        if (std.c.errno(@as(c_int, -1)) != .INTR) return true;
+    }
+    return status == 0;
 }
 
 const O_PATH: c_int = 0o10000000;
@@ -1796,4 +1858,73 @@ test "the fake desktop completes every request" {
     try testing.expect(svc.inhibited(win).sleep);
     svc.setInhibit(win, .{}, "", "");
     try testing.expect(!svc.inhibited(win).any());
+}
+
+test "without a portal, links and paths go to the launcher" {
+    const Launcher = struct {
+        var last: [64]u8 = undefined;
+        var len: usize = 0;
+        var works = true;
+        fn run(target: [:0]const u8) bool {
+            len = target.len;
+            @memcpy(last[0..len], target);
+            return works;
+        }
+        fn expect(want: []const u8) !void {
+            try testing.expectEqualStrings(want, last[0..len]);
+            len = 0;
+        }
+    };
+    var h: Harness = undefined;
+    try h.init();
+    defer h.deinit();
+    h.svc.launch = Launcher.run;
+
+    // Nobody owns the portal's name.
+    h.svc.openUri(1, .none, "https://ziglang.org/", "");
+    var call = try h.nextCall(null);
+    try h.peer().replyError(&call, "org.freedesktop.DBus.Error.ServiceUnknown", "no portal");
+    try h.pump();
+    try Launcher.expect("https://ziglang.org/");
+    try testing.expectEqual(types.ServiceStatus.accepted, h.sink.take().data.open_result.status);
+
+    // A portal that refuses is not worked around.
+    h.svc.openUri(2, .none, "https://ziglang.org/", "");
+    call = try h.nextCall(null);
+    try h.peer().replyError(&call, "org.freedesktop.portal.Error.NotAllowed", "no");
+    try h.pump();
+    try Launcher.expect("");
+    try testing.expectEqual(types.ServiceStatus.failed, h.sink.take().data.open_result.status);
+
+    // Showing an item opens its folder; one cancelled meanwhile opens nothing.
+    h.svc.openPath(3, .none, "/usr/bin", .show_in_folder, "");
+    call = try h.nextCall(null);
+    try h.peer().replyError(&call, "org.freedesktop.DBus.Error.UnknownMethod", "old portal");
+    try h.pump();
+    try Launcher.expect("/usr");
+    _ = h.sink.take();
+    h.svc.openUri(4, .none, "https://ziglang.org/", "");
+    call = try h.nextCall(null);
+    try testing.expect(h.svc.cancel(4));
+    _ = h.sink.take();
+    try h.peer().replyError(&call, "org.freedesktop.DBus.Error.ServiceUnknown", "no portal");
+    try h.pump();
+    try Launcher.expect("");
+
+    // No session bus at all, and a launcher that is missing.
+    var none: ?dbus.Connection = null;
+    const bus = h.svc.bus;
+    h.svc.bus = &none;
+    defer h.svc.bus = bus;
+    h.svc.openUri(5, .none, "mailto:a@example.org", "");
+    try Launcher.expect("mailto:a@example.org");
+    try testing.expectEqual(types.ServiceStatus.accepted, h.sink.take().data.open_result.status);
+    Launcher.works = false;
+    h.svc.openUri(6, .none, "https://ziglang.org/", "");
+    try testing.expectEqual(types.ServiceStatus.failed, h.sink.take().data.open_result.status);
+    Launcher.len = 0;
+    // Not a link: never handed on as an option.
+    h.svc.openUri(7, .none, "--version", "");
+    try Launcher.expect("");
+    try testing.expectEqual(types.ServiceStatus.failed, h.sink.take().data.open_result.status);
 }

@@ -89,6 +89,11 @@ stop_desktop() {
 }
 
 rm -rf "$DIR" && mkdir -p "$DIR"
+# Never the real one: it would open things on this desktop.
+mkdir -p "$DIR/bin"
+printf '#!/bin/sh\nprintf "%%s\\n" "$#:$1" >>"%s"\n' "$DIR/xdg-open.log" >"$DIR/bin/xdg-open"
+chmod +x "$DIR/bin/xdg-open"
+export PATH="$DIR/bin:$PATH"
 echo "== unit tests"
 if zig build test-lib >"$DIR/unit.log" 2>&1; then
     pass "zig build test-lib ($(grep -o '[0-9]* passed' "$DIR/unit.log" | tail -1))"
@@ -214,6 +219,20 @@ if [ -n "$WL" ]; then
 else
     fail "headless sway" "$(tail -5 "$SW/sway.log")"
 fi
+
+echo "== no portal: xdg-open"
+stop_desktop
+LINK='https://example.org/?a=1&b=$(touch%20x)`id`;"'"'"
+client "$DIR/xdg1.log" "open-uri $LINK"
+has "openUri without a portal: accepted" "$DIR/xdg1.log" "status=accepted"
+client "$DIR/xdg2.log" "show-folder $DIR/docs dir/a file.txt"
+wait_for "$DIR/xdg-open.log" "docs dir" 5
+if [ "$(cat "$DIR/xdg-open.log")" = "$(printf '1:%s\n1:%s' "$LINK" "$DIR/docs dir")" ]; then
+    pass "xdg-open gets the link and the folder untouched, as one argument"
+else
+    fail "xdg-open arguments" "$(cat "$DIR/xdg-open.log")"
+fi
+start_desktop "$DIR/desk4.log"
 
 echo "== a dropped bus fails what is open"
 "$PROBE" client --what drop --ms 5000 >"$DIR/drop.log" 2>&1 &
