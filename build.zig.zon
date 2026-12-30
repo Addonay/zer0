@@ -1,6 +1,6 @@
 .{
     .name = .zer0,
-    .version = "0.8.0",
+    .version = "0.9.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .cozmic = .{
@@ -18,6 +18,10 @@
         .wuffz = .{
             .url = "git+https://github.com/Addonay/wuffz.git?ref=v0.1.0#daf472979a2a12b5749ac833c21fde1cb6c0feba",
             .hash = "wuffz-0.1.0-Xe_Wf_LmLQDu65l9jj-7-yvIRYNyuM_f1YmQ5eb-6JjQ",
+        },
+        .zvg = .{
+            .url = "git+https://github.com/Addonay/zvg.git?ref=v0.1.1#c66114e98cb53c91a5ea15f9d889c1c95f37917c",
+            .hash = "zvg-0.1.1-xUR0mGneIQAVhUPPxXNBzuo4arzlvNJ_jco66PqWuJAt",
         },
     },
     .paths = .{ "src", "examples", "SOURCES.md", "build.zig", "build.zig.zon" },

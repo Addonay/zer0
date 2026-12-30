@@ -108,6 +108,8 @@ pub const StagedImage = struct {
     node_index: u32,
     source: image_source.Source,
     key: u64,
+    /// Only the picture's shape, for its tint to colour.
+    mask: bool = false,
 };
 
 /// A node drawn through a custom material, recorded by `v.material(...)`.

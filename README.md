@@ -174,6 +174,7 @@ built with `.plus`.
 | State | `zer0.Cell`, `zer0.Memo`, `zer0.Tx`, `zer0.Graph` | Reactive values; several changes applied as one update |
 | Background work | `zer0.Ui(Action)`: `run`, `spawn`, `after`, `every`, `toast`, `showFileDialog` | Work on other threads that reports back as an action |
 | Forms | `zer0.Form` | Fields with rules, touched and dirty flags, and a submit gate |
+| Pictures | `zer0.images`, `zer0.svg` | Decoding picture files, and reading and drawing SVG, outside `View.image` |
 | Settings | `zer0.Settings` | Preferences saved in the XDG config directory |
 | Undo | `zer0.History` | Undo and redo for app state, with Ctrl+Z and Ctrl+Shift+Z |
 | Testing | `zer0.testing.Harness` | Clicks, keys, typing, time and rendered captures without a window |
@@ -292,4 +293,5 @@ The repository does not yet contain a licence file. Until one is added, the
 terms of use are not stated.
 
 Third-party code is listed in [SOURCES.md](SOURCES.md). Pictures are decoded by
-[wuffz](https://github.com/Addonay/wuffz), a Zig port of Wuffs, which is MIT licensed.
+[wuffz](https://github.com/Addonay/wuffz), a Zig port of Wuffs, which is MIT licensed,
+and SVG files by [zvg](https://github.com/Addonay/zvg), a Zig port of resvg.

@@ -182,6 +182,7 @@ test "UiRuntime reactive controls, semantic values, and failed rebuild rollback 
 
 test {
     _ = image_cache;
+    _ = @import("app/svg_image.zig");
     _ = canvas_host;
     _ = materials;
 }

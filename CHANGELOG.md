@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 ### Added
+- `View.image` shows SVG files, from a path or from bytes, drawn for the size they have on the screen so
+  that they are sharp at any size and scale. Text in them uses the app's own fonts and the system's. The
+  work is done by [zvg](https://github.com/Addonay/zvg), also there as `zer0.svg`.
+- `.mask = true` on an image keeps only its shape, filled with `tint` or else the theme's text colour:
+  for icons of one colour that follow the theme.
 - Forty-one small examples in `examples/small/`, one idea each: `zig build run-hello-world`,
   `run-data-table`, `run-drag-drop`, `run-window-kinds` and so on. The README lists them.
 - `zer0.images`: decoding picture files to pixels, and an animation frame by frame.
@@ -13,6 +18,7 @@
   exports a module called `wuffs`; use `zer0.images`, or depend on wuffz.
 
 ### Fixed
+- Hot reload in debug builds could crash after a library was replaced.
 - Closing a window while one of its pictures was still decoding could crash.
 - Pictures set with `Ui.setTexture` came out too light on most displays.
 - A text field that starts with text showed only the end of it until it was used.

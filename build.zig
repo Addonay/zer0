@@ -25,6 +25,7 @@ pub fn build(b: *std.Build) !void {
         .imports = &.{
             .{ .name = "gpu", .module = gpu_dep.module("gpu") },
             .{ .name = "wuffz", .module = b.dependency("wuffz", params).module("wuffz") },
+            .{ .name = "zvg", .module = b.dependency("zvg", params).module("zvg") },
             .{ .name = "zafi", .module = b.dependency("zafi", params).module("zafi") },
             .{ .name = "cozmic", .module = b.dependency("cozmic", .{ .target = target, .optimize = optimize, .@"system-libs" = system_fonts }).module("cozmic") },
         },

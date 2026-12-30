@@ -31,6 +31,7 @@ const ui_handle = @import("ui_handle.zig");
 const input_host_mod = @import("input_host.zig");
 const adaptive_mod = @import("adaptive.zig");
 const image_cache_mod = @import("image_cache.zig");
+const svg_image = @import("svg_image.zig");
 const canvas_host_mod = @import("canvas_host.zig");
 const materials_mod = @import("materials.zig");
 
@@ -1030,6 +1031,7 @@ pub fn UiRuntime(comptime App: type) type {
             var own = false;
             if (@hasDecl(App, "ui_fonts")) for (@as([]const types.FontFace, App.ui_fonts)) |f| {
                 _ = self.text.loadFontMemory(f.bytes, .{ .family = f.family, .weight = f.weight, .style = if (f.italic) .italic else .normal }) catch continue;
+                svg_image.fonts.add(self.io, f.bytes);
                 if (!own) self.primary_family = f.family;
                 own = true;
             };
@@ -1169,7 +1171,7 @@ pub fn UiRuntime(comptime App: type) type {
             // next sweep cancels what no node shows.
             for (staged.images.items) |si| {
                 if (self.staged_to_mount.get(si.node_index) == null) continue;
-                try self.images.request(si.key, si.source);
+                try self.images.requestAs(si.key, si.source, .{ .mask = si.mask });
             }
 
             // Build replacement list preserving runtime range/selection state for
@@ -3484,6 +3486,8 @@ pub fn UiRuntime(comptime App: type) type {
                 .canvas_host = &self.canvas_host,
             };
             self.looks.moving = false;
+            self.images.beginFrame();
+            defer self.images.endFrame();
             defer self.looks.prune(self.host.frame_number);
             try scene_prep.emitTree(&ec, &snap, self.host.tree.root_id, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, false);
 

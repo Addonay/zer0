@@ -769,7 +769,7 @@ pub const EmitContext = struct {
     bars: ?*input_host_mod.InputHost = null,
     /// Decoded `View.image` sources and which one each image node shows.
     /// Without them image nodes draw only textures the app registered.
-    images: ?*const image_cache_mod.ImageCache = null,
+    images: ?*image_cache_mod.ImageCache = null,
     /// Canvases' recorded lists, text runs and pictures. Without it canvases
     /// are not painted.
     canvas_host: ?*canvas_host_mod.CanvasHost = null,
@@ -1068,17 +1068,26 @@ const ImagePaint = struct {
     mark: LinearPremul,
 };
 
+/// The cached picture `key` for a node that shows the part `uv` of it in
+/// `dest`: an SVG is drawn for exactly the screen pixels it covers.
+pub fn pictureTexture(ec: *const EmitContext, snap: *const scene.snapshot.SceneSnapshot, key: u64, dest: scene.geometry.Rect, uv: scene.geometry.Rect) u32 {
+    const scale: f32 = @floatCast(snap.scale_factor);
+    return ec.images.?.textureFor(key, dest.size.width / uv.size.width * scale, dest.size.height / uv.size.height * scale);
+}
+
 /// Draw an image node: the cached picture fitted into its box, or the
 /// placeholder while it loads, with a warning mark if it failed.
 fn emitImage(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, ip: ImagePaint) !void {
     var texture = ip.texture_id;
     var size: ?core.geometry.Size = null;
+    var cached: ?u64 = null;
     var failed = false;
     if (ec.image_bindings) |bindings| if (bindings.get(ip.mount)) |key| {
         texture = 0;
         if (ec.images.?.get(key)) |e| switch (e.state) {
             .ready => {
                 texture = e.texture_id;
+                cached = key;
                 size = .init(@floatFromInt(e.width), @floatFromInt(e.height));
             },
             .loading => {},
@@ -1101,6 +1110,7 @@ fn emitImage(ec: *const EmitContext, snap: *scene.snapshot.SceneSnapshot, ip: Im
         ui.image_source.place(ip.fit, ip.box, sz, ip.alignment, ip.source_uv) orelse return
     else
         ui.image_source.Placement{ .dest = ip.box, .uv = ip.source_uv };
+    if (cached) |key| texture = pictureTexture(ec, snap, key, placed.dest, placed.uv);
     try snap.paint.emit(.{
         .kind = .image,
         .transform = ip.tx,

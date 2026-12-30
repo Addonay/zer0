@@ -9,9 +9,14 @@
 //! `failed`); `sweep`, after each commit, drops entries no node shows: a
 //! decode still running is cancelled and its result thrown away, a ready
 //! texture stays until the soft budget needs its room.
+//!
+//! An SVG is parsed once and drawn at its own size first. `textureFor` then
+//! has it drawn, again on a worker, at the size a node shows it, so it is
+//! sharp at every size and scale; until that is done the nearest size shows.
 const std = @import("std");
 const wuffz = @import("wuffz");
 const exif = @import("exif.zig");
+const svg_image = @import("svg_image.zig");
 const ui = @import("../ui/root.zig");
 
 pub const Source = ui.image_source.Source;
@@ -53,7 +58,33 @@ pub const Entry = struct {
     last_used: u64 = 0,
     /// A node showed it at the last sweep.
     referenced: bool = true,
+    look: Look = .{},
     job: ?*Job = null,
+    /// Set for an SVG, which can be drawn at any size.
+    doc: ?*svg_image.Doc = null,
+    /// The sizes an SVG has been drawn at besides its own.
+    sizes: std.ArrayList(Drawn) = .empty,
+    /// The size a worker could not draw, so that it is not asked for again.
+    refused: [2]u32 = .{ 0, 0 },
+};
+
+/// An SVG drawn at one size in pixels.
+pub const Drawn = struct {
+    width: u32,
+    height: u32,
+    texture_id: u32,
+    /// The frame that last showed it.
+    frame: u64,
+
+    fn bytes(self: Drawn) usize {
+        return @as(usize, self.width) * self.height * 4;
+    }
+};
+
+/// How a picture is wanted, besides which one.
+pub const Look = struct {
+    /// Only its shape, in white, for the tint to colour.
+    mask: bool = false,
 };
 
 /// How the cache gets pixels onto the GPU. The runtime implements it.
@@ -87,6 +118,15 @@ const Input = union(enum) {
     path: []u8,
     bytes: []u8,
     static_bytes: []const u8,
+    /// Draw a parsed SVG at another size.
+    redraw: struct { doc: *svg_image.Doc, width: u32, height: u32 },
+};
+
+const Picture = struct {
+    width: u32,
+    height: u32,
+    /// Premultiplied RGBA, `width * height * 4` bytes.
+    pixels: []u8,
 };
 
 pub const Job = struct {
@@ -94,17 +134,22 @@ pub const Job = struct {
     key: u64,
     input: Input,
     limits: Limits,
+    look: Look = .{},
     cancelled: std.atomic.Value(bool) = .init(false),
-    image: ?wuffz.Image = null,
+    image: ?Picture = null,
+    /// The SVG just parsed, for the entry to keep.
+    doc: ?*svg_image.Doc = null,
     err: ?anyerror = null,
 
     fn destroy(self: *Job) void {
         const a = self.cache.allocator;
-        if (self.image) |*img| img.deinit();
+        if (self.image) |img| a.free(img.pixels);
+        if (self.doc) |d| d.unref();
         switch (self.input) {
             .path => |p| a.free(p),
             .bytes => |b| a.free(b),
             .static_bytes => {},
+            .redraw => |r| r.doc.unref(),
         }
         a.destroy(self);
     }
@@ -130,17 +175,44 @@ pub const Job = struct {
             },
             .bytes => |b| b,
             .static_bytes => |b| b,
+            .redraw => |r| {
+                self.image = .{ .width = r.width, .height = r.height, .pixels = try r.doc.draw(r.width, r.height) };
+                self.applyLook();
+                return;
+            },
         };
         if (self.cancelled.load(.acquire)) return error.Canceled;
+        if (svg_image.isSvg(bytes)) {
+            const folder: ?[]const u8 = if (self.input == .path) std.fs.path.dirname(self.input.path) orelse "." else null;
+            const doc = try svg_image.Doc.parse(a, self.cache.io, bytes, folder);
+            self.doc = doc;
+            if (self.cancelled.load(.acquire)) return error.Canceled;
+            const w, const h = fitLimits(@floatFromInt(doc.width), @floatFromInt(doc.height), self.limits);
+            self.image = .{ .width = w, .height = h, .pixels = try doc.draw(w, h) };
+        } else try self.decodePixels(bytes);
+        self.applyLook();
+    }
+
+    /// Keep only how opaque each pixel is.
+    fn applyLook(self: *Job) void {
+        if (!self.look.mask) return;
+        const px = self.image.?.pixels;
+        var i: usize = 0;
+        while (i + 4 <= px.len) : (i += 4) @memset(px[i..][0..3], px[i + 3]);
+    }
+
+    fn decodePixels(self: *Job, bytes: []const u8) !void {
+        const a = self.cache.allocator;
         const info = try wuffz.Image.info(a, bytes);
         try checkSize(info.width, info.height, self.limits);
         if (self.cancelled.load(.acquire)) return error.Canceled;
         const pixel_bytes = try pixelBytes(info.width, info.height);
-        self.image = try wuffz.Image.decodeWithOptions(a, bytes, .{
+        const decoded = try wuffz.Image.decodeWithOptions(a, bytes, .{
             .format = .rgba8_premultiplied,
             .max_dimension = self.limits.max_dimension,
             .max_pixel_bytes = pixel_bytes,
         });
+        self.image = .{ .width = decoded.width, .height = decoded.height, .pixels = decoded.pixels };
         const how = exif.orientation(bytes);
         if (how == .normal) return;
         if (self.cancelled.load(.acquire)) return error.Canceled;
@@ -150,10 +222,20 @@ pub const Job = struct {
         image.pixels = upright;
         if (how.swapsSides()) {
             std.mem.swap(u32, &image.width, &image.height);
-            image.stride = @as(usize, image.width) * 4;
         }
     }
 };
+
+/// The size in pixels to draw an SVG at: as asked, or with the same shape as
+/// large as the limits allow.
+fn fitLimits(width: f32, height: f32, limits: Limits) [2]u32 {
+    const longest: f32 = @floatFromInt(@min(limits.max_dimension, 8192));
+    const most: f32 = @floatFromInt(@min(limits.max_pixels, 16 * 1024 * 1024));
+    const w = @max(width, 1);
+    const h = @max(height, 1);
+    const k = @min(@min(1, longest / @max(w, h)), @sqrt(most / w / h));
+    return .{ std.math.lossyCast(u32, @max(1, @round(w * k))), std.math.lossyCast(u32, @max(1, @round(h * k))) };
+}
 
 /// Width times height times four, or `error.ImageTooLarge` when that does
 /// not fit in memory sizes.
@@ -186,6 +268,8 @@ pub const ImageCache = struct {
     free_textures: std.ArrayList(u32) = .empty,
     /// Bytes of decoded pixels on the GPU.
     resident_bytes: usize = 0,
+    /// Counts frames painted, to tell which sizes of an SVG still show.
+    frame: u64 = 0,
     clock: u64 = 0,
     stats: Stats = .{},
 
@@ -207,7 +291,12 @@ pub const ImageCache = struct {
         for (self.done.items) |j| j.destroy();
         self.done.deinit(self.allocator);
         var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.texture_id != 0) self.uploader.release(self.uploader.ctx, e.texture_id);
+        while (it.next()) |e| {
+            if (e.texture_id != 0) self.uploader.release(self.uploader.ctx, e.texture_id);
+            for (e.sizes.items) |d| self.uploader.release(self.uploader.ctx, d.texture_id);
+            e.sizes.deinit(self.allocator);
+            if (e.doc) |d| d.unref();
+        }
         self.entries.deinit(self.allocator);
         self.free_textures.deinit(self.allocator);
         self.* = undefined;
@@ -220,6 +309,11 @@ pub const ImageCache = struct {
     /// Make sure `src` is cached or on its way. A second request for the same
     /// key shares the first. `.texture` sources need no cache entry.
     pub fn request(self: *ImageCache, key: u64, src: Source) !void {
+        return self.requestAs(key, src, .{});
+    }
+
+    /// `request` with a look; a mask has a key of its own, `maskKey`.
+    pub fn requestAs(self: *ImageCache, key: u64, src: Source, look: Look) !void {
         if (src == .texture) return;
         if (self.entries.getPtr(key)) |e| {
             e.referenced = true;
@@ -227,17 +321,14 @@ pub const ImageCache = struct {
             return;
         }
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            try self.done.ensureTotalCapacity(self.allocator, self.in_flight + 1);
-        }
+        try self.reserveJob();
         const job = try self.allocator.create(Job);
         errdefer self.allocator.destroy(job);
         job.* = .{
             .cache = self,
             .key = key,
             .limits = self.limits,
+            .look = look,
             .input = switch (src) {
                 .path => |p| .{ .path = try self.allocator.dupe(u8, p) },
                 .bytes => |b| .{ .bytes = try self.allocator.dupe(u8, b) },
@@ -247,6 +338,17 @@ pub const ImageCache = struct {
         };
         self.entries.putAssumeCapacity(key, .{ .job = job, .last_used = self.clock });
         self.stats.decodes_started += 1;
+        self.start(job);
+    }
+
+    /// Room on `done` for one more job, so that a worker never allocates there.
+    fn reserveJob(self: *ImageCache) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.done.ensureTotalCapacity(self.allocator, self.in_flight + 1);
+    }
+
+    fn start(self: *ImageCache, job: *Job) void {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -257,6 +359,82 @@ pub const ImageCache = struct {
             // result still goes through `harvest` like any other.
             job.run();
         };
+    }
+
+    /// The texture to draw a ready picture with, shown `width` by `height`
+    /// pixels large. An SVG not drawn at that size yet is asked for, and the
+    /// nearest size it has shows until then.
+    pub fn textureFor(self: *ImageCache, key: u64, width: f32, height: f32) u32 {
+        const e = self.entries.getPtr(key) orelse return 0;
+        const doc = e.doc orelse return e.texture_id;
+        if (!(width > 0 and height > 0)) return e.texture_id;
+        const w, const h = fitLimits(width, height, self.limits);
+        const own_w, const own_h = fitLimits(@floatFromInt(e.width), @floatFromInt(e.height), self.limits);
+        if (w == own_w and h == own_h) return e.texture_id;
+        // The smallest that is large enough, or else the largest.
+        var best = e.texture_id;
+        var best_w = own_w;
+        for (e.sizes.items) |*d| {
+            if (d.width == w and d.height == h) {
+                d.frame = self.frame;
+                return d.texture_id;
+            }
+            const better = if (best_w < w) d.width > best_w else d.width >= w and d.width < best_w;
+            if (better) {
+                best = d.texture_id;
+                best_w = d.width;
+            }
+        }
+        for (e.sizes.items) |*d| if (d.texture_id == best) {
+            d.frame = self.frame;
+        };
+        // One at a time: while a window is being resized the sizes in between are skipped.
+        if (e.job == null and (e.refused[0] != w or e.refused[1] != h)) self.redraw(e, key, doc, w, h) catch {};
+        return best;
+    }
+
+    fn redraw(self: *ImageCache, e: *Entry, key: u64, doc: *svg_image.Doc, w: u32, h: u32) !void {
+        try e.sizes.ensureUnusedCapacity(self.allocator, 1);
+        try self.reserveJob();
+        const job = try self.allocator.create(Job);
+        job.* = .{
+            .cache = self,
+            .key = key,
+            .limits = self.limits,
+            .look = e.look,
+            .input = .{ .redraw = .{ .doc = doc.ref(), .width = w, .height = h } },
+        };
+        e.job = job;
+        self.start(job);
+    }
+
+    /// Before the nodes of a frame are painted.
+    pub fn beginFrame(self: *ImageCache) void {
+        self.frame += 1;
+    }
+
+    /// After them: releases sizes of an SVG that no node showed, once there
+    /// are more than a few.
+    pub fn endFrame(self: *ImageCache) void {
+        const keep = 3;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            var i: usize = 0;
+            while (e.sizes.items.len > keep and i < e.sizes.items.len) {
+                // The frame before may still be on the screen.
+                if (e.sizes.items[i].frame + 1 >= self.frame) {
+                    i += 1;
+                } else self.releaseSize(e, i);
+            }
+        }
+    }
+
+    fn releaseSize(self: *ImageCache, e: *Entry, i: usize) void {
+        const d = e.sizes.orderedRemove(i);
+        self.uploader.release(self.uploader.ctx, d.texture_id);
+        self.free_textures.append(self.allocator, d.texture_id) catch {};
+        self.resident_bytes -= d.bytes();
+        e.bytes -= d.bytes();
     }
 
     /// Called by a worker when its job is finished, cancelled or failed.
@@ -314,8 +492,12 @@ pub const ImageCache = struct {
             // The entry was swept and requested again: this is a stale decode.
             if (e.job != job) continue;
             e.job = null;
-            self.stats.decodes_finished += 1;
-            self.finish(e, job);
+            if (job.input == .redraw) {
+                self.finishRedraw(e, job);
+            } else {
+                self.stats.decodes_finished += 1;
+                self.finish(e, job);
+            }
             changed(ctx, job.key);
             n += 1;
         }
@@ -325,7 +507,7 @@ pub const ImageCache = struct {
 
     fn finish(self: *ImageCache, e: *Entry, job: *Job) void {
         if (job.err) |err| return self.fail(e, err);
-        const img = &(job.image orelse return self.fail(e, error.DecodeFailed));
+        const img = job.image orelse return self.fail(e, error.DecodeFailed);
         const bytes = pixelBytes(img.width, img.height) catch |err| return self.fail(e, err);
         if (!self.makeRoom(bytes)) return self.fail(e, error.ImageBudgetExceeded);
         const id = self.takeTextureId() orelse return self.fail(e, error.ImageBudgetExceeded);
@@ -341,8 +523,43 @@ pub const ImageCache = struct {
             .bytes = bytes,
             .last_used = e.last_used,
             .referenced = e.referenced,
+            .look = job.look,
         };
+        if (job.doc) |doc| {
+            e.width = doc.width;
+            e.height = doc.height;
+            e.doc = doc;
+            job.doc = null;
+        }
         self.resident_bytes += bytes;
+    }
+
+    /// Without room or memory the sizes it has keep showing.
+    fn finishRedraw(self: *ImageCache, e: *Entry, job: *Job) void {
+        const r = job.input.redraw;
+        self.addSize(e, job) catch {
+            e.refused = .{ r.width, r.height };
+        };
+    }
+
+    fn addSize(self: *ImageCache, e: *Entry, job: *Job) !void {
+        const img = job.image orelse return job.err orelse error.DecodeFailed;
+        const drawn: Drawn = .{ .width = img.width, .height = img.height, .texture_id = 0, .frame = self.frame };
+        // Making room must not evict the entry itself.
+        const referenced = e.referenced;
+        e.referenced = true;
+        defer e.referenced = referenced;
+        if (!self.makeRoom(drawn.bytes())) return error.ImageBudgetExceeded;
+        const id = self.takeTextureId() orelse return error.ImageBudgetExceeded;
+        self.uploader.upload(self.uploader.ctx, id, img.width, img.height, img.pixels) catch |err| {
+            self.free_textures.append(self.allocator, id) catch {};
+            return err;
+        };
+        // `redraw` made the room.
+        e.sizes.appendAssumeCapacity(drawn);
+        e.sizes.items[e.sizes.items.len - 1].texture_id = id;
+        e.bytes += drawn.bytes();
+        self.resident_bytes += drawn.bytes();
     }
 
     fn fail(self: *ImageCache, e: *Entry, err: anyerror) void {
@@ -388,7 +605,10 @@ pub const ImageCache = struct {
 
     fn drop(self: *ImageCache, key: u64) void {
         const kv = self.entries.fetchRemove(key) orelse return;
-        const e = kv.value;
+        var e = kv.value;
+        while (e.sizes.items.len > 0) self.releaseSize(&e, e.sizes.items.len - 1);
+        e.sizes.deinit(self.allocator);
+        if (e.doc) |d| d.unref();
         if (e.job) |j| {
             // The worker still owns it; `harvest` frees it when it parks.
             j.cancelled.store(true, .release);
