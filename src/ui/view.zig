@@ -16,6 +16,7 @@ const style_tokens = @import("style_tokens.zig");
 const widget = @import("widget.zig");
 const widgets = @import("widgets.zig");
 const rich_text = @import("rich_text.zig");
+const node_input = @import("node_input.zig");
 
 /// A property value: fixed, or bound to a cell or memo so that a change
 /// updates just this property without rebuilding the view.
@@ -343,8 +344,14 @@ pub fn InteractiveActions(comptime Action: type) type {
         hover_leave: ?Action = null,
         /// Sent with the stop index when a `drag` comes to rest at a stop.
         drag_settled: ?payload.Handler(Action, u32) = null,
+        /// Its own pointer and key handlers, with the point in its coordinates.
+        on: node_input.NodeHandlers(Action) = .{},
     };
 }
+
+pub const PointerInfo = node_input.PointerInfo;
+pub const KeyInfo = node_input.KeyInfo;
+pub const NodeHandlers = node_input.NodeHandlers;
 
 pub fn CheckboxOptions(comptime Action: type) type {
     return struct {
@@ -869,7 +876,7 @@ pub fn View(comptime Action: type) type {
             if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
             if (opts.sticky) try self.staged.addProp(node_idx, .{ .tag = .sticky, .value = .{ .bool_val = true } });
             if (opts.scrollbars != .always) try self.staged.addProp(node_idx, .{ .tag = .scrollbars, .value = .{ .u32_val = opts.scrollbars.toBits() } });
-            if (opts.smooth_wheel) |on| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (on) 1 else 2 } });
+            if (opts.smooth_wheel) |glide| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (glide) 1 else 2 } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
         }
 
@@ -1026,9 +1033,9 @@ pub fn View(comptime Action: type) type {
         }
 
         /// Give the widget added last a built-in reaction.
-        pub fn reaction(self: *Self, on: props_mod.PropTag, intent: widget.Intent) !void {
+        pub fn reaction(self: *Self, when: props_mod.PropTag, intent: widget.Intent) !void {
             const idx = self.lastIndex() orelse return;
-            try self.addLateProp(idx, .{ .tag = on, .value = .{ .intent = intent } });
+            try self.addLateProp(idx, .{ .tag = when, .value = .{ .intent = intent } });
         }
 
         /// Add a property to a node that already has children or later siblings.
@@ -1242,7 +1249,40 @@ pub fn View(comptime Action: type) type {
             if (actions.hover_enter) |act| try self.recordAction(idx, .pointer_enter, act);
             if (actions.hover_leave) |act| try self.recordAction(idx, .pointer_leave, act);
             if (actions.drag_settled) |h| try self.recordAction(idx, .value_change, h.action);
+            try self.stageHandlers(idx, actions.on);
             return child_w;
+        }
+
+        /// Give the widget added last its own pointer and key handlers. See
+        /// `NodeHandlers` for how events pass between nested handlers.
+        pub fn on(self: *Self, handlers: node_input.NodeHandlers(Action)) !void {
+            try self.ensureEpoch();
+            const idx = self.lastIndex() orelse return;
+            try self.stageHandlers(idx, handlers);
+        }
+
+        fn stageHandlers(self: *Self, idx: u32, h: node_input.NodeHandlers(Action)) !void {
+            if (!h.hasPointer() and !h.hasKey()) return;
+            inline for (.{
+                .{ "pointer_down", descriptor.HandlerEvent.pointer_down },
+                .{ "pointer_move", descriptor.HandlerEvent.pointer_move },
+                .{ "pointer_up", descriptor.HandlerEvent.pointer_up },
+                .{ "pointer_enter", descriptor.HandlerEvent.pointer_enter_at },
+                .{ "pointer_leave", descriptor.HandlerEvent.pointer_leave_at },
+                .{ "key_down", descriptor.HandlerEvent.key_down },
+                .{ "key_up", descriptor.HandlerEvent.key_up },
+            }) |pair| {
+                if (@field(h, pair[0])) |handler| try self.recordAction(idx, pair[1], handler.action);
+            }
+            try self.addLateProp(idx, .{ .tag = .input_flags, .value = .{ .u32_val = h.flags() } });
+            if (h.keys.len > 0) {
+                const raw = node_input.KeyFilter.encode(h.keys) catch {
+                    self.diagnostic.clear();
+                    self.diagnostic.setMessage("a key handler takes at most {d} keys", .{node_input.max_filter_keys});
+                    return error.CapacityExceeded;
+                };
+                try self.addLateProp(idx, .{ .tag = .key_filter, .value = .{ .f32x4 = raw } });
+            }
         }
 
         pub fn checkbox(self: *Self, key: anytype, opts: CheckboxOptions(Action)) !void {

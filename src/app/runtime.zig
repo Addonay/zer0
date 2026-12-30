@@ -1593,7 +1593,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Deliver a control's new value inside its action. The HMR host only
         /// holds opaque guest actions, so it forwards the value to the guest.
-        fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
+        pub fn dispatchPayload(self: *Self, act: Action, value: anytype) !void {
             if (comptime @hasDecl(App, "forwardPayload")) return self.app.forwardPayload(act, value);
             try self.app.onAction(ui.payload.withPayload(Action, act, value) orelse return error.ActionPayloadMismatch);
         }
@@ -1802,6 +1802,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handlePointerLeave(self: *Self) void {
             const prev = self.host.input.hovered;
             widgets_mod.hideTip(self);
+            self.input_host.pointerLeft(self) catch {};
             if (self.host.input.onPointerLeave()) {
                 if (prev.isValid()) _ = self.dispatchAction(prev, .pointer_leave) catch {};
                 self.needs_paint = true;
@@ -1971,6 +1972,14 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Text and pictures inside a control are part of it: a press on them is
         /// one on the control.
+        /// What the pointer at `pos` is over, as `handlePointer` would route it:
+        /// nothing behind a modal surface, and the control around text in it.
+        pub fn hoverTargetAt(self: *Self, pos: core.geometry.Point) ui.ids.MountId {
+            const hit = self.resolveDisplayedHit(pos) orelse return ui.ids.MountId.invalid();
+            if (widgets_mod.blockedByModal(self, hit.mount.id)) return ui.ids.MountId.invalid();
+            return self.controlAround(hit, pos).mount.id;
+        }
+
         fn controlAround(self: *Self, hit: ui.hit_test.HitResult, at: core.geometry.Point) ui.hit_test.HitResult {
             const tree = &self.host.tree;
             const start = tree.resolveConst(hit.mount.id) orelse return hit;
@@ -1999,7 +2008,8 @@ pub fn UiRuntime(comptime App: type) type {
             const prev_cap = self.host.input.captured;
             const prev_focus = self.host.focus.current();
             if (ev.kind == .down) self.keyboard_focus_visible = false;
-            self.last_input_key = false;
+            // A pick made because content moved is not the person using the mouse.
+            if (!self.input_host.synthetic) self.last_input_key = false;
             self.pointer = ev.position;
             if (ev.kind == .down or ev.kind == .wheel) widgets_mod.hideTip(self);
             if (self.displayed_snap == null) return;
@@ -2012,9 +2022,10 @@ pub fn UiRuntime(comptime App: type) type {
             if (resolved) |hit| if (widgets_mod.blockedByModal(self, hit.mount.id)) {
                 resolved = null;
             };
+            const raw_hit = if (resolved) |r| r.mount.id else ui.ids.MountId.invalid();
             if (resolved) |hit| resolved = self.controlAround(hit, ev.position);
-            // Scroll bars and finger scrolling come before anything under them.
-            if (try self.input_host.pointerFirst(self, ev, if (resolved) |r| r.mount.id else ui.ids.MountId.invalid())) return;
+            // Scroll bars, finger scrolling and nodes' own handlers come first.
+            if (try self.input_host.pointerFirst(self, ev, raw_hit, if (resolved) |r| r.mount.id else ui.ids.MountId.invalid())) return;
             const cap_local: ?core.geometry.Point = if (self.host.input.captured.isValid()) blk: {
                 const pt = scene.picking.screenToMountLocal(&self.displayed_snap.?, self.host.input.captured, ev.position.x, ev.position.y) orelse break :blk null;
                 break :blk core.geometry.Point.init(pt.x, pt.y);
@@ -2111,7 +2122,9 @@ pub fn UiRuntime(comptime App: type) type {
                     if (out.hover_entered.isValid()) {
                         _ = try self.dispatchAction(out.hover_entered, .pointer_enter);
                     }
-                    if (out.hover_left.isValid() or out.hover_entered.isValid()) {
+                    // Menus follow the pointer only when it really moves, so
+                    // one opening under a still pointer keeps the keyboard's item.
+                    if ((out.hover_left.isValid() or out.hover_entered.isValid()) and !self.input_host.synthetic) {
                         try widgets_mod.hoverChanged(self, self.host.input.hovered);
                     }
                     if (self.active_slider.isValid() and self.host.input.captured.eql(self.active_slider)) {
@@ -2279,9 +2292,11 @@ pub fn UiRuntime(comptime App: type) type {
                     widgets_mod.hideTip(self);
                     if (ev.code == .escape) return;
                 }
+                // The focused node's own key handlers come before the library's.
+                if (!self.isComposing() and try self.input_host.nodeKey(self, ev)) return;
                 // Arrow keys move a focused `drag` node between its stops.
                 if (!self.isComposing() and try self.motion_host.handleKey(self, ev)) return;
-            }
+            } else if (!self.isComposing() and try self.input_host.nodeKey(self, ev)) return;
             if (!ev.down) {
                 if (!self.isComposing() and @hasDecl(App, "onKeyEvent")) {
                     if (try self.app.onKeyEvent(ev)) {

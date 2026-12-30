@@ -5,7 +5,9 @@
 //!   paging while held), a wider bar near the pointer, auto-hide;
 //! - keys that scroll, on both axes;
 //! - smooth notched-wheel scrolling;
-//! - dragging a scroll area with a finger.
+//! - dragging a scroll area with a finger;
+//! - nodes' own pointer and key handlers (`ui.node_input`), with capture;
+//! - picking the hovered node again when content moves under a still pointer.
 //!
 //! It works on the runtime it is given (`rt: anytype`, a `UiRuntime`), as
 //! `widget_host.zig` and `motion_host.zig` do.
@@ -15,6 +17,8 @@ const ui = @import("../ui/root.zig");
 const input_mod = @import("input.zig");
 const widget_host = @import("widget_host.zig");
 const bars = @import("scrollbars.zig");
+const scene = @import("../scene/root.zig");
+const node_input = ui.node_input;
 
 const MountId = ui.ids.MountId;
 const Point = core.geometry.Point;
@@ -73,6 +77,8 @@ const TouchScroll = struct {
     scrolling: bool = false,
 };
 
+const max_chain = 24;
+
 /// Repeat delay and rate of paging while the track is held.
 const page_delay_ns: i64 = 400 * std.time.ns_per_ms;
 const page_every_ns: i64 = 60 * std.time.ns_per_ms;
@@ -103,11 +109,27 @@ pub const InputHost = struct {
 
     touch: ?TouchScroll = null,
 
+    /// The node whose pointer handler took the press, holding the pointer
+    /// until every button is up.
+    node_capture: MountId = MountId.invalid(),
+    buttons_held: u8 = 0,
+    /// Nodes with enter or leave handlers the pointer is in, innermost first.
+    hover_chain: [max_chain]MountId = undefined,
+    hover_len: usize = 0,
+    pointer: Point = .zero,
+    pointer_in_window: bool = false,
+    /// `displayed_frame_seq` when the pointer last picked what it is over.
+    picked_seq: u64 = 0,
+    /// A pick made because content moved, not the pointer: no move handlers run.
+    synthetic: bool = false,
+
     stats: struct {
         thumb_drags: u64 = 0,
         pages: u64 = 0,
         glides: u64 = 0,
         touch_scrolls: u64 = 0,
+        node_events: u64 = 0,
+        repicks: u64 = 0,
     } = .{},
 
     pub fn init(allocator: std.mem.Allocator) InputHost {
@@ -131,6 +153,7 @@ pub const InputHost = struct {
         self.prune(&rt.host.tree);
         try self.advanceGlides(rt, @min(dt_s, 0.1));
         try self.repeatPaging(rt);
+        try self.repick(rt);
     }
 
     fn prune(self: *InputHost, tree: *const ui.MountTree) void {
@@ -156,6 +179,9 @@ pub const InputHost = struct {
         if (self.touch) |t| if (!tree.isAlive(t.area)) {
             self.touch = null;
         };
+        if (self.node_capture.isValid() and !tree.isAlive(self.node_capture)) {
+            self.node_capture = MountId.invalid();
+        }
     }
 
     // ---- reading and moving offsets ----
@@ -573,13 +599,234 @@ pub const InputHost = struct {
         }
     }
 
+    // ---- nodes' own handlers ----
+
+    fn flagsOf(tree: *const ui.MountTree, mount: MountId) u32 {
+        const v = tree.propOf(mount, .input_flags) orelse return 0;
+        return v.u32_val;
+    }
+
+    fn hasAction(rt: anytype, mount: MountId, event: ui.descriptor.HandlerEvent) bool {
+        return rt.actions.contains(.{ .mount = mount, .event = event });
+    }
+
+    fn send(self: *InputHost, rt: anytype, mount: MountId, event: ui.descriptor.HandlerEvent, value: anytype) !void {
+        const act = rt.actions.get(.{ .mount = mount, .event = event }) orelse return;
+        self.stats.node_events += 1;
+        rt.stats.actions_dispatched += 1;
+        try rt.dispatchPayload(act, value);
+        _ = try rt.graph.flushBindings();
+        rt.needs_paint = true;
+    }
+
+    fn parentOf(tree: *const ui.MountTree, mount: MountId) ?MountId {
+        const hn = tree.resolveConst(mount) orelse return null;
+        if ((hn.flags & ui.hot_node.HotNode.flag_portal) != 0 or hn.parent == ui.hot_node.none_slot) return null;
+        return MountId.init(hn.parent, tree.hot.items[hn.parent].generation);
+    }
+
+    fn mods(ev: anytype) node_input.Mods {
+        return .{ .shift = ev.shift, .ctrl = ev.ctrl, .alt = ev.alt, .super = ev.super };
+    }
+
+    fn lowestHeld(held: u8) u8 {
+        if (held == 0) return 255;
+        return @ctz(held);
+    }
+
+    fn pointerInfo(self: *const InputHost, rt: anytype, mount: MountId, ev: ui.input_router.PointerEvent) node_input.PointerInfo {
+        var local = ev.position;
+        if (rt.displayed_snap) |*snap| {
+            if (scene.picking.screenToMountLocal(@constCast(snap), mount, ev.position.x, ev.position.y)) |p| {
+                local = .init(@floatCast(p.x), @floatCast(p.y));
+            } else if (localOf(rt, mount, ev.position)) |p| local = p;
+        } else if (localOf(rt, mount, ev.position)) |p| local = p;
+        return .{
+            .x = local.x,
+            .y = local.y,
+            .pressure = ev.pressure,
+            .button = switch (ev.kind) {
+                .down, .up => ev.button,
+                else => lowestHeld(self.buttons_held),
+            },
+            .buttons = self.buttons_held,
+            .mods = mods(ev),
+            .clicks = if (ev.clicks == 0) 1 else ev.clicks,
+            .source = switch (ev.source) {
+                .mouse => .mouse,
+                .touch => .touch,
+                .pen => .pen,
+            },
+        };
+    }
+
+    const Bubbled = struct { first: MountId = MountId.invalid(), prevent: bool = false };
+
+    /// Send `event` to `start` and the nodes around it that handle it, until
+    /// one stops it.
+    fn bubble(self: *InputHost, rt: anytype, start: MountId, event: ui.descriptor.HandlerEvent, ev: ui.input_router.PointerEvent) !Bubbled {
+        var out: Bubbled = .{};
+        var cur: ?MountId = if (start.isValid()) start else null;
+        var guard: usize = 0;
+        while (cur) |m| : (guard += 1) {
+            if (guard > 256 or !rt.host.tree.isAlive(m)) break;
+            if (hasAction(rt, m, event)) {
+                const f = flagsOf(&rt.host.tree, m);
+                try self.send(rt, m, event, self.pointerInfo(rt, m, ev));
+                if (!out.first.isValid()) out.first = m;
+                if (f & ui.props.input_prevent_pointer != 0) out.prevent = true;
+                if (f & ui.props.input_stop_pointer != 0) break;
+            }
+            cur = parentOf(&rt.host.tree, m);
+        }
+        return out;
+    }
+
+    fn inChain(chain: []const MountId, m: MountId) bool {
+        for (chain) |c| if (c.eql(m)) return true;
+        return false;
+    }
+
+    /// Send leave to the nodes the pointer left and enter to those it came
+    /// into, outermost first on the way in.
+    fn updateHoverChain(self: *InputHost, rt: anytype, hit: MountId, ev: ui.input_router.PointerEvent) !void {
+        var next: [max_chain]MountId = undefined;
+        var n: usize = 0;
+        var cur: ?MountId = if (hit.isValid() and ev.in_window) hit else null;
+        while (cur) |m| {
+            if (n == max_chain or !rt.host.tree.isAlive(m)) break;
+            if (hasAction(rt, m, .pointer_enter_at) or hasAction(rt, m, .pointer_leave_at)) {
+                next[n] = m;
+                n += 1;
+            }
+            cur = parentOf(&rt.host.tree, m);
+        }
+        const old = self.hover_chain;
+        const old_len = self.hover_len;
+        self.hover_chain = next;
+        self.hover_len = n;
+        for (old[0..old_len]) |m| {
+            if (!inChain(next[0..n], m) and rt.host.tree.isAlive(m)) try self.send(rt, m, .pointer_leave_at, self.pointerInfo(rt, m, ev));
+        }
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            if (!inChain(old[0..old_len], next[i])) try self.send(rt, next[i], .pointer_enter_at, self.pointerInfo(rt, next[i], ev));
+        }
+    }
+
+    fn nodePointer(self: *InputHost, rt: anytype, ev: ui.input_router.PointerEvent, hit: MountId) !bool {
+        const tree = &rt.host.tree;
+        const bit: u8 = if (ev.button < 8) @as(u8, 1) << @intCast(ev.button) else 0;
+        switch (ev.kind) {
+            .down => {
+                self.buttons_held |= bit;
+                if (self.node_capture.isValid()) {
+                    // Another button while one is held goes where the first went.
+                    const cap = self.node_capture;
+                    if (hasAction(rt, cap, .pointer_down)) try self.send(rt, cap, .pointer_down, self.pointerInfo(rt, cap, ev));
+                    return flagsOf(tree, cap) & ui.props.input_prevent_pointer != 0;
+                }
+                const b = try self.bubble(rt, hit, .pointer_down, ev);
+                self.node_capture = b.first;
+                return b.prevent;
+            },
+            .move => {
+                if (self.node_capture.isValid() and self.buttons_held != 0) {
+                    const cap = self.node_capture;
+                    try self.updateHoverChain(rt, hit, ev);
+                    if (hasAction(rt, cap, .pointer_move)) try self.send(rt, cap, .pointer_move, self.pointerInfo(rt, cap, ev));
+                    return flagsOf(tree, cap) & ui.props.input_prevent_pointer != 0;
+                }
+                try self.updateHoverChain(rt, hit, ev);
+                if (self.synthetic) return false;
+                return (try self.bubble(rt, hit, .pointer_move, ev)).prevent;
+            },
+            .up => {
+                self.buttons_held &= ~bit;
+                if (self.node_capture.isValid()) {
+                    const cap = self.node_capture;
+                    if (self.buttons_held == 0) self.node_capture = MountId.invalid();
+                    if (hasAction(rt, cap, .pointer_up)) try self.send(rt, cap, .pointer_up, self.pointerInfo(rt, cap, ev));
+                    return flagsOf(tree, cap) & ui.props.input_prevent_pointer != 0;
+                }
+                return (try self.bubble(rt, hit, .pointer_up, ev)).prevent;
+            },
+            .cancel => {
+                self.node_capture = MountId.invalid();
+                self.buttons_held = 0;
+                return false;
+            },
+            .wheel => return false,
+        }
+    }
+
+    /// The pointer left the window: every node it was in hears it leave.
+    pub fn pointerLeft(self: *InputHost, rt: anytype) !void {
+        self.pointer_in_window = false;
+        try self.updateHoverChain(rt, MountId.invalid(), .{ .kind = .move, .position = self.pointer, .in_window = false });
+    }
+
+    /// Give a key to the focused node's handler and those around it. True
+    /// when one of them asked for the library's own reaction to be skipped.
+    pub fn nodeKey(self: *InputHost, rt: anytype, ev: ui.input_router.KeyEvent) !bool {
+        const event: ui.descriptor.HandlerEvent = if (ev.down) .key_down else .key_up;
+        const info: node_input.KeyInfo = .{ .code = ev.code, .mods = mods(ev), .repeat = ev.repeat, .down = ev.down };
+        var cur: ?MountId = rt.host.focus.current();
+        var prevent = false;
+        var guard: usize = 0;
+        while (cur) |m| : (guard += 1) {
+            if (!m.isValid() or guard > 256 or !rt.host.tree.isAlive(m)) break;
+            if (hasAction(rt, m, event)) {
+                const takes = if (rt.host.tree.propOf(m, .key_filter)) |kf| node_input.KeyFilter.contains(kf.f32x4, ev.code) else true;
+                if (takes) {
+                    const f = flagsOf(&rt.host.tree, m);
+                    try self.send(rt, m, event, info);
+                    if (f & ui.props.input_prevent_key != 0) prevent = true;
+                    if (f & ui.props.input_stop_key != 0) break;
+                }
+            }
+            cur = parentOf(&rt.host.tree, m);
+        }
+        return prevent;
+    }
+
+    // ---- picking again ----
+
+    /// When a new frame showed since the pointer last picked, and what is
+    /// under the still pointer is not what is hovered, pick again: content
+    /// that scrolled, moved or appeared under it hears the pointer arrive,
+    /// and what left hears it go.
+    fn repick(self: *InputHost, rt: anytype) !void {
+        if (!self.pointer_in_window or self.buttons_held != 0 or rt.displayed_snap == null) return;
+        if (self.picked_seq == rt.displayed_frame_seq) return;
+        self.picked_seq = rt.displayed_frame_seq;
+        if (rt.host.input.captured.isValid() or rt.hasActiveDrag()) return;
+        const under = rt.hoverTargetAt(self.pointer);
+        const chain_top: MountId = if (self.hover_len > 0) self.hover_chain[0] else MountId.invalid();
+        if (under.eql(rt.host.input.hovered) and (self.hover_len == 0 or rt.isDescendantOf(under, chain_top))) return;
+        self.stats.repicks += 1;
+        self.synthetic = true;
+        defer self.synthetic = false;
+        try rt.handlePointer(.{ .kind = .move, .position = self.pointer, .timestamp_ns = self.now_ns });
+    }
+
     // ---- entry ----
 
     /// Offer a pointer event before the runtime routes it. True when it was
-    /// used up here (a bar was worked, a finger scrolled).
-    pub fn pointerFirst(self: *InputHost, rt: anytype, ev: ui.input_router.PointerEvent, hit: MountId) !bool {
-        if (try self.barPointer(rt, ev, hit)) return true;
-        if (ev.source == .touch and try self.touchPointer(rt, ev, hit)) return true;
-        return false;
+    /// used up here (a bar was worked, a finger scrolled) or a node's own
+    /// handler asked for the library's reaction to be skipped. `raw` is what
+    /// is under the pointer, `hit` the control around it.
+    pub fn pointerFirst(self: *InputHost, rt: anytype, ev: ui.input_router.PointerEvent, raw: MountId, hit: MountId) !bool {
+        if (ev.kind != .wheel) {
+            self.pointer = ev.position;
+            if (ev.kind == .move or ev.kind == .down) self.pointer_in_window = ev.in_window;
+            if (!self.synthetic) self.picked_seq = rt.displayed_frame_seq;
+        }
+        if (!self.synthetic and self.node_capture.isValid() == false) {
+            if (try self.barPointer(rt, ev, hit)) return true;
+            if (ev.source == .touch and try self.touchPointer(rt, ev, hit)) return true;
+        }
+        return self.nodePointer(rt, ev, raw);
     }
 };

@@ -318,3 +318,179 @@ test "a sticky header stays at the top while its section is in view, then is pus
     try expectApprox(@as(f32, -20), (try h.rectOf(.{ .list, 0, .head })).origin.y, 0.5);
     try expectApprox(@as(f32, 10), (try h.rectOf(.{ .list, 1, .head })).origin.y, 0.5);
 }
+
+// ---- nodes' own handlers ----
+
+const Handlers = struct {
+    pub const Action = union(enum) {
+        down: ui.node_input.PointerInfo,
+        move: ui.node_input.PointerInfo,
+        up: ui.node_input.PointerInfo,
+        enter: ui.node_input.PointerInfo,
+        leave: ui.node_input.PointerInfo,
+        outer_down: ui.node_input.PointerInfo,
+        key: ui.node_input.KeyInfo,
+        clicked,
+    };
+    last: ?Action = null,
+    downs: u32 = 0,
+    outer_downs: u32 = 0,
+    moves: u32 = 0,
+    ups: u32 = 0,
+    enters: u32 = 0,
+    leaves: u32 = 0,
+    keys: u32 = 0,
+    clicks: u32 = 0,
+    bubble: bool = false,
+
+    pub fn init(_: *reactive.Graph) !Handlers {
+        return .{};
+    }
+
+    pub fn view(self: *Handlers, v: *View(Action)) !void {
+        var root = try v.column(.root, .{ .width = .{ .percent = 1 }, .height = .{ .percent = 1 }, .padding = .all(20) });
+        var outer = try root.interactive(.outer, .{ .width = .{ .px = 200 }, .height = .{ .px = 120 }, .padding = .all(20), .background = .val(core.color.Rgba.white) }, .{
+            .accessible_name = "Outer",
+            .on = .{ .pointer_down = .to(.outer_down), .pointer_enter = .to(.enter), .pointer_leave = .to(.leave) },
+        });
+        _ = try outer.panel(.pad, .{ .width = .{ .px = 100 }, .height = .{ .px = 60 }, .background = .val(core.color.Rgba.black) });
+        try outer.on(.{
+            .pointer_down = .to(.down),
+            .pointer_move = .to(.move),
+            .pointer_up = .to(.up),
+            .stop_propagation = !self.bubble,
+            .prevent_default = true,
+        });
+        var keys = try root.row(.keys, .{ .gap = 8 });
+        try keys.button(.ok, .{ .label = "OK", .activate = .clicked });
+        try keys.on(.{ .key_down = .to(.key), .keys = &.{.enter}, .prevent_default = true });
+        // The row around the button hears every key, after the button.
+        try root.on(.{ .key_down = .to(.key), .stop_propagation = false });
+    }
+
+    pub fn onAction(self: *Handlers, act: Action) !void {
+        self.last = act;
+        switch (act) {
+            .down => self.downs += 1,
+            .outer_down => self.outer_downs += 1,
+            .move => self.moves += 1,
+            .up => self.ups += 1,
+            .enter => self.enters += 1,
+            .leave => self.leaves += 1,
+            .key => self.keys += 1,
+            .clicked => self.clicks += 1,
+        }
+    }
+};
+
+test "a node's pointer handlers get local points, capture the press, and can stop and prevent" {
+    var h = try testing.Harness(Handlers).init(a, io, .init(400, 300));
+    defer h.deinit();
+    const pad = try h.rectOf(.pad);
+    try h.moveTo(.init(pad.origin.x + 10, pad.origin.y + 5));
+    try expectEqual(@as(u32, 1), h.app().enters);
+    try expect(h.app().moves >= 1);
+    try h.press(0, .{ .shift = true });
+    try expectEqual(@as(u32, 1), h.app().downs);
+    // Stopped: the outer node's handler did not hear it.
+    try expectEqual(@as(u32, 0), h.app().outer_downs);
+    const d = h.app().last.?.down;
+    try expectApprox(@as(f32, 10), d.x, 0.5);
+    try expectApprox(@as(f32, 5), d.y, 0.5);
+    try expect(d.mods.shift and d.held(0));
+    // Prevented: the press did not focus the outer node around it.
+    try expect(!(try h.isFocused(.outer)));
+
+    // Captured: moves and the release outside still come here, in its coordinates.
+    try h.moveTo(.init(pad.origin.x + 300, pad.origin.y + 150));
+    const m = h.app().last.?.move;
+    try expectApprox(@as(f32, 300), m.x, 0.5);
+    try expect(m.held(0));
+    try h.release(0, .{});
+    try expectEqual(@as(u32, 1), h.app().ups);
+    try expect(!h.app().last.?.up.held(0));
+    // Outside the outer node now: it heard the pointer leave.
+    try expectEqual(@as(u32, 1), h.app().leaves);
+}
+
+test "without stop, a press goes on to the handlers around" {
+    var h = try testing.Harness(Handlers).init(a, io, .init(400, 300));
+    defer h.deinit();
+    h.app().bubble = true;
+    h.rt.needs_rebuild = true;
+    try h.rt.rebuildAndCommit();
+    try h.frame();
+    try h.click(.pad);
+    try expectEqual(@as(u32, 1), h.app().downs);
+    try expectEqual(@as(u32, 1), h.app().outer_downs);
+}
+
+test "the focused node's key handler takes its keys first and can keep them from the widget" {
+    var h = try testing.Harness(Handlers).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.ok);
+    try expectEqual(@as(u32, 1), h.app().clicks);
+    try h.key(.enter, .{});
+    // The button's handler took Enter and kept it: no click, and the row
+    // around it was not told.
+    try expectEqual(@as(u32, 1), h.app().clicks);
+    try expectEqual(@as(u32, 1), h.app().keys);
+    try expectEqual(ui.input_router.KeyCode.enter, h.app().last.?.key.code);
+    // Space is not in its keys: the row hears it and the button still clicks.
+    try h.key(.space, .{});
+    try expectEqual(@as(u32, 2), h.app().keys);
+    try expectEqual(@as(u32, 2), h.app().clicks);
+}
+
+// ---- picking again under a still pointer ----
+
+const Repick = struct {
+    pub const Action = union(enum) { enter: u32, leave: u32 };
+    entered: ?u32 = null,
+    left: ?u32 = null,
+    banner: reactive.Cell(bool),
+
+    pub fn init(graph: *reactive.Graph) !Repick {
+        return .{ .banner = try .create(graph, false) };
+    }
+
+    pub fn view(self: *Repick, v: *View(Action)) !void {
+        var s = try v.scroll(.list, .{ .width = .{ .px = 200 }, .height = .{ .px = 120 } });
+        if (try v.read(self.banner)) _ = try s.panel(.banner, .{ .height = .{ .px = 30 } });
+        for (0..20) |i| try s.button(i, .{
+            .label = "Row",
+            .height = .{ .px = 30 },
+            .width = .{ .px = 150 },
+            .hover_enter = .{ .enter = @intCast(i) },
+            .hover_leave = .{ .leave = @intCast(i) },
+        });
+    }
+
+    pub fn onAction(self: *Repick, act: Action) !void {
+        switch (act) {
+            .enter => |i| self.entered = i,
+            .leave => |i| self.left = i,
+        }
+    }
+};
+
+test "content scrolled or pushed under a still pointer is hovered without a move" {
+    var h = try testing.Harness(Repick).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.moveTo(.init(20, 15));
+    try expectEqual(@as(?u32, 0), h.app().entered);
+
+    try h.rt.scrollMountTo(try h.find(.list), null, 60);
+    try h.frame();
+    try h.frame();
+    try expectEqual(@as(?u32, 2), h.app().entered);
+    try expectEqual(@as(?u32, 0), h.app().left);
+    try expect(h.rt.host.input.hovered.eql(try h.find(.{ .list, 2 })));
+
+    // Something appearing above pushes the rows down under it.
+    try h.app().banner.set(true);
+    try h.frame();
+    try h.frame();
+    try expectEqual(@as(?u32, 1), h.app().entered);
+    try expect(h.rt.input_host.stats.repicks >= 2);
+}

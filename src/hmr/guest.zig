@@ -12,6 +12,7 @@ const ui_errors = @import("../ui/errors.zig");
 const ui_input = @import("../ui/input_router.zig");
 const ui_view = @import("../ui/view.zig");
 const ui_payload = @import("../ui/payload.zig");
+const node_input = @import("../ui/node_input.zig");
 const core_color = @import("../core/color.zig");
 const abi = @import("abi.zig");
 const state = @import("state.zig");
@@ -157,6 +158,20 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
             deliver(app_ptr, act, value) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
+        fn onPointerInfo(raw_app: *anyopaque, ptr: [*]const u8, len: usize, value: *const node_input.PointerInfo) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
+            deliver(app_ptr, act, value.*) catch return @backingInt(abi.StatusCode.err);
+            return @backingInt(abi.StatusCode.ok);
+        }
+
+        fn onKeyInfo(raw_app: *anyopaque, ptr: [*]const u8, len: usize, value: *const node_input.KeyInfo) callconv(.c) i32 {
+            const app_ptr: *App = @ptrCast(@alignCast(raw_app));
+            const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
+            deliver(app_ptr, act, value.*) catch return @backingInt(abi.StatusCode.err);
             return @backingInt(abi.StatusCode.ok);
         }
 
@@ -311,6 +326,8 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             .on_number_change = onNumberChange,
             .on_color_change = onColorChange,
             .on_index_change = onIndexChange,
+            .on_pointer_info = onPointerInfo,
+            .on_key_info = onKeyInfo,
             .on_drag_event = if (@hasDecl(App, "onDragEvent")) onDragEvent else null,
             .on_key_event = if (@hasDecl(App, "onKeyEvent")) onKeyEvent else null,
             .on_aux_button = if (@hasDecl(App, "onAuxButton")) onAuxButton else null,

@@ -48,6 +48,14 @@ pub const HandlerEvent = enum(u8) {
     nav_down,
     value_change,
     custom,
+    /// A node's own pointer and key handlers (`node_input.NodeHandlers`).
+    pointer_down,
+    pointer_move,
+    pointer_up,
+    pointer_enter_at,
+    pointer_leave_at,
+    key_down,
+    key_up,
 };
 
 /// Opaque scoped builder trampoline recorded on `StagedTree` when an app uses
