@@ -200,6 +200,14 @@ pub const Glyph = enum(u8) {
 pub const Stroke = struct { x0: f32, y0: f32, x1: f32, y1: f32 };
 
 pub fn glyphStrokes(g: Glyph) []const Stroke {
+    // Built at compile time: a slice of an array made at run time would point
+    // into this function's stack once it returns.
+    return switch (g) {
+        inline else => |which| comptime strokesOf(which),
+    };
+}
+
+fn strokesOf(comptime g: Glyph) []const Stroke {
     const s = struct {
         fn l(comptime v: [4]f32) Stroke {
             return .{ .x0 = v[0], .y0 = v[1], .x1 = v[2], .y1 = v[3] };
@@ -298,4 +306,15 @@ test "numbers show the decimals their step needs" {
     try std.testing.expectEqualStrings("0.3", formatNumber(&b, 0.30000000000000004, @as(f32, 0.1)));
     try std.testing.expectEqualStrings("1.25", formatNumber(&b, 1.25, 0.05));
     try std.testing.expectEqualStrings("-2", formatNumber(&b, -2, 0));
+}
+
+test "glyph strokes stay in the unit square after the call returns" {
+    inline for (@typeInfo(Glyph).@"enum".field_names) |name| {
+        const strokes = glyphStrokes(@field(Glyph, name));
+        // Something else on the stack must not change them.
+        var noise: [256]u8 = @splat(0xAA);
+        std.mem.doNotOptimizeAway(&noise);
+        try std.testing.expect(strokes.len > 0);
+        for (strokes) |st| for ([_]f32{ st.x0, st.y0, st.x1, st.y1 }) |v| try std.testing.expect(v >= 0 and v <= 1);
+    }
 }

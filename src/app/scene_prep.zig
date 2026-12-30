@@ -671,6 +671,10 @@ pub fn emitTree(
 }
 
 /// Draw a glyph as round-ended strokes.
+///
+/// The renderer draws a rounded rectangle under rotation as its upright
+/// bounding box, so slanted strokes are laid down as a row of overlapping
+/// dots instead of one rotated bar.
 pub fn emitGlyph(
     snap: *scene.snapshot.SceneSnapshot,
     g: ui.widget.Glyph,
@@ -687,18 +691,28 @@ pub fn emitGlyph(
     if (s <= 0) return;
     const dots = g == .more or g == .dot or g == .info or g == .warning;
     const w = @max(1.25, s * @as(f32, if (dots) 0.14 else 0.1));
+    const round = scene.geometry.CornerRadii.uniform(w * 0.5);
     for (ui.widget.glyphStrokes(g), 0..) |st, i| {
         const c = if (g != .spinner) col else col.scaleAlpha(1 - 0.11 * @mod(turn - @as(f32, @floatFromInt(i)) + 8, 8));
         const x0 = box.origin.x + st.x0 * s;
         const y0 = box.origin.y + st.y0 * s;
-        const dx = (st.x1 - st.x0) * s;
-        const dy = (st.y1 - st.y0) * s;
+        const x1 = box.origin.x + st.x1 * s;
+        const y1 = box.origin.y + st.y1 * s;
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        if (@abs(dx) < 0.01 or @abs(dy) < 0.01) {
+            const r = scene.geometry.Rect.init(@min(x0, x1) - w * 0.5, @min(y0, y1) - w * 0.5, @abs(dx) + w, @abs(dy) + w);
+            try snap.paint.emitRoundedRect(tx, clip, eff, .{ .rect = r, .radii = round }, c, mount);
+            continue;
+        }
+        // Close enough together that the row reads as one smooth bar.
         const len = @sqrt(dx * dx + dy * dy);
-        const t = try snap.transforms.add(tx, scene.geometry.Mat4.translation(x0, y0, 0).mul(scene.geometry.Mat4.rotationZ(std.math.atan2(@as(f64, dy), @as(f64, dx)))));
-        try snap.paint.emitRoundedRect(t, clip, eff, .{
-            .rect = scene.geometry.Rect.init(-w * 0.5, -w * 0.5, len + w, w),
-            .radii = scene.geometry.CornerRadii.uniform(w * 0.5),
-        }, c, mount);
+        const steps: usize = @intFromFloat(@ceil(len / (w * 0.3)));
+        for (0..steps + 1) |k| {
+            const t = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(steps));
+            const r = scene.geometry.Rect.init(x0 + dx * t - w * 0.5, y0 + dy * t - w * 0.5, w, w);
+            try snap.paint.emitRoundedRect(tx, clip, eff, .{ .rect = r, .radii = round }, c, mount);
+        }
     }
 }
 
