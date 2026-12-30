@@ -145,7 +145,9 @@ pub fn windowRect(rt: anytype, mount: MountId) ?Rect {
         y += rt.virtual_host.row_offsets.get(cur) orelse hn.rect.origin.y;
         if (tree.propOf(cur, .translate_x)) |v| x += v.f32_val;
         if (tree.propOf(cur, .translate_y)) |v| y += v.f32_val;
-        y += sticky.shift(tree, &rt.scroll, &rt.motions, cur);
+        const stuck = sticky.shift(tree, &rt.scroll, &rt.motions, cur);
+        x += stuck.x;
+        y += stuck.y;
         // A floating surface already stands in window coordinates.
         if ((hn.flags & HotNode.flag_portal) != 0 or hn.parent == none_slot) break;
         const pn = tree.hot.items[hn.parent];

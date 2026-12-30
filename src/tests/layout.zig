@@ -627,3 +627,79 @@ test "a list that follows its end stays there as rows arrive, unless scrolled aw
     try expectApprox(away, try h.rt.scrollOffsetOf(.chat), 0.5);
     try expectApprox(seen, (try h.rectOf(.{ .chat, 98 })).origin.y, 0.5);
 }
+
+// ---- virtual grid ----
+
+const Sheet = struct {
+    pub const Action = union(enum) { cell: u32 };
+    clicked: ?u32 = null,
+
+    pub fn init(_: *reactive.Graph) !Sheet {
+        return .{};
+    }
+
+    fn cell(_: *Sheet, v: *View(Action), row: usize, col: usize) !void {
+        try v.button(.b, .{ .label = "Cell", .variant = .bare, .activate = .{ .cell = @intCast(row * 1000 + col) }, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+    }
+
+    pub fn view(self: *Sheet, v: *View(Action)) !void {
+        try v.virtualGrid(.sheet, .{
+            .container = .{ .width = .{ .px = 400 }, .height = .{ .px = 200 } },
+            .rows = 10_000,
+            .columns = 500,
+            .row_height = 28,
+            .column_width = 100,
+            .column_widths = &.{60},
+            .sticky_rows = 1,
+            .sticky_columns = 1,
+            .accessible_name = "Sheet",
+        }, self, cell);
+    }
+
+    pub fn onAction(self: *Sheet, act: Action) !void {
+        switch (act) {
+            .cell => |c| self.clicked = c,
+        }
+    }
+};
+
+test "a virtual grid builds the cells near the view and keeps header rows and columns in view" {
+    var h = try testing.Harness(Sheet).init(a, io, .init(600, 400));
+    defer h.deinit();
+    const sheet = try h.find(.sheet);
+    // A few dozen cells of five million.
+    const built = h.rt.host.tree.resolveConst(sheet).?;
+    var n: usize = 0;
+    var c = built.first_child;
+    while (c != ui.hot_node.none_slot) : (n += 1) c = h.rt.host.tree.hot.items[c].next_sibling;
+    try expect(n > 10 and n < 120);
+
+    const key = struct {
+        fn of(row: u64, col: u64) u64 {
+            return (row << 32) | col;
+        }
+    }.of;
+    try expectApprox(@as(f32, 60), (try h.rectOf(.{ .sheet, ui.Key.item(key(3, 0)) })).size.width, 0.5);
+    try expectApprox(@as(f32, 160), (try h.rectOf(.{ .sheet, ui.Key.item(key(3, 2)) })).origin.x, 0.5);
+
+    try h.rt.scrollMountTo(sheet, 1000, 2800);
+    try h.frame();
+    try h.frame();
+    // Row 100 is now right under the header row, column 10 next to the header column.
+    const body = try h.rectOf(.{ .sheet, ui.Key.item(key(101, 11)) });
+    try expectApprox(@as(f32, 28), body.origin.y, 0.5);
+    try expectApprox(@as(f32, 60), body.origin.x, 0.5);
+    const head = try h.rectOf(.{ .sheet, ui.Key.item(key(0, 11)) });
+    try expectApprox(@as(f32, 0), head.origin.y, 0.5);
+    const side = try h.rectOf(.{ .sheet, ui.Key.item(key(101, 0)) });
+    try expectApprox(@as(f32, 0), side.origin.x, 0.5);
+    const corner = try h.rectOf(.{ .sheet, ui.Key.item(key(0, 0)) });
+    try expectApprox(@as(f32, 0), corner.origin.x, 0.5);
+    try expectApprox(@as(f32, 0), corner.origin.y, 0.5);
+
+    // A header row covers the body scrolling under it.
+    try h.click(core.geometry.Point.init(body.origin.x + 30, 10));
+    try expectEqual(@as(?u32, 11), h.app().clicked);
+    try h.click(core.geometry.Point.init(body.origin.x + 30, body.origin.y + 10));
+    try expectEqual(@as(?u32, 101 * 1000 + 11), h.app().clicked);
+}

@@ -7,6 +7,7 @@ const core = @import("../core/root.zig");
 const reactive = @import("../reactive/root.zig");
 const ui = @import("../ui/root.zig");
 const input_mod = @import("input.zig");
+const sticky = @import("sticky.zig");
 
 pub const VirtualListEntry = struct {
     mount: ui.ids.MountId,
@@ -91,6 +92,17 @@ pub fn constrainedViewHeight(tree: *const ui.tree.MountTree, mount: ui.ids.Mount
         }
     }
     return @max(1.0, fallback_viewport_h);
+}
+
+/// As `constrainedViewHeight`, across.
+pub fn constrainedViewWidth(tree: *const ui.tree.MountTree, mount: ui.ids.MountId, fallback_viewport_w: f32) f32 {
+    const hn = tree.resolveConst(mount) orelse return @max(1.0, fallback_viewport_w);
+    if (hn.rect.size.width > 0.0) return hn.rect.size.width;
+    if (tree.propOf(mount, .width)) |v| switch (v.length) {
+        .px, .dp => |w| if (w > 0.0) return w,
+        else => {},
+    };
+    return @max(1.0, fallback_viewport_w);
 }
 
 /// Read a `u64` reactive `Cell` or `Memo` source directly from `Graph` without
@@ -227,6 +239,8 @@ pub const VirtualHost = struct {
     /// heights follow their items when rows are inserted or removed.
     measured: std.AutoHashMapUnmanaged(ui.ids.MountId, std.AutoHashMapUnmanaged(u64, f32)) = .empty,
     backup_lists: std.ArrayList(VirtualListEntry) = .empty,
+    /// `View.virtualGrid`s, by mount.
+    grids: std.ArrayList(GridEntry) = .empty,
     row_builds: u64 = 0,
     reveals_applied: u64 = 0,
 
@@ -238,6 +252,8 @@ pub const VirtualHost = struct {
         var mit = self.measured.valueIterator();
         while (mit.next()) |m| m.deinit(self.allocator);
         self.measured.deinit(self.allocator);
+        for (self.grids.items) |*g| g.grid.deinit();
+        self.grids.deinit(self.allocator);
         var fit = self.fenwicks.valueIterator();
         while (fit.next()) |fh| fh.deinit();
         self.fenwicks.deinit(self.allocator);
@@ -254,6 +270,8 @@ pub const VirtualHost = struct {
         var mit = self.measured.valueIterator();
         while (mit.next()) |m| m.deinit(self.allocator);
         self.measured.clearRetainingCapacity();
+        for (self.grids.items) |*g| g.grid.deinit();
+        self.grids.clearRetainingCapacity();
         var fit = self.fenwicks.valueIterator();
         while (fit.next()) |fh| fh.deinit();
         self.fenwicks.clearRetainingCapacity();
@@ -358,6 +376,136 @@ pub const VirtualHost = struct {
         return changed;
     }
 };
+
+// ---- virtual grids ----
+
+pub const GridEntry = struct {
+    mount: ui.ids.MountId,
+    grid: ui.virtual_grid.VirtualGrid,
+    ctx: ?*anyopaque,
+    build_cell_fn: ui.descriptor.VirtualCellBuildFn,
+    last: ?ui.virtual_grid.GridRange = null,
+    dirty: bool = true,
+};
+
+fn gridSizes(g: *ui.virtual_grid.VirtualGrid, sg: ui.descriptor.StagedVirtualGrid) !void {
+    if (sg.row_heights) |hs| for (hs[0..@min(hs.len, sg.rows)], 0..) |h, i| try g.rows.setHeight(i, @max(1, h));
+    if (sg.col_widths) |ws| for (ws[0..@min(ws.len, sg.cols)], 0..) |w, i| try g.cols.setHeight(i, @max(1, w));
+}
+
+/// Take the grids a build staged: replace those under `owner` (all of them
+/// for a whole rebuild) and keep what is unchanged of each.
+pub fn registerGrids(rt: anytype, staged: *const ui.descriptor.StagedTree, owner: ?ui.ids.MountId) !void {
+    const vh = &rt.virtual_host;
+    var i: usize = 0;
+    while (i < vh.grids.items.len) {
+        const m = vh.grids.items[i].mount;
+        const replaced = !rt.host.tree.isAlive(m) or owner == null or rt.isDescendantOf(m, owner.?);
+        const restaged = for (staged.virtual_grids.items) |sg| {
+            if (rt.staged_to_mount.get(sg.node_index)) |sm| if (sm.eql(m)) break true;
+        } else false;
+        if (replaced and !restaged) {
+            var gone = vh.grids.orderedRemove(i);
+            gone.grid.deinit();
+            continue;
+        }
+        i += 1;
+    }
+    for (staged.virtual_grids.items) |sg| {
+        const m = rt.staged_to_mount.get(sg.node_index) orelse continue;
+        var grid = try ui.virtual_grid.VirtualGrid.init(rt.allocator, sg.rows, sg.cols, sg.row_height, sg.col_width);
+        errdefer grid.deinit();
+        try gridSizes(&grid, sg);
+        grid.sticky_rows = @min(sg.sticky_rows, sg.rows);
+        grid.sticky_cols = @min(sg.sticky_cols, sg.cols);
+        grid.overscan_rows = sg.overscan_rows;
+        grid.overscan_cols = sg.overscan_cols;
+        for (vh.grids.items) |*e| {
+            if (!e.mount.eql(m)) continue;
+            e.grid.deinit();
+            e.grid = grid;
+            e.ctx = sg.ctx;
+            e.build_cell_fn = sg.build_cell_fn;
+            e.dirty = true;
+            break;
+        } else try vh.grids.append(rt.allocator, .{ .mount = m, .grid = grid, .ctx = sg.ctx, .build_cell_fn = sg.build_cell_fn });
+    }
+}
+
+fn cellKey(row: usize, col: usize) ui.ids.Key {
+    return ui.ids.Key.item((@as(u64, @intCast(row)) << 32) | @as(u64, @intCast(col)));
+}
+
+/// Stage the box a cell's content goes in: placed at its spot in the whole
+/// grid, kept at the edge if it is a header cell, and filled by the app.
+fn stageCell(rt: anytype, e: *GridEntry, row: usize, col: usize, rctx: anytype, diag: *ui.errors.Diagnostic) !void {
+    const st = &rt.host.staged;
+    const idx = try st.appendNode(0, cellKey(row, col), .panel, .none);
+    st.nodes.items[idx].role = .table_cell;
+    const x: f32 = @floatCast(e.grid.cols.prefixSum(col));
+    const y: f32 = @floatCast(e.grid.rows.prefixSum(row));
+    try st.addProp(idx, .{ .tag = .position_mode, .value = .{ .position_val = .absolute } });
+    try st.addProp(idx, .{ .tag = .inset, .value = .{ .f32x4 = (ui.props.OptionalInsets{ .top = y, .left = x }).toRaw() } });
+    try st.addProp(idx, .{ .tag = .width, .value = .{ .length = .{ .px = @floatCast(e.grid.cols.heightAt(col)) } } });
+    try st.addProp(idx, .{ .tag = .height, .value = .{ .length = .{ .px = @floatCast(e.grid.rows.heightAt(row)) } } });
+    var bits: u32 = 0;
+    if (row < e.grid.sticky_rows) bits |= sticky.top;
+    if (col < e.grid.sticky_cols) bits |= sticky.left;
+    if (bits != 0) try st.addProp(idx, .{ .tag = .sticky, .value = .{ .u32_val = bits } });
+    try e.build_cell_fn(e.ctx, st, &rt.graph, @ptrCast(diag), idx, row, col, rctx, @TypeOf(rctx.*).record);
+}
+
+/// Build the cells of each virtual grid that are near the view, when the
+/// view moved past what was built or the grid changed.
+pub fn syncGrids(rt: anytype) !void {
+    const tree = &rt.host.tree;
+    for (rt.virtual_host.grids.items) |*e| {
+        if (!tree.isAlive(e.mount)) continue;
+        e.grid.viewport = .init(constrainedViewWidth(tree, e.mount, rt.host.viewport.width), constrainedViewHeight(tree, e.mount, rt.host.viewport.height));
+        const content = e.grid.contentSize();
+        e.grid.scroll_x = std.math.clamp(rt.scroll.getOffsetX(e.mount), 0, @max(0, content.width - e.grid.viewport.width));
+        e.grid.scroll_y = std.math.clamp(rt.scroll.getOffset(e.mount), 0, @max(0, content.height - e.grid.viewport.height));
+        const range = e.grid.visibleRange();
+        if (!e.dirty and e.last != null and std.meta.eql(e.last.?, range)) continue;
+
+        const Ctx = @TypeOf(rt.*).RecorderCtx;
+        rt.reusable_vlist_pending.clearRetainingCapacity();
+        var rctx: Ctx = .{ .alloc = rt.allocator, .pending = rt.reusable_vlist_pending };
+        rt.reusable_vlist_pending = .empty;
+        defer rt.reusable_vlist_pending = rctx.pending;
+        var diag: ui.errors.Diagnostic = .{};
+
+        const st = &rt.host.staged;
+        st.base_path = if (tree.getPropsConst(e.mount)) |np| np.path else ui.widget.root_path;
+        try st.begin(rt.host.reconciler.nextEpoch());
+        errdefer st.end();
+        // A box as large as the whole grid gives the area its scroll extent.
+        const extent = try st.appendNode(0, ui.ids.Key.name("extent"), .spacer, .none);
+        try st.addProp(extent, .{ .tag = .width, .value = .{ .length = .{ .px = content.width } } });
+        try st.addProp(extent, .{ .tag = .height, .value = .{ .length = .{ .px = content.height } } });
+        try st.addProp(extent, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
+        const sr = e.grid.sticky_rows;
+        const sc = e.grid.sticky_cols;
+        // Body cells first, then header rows, header columns and corners, so
+        // what stays in view paints over what scrolls under it.
+        for (@max(range.row_start, sr)..range.row_end) |r| for (@max(range.col_start, sc)..range.col_end) |c| try stageCell(rt, e, r, c, &rctx, &diag);
+        for (0..sr) |r| for (@max(range.col_start, sc)..range.col_end) |c| try stageCell(rt, e, r, c, &rctx, &diag);
+        for (@max(range.row_start, sr)..range.row_end) |r| for (0..sc) |c| try stageCell(rt, e, r, c, &rctx, &diag);
+        for (0..sr) |r| for (0..sc) |c| try stageCell(rt, e, r, c, &rctx, &diag);
+        st.end();
+
+        try rt.staged_to_mount.ensureTotalCapacity(rt.allocator, @intCast(st.nodes.items.len));
+        try rt.prepareScopeActionSwap(e.mount, &rctx);
+        try rt.host.reconciler.commitSubtreeInto(tree, e.mount, st);
+        rt.staged_to_mount.clearRetainingCapacity();
+        for (rt.host.reconciler.mounted_pairs.items) |p| rt.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
+        rt.applyPreparedScopeActions(e.mount, &rctx);
+        e.last = range;
+        e.dirty = false;
+        rt.stats.virtual_row_builds += range.visibleCount();
+        rt.needs_paint = true;
+    }
+}
 
 // ---- lists v2: measured rows, anchors, following the end, scrolling to a row ----
 

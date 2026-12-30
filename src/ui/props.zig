@@ -332,7 +332,8 @@ pub const PropTag = enum(ids.PropId) {
     grid_place = 400,
     /// Left-to-right or right-to-left (`Direction`), inherited by children.
     direction = 401,
-    /// Stays at the top edge of the scroll area it is in while its parent is in view.
+    /// Stays at the top (bit 1) or left (bit 2) edge of the scroll area it is
+    /// in while its parent is in view.
     sticky = 402,
     /// How a scroll area's bars look and behave (`scrollbar_*` bits).
     scrollbars = 403,

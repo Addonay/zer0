@@ -651,11 +651,11 @@ pub fn UiRuntime(comptime App: type) type {
             return true;
         }
 
-        const RecorderCtx = struct {
+        pub const RecorderCtx = struct {
             alloc: std.mem.Allocator,
             pending: std.AutoHashMapUnmanaged(PendingActionKey, Action) = .empty,
 
-            fn record(raw: ?*anyopaque, node_index: u32, event: ui.descriptor.HandlerEvent, bytes: []const u8) anyerror!void {
+            pub fn record(raw: ?*anyopaque, node_index: u32, event: ui.descriptor.HandlerEvent, bytes: []const u8) anyerror!void {
                 const rc: *@This() = @ptrCast(@alignCast(raw.?));
                 var act: Action = undefined;
                 if (comptime @hasDecl(Action, "fromRawBytes")) {
@@ -818,6 +818,7 @@ pub fn UiRuntime(comptime App: type) type {
             // Rows changed under the view: keep it on the row it showed.
             virtual_host_mod.afterRegister(self, first_registered);
 
+            try virtual_host_mod.registerGrids(self, staged, owner_scope_mount);
             if (owner_scope_mount == null) {
                 self.canvases.clearRetainingCapacity();
             }
@@ -1077,7 +1078,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Prepare an infallible action-map swap for `owner` BEFORE mutating the
         /// live tree (prevents half-cleared action maps on OOM).
-        fn prepareScopeActionSwap(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) !void {
+        pub fn prepareScopeActionSwap(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) !void {
             self.reusable_to_remove.clearRetainingCapacity();
             var it = self.actions.keyIterator();
             while (it.next()) |kp| {
@@ -1093,7 +1094,7 @@ pub fn UiRuntime(comptime App: type) type {
             }
         }
 
-        fn applyPreparedScopeActions(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) void {
+        pub fn applyPreparedScopeActions(self: *Self, owner: ui.ids.MountId, rctx: *const RecorderCtx) void {
             for (self.reusable_to_remove.items) |k| {
                 _ = self.actions.remove(k);
                 _ = self.action_owner.remove(k.mount);
@@ -2718,6 +2719,7 @@ pub fn UiRuntime(comptime App: type) type {
             try self.motion_host.beginFrame(self, now.ns, self.motions.prefs.reduce_motion);
             try self.input_host.tick(self, now.ns);
             try self.syncVirtualLists();
+            try virtual_host_mod.syncGrids(self);
             try self.labels.sync(&self.text, &self.host.tree, &self.fields, self.primary_family);
             self.stats.text_reshapes = self.labels.text_reshapes;
 

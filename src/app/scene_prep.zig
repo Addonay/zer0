@@ -977,8 +977,10 @@ fn emitTreeWithTheme(
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
                 .enter_delay => enter_delay_ms = prop.value.f32_val,
-                .sticky => if (prop.value.bool_val) {
-                    prop_ty += sticky_mod.shift(ec.tree, ec.scroll, ec.motions, mount);
+                .sticky => {
+                    const by = sticky_mod.shift(ec.tree, ec.scroll, ec.motions, mount);
+                    prop_tx += by.x;
+                    prop_ty += by.y;
                 },
                 .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter, .set_position => {},
                 else => {

@@ -38,6 +38,7 @@ pub const text_area = @import("text_area.zig");
 pub const rich_text = @import("rich_text.zig");
 pub const grid = @import("grid.zig");
 pub const node_input = @import("node_input.zig");
+pub const virtual_grid = @import("virtual_grid.zig");
 pub const list_adapter = @import("list_adapter.zig");
 pub const accessibility_bridge = @import("accessibility_bridge.zig");
 pub const component_host = @import("component_host.zig");

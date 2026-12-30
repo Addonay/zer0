@@ -874,7 +874,7 @@ pub fn View(comptime Action: type) type {
             const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
             if (!at.isDefault()) try self.staged.addProp(node_idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
             if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
-            if (opts.sticky) try self.staged.addProp(node_idx, .{ .tag = .sticky, .value = .{ .bool_val = true } });
+            if (opts.sticky) try self.staged.addProp(node_idx, .{ .tag = .sticky, .value = .{ .u32_val = 1 } });
             if (opts.scrollbars != .always) try self.staged.addProp(node_idx, .{ .tag = .scrollbars, .value = .{ .u32_val = opts.scrollbars.toBits() } });
             if (opts.smooth_wheel) |glide| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (glide) 1 else 2 } });
             self.staged.nodes.items[node_idx].visible = opts.visible;
