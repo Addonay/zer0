@@ -2,7 +2,7 @@
 //! real Vulkan renderer offscreen and compared with PNGs in `goldens/`.
 //!
 //! `zig build test-goldens` runs them. They need a Vulkan driver; lavapipe
-//! works headless (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`).
+//! works headless (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`).
 //! Without one they are skipped. `ZER0_UPDATE_GOLDENS=1` rewrites the PNGs;
 //! look at every rewritten picture before committing it.
 //!
