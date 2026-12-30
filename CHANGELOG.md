@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Rebuilding a page no longer recreates the cells of its virtual grids, which lost the focus and the
+  widget state inside them.
+- A window no longer gets slower the longer things on it come and go.
+
+### Faster
+- Rebuilding a page and changing the theme: about half the time on the widgets page. Every repaint: about
+  a fifth less. `zig build bench-widgets` measures it; the results are in `docs/benchmarks.md`.
+
 ## 0.8.0
 
 ### Faster

@@ -1988,6 +1988,7 @@ pub const MotionHost = struct {
             var kv = self.overrides.fetchRemove(k).?;
             freeKeyframes(self.allocator, &kv.value);
         }
+        core.table.tidy(&self.overrides);
         _ = self.engine.pruneDeadMounts(tree, struct {
             fn alive(t: *const ui.tree.MountTree, m: MountId) bool {
                 return t.isAlive(m);
@@ -2010,6 +2011,7 @@ pub const MotionHost = struct {
             var kv = map.fetchRemove(m).?;
             if (free) |f| f(self.allocator, &kv.value);
         }
+        core.table.tidy(map);
     }
 };
 

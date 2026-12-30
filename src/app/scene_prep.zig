@@ -367,6 +367,7 @@ pub const LabelCache = struct {
                 self.retire(kv.value.label);
             }
         }
+        core.table.tidy(&self.entries);
         self.last_prune_version = tree.version;
     }
 
@@ -796,12 +797,15 @@ pub const Looks = struct {
 
     /// Forget nodes that were not drawn in the last frame.
     pub fn prune(self: *Looks, frame: u64) void {
+        var removed = false;
         var it = self.map.iterator();
         while (it.next()) |e| if (e.value_ptr.frame != frame) {
             const gone = e.key_ptr.*;
             _ = self.map.remove(gone);
+            removed = true;
             it = self.map.iterator();
         };
+        if (removed) core.table.tidy(&self.map);
     }
 
     fn get(self: *Looks, mount: ui.ids.MountId, now: i64, frame: u64) !struct { look: *Look, fresh: bool } {

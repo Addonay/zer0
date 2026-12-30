@@ -104,16 +104,51 @@ fn ditherNoise(x: u32, y: u32, seed: u32) f32 {
     return (n1 + n2 - 1.0) * 0.5;
 }
 
+/// The last results of a conversion. A page has a few dozen colours, converted
+/// for every node in every frame, and `pow` is slow. The answers are the ones
+/// `convert` gives.
+fn Memo(comptime convert: fn (f32) f32) type {
+    return struct {
+        const Entry = struct { key: u32, value: f32 };
+        const zero: Entry = .{ .key = 0, .value = convert(0) };
+        threadlocal var entries: [256]Entry = @splat(zero);
+
+        fn get(c: f32) f32 {
+            if (@inComptime()) return convert(c);
+            const key: u32 = @bitCast(c);
+            const e = &entries[(key *% 0x9E3779B1) >> 24];
+            if (e.key != key) e.* = .{ .key = key, .value = convert(c) };
+            return e.value;
+        }
+    };
+}
+
 pub fn srgbToLinear(c: f32) f32 {
+    return Memo(srgbToLinearExact).get(c);
+}
+
+pub fn linearToSrgb(c: f32) f32 {
+    return Memo(linearToSrgbExact).get(c);
+}
+
+fn srgbToLinearExact(c: f32) f32 {
     const x = std.math.clamp(c, 0.0, 1.0);
     if (x <= 0.04045) return x / 12.92;
     return std.math.pow(f32, (x + 0.055) / 1.055, 2.4);
 }
 
-pub fn linearToSrgb(c: f32) f32 {
+fn linearToSrgbExact(c: f32) f32 {
     const x = std.math.clamp(c, 0.0, 1.0);
     if (x <= 0.0031308) return x * 12.92;
     return 1.055 * std.math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
+
+test "remembered conversions are the exact ones" {
+    for (0..3) |_| for (0..2000) |i| {
+        const c = @as(f32, @floatFromInt(i)) / 1500.0 - 0.1;
+        try std.testing.expectEqual(srgbToLinearExact(c), srgbToLinear(c));
+        try std.testing.expectEqual(linearToSrgbExact(c), linearToSrgb(c));
+    };
 }
 
 pub const BlendMode = enum(u8) {

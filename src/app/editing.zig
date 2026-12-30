@@ -2,6 +2,7 @@
 //! with Cozmic `ShapedLabel` caret/hit measurement, IME preedit isolation,
 //! clipboard, undo/redo, horizontal caret reveal, and safe mount disposal.
 const std = @import("std");
+const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 
@@ -422,6 +423,7 @@ pub const FieldRegistry = struct {
                 }
             } else break;
         }
+        core.table.tidy(&self.entries);
     }
 
     pub fn cancelAllPreeditExcept(self: *FieldRegistry, keep: ui.ids.MountId) void {

@@ -218,14 +218,14 @@ pub const Reconciler = struct {
         journal: *staging.CommitJournal,
         pairs: *std.ArrayList(MountedPair),
     ) errors.Error!void {
-        // Preserve externally managed virtual-list row mounts when rebuilding a
-        // parent/root scope that emits the `.virtual_list` placeholder with no
-        // staged children. `VirtualHost` reconciles the exact visible window via
-        // `commitSubtreeInto(tree, vl.mount, staged)` where `staged_parent == 0`.
+        // Rebuilding what is around a virtual list or grid leaves its rows and
+        // cells alone: they are staged on their own, by `VirtualHost`, through
+        // `commitSubtreeInto` where `staged_parent == 0`.
         if (staged_parent != 0 and staged.nodes.items[staged_parent].first_child == descriptor.none_index) {
             if (self.tree.resolveConst(parent_id)) |pn| {
                 if (pn.kindId() == .virtual_list) return;
             }
+            for (staged.virtual_grids.items) |g| if (g.node_index == staged_parent) return;
         }
 
         const use_scratch = staged_parent == 0;

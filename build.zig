@@ -395,6 +395,25 @@ pub fn build(b: *std.Build) !void {
     b.step("bench-text", "Time opening, typing, scrolling and resizing in the document editor").dependOn(&run_text_bench.step);
     check.dependOn(&text_bench.step);
 
+    const widgets_mod = b.createModule(.{
+        .root_source_file = b.path("examples/widgets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = host_imports,
+    });
+    const widgets_bench = b.addExecutable(.{
+        .name = "widgets-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/probes/widgets_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = host_imports,
+        }),
+    });
+    widgets_bench.root_module.addImport("widgets", widgets_mod);
+    b.step("bench-widgets", "Time the widgets page's frames by phase").dependOn(&b.addRunArtifact(widgets_bench).step);
+    check.dependOn(&widgets_bench.step);
+
     // ---- Hot Module Reload (HMR) guest SDK, reusable dev host, live dev steps, and .so regression suite ----
     const guest_sdk = b.addModule("zer0_guest", .{
         .root_source_file = b.path("src/guest_root.zig"),

@@ -314,6 +314,9 @@ pub const VirtualHost = struct {
                 }
             } else break;
         }
+        core.table.tidy(&self.row_offsets);
+        core.table.tidy(&self.fenwicks);
+        core.table.tidy(&self.measured);
     }
 
     /// Resolve effective active key, active index, and reveal sequence from

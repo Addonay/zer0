@@ -2,6 +2,7 @@
 //! construction is copied into owned storage so stack/scratch buffers can never
 //! dangle after the build returns (spec/39-authoring.md).
 const std = @import("std");
+const core = @import("../core/root.zig");
 const utils = @import("../utils/root.zig");
 const ids = @import("ids.zig");
 
@@ -22,6 +23,8 @@ pub const TextStore = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayList(TextEntry) = .empty,
     by_text: std.StringHashMap(u32),
+    /// Entries removed since `by_text` was last tidied.
+    removed: u32 = 0,
     free_head: u32 = TextEntry.invalid_slot,
     live_bytes: usize = 0,
     live_count: usize = 0,
@@ -112,6 +115,11 @@ pub const TextStore = struct {
         if (entry.ref_count != 0) return;
 
         _ = self.by_text.remove(entry.bytes);
+        self.removed += 1;
+        if (self.removed > self.by_text.capacity() / 16) {
+            self.removed = 0;
+            core.table.tidy(&self.by_text);
+        }
         self.live_bytes -= entry.bytes.len;
         self.live_count -= 1;
         self.allocator.free(entry.bytes);

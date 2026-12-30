@@ -1337,6 +1337,9 @@ pub fn UiRuntime(comptime App: type) type {
             }
             self.canvas_host.pruneDead(&self.host.tree);
             self.sweepImages();
+            core.table.tidy(&self.canvases);
+            core.table.tidy(&self.image_bindings);
+            core.table.tidy(&self.material_bindings);
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
             self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, self.graph);
@@ -1597,6 +1600,8 @@ pub fn UiRuntime(comptime App: type) type {
                 _ = self.actions.remove(k);
                 _ = self.action_owner.remove(k.mount);
             }
+            core.table.tidy(&self.actions);
+            core.table.tidy(&self.action_owner);
             var pit = rctx.pending.iterator();
             while (pit.next()) |entry| {
                 const pk = entry.key_ptr.*;

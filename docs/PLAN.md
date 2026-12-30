@@ -80,12 +80,12 @@ Written after the merge (`src/tests/presentation.zig` tests all of it):
 
 | Item | State |
 |---|---|
-| Part E, the big test pass | Next |
+| Part E, the big test pass | Done for 0.7.0 and repeated for each release |
 | `xdg-open` when there is no portal (K.3) | Done in 0.8.0 |
 | Shader and theme file watcher (spec 29) | Not written; reloading by call works |
 | `wp_presentation` feedback, damage tracking | With part F |
-| M1 release, F optimisation | After part E |
-| Long text areas are slow | Measured with `examples/document.zig`, release build: a key takes 2.5 ms at 100 lines, 31 ms at 1,000 and 330 ms at 10,000 (556 KB), and any repaint at 10,000 takes 54 ms. Each edit shapes the whole text again. First target of part F: shape by paragraph, draw only what shows |
+| F, optimisation | Under way. 0.8.0: text areas. Next release: hash table upkeep, grid cells kept across rebuilds, colour conversion. Still open: draw batching (102 draws on the widgets page), rebuilding only the scope a widget is in, `wp_presentation`, damage tracking |
+| Opening and resizing long text areas | Every line is laid out: 0.2 s and 33 ms at 10,000 lines. Editing is fast since 0.8.0 |
 | M6 Windows and macOS | Out of scope for now |
 
 ## 0.3 What was asked for in this round, in Don's words, and the order

@@ -100,6 +100,9 @@ pub const ScrollController = struct {
                 _ = self.virtual_totals.remove(dm);
             } else break;
         }
+        core.table.tidy(&self.offsets);
+        core.table.tidy(&self.offsets_x);
+        core.table.tidy(&self.virtual_totals);
     }
 
     pub fn isScrollableKind(kind: ui.ids.ComponentKindId) bool {

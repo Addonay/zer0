@@ -498,6 +498,7 @@ pub const ZafiBridge = struct {
         if (default_changed) changed = true;
 
         // Prune dead mount entries first.
+        const removed_before = self.stats.nodes_removed;
         for (self.map.entries.items, 0..) |*entry, slot| {
             if (entry.generation == 0) continue;
             const mid = ids.MountId.init(@intCast(slot), entry.generation);
@@ -514,6 +515,10 @@ pub const ZafiBridge = struct {
                 self.stats.nodes_removed += 1;
                 changed = true;
             }
+        }
+        if (self.stats.nodes_removed != removed_before) {
+            core.table.tidy(&self.zafi_to_mount);
+            core.table.tidy(&self.grids);
         }
 
         // Reuse scratch buffers across frames (zero steady-state allocations).

@@ -173,6 +173,7 @@ pub const InputHost = struct {
                 } else null;
                 if (dead) |d| _ = map.remove(d) else break;
             }
+            if (i > 0) core.table.tidy(map);
         }
         if (self.thumb_drag) |d| if (!tree.isAlive(d.bar.mount)) {
             self.thumb_drag = null;

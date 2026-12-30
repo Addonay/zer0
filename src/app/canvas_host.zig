@@ -198,6 +198,9 @@ pub const CanvasHost = struct {
             };
             _ = self.shown.remove(stale orelse break);
         }
+        core.table.tidy(&self.states);
+        core.table.tidy(&self.texts);
+        core.table.tidy(&self.shown);
     }
 };
 

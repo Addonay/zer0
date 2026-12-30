@@ -714,6 +714,25 @@ test "a virtual grid builds the cells near the view and keeps header rows and co
     try expectEqual(@as(?u32, 101 * 1000 + 11), h.app().clicked);
 }
 
+test "a virtual grid keeps its cells, and the focus in one, when the page around it rebuilds" {
+    var h = try testing.Harness(Sheet).init(a, io, .init(600, 400));
+    defer h.deinit();
+    const tree = &h.rt.host.tree;
+    const at = ui.Key.item((3 << 32) | 2);
+    const button = try h.find(.{ .sheet, at, .b });
+    try expect(h.rt.host.focus.setFocus(tree, button));
+    try h.frame();
+
+    h.rt.needs_rebuild = true;
+    try h.frame();
+    try expect(button.eql(try h.find(.{ .sheet, at, .b })));
+    try expect(h.rt.host.focus.current().eql(button));
+    // The cells were built anew all the same, and still answer.
+    const r = try h.rectOf(.{ .sheet, at });
+    try h.click(core.geometry.Point.init(r.origin.x + 20, r.origin.y + 10));
+    try expectEqual(@as(?u32, 3 * 1000 + 2), h.app().clicked);
+}
+
 // ---- container queries ----
 
 const Adaptive = struct {
