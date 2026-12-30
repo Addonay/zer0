@@ -544,6 +544,57 @@ pub const LabelCache = struct {
     }
 };
 
+/// Paint a multi-line field: selection per visual line, the text scrolled
+/// by the field, the input-method underline per line, and the caret.
+fn emitTextArea(
+    ec: *const EmitContext,
+    snap: *scene.snapshot.SceneSnapshot,
+    hn: *const ui.hot_node.HotNode,
+    entry: *const editing_mod.FieldEntry,
+    palette: anytype,
+    is_focused: bool,
+    tx: scene.ids.TransformId,
+    clip_id: scene.ids.ClipId,
+    eff_id: scene.ids.EffectId,
+    mount: scene.ids.MountId,
+) !void {
+    const inner_rect = scene.geometry.Rect.init(
+        entry.pad_x,
+        entry.pad_y,
+        @max(0.0, hn.rect.size.width - entry.pad_x * 2.0),
+        @max(0.0, hn.rect.size.height - entry.pad_y * 2.0),
+    );
+    const text_clip = try snap.clips.add(clip_id, tx, .rect, .{ .rect = inner_rect });
+    const ox = entry.pad_x - entry.scroll_x;
+    const oy = entry.pad_y - entry.scroll_y;
+    const has_content = entry.display_buf.items.len > 0;
+    var rects: std.ArrayList(ui.text_area.Rect) = .empty;
+    defer rects.deinit(ec.frame_arena);
+    if (has_content and entry.field.hasSelection()) {
+        const sel = entry.field.selectionRange();
+        try entry.layout.selectionRects(ec.frame_arena, entry.displayOffsetFor(sel.start), entry.displayOffsetFor(sel.end), &rects);
+        for (rects.items) |r| {
+            try snap.paint.emitSolidRect(tx, text_clip, eff_id, .init(ox + r.x, oy + r.y, r.width, r.height), encodeForTarget(palette.selection_bg, ec.target_is_srgb), mount);
+        }
+    }
+    if (entry.shaped) |sh| {
+        const txt_col = if (!hn.isEnabled()) palette.text_disabled else if (has_content) palette.text_primary else palette.text_muted;
+        _ = try sh.emitToSnapshot(ec.text, snap, tx, text_clip, eff_id, ox, oy, encodeForTarget(txt_col, ec.target_is_srgb), mount, ec.frame_num);
+    }
+    if (entry.field.composing and entry.display_preedit_end > entry.display_preedit_start) {
+        rects.clearRetainingCapacity();
+        try entry.layout.selectionRects(ec.frame_arena, entry.display_preedit_start, entry.display_preedit_end, &rects);
+        for (rects.items) |r| {
+            const u = scene.geometry.Rect.init(ox + r.x, oy + r.y + r.height - 2.0, @max(4.0, r.width), 2.0);
+            try snap.paint.emitSolidRect(tx, text_clip, eff_id, u, encodeForTarget(palette.preedit_underline, ec.target_is_srgb), mount);
+        }
+    }
+    if (is_focused and hn.isEnabled() and entry.caret_visible) {
+        const box = entry.caretBox(hn.rect.size.height);
+        try snap.paint.emitSolidRect(tx, text_clip, eff_id, .init(box.x, box.y, 1.5, box.height), encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
+    }
+}
+
 pub const EmitContext = struct {
     tree: *const ui.tree.MountTree,
     input: *const ui.input_router.InputRouter,
@@ -1471,7 +1522,9 @@ fn emitTreeWithTheme(
         try emitGlyph(snap, g, turn, tx, clip_id, eff_id, .init((hn.rect.size.width - side) * 0.5, (hn.rect.size.height - side) * 0.5, side, side), encodeForTarget(col, ec.target_is_srgb), mount);
     }
 
-    if (kind == .input) {
+    if (kind == .input and ec.fields.getConst(mount) != null and ec.fields.getConst(mount).?.isMultiline()) {
+        try emitTextArea(ec, snap, hn, ec.fields.getConst(mount).?, palette, is_focused, tx, clip_id, eff_id, mount);
+    } else if (kind == .input) {
         if (ec.fields.getConst(mount)) |entry| {
             const inner_rect = scene.geometry.Rect.init(
                 entry.pad_x,
@@ -1510,9 +1563,8 @@ fn emitTreeWithTheme(
                 }
             }
             if (is_focused and hn.isEnabled() and entry.caret_visible) {
-                const caret_h = if (entry.shaped) |sh| @max(14.0, sh.measured_height - 2.0) else @max(14.0, hn.rect.size.height - 14.0);
-                const caret_y = (hn.rect.size.height - caret_h) * 0.5;
-                const crect = scene.geometry.Rect.init(entry.pad_x + entry.caret_x - entry.scroll_x, caret_y, 1.5, caret_h);
+                const box = entry.caretBox(hn.rect.size.height);
+                const crect = scene.geometry.Rect.init(box.x, box.y, 1.5, box.height);
                 try snap.paint.emitSolidRect(tx, text_clip, eff_id, crect, encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
             }
         }

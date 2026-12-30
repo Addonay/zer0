@@ -449,6 +449,43 @@ pub fn TextFieldOptions(comptime Action: type) type {
     };
 }
 
+pub fn TextAreaOptions(comptime Action: type) type {
+    return struct {
+        placeholder: []const u8 = "",
+        accessible_name: ?[]const u8 = null,
+        enabled: Input(bool) = .val(true),
+        read_only: bool = false,
+        max_bytes: ?usize = null,
+        /// Lines shown before the text scrolls; sets the height unless
+        /// `height` is given.
+        rows: u32 = 4,
+        /// Wrap long lines at the width. Off, they scroll sideways.
+        wrap: bool = true,
+        /// Tab types a tab character instead of moving focus (Ctrl+Tab and
+        /// Shift+Tab still move focus).
+        tab_inserts: bool = false,
+        /// Enter sends `submit` and Shift+Enter breaks the line, as in a chat
+        /// box. Off, Enter breaks the line and Ctrl+Enter sends `submit`.
+        submit_on_enter: bool = false,
+        width: ?props_mod.Length = null,
+        height: ?props_mod.Length = null,
+        font_size: ?f32 = null,
+        initial_text: []const u8 = "",
+        /// Keep the area showing this text, as `TextFieldOptions.value`.
+        value: ?[]const u8 = null,
+        style: ControlStyle = .{},
+        /// Sends the whole text after each edit, borrowed for `onAction`.
+        change: ?Handler(Action, []const u8) = null,
+        submit: ?Action = null,
+        cancel: ?Action = null,
+        min_width: ?props_mod.Length = null,
+        max_width: ?props_mod.Length = null,
+        margin: ?core.geometry.Insets = null,
+        align_self: ?props_mod.Align = null,
+        flex_grow: f32 = 0,
+    };
+}
+
 pub const IconOptions = struct {
     name: ?[]const u8 = null,
     tint: ?Input(core.color.Rgba) = null,
@@ -1310,6 +1347,44 @@ pub fn View(comptime Action: type) type {
             if (opts.cancel) |act| try self.recordAction(idx, .dismiss, act);
             if (opts.arrow_up) |act| try self.recordAction(idx, .nav_up, act);
             if (opts.arrow_down) |act| try self.recordAction(idx, .nav_down, act);
+        }
+
+        /// A multi-line text editor: line breaks, soft wrap, vertical caret
+        /// movement, scrolling that follows the caret, undo, and input
+        /// methods across lines.
+        pub fn textArea(self: *Self, key: anytype, opts: TextAreaOptions(Action)) !void {
+            try self.ensureEpoch();
+            const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .input, .none);
+            const is_enabled = try opts.enabled.current(self.graph);
+            var node = &self.staged.nodes.items[idx];
+            node.role = .text_input;
+            node.actionable = true;
+            node.enabled = is_enabled;
+            node.focusable = is_enabled;
+            if (opts.placeholder.len > 0) {
+                node.placeholder_slice = try self.staged.copyString(opts.placeholder);
+                try self.staged.addProp(idx, .{ .tag = .placeholder, .value = .{ .u32_val = 0 } });
+            }
+            if (opts.accessible_name orelse if (opts.placeholder.len > 0) opts.placeholder else null) |an| node.accessible_name_slice = try self.staged.copyString(an);
+            if (opts.value) |text| {
+                node.label_slice = try self.staged.copyString(text);
+                try self.staged.addProp(idx, .{ .tag = .controlled, .value = .{ .bool_val = true } });
+            } else if (opts.initial_text.len > 0) node.label_slice = try self.staged.copyString(opts.initial_text);
+            var bits: u32 = 0;
+            if (!opts.wrap) bits |= props_mod.multiline_no_wrap;
+            if (opts.tab_inserts) bits |= props_mod.multiline_tab_inserts;
+            if (opts.submit_on_enter) bits |= props_mod.multiline_enter_submits;
+            try self.staged.addProp(idx, .{ .tag = .multiline, .value = .{ .u32_val = bits } });
+            try self.staged.addProp(idx, .{ .tag = .visible_lines, .value = .{ .u32_val = @max(1, opts.rows) } });
+            try self.applyStyle(idx, opts.style);
+            try self.applyLayout(idx, opts);
+            if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.read_only) try self.staged.addProp(idx, .{ .tag = .read_only, .value = .{ .bool_val = true } });
+            if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
+            try self.bindFlag(idx, .enabled, opts.enabled);
+            if (opts.change) |h| try self.recordAction(idx, .text_change, h.action);
+            if (opts.submit) |act| try self.recordAction(idx, .submit, act);
+            if (opts.cancel) |act| try self.recordAction(idx, .dismiss, act);
         }
 
         /// `ctx` is kept and passed back on every rebuild, so it must be a pointer

@@ -1453,16 +1453,24 @@ pub fn UiRuntime(comptime App: type) type {
             }
 
             var caret_off: f32 = 10.0;
+            var caret_y: f32 = 0;
+            var caret_h: f32 = height;
             var purpose: os.TextPurpose = .normal;
             var around: @typeInfo(@TypeOf(editing_mod.FieldEntry.surroundingText)).@"fn".return_type.? = .{};
             if (self.fields.getConst(cur)) |entry| {
                 around = entry.surroundingText(2000);
-                caret_off = std.math.clamp(entry.pad_x + entry.caret_x - entry.scroll_x, 0.0, @max(1.0, width));
+                // The candidate window follows the caret's line in a text area.
+                const box = entry.caretBox(height);
+                caret_off = std.math.clamp(box.x, 0.0, @max(1.0, width));
+                if (entry.isMultiline()) {
+                    caret_y = std.math.clamp(box.y, 0.0, @max(0.0, height - 1));
+                    caret_h = @min(box.height, height - caret_y);
+                }
                 if (entry.field.password) purpose = .password;
             }
             return .{
                 .area = .{ .x = origin_x, .y = origin_y, .width = @max(1, width), .height = @max(1, height) },
-                .caret = .{ .x = origin_x + caret_off, .y = origin_y, .width = 1, .height = @max(1, height) },
+                .caret = .{ .x = origin_x + caret_off, .y = origin_y + caret_y, .width = 1, .height = @max(1, caret_h) },
                 .purpose = purpose,
                 .surrounding = around.text,
                 .cursor = @intCast(around.caret),
@@ -1983,7 +1991,7 @@ pub fn UiRuntime(comptime App: type) type {
                         if (widgets_mod.dragStart(self, out.captured_target, ev.position)) {
                             self.drag = .{};
                         } else if (cap_kind == .input) {
-                            _ = try self.fields.handlePointerDownClicks(&self.host.tree, out.captured_target, out.local_point.x, ev.shift, out.clicks);
+                            _ = try self.fields.handlePointerDownAt(&self.host.tree, out.captured_target, out.local_point.x, out.local_point.y, ev.shift, out.clicks);
                             self.ime_area_dirty = true;
                             self.needs_paint = true;
                             self.drag = .{};
@@ -2018,7 +2026,7 @@ pub fn UiRuntime(comptime App: type) type {
                     if (self.active_slider.isValid() and self.host.input.captured.eql(self.active_slider)) {
                         try self.updateSliderFromLocalX(self.active_slider, out.local_point.x);
                     }
-                    if (self.host.input.captured.isValid() and self.fields.handlePointerMove(self.host.input.captured, out.local_point.x)) {
+                    if (self.host.input.captured.isValid() and self.fields.handlePointerMoveAt(self.host.input.captured, out.local_point.x, out.local_point.y)) {
                         self.needs_paint = true;
                     }
                     if (self.drag.mount.isValid()) {
@@ -2131,6 +2139,11 @@ pub fn UiRuntime(comptime App: type) type {
                     }
                 },
                 .wheel => {
+                    // A text area under the pointer scrolls before the page.
+                    if (self.fields.scrollBy(out.hit, ev.wheel_dx * 40.0, ev.wheel_dy * 40.0)) {
+                        self.needs_paint = true;
+                        return;
+                    }
                     var consumed_y: f32 = 0;
                     if (ev.wheel_dy != 0) {
                         consumed_y = try self.scroll.scrollChainFrom(&self.host.tree, &self.motions, out.hit, ev.wheel_dy * 40.0);
@@ -2188,7 +2201,7 @@ pub fn UiRuntime(comptime App: type) type {
             // Active text field gets first crack at editing keys, IME guards,
             // Space as text, Home/End, Shift selection, clipboard, and undo/redo.
             const cur_focus = self.host.focus.current();
-            if (cur_focus.isValid() and ev.code != .tab) {
+            if (cur_focus.isValid() and (ev.code != .tab or self.fields.wantsTab(cur_focus, ev.shift, ev.ctrl))) {
                 const outcome = try self.fields.handleKey(&self.host.tree, cur_focus, ev.code, ev.shift, ev.ctrl);
                 switch (outcome) {
                     .changed => {
@@ -2454,7 +2467,12 @@ pub fn UiRuntime(comptime App: type) type {
             const hn = self.host.tree.resolveConst(mount) orelse return core.geometry.Size.zero;
             const kind = hn.kindId();
             switch (kind) {
-                .input => return core.geometry.Size.init(220.0, 38.0),
+                .input => {
+                    // A text area is as tall as its rows of text.
+                    const rows = self.host.tree.propOf(mount, .visible_lines) orelse return core.geometry.Size.init(220.0, 38.0);
+                    const fs = if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
+                    return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * fs * 1.25 + 16.0);
+                },
                 .slider => return core.geometry.Size.init(180.0, 28.0),
                 .progress => return core.geometry.Size.init(180.0, 8.0),
                 .divider => {

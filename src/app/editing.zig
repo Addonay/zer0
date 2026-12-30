@@ -41,10 +41,127 @@ pub const FieldEntry = struct {
     caret_visible: bool = true,
     clipboard_dirty: bool = false,
 
+    // Multi-line editing (`View.textArea`).
+    /// Visual lines of the display text, rebuilt after every reshape.
+    layout: ui.text_area.Layout = .{},
+    /// Soft-wrap at the field's width; off, long lines scroll sideways.
+    soft_wrap: bool = true,
+    /// Tab types a tab character instead of moving focus.
+    tab_inserts: bool = false,
+    /// Enter submits and Shift+Enter breaks the line, as in a chat box.
+    submit_on_enter: bool = false,
+    pad_y: f32 = 8.0,
+    scroll_y: f32 = 0,
+    last_inner_h: f32 = 80.0,
+    caret_y: f32 = 0,
+    caret_h: f32 = 20.0,
+    /// The column Up, Down, PageUp and PageDown aim for, kept across a run
+    /// of them so the caret returns to it after passing short lines.
+    goal_x: ?f32 = null,
+    /// What the caret, text and size were when the view was last scrolled
+    /// to the caret. The view only follows the caret when one changes, so
+    /// the wheel can scroll away from it.
+    reveal_stamp: u64 = 0,
+
     pub fn deinit(self: *FieldEntry, allocator: std.mem.Allocator) void {
         if (self.shaped) |*sh| sh.deinit();
+        self.layout.deinit(allocator);
         self.display_buf.deinit(allocator);
         self.field.deinit();
+    }
+
+    pub fn isMultiline(self: *const FieldEntry) bool {
+        return self.field.multiline;
+    }
+
+    /// The caret in the field's own coordinates.
+    pub fn caretBox(self: *const FieldEntry, field_h: f32) struct { x: f32, y: f32, height: f32 } {
+        if (self.field.multiline) return .{
+            .x = self.pad_x + self.caret_x - self.scroll_x,
+            .y = self.pad_y + self.caret_y - self.scroll_y,
+            .height = self.caret_h,
+        };
+        const h = if (self.shaped) |sh| @max(14.0, sh.measured_height - 2.0) else @max(14.0, field_h - 14.0);
+        return .{ .x = self.pad_x + self.caret_x - self.scroll_x, .y = (field_h - h) * 0.5, .height = h };
+    }
+
+    /// Map a display-text offset (preedit spliced in) back to committed text.
+    fn committedFromDisplay(self: *const FieldEntry, disp: usize) usize {
+        const pre_len = self.display_preedit_end - self.display_preedit_start;
+        if (self.field.composing and disp >= self.display_preedit_start) {
+            if (disp <= self.display_preedit_end) return self.field.caret;
+            return @min(disp - pre_len, self.field.text().len);
+        }
+        return @min(disp, self.field.text().len);
+    }
+
+    /// The caret as a display offset with its affinity, for the layout.
+    fn displayCaret(self: *const FieldEntry) ui.text_area.Caret {
+        if (self.field.composing) return .{ .offset = self.display_preedit_end };
+        return .{ .offset = self.displayOffsetFor(self.field.caret), .affinity = self.field.affinity };
+    }
+
+    /// The committed caret under a point in the field's own coordinates.
+    pub fn hitAt(self: *const FieldEntry, local_x: f32, local_y: f32) ui.text_area.Caret {
+        if (!self.field.multiline) return .{ .offset = self.byteOffsetFromLocalX(local_x) };
+        const c = self.layout.hit(local_x - self.pad_x + self.scroll_x, local_y - self.pad_y + self.scroll_y);
+        return .{ .offset = self.committedFromDisplay(c.offset), .affinity = c.affinity };
+    }
+
+    /// Follow the caret inside a multi-line field `inner_w` by `inner_h`.
+    pub fn revealCaretArea(self: *FieldEntry, inner_w: f32, inner_h: f32) void {
+        self.last_inner_w = @max(inner_w, 16.0);
+        self.last_inner_h = @max(inner_h, 8.0);
+        const r = self.layout.caretRect(self.displayCaret());
+        self.caret_x = r.x;
+        self.caret_y = r.y;
+        self.caret_h = r.height;
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&.{ self.field.revision, self.field.caret, self.field.anchor, self.display_preedit_end, @as(u32, @bitCast(self.last_inner_w)), @as(u32, @bitCast(self.last_inner_h)) }));
+        h.update(std.mem.asBytes(&self.field.composing));
+        const stamp = h.final();
+        if (stamp != self.reveal_stamp) {
+            self.reveal_stamp = stamp;
+            if (r.y < self.scroll_y) self.scroll_y = r.y;
+            if (r.y + r.height > self.scroll_y + self.last_inner_h) self.scroll_y = r.y + r.height - self.last_inner_h;
+            const margin: f32 = 4.0;
+            if (r.x - self.scroll_x < margin) self.scroll_x = @max(0, r.x - margin);
+            if (r.x - self.scroll_x > self.last_inner_w - margin) self.scroll_x = r.x - self.last_inner_w + margin;
+        }
+        self.clampScroll();
+    }
+
+    fn clampScroll(self: *FieldEntry) void {
+        self.scroll_y = std.math.clamp(self.scroll_y, 0, @max(0, self.layout.height - self.last_inner_h));
+        const wide = if (self.soft_wrap) 0 else @max(0, self.layout.width - self.last_inner_w + 4.0);
+        self.scroll_x = std.math.clamp(self.scroll_x, 0, wide);
+    }
+
+    /// Scroll a multi-line field by a wheel step. Returns whether it moved,
+    /// so a field at its end lets the page scroll instead.
+    pub fn scrollBy(self: *FieldEntry, dx: f32, dy: f32) bool {
+        if (!self.field.multiline) return false;
+        const before = .{ self.scroll_x, self.scroll_y };
+        self.scroll_y += dy;
+        self.scroll_x += dx;
+        self.clampScroll();
+        return before[0] != self.scroll_x or before[1] != self.scroll_y;
+    }
+
+    /// Up/Down (`lines`) or PageUp/PageDown (`page`) in a multi-line field.
+    fn moveVertical(self: *FieldEntry, lines: isize, page: ?bool, extend: bool) void {
+        const here = self.displayCaret();
+        const goal = self.goal_x orelse self.layout.caretX(here);
+        const next = if (page) |down| self.layout.movePage(here, goal, self.last_inner_h, down) else self.layout.moveVertical(here, goal, lines);
+        self.field.moveTo(self.committedFromDisplay(next.offset), next.affinity, extend);
+        self.goal_x = goal;
+    }
+
+    /// Home and End on the visual line, Ctrl for the whole text.
+    fn moveLineEdge(self: *FieldEntry, end: bool, extend: bool) void {
+        const here = self.displayCaret();
+        const to = if (end) self.layout.lineEnd(here) else self.layout.lineStart(here);
+        self.field.moveTo(self.committedFromDisplay(to.offset), to.affinity, extend);
     }
 
     pub fn placeholder(self: *const FieldEntry) []const u8 {
@@ -217,6 +334,10 @@ pub const FieldRegistry = struct {
         var ro = false;
         var pw = false;
         var max_b: ?usize = null;
+        var multi = false;
+        var wrap = true;
+        var tabs = false;
+        var enter_submits = false;
         if (tree.getPropsConst(mount)) |np| {
             for (np.items.items) |prop| {
                 switch (prop.tag) {
@@ -228,6 +349,13 @@ pub const FieldRegistry = struct {
                     },
                     .max_bytes => if (prop.value == .u32_val) {
                         max_b = @intCast(prop.value.u32_val);
+                    },
+                    .multiline => if (prop.value == .u32_val) {
+                        multi = true;
+                        const bits = prop.value.u32_val;
+                        wrap = bits & ui.props.multiline_no_wrap == 0;
+                        tabs = bits & ui.props.multiline_tab_inserts != 0;
+                        enter_submits = bits & ui.props.multiline_enter_submits != 0;
                     },
                     else => {},
                 }
@@ -265,8 +393,12 @@ pub const FieldRegistry = struct {
             }
         }
         entry.field.read_only = ro;
-        entry.field.password = pw;
+        entry.field.password = pw and !multi;
         entry.field.max_bytes = max_b;
+        entry.field.multiline = multi;
+        entry.soft_wrap = wrap;
+        entry.tab_inserts = tabs;
+        entry.submit_on_enter = enter_submits;
         return entry;
     }
 
@@ -309,9 +441,24 @@ pub const FieldRegistry = struct {
         var buf: [4]u8 = undefined;
         const len = std.unicode.utf8Encode(codepoint, &buf) catch return false;
         entry.field.cancelPreedit();
-        try entry.field.insert(buf[0..len]);
+        entry.goal_x = null;
+        try entry.field.typeText(buf[0..len]);
         _ = try tree.setLabel(mount, entry.field.text());
         return true;
+    }
+
+    /// Whether Tab belongs to the field (a text area that types tabs)
+    /// rather than to focus movement. Ctrl+Tab always moves focus.
+    pub fn wantsTab(self: *FieldRegistry, mount: ui.ids.MountId, shift: bool, ctrl: bool) bool {
+        const entry = self.entries.getPtr(mount) orelse return false;
+        return entry.field.multiline and entry.tab_inserts and !shift and !ctrl and !entry.field.read_only;
+    }
+
+    /// Scroll the multi-line field under the pointer (or one of its
+    /// ancestors' children: `mount` is the hit node). True when it scrolled.
+    pub fn scrollBy(self: *FieldRegistry, mount: ui.ids.MountId, dx: f32, dy: f32) bool {
+        const entry = self.entries.getPtr(mount) orelse return false;
+        return entry.scrollBy(dx, dy);
     }
 
     pub fn handlePreeditReset(self: *FieldRegistry, mount: ui.ids.MountId) void {
@@ -372,6 +519,7 @@ pub const FieldRegistry = struct {
         const entry = try self.ensureField(tree, mount);
         if (entry.field.read_only or text.len == 0) return false;
         entry.field.cancelPreedit();
+        entry.goal_x = null;
         try entry.field.insert(text);
         _ = try tree.setLabel(mount, entry.field.text());
         return true;
@@ -404,6 +552,12 @@ pub const FieldRegistry = struct {
                 _ = try tree.setLabel(mount, entry.field.text());
                 return .changed;
             }
+        }
+
+        const vertical = code == .arrow_up or code == .arrow_down or code == .page_up or code == .page_down;
+        if (!vertical) entry.goal_x = null;
+        if (entry.field.multiline) {
+            if (try self.handleMultilineKey(tree, mount, entry, code, shift, ctrl)) |outcome| return outcome;
         }
 
         if (ctrl) {
@@ -480,12 +634,12 @@ pub const FieldRegistry = struct {
 
         switch (code) {
             .backspace => {
-                const ok = try entry.field.backspace();
+                const ok = try entry.field.backspaceTyped();
                 if (ok) _ = try tree.setLabel(mount, entry.field.text());
                 return if (ok) .changed else .handled;
             },
             .delete => {
-                const ok = try entry.field.deleteForward();
+                const ok = try entry.field.deleteForwardTyped();
                 if (ok) _ = try tree.setLabel(mount, entry.field.text());
                 return if (ok) .changed else .handled;
             },
@@ -524,6 +678,47 @@ pub const FieldRegistry = struct {
         }
     }
 
+    /// Keys whose meaning differs in a multi-line field. Null leaves the key
+    /// to the single-line handling (characters, Left/Right, clipboard, undo).
+    fn handleMultilineKey(
+        self: *FieldRegistry,
+        tree: *ui.tree.MountTree,
+        mount: ui.ids.MountId,
+        entry: *FieldEntry,
+        code: ui.input_router.KeyCode,
+        shift: bool,
+        ctrl: bool,
+    ) !?FieldKeyOutcome {
+        switch (code) {
+            .enter => {
+                if (ctrl or (entry.submit_on_enter and !shift)) return .submit;
+                if (entry.field.read_only) return .handled;
+                try entry.field.typeText("\n");
+                _ = try tree.setLabel(mount, entry.field.text());
+                return .changed;
+            },
+            .tab => {
+                if (entry.field.read_only or ctrl or shift) return null;
+                try entry.field.typeText("\t");
+                _ = try tree.setLabel(mount, entry.field.text());
+                return .changed;
+            },
+            .arrow_up, .arrow_down => {
+                if (ctrl) return null;
+                entry.moveVertical(if (code == .arrow_up) -1 else 1, null, shift);
+            },
+            .page_up, .page_down => entry.moveVertical(0, code == .page_down, shift),
+            .home, .end => {
+                if (ctrl) {
+                    if (code == .home) entry.field.moveHome(shift) else entry.field.moveEnd(shift);
+                } else entry.moveLineEdge(code == .end, shift);
+            },
+            else => return null,
+        }
+        if (shift) self.publishPrimarySelection(entry);
+        return .handled;
+    }
+
     fn publishPrimarySelection(self: *const FieldRegistry, entry: *const FieldEntry) void {
         if (entry.field.password or !entry.field.hasSelection()) return;
         const sel = entry.field.selectedText();
@@ -552,21 +747,41 @@ pub const FieldRegistry = struct {
         clicks: u8,
     ) !bool {
         const hn = tree.resolveConst(mount) orelse return false;
+        return self.handlePointerDownAt(tree, mount, local_x, hn.rect.size.height * 0.5, shift, clicks);
+    }
+
+    /// A press at a point in the field's own coordinates. One click places
+    /// the caret (Shift extends), two select a word, three the paragraph of
+    /// a multi-line field or all of a single-line one.
+    pub fn handlePointerDownAt(
+        self: *FieldRegistry,
+        tree: *ui.tree.MountTree,
+        mount: ui.ids.MountId,
+        local_x: f32,
+        local_y: f32,
+        shift: bool,
+        clicks: u8,
+    ) !bool {
+        const hn = tree.resolveConst(mount) orelse return false;
         if (!hn.isEnabled() or hn.kindId() != .input) return false;
         const entry = try self.ensureField(tree, mount);
         entry.field.cancelPreedit();
-        const off = entry.byteOffsetFromLocalX(local_x);
+        entry.goal_x = null;
+        const at = entry.hitAt(local_x, local_y);
         if (clicks >= 3) {
-            entry.field.selectAll();
+            if (entry.field.multiline) {
+                const p = entry.layout.paragraphAt(entry.displayOffsetFor(at.offset));
+                entry.field.moveTo(entry.committedFromDisplay(p.start), .downstream, false);
+                entry.field.moveTo(entry.committedFromDisplay(p.end), .downstream, true);
+            } else entry.field.selectAll();
             entry.selecting = false;
             self.publishPrimarySelection(entry);
         } else if (clicks == 2) {
-            entry.field.selectWordAt(off);
+            entry.field.selectWordAt(at.offset);
             entry.selecting = false;
             self.publishPrimarySelection(entry);
         } else {
-            entry.field.caret = off;
-            if (!shift) entry.field.anchor = off;
+            entry.field.moveTo(at.offset, at.affinity, shift);
             entry.selecting = true;
         }
         return true;
@@ -574,8 +789,15 @@ pub const FieldRegistry = struct {
 
     pub fn handlePointerMove(self: *FieldRegistry, mount: ui.ids.MountId, local_x: f32) bool {
         const entry = self.entries.getPtr(mount) orelse return false;
+        return self.handlePointerMoveAt(mount, local_x, entry.pad_y + entry.caret_y - entry.scroll_y + entry.caret_h * 0.5);
+    }
+
+    /// Drag-select to a point in the field's own coordinates.
+    pub fn handlePointerMoveAt(self: *FieldRegistry, mount: ui.ids.MountId, local_x: f32, local_y: f32) bool {
+        const entry = self.entries.getPtr(mount) orelse return false;
         if (!entry.selecting) return false;
-        entry.field.caret = entry.byteOffsetFromLocalX(local_x);
+        const at = entry.hitAt(local_x, local_y);
+        entry.field.moveTo(at.offset, at.affinity, true);
         return true;
     }
 
@@ -602,6 +824,14 @@ pub const FieldRegistry = struct {
             entry.shaped = try renderer_mod.ShapedLabel.init(self.allocator, font_size, font_size * 1.25);
         }
         const txt = if (disp.len > 0) disp else entry.placeholder();
+        if (entry.field.multiline) {
+            const hn = tree.resolveConst(mount);
+            const inner_h = if (hn) |n| n.rect.size.height - entry.pad_y * 2 else entry.last_inner_h;
+            const reshaped = try entry.shaped.?.update(text_engine, multilineConfig(entry, txt, family, font_size, inner_w));
+            if (reshaped or entry.layout.lines.items.len == 0) try buildLayout(self.allocator, entry, disp, font_size);
+            entry.revealCaretArea(inner_w, inner_h);
+            return reshaped;
+        }
         const reshaped = try entry.shaped.?.update(text_engine, .{
             .text = txt,
             .font_size = font_size,
@@ -612,6 +842,33 @@ pub const FieldRegistry = struct {
         });
         entry.revealCaret(inner_w);
         return reshaped;
+    }
+
+    /// How a multi-line field's text is shaped: wrapped at its width unless
+    /// wrapping is off, and never cut off at the bottom.
+    pub fn multilineConfig(entry: *const FieldEntry, txt: []const u8, family: ?[]const u8, font_size: f32, inner_w: f32) renderer_mod.text_system.LabelConfig {
+        return .{
+            .text = txt,
+            .font_size = font_size,
+            .line_height = font_size * 1.25,
+            .max_width = if (entry.soft_wrap) @max(inner_w, 16.0) else null,
+            .wrap = if (entry.soft_wrap) .word_or_glyph else .none,
+            .family = family,
+            .max_height = null,
+        };
+    }
+
+    /// Rebuild the visual lines from the shaped display text. While the
+    /// placeholder shows, the text is empty: one empty line.
+    pub fn buildLayout(allocator: std.mem.Allocator, entry: *FieldEntry, disp: []const u8, font_size: f32) !void {
+        const lh = font_size * 1.25;
+        if (disp.len == 0) {
+            entry.layout.clear();
+            entry.layout.line_height = lh;
+            try entry.layout.appendLine(allocator, .{ .start = 0, .end = 0, .top = 0, .height = lh, .baseline = font_size, .hard = true }, &.{.{ .offset = 0, .x = 0 }});
+            return;
+        }
+        try entry.layout.fromBuffer(allocator, &entry.shaped.?.buffer, disp, lh);
     }
 };
 
