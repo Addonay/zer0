@@ -1170,8 +1170,8 @@ pub fn runCommands(rt: anytype) !void {
     while (i < rt.command_scratch.items.len) {
         const c = rt.command_scratch.items[i];
         i += 1;
-        // A toast keeps its strings.
-        defer if (c != .toast) c.deinit(rt.allocator);
+        // A toast keeps its strings; finished work frees itself.
+        defer if (c != .toast and c != .task_done) c.deinit(rt.allocator);
         try runCommand(rt, c);
     }
 }
@@ -1188,6 +1188,16 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .action => |bytes| {
             try rt.deliverAction(Rt.decodeAction(bytes));
             _ = try rt.graph.flushBindings();
+            if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+        },
+        .task_done => |st| {
+            const Sink = struct {
+                fn dispatch(raw: *anyopaque, bytes: []const u8) anyerror!void {
+                    const r: @TypeOf(rt) = @ptrCast(@alignCast(raw));
+                    try r.deliverAction(Rt.decodeAction(bytes));
+                }
+            };
+            try st.registry.finish(st, &.{ .ctx = rt, .dispatch = Sink.dispatch });
             if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
         },
         .focus => |k| if (find(rt, k)) |m| {

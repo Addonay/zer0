@@ -6,6 +6,7 @@ const std = @import("std");
 const reactive = @import("../reactive/root.zig");
 const ui = @import("../ui/root.zig");
 const testing_mod = @import("../testing.zig");
+const app_mod = @import("../app.zig");
 
 const Harness = testing_mod.Harness;
 
@@ -259,4 +260,91 @@ test "a failed build starts no hooks and keeps no new owner" {
     h.app().fail = false;
     try h.frame();
     try h.expectShown(.{ .a, .toggle });
+}
+
+// ---- cancellable background work ----
+
+/// Work that spins until it is cancelled, or for a long time.
+fn slowWork(task: reactive.Task, n: u32) u32 {
+    var spins: u64 = 0;
+    while (spins < 4_000_000_000) : (spins += 1) {
+        task.checkpoint() catch return 0;
+        std.atomic.spinLoopHint();
+    }
+    return n;
+}
+
+fn quickWork(n: u32) u32 {
+    return n * 2;
+}
+
+const Searcher = struct {
+    pub const Action = union(enum) { got: u32, hide };
+    got: std.ArrayList(u32) = .empty,
+    shown: reactive.Cell(bool),
+    ui: app_mod.Ui(Action) = undefined,
+    allocator: std.mem.Allocator,
+
+    pub fn initWith(allocator: std.mem.Allocator, graph: *reactive.Graph, _: void) !Searcher {
+        return .{ .shown = try .create(graph, true), .allocator = allocator };
+    }
+    pub fn deinit(self: *Searcher) void {
+        self.got.deinit(self.allocator);
+    }
+    pub fn onStart(self: *Searcher, handle: app_mod.Ui(Action)) !void {
+        self.ui = handle;
+    }
+    fn panel(app: *Searcher, v: *ui.View(Action), o: ui.Owner) anyerror!void {
+        try o.onMount(OwnedStart{ .app = app, .token = o.token() }, OwnedStart.start);
+        try v.label(.body, "panel", .{});
+    }
+    const OwnedStart = struct {
+        app: *Searcher,
+        token: u64,
+        fn start(s: OwnedStart) anyerror!void {
+            _ = try s.app.ui.spawn(slowWork, .{5}, .to(.got), .{ .owner = s.token });
+        }
+    };
+    pub fn view(self: *Searcher, v: *ui.View(Action)) !void {
+        var col = try v.column(.root, .{});
+        if (try v.read(self.shown)) try col.component(.panel, .{}, self, panel);
+        try col.button(.hide, .{ .label = "Hide", .activate = .hide });
+    }
+    pub fn onAction(self: *Searcher, act: Action) !void {
+        switch (act) {
+            .got => |r| try self.got.append(self.allocator, r),
+            .hide => try self.shown.set(false),
+        }
+    }
+};
+
+test "latest wins, a cancelled task's result is dropped, and unmounting cancels owned work" {
+    var h = try Harness(Searcher).initWith(std.testing.allocator, std.testing.io, .init(200, 200), {});
+    defer h.deinit();
+    const ui_h = h.handle();
+    const tasks = &h.rt.handle_core.tasks;
+
+    // Latest wins among tasks with the same key.
+    const old = try ui_h.spawn(slowWork, .{1}, .to(.got), .{ .key = .name("search") });
+    const new = try ui_h.spawn(quickWork, .{21}, .to(.got), .{ .key = .name("search") });
+    try std.testing.expect(!old.isRunning());
+    // A task cancelled by hand.
+    const manual = try ui_h.spawn(slowWork, .{7}, .to(.got), .{});
+    manual.cancel();
+    // The panel's own work goes when the panel does.
+    try h.click(.hide);
+    try h.frame();
+    try tasks.group.await(std.testing.io);
+    try h.frame();
+    try std.testing.expectEqualSlices(u32, &.{42}, h.app().got.items);
+    try std.testing.expect(!new.isRunning());
+    try std.testing.expectEqual(@as(u64, 3), tasks.dropped);
+    try std.testing.expectEqual(@as(usize, 0), tasks.liveCount());
+}
+
+test "work still running when the window closes is cancelled and its result dropped" {
+    var h = try Harness(Searcher).initWith(std.testing.allocator, std.testing.io, .init(200, 200), {});
+    _ = try h.handle().spawn(slowWork, .{9}, .to(.got), .{});
+    // Closing waits for the work, drops its result and frees it.
+    h.deinit();
 }

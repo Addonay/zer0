@@ -15,6 +15,8 @@ pub const Application = app.Application;
 pub const AppWindow = app.AppWindow;
 pub const Ui = app.Ui;
 pub const TimerId = app.ui_handle.TimerId;
+/// Background work started with `Ui.spawn`: `cancel`, `isRunning`.
+pub const TaskHandle = app.ui_handle.TaskHandle;
 pub const FileDialogResult = app.services.FileDialogResult;
 pub const OpenResult = app.services.OpenResult;
 pub const NotificationId = app.services.NotificationId;
@@ -47,6 +49,8 @@ pub const Reads = reactive.Reads;
 pub const Tx = reactive.Tx;
 /// A scope's owner: `v.owner()` or `v.component(...)`.
 pub const Owner = ui.Owner;
+/// What background work sees of itself: `checkpoint`, `isCancelled`.
+pub const Task = reactive.Task;
 
 // Subsystems
 pub const app = @import("app.zig");

@@ -310,6 +310,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.divider = .{};
             self.handle_core = ui_handle.Core.init(allocator, io);
             errdefer self.handle_core.deinit();
+            self.owners.tasks = &self.handle_core.tasks;
             self.command_scratch = .empty;
             errdefer self.command_scratch.deinit(self.allocator);
             self.services = .{};
@@ -1085,7 +1086,8 @@ pub fn UiRuntime(comptime App: type) type {
         /// `FieldRegistry`, `Focus`, `MotionEngine`, `TextEngine`, `LabelCache`,
         /// `Themes`, and `GpuRenderer` 100% alive in the host.
         pub fn prepareForGuestSwap(self: *Self) void {
-            // Owners hold the guest's hooks and copies of its contexts.
+            // Background work and owners hold the guest's code and contexts.
+            self.handle_core.dropTasks();
             self.owners.abortBuild();
             self.owners.disposeAll();
             self.actions.clearRetainingCapacity();

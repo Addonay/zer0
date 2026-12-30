@@ -61,6 +61,8 @@ pub const Store = struct {
     touched: std.AutoHashMapUnmanaged(u64, void) = .empty,
     epoch: u64 = 0,
     building: bool = false,
+    /// Background work; work tied to an owner is cancelled when it goes.
+    tasks: ?*reactive.task.Registry = null,
     /// Hears hooks that failed; the runtime counts and logs them.
     on_error_ctx: ?*anyopaque = null,
     on_error: ?*const fn (?*anyopaque, anyerror) void = null,
@@ -84,7 +86,10 @@ pub const Store = struct {
     /// to is still alive.
     pub fn disposeAll(self: *Store) void {
         var it = self.owners.valueIterator();
-        while (it.next()) |sid| self.scopes.disposeScope(sid.*);
+        while (it.next()) |sid| {
+            if (self.tasks) |t| t.cancelOwner(scopeBits(sid.*));
+            self.scopes.disposeScope(sid.*);
+        }
         self.owners.clearRetainingCapacity();
         self.effects.clearRetainingCapacity();
     }
@@ -198,14 +203,16 @@ pub const Store = struct {
         if (self.on_error) |f| f(self.on_error_ctx, err) else log.warn("owner hook failed: {s}", .{@errorName(err)});
     }
 
-    /// Forget owners whose scope went away with their mount.
+    /// Forget owners whose scope went away with their mount, and cancel
+    /// the work tied to them.
     pub fn pruneDead(self: *Store) void {
         while (true) {
             var it = self.owners.iterator();
-            const dead: ?widget.PathId = while (it.next()) |e| {
-                if (!self.scopes.isAlive(e.value_ptr.*)) break e.key_ptr.*;
-            } else null;
-            _ = self.owners.remove(dead orelse return);
+            const dead = while (it.next()) |e| {
+                if (!self.scopes.isAlive(e.value_ptr.*)) break e;
+            } else return;
+            if (self.tasks) |t| t.cancelOwner(scopeBits(dead.value_ptr.*));
+            _ = self.owners.remove(dead.key_ptr.*);
         }
     }
 

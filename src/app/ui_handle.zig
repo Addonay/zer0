@@ -19,6 +19,10 @@ const payload = @import("../ui/payload.zig");
 const os = @import("../os/root.zig");
 const services = @import("services.zig");
 const color = @import("../core/root.zig").color;
+const task_mod = @import("../reactive/task.zig");
+
+pub const Task = task_mod.Task;
+pub const TaskId = task_mod.TaskId;
 
 pub const TimerId = enum(u64) { none = 0, _ };
 
@@ -72,6 +76,8 @@ pub const Command = union(enum) {
     play: struct { id: TimelineId, steps: []StepData, done: ?[]u8, cancelled: ?[]u8 },
     stop_timeline: TimelineId,
     burst: struct { key: ui.Key, count: u16 },
+    /// Background work that returned; delivered unless it was cancelled.
+    task_done: *task_mod.State,
 
     pub fn deinit(self: Command, a: std.mem.Allocator) void {
         switch (self) {
@@ -90,6 +96,7 @@ pub const Command = union(enum) {
             .service => |c| c.destroy(),
             .animate => |c| freeKey(a, c.key),
             .burst => |c| freeKey(a, c.key),
+            .task_done => |st| st.registry.drop(st),
             .play => |c| {
                 for (c.steps) |st| st.deinit(a);
                 a.free(c.steps);
@@ -135,7 +142,8 @@ pub const Core = struct {
     queue: std.ArrayList(Command) = .empty,
     next_timer: u64 = 1,
     next_note: u32 = 1,
-    tasks: std.Io.Group = .init,
+    /// Work started with `Ui.run` and `Ui.spawn`, and resources' fetches.
+    tasks: task_mod.Registry,
     /// Interrupts the event loop's wait. Set by the window host.
     wake_ctx: ?*anyopaque = null,
     wake_fn: ?*const fn (*anyopaque) void = null,
@@ -143,19 +151,50 @@ pub const Core = struct {
     dropped: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Core {
-        return .{ .allocator = allocator, .io = io };
+        return .{ .allocator = allocator, .io = io, .tasks = .init(allocator, io) };
     }
 
     /// Stops background work first: it may still be about to report back.
+    /// Results that came back and were not delivered are dropped.
     pub fn deinit(self: *Core) void {
         self.stopTasks();
         for (self.queue.items) |c| c.deinit(self.allocator);
         self.queue.deinit(self.allocator);
+        self.tasks.deinit();
         self.* = undefined;
     }
 
+    /// Cancel all background work and wait for it.
     pub fn stopTasks(self: *Core) void {
-        self.tasks.cancel(self.io);
+        self.tasks.stop();
+    }
+
+    /// `stopTasks`, and drop the results already queued, so no code of the
+    /// work's is left to run (before a hot-reload swap unloads it).
+    pub fn dropTasks(self: *Core) void {
+        self.stopTasks();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var i: usize = 0;
+        while (i < self.queue.items.len) {
+            const c = self.queue.items[i];
+            if (c == .task_done) {
+                _ = self.queue.orderedRemove(i);
+                c.deinit(self.allocator);
+            } else i += 1;
+        }
+    }
+
+    /// Route finished work to this queue. Called before each spawn, since
+    /// `Core` is copied into place after `init`.
+    pub fn bindTasks(self: *Core) void {
+        self.tasks.post_ctx = self;
+        self.tasks.post_fn = postTask;
+    }
+
+    fn postTask(raw: ?*anyopaque, st: *task_mod.State) void {
+        const self: *Core = @ptrCast(@alignCast(raw.?));
+        self.push(.{ .task_done = st });
     }
 
     pub fn push(self: *Core, cmd: anyerror!Command) void {
@@ -515,21 +554,66 @@ pub fn Ui(comptime Action: type) type {
         /// The result is what `work` returns; an error can be carried in a
         /// result type of your own. Work still running when the window closes
         /// is cancelled and waited for, so it must return soon after a
-        /// cancelled I/O call.
+        /// cancelled I/O call. `spawn` does the same and can be cancelled.
         pub fn run(
             self: Self,
             comptime work: anytype,
-            args: std.meta.ArgsTuple(@TypeOf(work)),
-            done: payload.Handler(Action, @typeInfo(@TypeOf(work)).@"fn".return_type.?),
+            args: task_mod.ArgsOf(work),
+            done: payload.Handler(Action, task_mod.ResultOf(work)),
         ) !void {
-            const Args = @TypeOf(args);
-            const Task = struct {
-                fn call(handle: Self, a: Args, act: Action) void {
-                    const result = @call(.auto, work, a);
-                    handle.send(payload.withPayload(Action, act, result) orelse unreachable);
+            _ = try self.spawn(work, args, done, .{});
+        }
+
+        pub fn SpawnOptions(comptime Result: type) type {
+            return struct {
+                /// Latest wins: starting work with the same key cancels
+                /// the older one, whose result is then dropped.
+                key: ?ui.Key = null,
+                /// Tie the work to an owner (`Owner.token()`): when the
+                /// owner unmounts, the work is cancelled.
+                owner: u64 = 0,
+                /// Frees a result that is dropped instead of delivered.
+                discard: ?*const fn (Result) void = null,
+            };
+        }
+
+        /// `run` that hands back a `TaskHandle` to cancel the work. When
+        /// `work`'s first parameter is a `zer0.Task`, it gets one and should
+        /// call `task.checkpoint()` between steps; `args` are the others.
+        /// A cancelled task's result is dropped, never sent; so is one that
+        /// comes back after the window closed or its owner unmounted.
+        ///
+        /// ```zig
+        /// fn search(task: zer0.Task, query: []const u8) !Hits { ... try task.checkpoint(); ... }
+        /// _ = try self.ui.spawn(search, .{q}, .to(.hits), .{ .key = .name("search") });
+        /// ```
+        pub fn spawn(
+            self: Self,
+            comptime work: anytype,
+            args: task_mod.ArgsOf(work),
+            done: payload.Handler(Action, task_mod.ResultOf(work)),
+            opts: SpawnOptions(task_mod.ResultOf(work)),
+        ) !TaskHandle {
+            const R = task_mod.ResultOf(work);
+            const Pay = struct { action: Action, discard: ?*const fn (R) void };
+            const Hooks = struct {
+                pub fn deliver(p: *Pay, result: R, sink: *const task_mod.Sink) anyerror!void {
+                    const act = payload.withPayload(Action, p.action, result) orelse return error.ActionPayloadMismatch;
+                    try sink.dispatch(sink.ctx, if (@sizeOf(Action) > 0) std.mem.asBytes(&act) else &.{});
+                }
+                pub fn discard(p: *Pay, result: R) void {
+                    if (p.discard) |f| f(result);
                 }
             };
-            try self.core.tasks.concurrent(self.core.io, Task.call, .{ self, args, done.action });
+            self.core.bindTasks();
+            const key: u64 = if (opts.key) |k| ui.ids.normalizeKey(k).hashOf() | 1 else 0;
+            const id = try self.core.tasks.spawn(work, args, Pay{ .action = done.action, .discard = opts.discard }, Hooks, .{ .key = key, .owner = opts.owner });
+            return .{ .tasks = &self.core.tasks, .id = id };
+        }
+
+        /// Cancel every task started with `key`.
+        pub fn cancelKey(self: Self, key: anytype) void {
+            self.core.tasks.cancelKey(ui.ids.normalizeKey(key).hashOf() | 1);
         }
 
         fn bytesOf(a: std.mem.Allocator, action: Action) ![]u8 {
@@ -537,6 +621,23 @@ pub fn Ui(comptime Action: type) type {
         }
     };
 }
+
+/// Work started with `Ui.spawn`.
+pub const TaskHandle = struct {
+    tasks: *task_mod.Registry,
+    id: TaskId,
+
+    /// Stop wanting the result: the work sees it at its next checkpoint and
+    /// whatever it returns is dropped. Harmless once it was delivered.
+    pub fn cancel(self: TaskHandle) void {
+        self.tasks.cancel(self.id);
+    }
+
+    /// Not yet delivered and not cancelled.
+    pub fn isRunning(self: TaskHandle) bool {
+        return self.tasks.isRunning(self.id);
+    }
+};
 
 test "calls are queued in order with their own copies" {
     const Action = union(enum) { tick, picked: u32 };
@@ -577,7 +678,7 @@ test "background work reports back" {
         }
     };
     try h.run(W.sum, .{100}, .to(.done));
-    try core.tasks.await(std.testing.io);
+    try core.tasks.group.await(std.testing.io);
     var out: std.ArrayList(Command) = .empty;
     defer {
         for (out.items) |c| c.deinit(std.testing.allocator);
@@ -585,6 +686,16 @@ test "background work reports back" {
     }
     try core.take(&out);
     try std.testing.expectEqual(@as(usize, 1), out.items.len);
-    const act = std.mem.bytesToValue(Action, out.items[0].action);
-    try std.testing.expectEqual(@as(u64, 5050), act.done);
+    const Got = struct {
+        value: u64 = 0,
+        fn dispatch(raw: *anyopaque, bytes: []const u8) anyerror!void {
+            const g: *@This() = @ptrCast(@alignCast(raw));
+            g.value = std.mem.bytesToValue(Action, bytes).done;
+        }
+    };
+    var got: Got = .{};
+    const st = out.items[0].task_done;
+    out.clearRetainingCapacity();
+    try st.registry.finish(st, &.{ .ctx = &got, .dispatch = Got.dispatch });
+    try std.testing.expectEqual(@as(u64, 5050), got.value);
 }
