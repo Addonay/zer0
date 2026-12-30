@@ -8,6 +8,7 @@ const hot_node = @import("hot_node.zig");
 const tree_mod = @import("tree.zig");
 const focus_mod = @import("focus.zig");
 const semantics = @import("semantics.zig");
+const core = @import("../core/root.zig");
 
 pub const A11yActionResult = enum {
     accepted,
@@ -18,8 +19,9 @@ pub const A11yActionResult = enum {
 
 pub const PlatformBridgeStatus = enum {
     /// Semantic tree, role/name/state flags, diffs, and stale-action rejection
-    /// run in-process. Native OS IPC (AT-SPI2 / NSAccessibility / UIA) is not wired.
+    /// run in-process; no screen-reader bridge is connected.
     in_process_only,
+    /// The window host publishes snapshots to the OS bridge (AT-SPI2 on Linux).
     platform_connected,
 };
 
@@ -60,7 +62,7 @@ pub const AccessibilityBridge = struct {
         focus: *const focus_mod.FocusManager,
     ) ![]const semantics.SemanticPatch {
         self.next_snapshot.clearRetainingCapacity();
-        try self.walk(tree, focus, tree.root_id);
+        try self.walk(tree, focus, tree.root_id, ids.MountId.invalid(), core.geometry.Point.zero);
 
         try semantics.diffSnapshotsReusable(
             self.allocator,
@@ -121,13 +123,19 @@ pub const AccessibilityBridge = struct {
         tree: *const tree_mod.MountTree,
         focus: *const focus_mod.FocusManager,
         mount: ids.MountId,
+        parent: ids.MountId,
+        parent_origin: core.geometry.Point,
     ) !void {
         const hn = tree.resolveConst(mount) orelse return;
         if (!hn.isVisible() or hn.isExiting()) return;
         const np = tree.getPropsConst(mount);
+        // Mount rects are relative to the parent mount; snapshots use window space.
+        const origin = core.geometry.Point.init(parent_origin.x + hn.rect.origin.x, parent_origin.y + hn.rect.origin.y);
+        var child_parent = parent;
 
         const role: semantics.Role = if (np) |p| p.role else .none;
         if (role != .none or (np != null and np.?.actionable)) {
+            child_parent = mount;
             const focused = focus.current().eql(mount);
             var num_val: ?i64 = null;
             var num_f32: ?f32 = null;
@@ -184,7 +192,8 @@ pub const AccessibilityBridge = struct {
                     .indeterminate = is_indeterminate,
                     .actionable = if (np) |p| p.actionable else false,
                 },
-                .bounds = hn.rect,
+                .bounds = core.geometry.Rect.init(origin.x, origin.y, hn.rect.size.width, hn.rect.size.height),
+                .parent = parent,
                 .active_descendant = if (focused) focus.activeDescendant() else ids.MountId.invalid(),
                 .heading_level = if (np) |p| p.heading_level else 0,
             });
@@ -193,7 +202,7 @@ pub const AccessibilityBridge = struct {
         var child_slot = hn.first_child;
         while (child_slot != hot_node.none_slot) {
             const cn = tree.hot.items[child_slot];
-            try self.walk(tree, focus, ids.MountId.init(child_slot, cn.generation));
+            try self.walk(tree, focus, ids.MountId.init(child_slot, cn.generation), child_parent, origin);
             child_slot = cn.next_sibling;
         }
     }

@@ -417,6 +417,9 @@ pub const Event = struct {
         wake,
         /// A descriptor added with `Platform.watchFd` became readable.
         fd_ready: std.posix.fd_t,
+        /// An assistive technology (a screen reader) asked to act on a node
+        /// published with `Accessibility.update`.
+        accessibility: AccessRequest,
     };
 
     pub const Resize = struct {
@@ -502,6 +505,115 @@ pub const Event = struct {
     pub fn tag(e: Event) Tag {
         return std.meta.activeTag(e.data);
     }
+};
+
+// ---- accessibility ---------------------------------------------------------
+
+/// What a node is, for assistive technologies.
+pub const AccessRole = enum(u8) {
+    unknown,
+    group,
+    region,
+    heading,
+    label,
+    button,
+    toggle_button,
+    checkbox,
+    radio,
+    text_input,
+    combobox,
+    listbox,
+    option,
+    dialog,
+    tab,
+    tab_list,
+    image,
+    canvas,
+    scroll_area,
+    slider,
+    progressbar,
+    separator,
+    badge,
+};
+
+pub const AccessStates = packed struct(u16) {
+    disabled: bool = false,
+    focusable: bool = false,
+    focused: bool = false,
+    selected: bool = false,
+    checked: bool = false,
+    /// Neither checked nor unchecked (a mixed checkbox).
+    indeterminate: bool = false,
+    expanded: bool = false,
+    /// Can expand at all; `expanded` says whether it is.
+    expandable: bool = false,
+    modal: bool = false,
+    editable: bool = false,
+    busy: bool = false,
+    /// Masked text, like a password field.
+    protected: bool = false,
+    /// Default activation runs an action (a button, a checkbox).
+    actionable: bool = false,
+    _pad: u3 = 0,
+};
+
+pub const AccessValue = struct {
+    current: f64,
+    min: f64 = 0,
+    max: f64 = 1,
+    /// Smallest change; 0 when continuous.
+    step: f64 = 0,
+};
+
+/// The text of a label or a text field. Offsets are UTF-8 byte offsets
+/// into `content`.
+pub const AccessText = struct {
+    content: []const u8,
+    caret: u32 = 0,
+    selection_start: u32 = 0,
+    selection_end: u32 = 0,
+};
+
+/// One node of a window's accessibility tree. A window's nodes are
+/// published as one list in pre-order: every node after its parent, and
+/// siblings in reading order.
+pub const AccessNode = struct {
+    /// Stable for the node's lifetime and never 0.
+    id: u64,
+    /// The nearest ancestor in the same list, or 0 for a top-level node.
+    parent: u64 = 0,
+    role: AccessRole = .unknown,
+    name: []const u8 = "",
+    description: []const u8 = "",
+    states: AccessStates = .{},
+    /// Window-relative, in logical points.
+    bounds: LogicalRect = .{},
+    value: ?AccessValue = null,
+    text: ?AccessText = null,
+    /// Heading level, 1-based; 0 when not a heading.
+    level: u8 = 0,
+    /// 1-based position among its set (list rows, radio group), 0 if none.
+    pos_in_set: u32 = 0,
+    set_size: u32 = 0,
+    /// The highlighted descendant (a combobox's active row), 0 if none.
+    active_descendant: u64 = 0,
+};
+
+/// Delivered as `Event.Data.accessibility`. `snapshot` is the version passed
+/// to `Accessibility.update` when the request arrived, so the application
+/// can refuse requests made against a tree it no longer shows.
+pub const AccessRequest = struct {
+    node: u64,
+    snapshot: u64,
+    action: Action,
+
+    pub const Action = union(enum) {
+        /// Default action: press the button, toggle the checkbox.
+        activate,
+        /// Move keyboard focus to the node.
+        focus,
+        set_value: f64,
+    };
 };
 
 /// Multi-click detection shared by backends: a press within `interval_ns`
