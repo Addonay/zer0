@@ -31,7 +31,8 @@ def until(what, test, seconds=8):
             print("PASS", what)
             return True
         time.sleep(.05)
-    print("FAIL", what)
+    names = [xdo("getwindowname", w, check=False) for w in find(".")]
+    print("FAIL", what, "- windows:", [n for n in names if n])
     fails += 1
     return False
 

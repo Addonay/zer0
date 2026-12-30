@@ -48,7 +48,8 @@ static void send_msg(Window dest, Window win, Atom type, long l0, long l1, long 
     e.xclient.data.l[3] = l3;
     e.xclient.data.l[4] = l4;
     XSendEvent(d, dest, False, mask, &e);
-    XFlush(d);
+    /* Not XFlush: the server may drop what it has not read when we exit. */
+    XSync(d, False);
 }
 
 /* Wait up to 2 s for a client message of `type`, serving selection requests. */

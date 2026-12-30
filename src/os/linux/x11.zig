@@ -147,6 +147,7 @@ pub const Platform = struct {
     fixes: ?abi.Xfixes = null,
     xcursor: ?abi.Xcursor = null,
     dpy: *abi.Display,
+    gpu_dpy: ?*abi.Display = null,
     screen: c_int,
     root: XWindow,
     fd: sys.fd_t,
@@ -332,6 +333,7 @@ pub const Platform = struct {
         self.pollfds.deinit(a);
         _ = self.x.XSync(self.dpy, 0);
         _ = self.x.XSetErrorHandler(self.prev_handler);
+        if (self.gpu_dpy) |d| _ = self.x.XCloseDisplay(d);
         _ = self.x.XCloseDisplay(self.dpy);
         a.destroy(self);
     }
@@ -561,6 +563,17 @@ pub const Platform = struct {
             self.core.push(.{ .window = w.win.id, .data = .frame });
         };
         _ = self.x.XFlush(self.dpy);
+    }
+
+    /// The connection handed to the GPU driver. Its present thread reads the
+    /// socket it is given; on ours it could take an input event off the wire
+    /// just before `pump` sleeps, leaving it unseen until something else
+    /// happens.
+    fn gpuDisplay(self: *Platform) *anyopaque {
+        // The other connection must find the window on the server.
+        _ = self.x.XSync(self.dpy, 0);
+        if (self.gpu_dpy == null) self.gpu_dpy = self.x.XOpenDisplay(null);
+        return self.gpu_dpy orelse self.dpy;
     }
 
     fn framesOwed(self: *const Platform) bool {
@@ -1490,7 +1503,7 @@ pub const Window = struct {
     // ---- contract --------------------------------------------------------------
 
     pub fn nativeSurface(self: *Window) types.NativeSurface {
-        return .{ .x11 = .{ .display = self.plat.dpy, .window = self.xwin } };
+        return .{ .x11 = .{ .display = self.plat.gpuDisplay(), .window = self.xwin } };
     }
 
     pub fn setTitle(self: *Window, title: []const u8) void {
