@@ -212,8 +212,9 @@ pub const AccessibilityBridge = struct {
             try self.next_snapshot.append(self.allocator, .{
                 .mount = mount,
                 .role = role,
+                // A field's text is its value, never its name.
                 .name = if (np) |p|
-                    (if (p.accessible_name_text.isValid()) p.accessible_name_text else p.label_text)
+                    (if (p.accessible_name_text.isValid() or role == .text_input) p.accessible_name_text else p.label_text)
                 else
                     ids.TextId.invalid(),
                 .description = if (np) |p| p.tip_text else ids.TextId.invalid(),

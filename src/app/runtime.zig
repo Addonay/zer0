@@ -2522,7 +2522,9 @@ pub fn UiRuntime(comptime App: type) type {
             // A control with no name of its own is named by its caption, and
             // described by its help or error, as a browser computes them.
             for (sem, out) |sn, *n| {
-                if (n.name.len == 0 and sn.labelled_by.isValid()) n.name = relatedText(sem, out, sn.labelled_by);
+                // A caption beats a placeholder standing in for a name, as in a browser.
+                const placeholder_name = n.role == .text_input and self.host.tree.propOf(sn.mount, .placeholder) != null;
+                if ((n.name.len == 0 or placeholder_name) and sn.labelled_by.isValid()) n.name = relatedText(sem, out, sn.labelled_by);
                 if (n.description.len == 0 and sn.described_by.isValid()) n.description = relatedText(sem, out, sn.described_by);
             }
             return out;

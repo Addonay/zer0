@@ -40,7 +40,7 @@ const Form = struct {
         var root = try v.column(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
         try root.heading(.title, "Account", .{ .heading_level = 2 });
         var field = try root.formField(.name_field, .{ .label = "Name", .help = "As on your passport", .problem = self.problem });
-        try field.textField(.name, .{ .value = self.text[0..self.text_len], .change = .to(.typed) });
+        try field.textField(.name, .{ .placeholder = "Your name", .value = self.text[0..self.text_len], .change = .to(.typed) });
         try root.select(.size, .{ .options = &.{ "Small", "Medium", "Large" }, .selected = self.size, .change = .to(.picked), .accessible_name = "Size" });
         var group = try root.row(.group, .{ .gap = 4 });
         try group.radio(.r1, .{ .label = "One" });
@@ -174,6 +174,8 @@ test "assistive technologies edit text, move the caret and select" {
     }.f;
     try send(&h, id, .{ .set_text = "hello world" });
     try expectEqualStrings("hello world", h.app().text[0..h.app().text_len]);
+    // The text is the field's value; its name stays the caption's.
+    try expectEqualStrings("Name", (try h.accessOf(path)).name);
     try send(&h, id, .{ .insert_text = .{ .offset = 5, .text = "," } });
     try expectEqualStrings("hello, world", try h.textOf(path));
     try send(&h, id, .{ .delete_text = .{ .start = 0, .end = 7 } });
