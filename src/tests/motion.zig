@@ -127,8 +127,6 @@ test "a changed opacity follows its spring, keeps its velocity when retargeted, 
     try std.testing.expect(mid > 0.05 and mid < 0.95);
     try std.testing.expect(!f.idle());
 
-    const key = ui.ids.MountId;
-    _ = key;
     const tr = for (f.rt.motion_host.engine.tracks.items) |*t| {
         if (!t.finished and t.key.channel == .opacity) break t;
     } else unreachable;
@@ -664,6 +662,12 @@ test "a loop moves while shown, holds under reduced motion, and a settled window
     const b = f.world(.spin).origin.x;
     try std.testing.expect(b > a + 15);
     try std.testing.expect(!f.idle());
+    // The window drew nothing for ten seconds (hidden): the loop resumes
+    // about where it was instead of jumping ahead.
+    const clock_before = f.rt.motion_host.clock.active_time_s;
+    f.t_ns += 10 * std.time.ns_per_s;
+    try f.frame();
+    try std.testing.expect(f.rt.motion_host.clock.active_time_s - clock_before <= 0.1 + 1e-9);
     f.rt.setReduceMotion(true);
     try f.run(32);
     const c = f.world(.spin).origin.x;

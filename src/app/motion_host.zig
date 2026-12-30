@@ -415,7 +415,9 @@ pub const MotionHost = struct {
     button_tracker: [2]motion.VelocityTracker = .{ .{}, .{} },
     scrolls: std.AutoHashMapUnmanaged(MountId, ScrollNode) = .empty,
     emitters: std.AutoHashMapUnmanaged(MountId, Emitter) = .empty,
-    clock: motion.PhaseClock = .{},
+    /// Loops run on active time only: a gap with no frames (a hidden or
+    /// covered window draws none) moves them on by at most one long frame.
+    clock: motion.PhaseClock = .{ .max_dt_s = 0.1 },
     loops_drawn: bool = false,
     timelines: std.ArrayList(RunningTimeline) = .empty,
 
@@ -533,7 +535,7 @@ pub const MotionHost = struct {
         while (lit.next()) |l| if (l.active) {
             l.active = try l.anim.advanceDt(dt);
         };
-        try self.advanceDrags(rt, dt);
+        try self.advanceDrags(dt);
         try self.advanceScrolls(rt, dt);
         if (self.loops_drawn) {
             _ = self.clock.advanceDt(dt);
@@ -1073,8 +1075,7 @@ pub const MotionHost = struct {
         st.main.mode = .settling;
     }
 
-    fn advanceDrags(self: *MotionHost, rt: anytype, dt: f64) !void {
-        _ = rt;
+    fn advanceDrags(self: *MotionHost, dt: f64) !void {
         var it = self.drags.valueIterator();
         while (it.next()) |st| {
             if (try st.main.advanceDt(dt)) self.active = true;
@@ -1189,7 +1190,6 @@ pub const MotionHost = struct {
             if (try st.main.releaseToStops(stops[0..g.cfg.stop_count], prefs)) |c| chosen = @intCast(c.index);
             _ = try st.cross.releaseToStops(&.{}, prefs);
             st.stop = chosen;
-            st.last_prop_stop = st.last_prop_stop;
         }
         self.stats.drags_released += 1;
         rt.host.input.releaseCapture();
@@ -2007,3 +2007,72 @@ pub const MotionHost = struct {
         }
     }
 };
+
+test "remembered paint replays at the same place, inside the same clips, in a later frame" {
+    const a = std.testing.allocator;
+    var host = MotionHost.init(a);
+    defer host.deinit();
+    const vp = Rect.init(0, 0, 400, 300);
+    var snap = try scene.snapshot.SceneSnapshot.init(a, @enumFromInt(1), .{ .device = 1, .surface = 1, .scene = 1, .sequence = 0 }, vp, 1);
+    defer snap.deinit();
+    const parent = try snap.transforms.add(snap.transforms.root_id, Mat4.translation(30, 40, 0));
+    const clip = try snap.clips.add(snap.clips.root_id, parent, .rect, .{ .rect = .init(0, 0, 50, 50) });
+    const child = try snap.transforms.add(parent, Mat4.translation(5, 6, 0));
+    const m = MountId.init(7, 1);
+    try snap.paint.emitSolidRect(child, clip, snap.effects.root_id, .init(0, 0, 20, 10), .white_opaque, m);
+    var cap = Capture.init(a);
+    defer cap.deinit();
+    try host.fillCapture(&snap, &cap, .{
+        .mount = m,
+        .parent = .invalid(),
+        .owner = .invalid(),
+        .path = 0,
+        .portal = false,
+        .op_start = 0,
+        .op_end = 1,
+        .clip_start = 0,
+        .bounds = .init(35, 46, 20, 10),
+        .exit = null,
+        .transition_key = null,
+        .capture = true,
+        .lift = false,
+    });
+    try std.testing.expectEqual(@as(usize, 1), cap.ops.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cap.clips.items.len);
+
+    var next = try scene.snapshot.SceneSnapshot.init(a, @enumFromInt(2), .{ .device = 1, .surface = 1, .scene = 2, .sequence = 0 }, vp, 1);
+    defer next.deinit();
+    try host.replay(&next, &cap, Mat4.translation(0, 10, 0), 0.5);
+    // A group carries the opacity around the copied op.
+    try std.testing.expectEqual(@as(usize, 3), next.paint.ops.items.len);
+    try std.testing.expectEqual(scene.paint_record.OpKind.group_push, next.paint.ops.items[0].kind);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), next.paint.ops.items[0].group_opacity, 1e-6);
+    const op = next.paint.ops.items[1];
+    const w = (try next.transforms.ensureWorld(op.transform)).world.mapRectBounds(op.local_bounds).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 35), w.origin.x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 56), w.origin.y, 1e-4);
+    const c = next.clips.resolveConst(op.clip).?;
+    try std.testing.expect(!op.clip.eql(next.clips.root_id));
+    try std.testing.expectApproxEqAbs(@as(f64, 30), (try next.transforms.ensureWorld(c.transform)).world.m[12], 1e-9);
+}
+
+test "motion props read back what View staged" {
+    var staged = ui.StagedTree.init(std.testing.allocator);
+    defer staged.deinit();
+    try staged.begin(1);
+    const idx = try staged.appendNode(0, ui.Key.name("n"), .panel, .none);
+    try spec.stageCommon(&staged, idx, struct {
+        animate: ?spec.Animate = .{ .curve = .quick, .rotation = false },
+        exit: ?spec.Exit = .{ .y = 12 },
+        transition_key: ?[]const u8 = "hero",
+    }{});
+    staged.end();
+    const mp = MotionProps.read(staged.propsOf(idx));
+    try std.testing.expectEqual(spec.Curve.quick, mp.animate.?);
+    try std.testing.expect(mp.mask & spec.Animate.mask_rotation == 0 and mp.mask & spec.Animate.mask_opacity != 0);
+    try std.testing.expectEqual(@as(f32, 12), mp.exit().?.to[2]);
+    try std.testing.expectEqual(spec.transitionKeyHash("hero"), mp.transition_key.?);
+    // A tween asked of a glide becomes a spring that feels as long.
+    const sp = springOf(.{ .tween = .{ .duration_ms = 300 } });
+    try std.testing.expectApproxEqAbs(@as(f64, 0.3), sp.toPerceptual().response_s, 1e-6);
+}
