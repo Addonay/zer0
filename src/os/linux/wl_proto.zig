@@ -395,6 +395,10 @@ pub const xdg_activation_v1 = I("xdg_activation_v1", 1, "destroy: get_activation
 pub const xdg_activation_token_v1 = I("xdg_activation_token_v1", 1, "set_serial:uo set_app_id:s set_surface:o commit: destroy:", "done:s");
 pub const xdg_toplevel_icon_manager_v1 = I("xdg_toplevel_icon_manager_v1", 1, "destroy: create_icon:n[xdg_toplevel_icon_v1] set_icon:o?o", "icon_size:i done:");
 pub const xdg_toplevel_icon_v1 = I("xdg_toplevel_icon_v1", 1, "destroy: set_name:s add_buffer:oi", "");
+pub const zxdg_exporter_v2 = I("zxdg_exporter_v2", 1, "destroy: export_toplevel:n[zxdg_exported_v2]o", "");
+pub const zxdg_exported_v2 = I("zxdg_exported_v2", 1, "destroy:", "handle:s");
+pub const zwp_idle_inhibit_manager_v1 = I("zwp_idle_inhibit_manager_v1", 1, "destroy: create_inhibitor:n[zwp_idle_inhibitor_v1]o", "");
+pub const zwp_idle_inhibitor_v1 = I("zwp_idle_inhibitor_v1", 1, "destroy:", "");
 
 test "interface tables match the protocol" {
     const t = std.testing;
@@ -411,4 +415,8 @@ test "interface tables match the protocol" {
     try t.expectEqualStrings("noo?ou", std.mem.span(zwp_pointer_constraints_v1.interface.methods[1].signature));
     try t.expect(zwp_pointer_constraints_v1.interface.methods[1].types[0].? == &zwp_locked_pointer_v1.interface);
     try t.expect(NewOf(wl_compositor, .create_surface) == wl_surface);
+    try t.expect(NewOf(zxdg_exporter_v2, .export_toplevel) == zxdg_exported_v2);
+    try t.expectEqualStrings("no", std.mem.span(zxdg_exporter_v2.interface.methods[1].signature));
+    try t.expectEqualStrings("s", std.mem.span(zxdg_exported_v2.interface.events[0].signature));
+    try t.expect(NewOf(zwp_idle_inhibit_manager_v1, .create_inhibitor) == zwp_idle_inhibitor_v1);
 }

@@ -98,6 +98,9 @@ pub fn requestFrame(self: *Window) void
 pub fn startDrag(self: *Window, options: types.DragOptions, data: *Payload) error{ OutOfMemory, DragRefused }!void
 pub fn setDropAction(self: *Window, action: types.DragAction) void
 pub fn setParent(self: *Window, parent: ?*os.Window) void
+pub fn exportHandle(self: *Window, buf: []u8) []const u8          // portal parent handle
+pub fn setIdleInhibit(self: *Window, on: bool) types.IdleInhibit
+pub fn activateWith(self: *Window, token: []const u8) void
 ```
 
 `win.id` is the `WindowId` to put on events; `win.state` is the live state.
@@ -110,6 +113,34 @@ pub fn setParent(self: *Window, parent: ?*os.Window) void
   with the title, limits, icon, parent and mode it had, then reports
   `.visible`, `.focus` and `.frame` as for a new window. Requests made while
   hidden are kept. The application must not wait for `.frame` while hidden.
+
+## Desktop services
+
+File dialogs, opening links and files, notifications and inhibiting are not
+backend work: `linux/portal.zig` does them over the session bus connection
+`System` holds (system.zig passes on every message it does not use, and
+tells it when the bus drops). Results arrive as `.file_dialog`,
+`.open_result` and `.notification` events. On the headless backend
+`portal.Fake` answers instead, unless `Options.services` says otherwise.
+A backend supplies three things:
+
+- `exportHandle` writes the handle a portal dialog uses to stay above the
+  window into `buf`: `x11:` and the window id in lower-case hex, or
+  `wayland:` and the handle from `zxdg_exporter_v2.export_toplevel`. The
+  Wayland export is made in `show` and dropped with the role, so a hidden
+  window has none; return `""` when there is none (yet).
+- `setIdleInhibit(on)` keeps the session from going idle by the window
+  system's own means and says how far that goes: `full` when the compositor
+  keeps the session awake (`zwp_idle_inhibit_manager_v1`, which holds while
+  the surface is visible), `partial` when the session may still go idle on
+  its own (`XScreenSaverSuspend`, reference-counted per display, with libXss
+  opened on first use), `unavailable` otherwise. `root.zig` asks the
+  Inhibit portal for idle unless the answer is `full`, and always for
+  suspend and logout. `false` releases; `destroy` releases too.
+- `activateWith(token)` raises and focuses the window with a token from
+  elsewhere: `xdg_activation_v1.activate` on Wayland; on X11
+  `_NET_STARTUP_ID` set to the token and `_NET_ACTIVE_WINDOW` sent with the
+  time the token carries (`…_TIME<n>`).
 
 ## Decorations
 

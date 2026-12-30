@@ -59,6 +59,8 @@ const Globals = struct {
     tablet: ?*wl.zwp_tablet_manager_v2.Object = null,
     activation: ?*wl.xdg_activation_v1.Object = null,
     icons: ?*wl.xdg_toplevel_icon_manager_v1.Object = null,
+    exporter: ?*wl.zxdg_exporter_v2.Object = null,
+    idle_inhibit: ?*wl.zwp_idle_inhibit_manager_v1.Object = null,
 };
 
 /// Free an object with its destructor request when the protocol has one.
@@ -1864,6 +1866,12 @@ pub const Window = struct {
     text_input: ?types.TextInputState = null,
     surrounding: std.ArrayList(u8) = .empty,
     activate_on_map: bool = false,
+    /// xdg-foreign export of the toplevel, for portal dialogs' parent
+    /// handle. Made in `show`, dropped with the role.
+    exported: ?*wl.zxdg_exported_v2.Object = null,
+    export_handle: [128]u8 = undefined,
+    export_len: usize = 0,
+    idle_inhibitor: ?*wl.zwp_idle_inhibitor_v1.Object = null,
 
     fn push(self: *Window, data: Event.Data) void {
         self.plat.core.push(.{ .window = self.win.id, .data = data });
@@ -1944,6 +1952,10 @@ pub const Window = struct {
         self.request(.set_app_id, .{cstr(&buf, self.app_id[0..self.app_id_len])});
         self.sendParent();
         for (self.plat.windows.items) |w| if (w.parent == self) w.sendParent();
+        if (g.exporter) |e| {
+            self.exported = wl.create(e, .export_toplevel, .{self.surface});
+            if (self.exported) |x| wl.listen(x, self, onExported);
+        }
         self.sendSizeLimits();
         if (self.icon != null) self.sendIcon();
         switch (self.start_mode) {
@@ -1980,6 +1992,8 @@ pub const Window = struct {
         self.frame_pressed = .none;
         self.configured = false;
         dropOpt(&self.token);
+        dropOpt(&self.exported);
+        self.export_len = 0;
         dropOpt(&self.decoration);
         dropOpt(&self.toplevel);
         dropOpt(&self.xdg_surface);
@@ -2011,6 +2025,7 @@ pub const Window = struct {
         };
         dropOpt(&self.locked);
         dropOpt(&self.confined);
+        dropOpt(&self.idle_inhibitor);
         dropOpt(&self.fractional);
         dropOpt(&self.viewport);
         self.dropRole();
@@ -2711,6 +2726,42 @@ pub const Window = struct {
 
     fn sendParent(self: *Window) void {
         self.request(.set_parent, .{if (self.parent) |p| p.toplevel else null});
+    }
+
+    fn onExported(self: *Window, _: *wl.zxdg_exported_v2.Object, ev: wl.zxdg_exported_v2.Ev, a: [*]Arg) void {
+        if (ev != .handle) return;
+        const h = wl.str(a[0]);
+        // A handle that does not fit would be useless cut short.
+        self.export_len = if (h.len <= self.export_handle.len) h.len else 0;
+        @memcpy(self.export_handle[0..self.export_len], h[0..self.export_len]);
+    }
+
+    /// `wayland:` and the xdg-foreign handle, once the compositor sent it.
+    pub fn exportHandle(self: *Window, buf: []u8) []const u8 {
+        if (self.export_len == 0) return "";
+        return std.fmt.bufPrint(buf, "wayland:{s}", .{self.export_handle[0..self.export_len]}) catch "";
+    }
+
+    /// idle-inhibit-unstable-v1: the compositor stays awake while the
+    /// surface is visible, which is what an inhibiting window means.
+    pub fn setIdleInhibit(self: *Window, on: bool) types.IdleInhibit {
+        if (!on) {
+            dropOpt(&self.idle_inhibitor);
+            _ = wl.c.wl_display_flush(self.plat.display);
+            return .unavailable;
+        }
+        const m = self.plat.g.idle_inhibit orelse return .unavailable;
+        if (self.idle_inhibitor == null) self.idle_inhibitor = wl.create(m, .create_inhibitor, .{self.surface});
+        _ = wl.c.wl_display_flush(self.plat.display);
+        return if (self.idle_inhibitor != null) .full else .unavailable;
+    }
+
+    /// Activate with a token from elsewhere (xdg-activation).
+    pub fn activateWith(self: *Window, token: []const u8) void {
+        const act = self.plat.g.activation orelse return;
+        var buf: [512]u8 = undefined;
+        wl.call(act, .activate, .{ cstr(&buf, token), self.surface });
+        _ = wl.c.wl_display_flush(self.plat.display);
     }
 };
 

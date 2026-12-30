@@ -44,6 +44,7 @@ const Atoms = extern struct {
     _NET_WM_WINDOW_OPACITY: Atom,
     _NET_WM_MOVERESIZE: Atom,
     _NET_ACTIVE_WINDOW: Atom,
+    _NET_STARTUP_ID: Atom,
     _NET_WORKAREA: Atom,
     _NET_CURRENT_DESKTOP: Atom,
     _NET_SUPPORTING_WM_CHECK: Atom,
@@ -146,6 +147,11 @@ pub const Platform = struct {
     xi: ?abi.Xi = null,
     fixes: ?abi.Xfixes = null,
     xcursor: ?abi.Xcursor = null,
+    /// libXss, loaded the first time a window inhibits idle.
+    xss: ?abi.Xss = null,
+    xss_tried: bool = false,
+    /// Windows holding the screen saver suspended; it is display-wide.
+    xss_holds: u32 = 0,
     dpy: *abi.Display,
     gpu_dpy: ?*abi.Display = null,
     screen: c_int,
@@ -268,6 +274,18 @@ pub const Platform = struct {
             }
         }
         self.xcursor = load(abi.Xcursor, &.{ "libXcursor.so.1", "libXcursor.so" });
+    }
+
+    fn loadXss(self: *Platform) bool {
+        if (!self.xss_tried) {
+            self.xss_tried = true;
+            if (load(abi.Xss, &.{ "libXss.so.1", "libXss.so" })) |xss| {
+                var ev: c_int = 0;
+                var er: c_int = 0;
+                if (xss.XScreenSaverQueryExtension(self.dpy, &ev, &er) != 0) self.xss = xss;
+            }
+        }
+        return self.xss != null;
     }
 
     fn load(comptime T: type, names: []const [:0]const u8) ?T {
@@ -825,6 +843,8 @@ pub const Window = struct {
     mode: types.WindowMode = .normal,
     wanted_mode: types.WindowMode,
     mapped: bool = false,
+    /// This window counts in `Platform.xss_holds`.
+    xss_held: bool = false,
     /// Never mapped, or withdrawn with `setVisible(false)`: state changes go
     /// into properties the window manager reads at map time.
     withdrawn: bool = true,
@@ -924,6 +944,7 @@ pub const Window = struct {
         const p = self.plat;
         if (p.drag) |d| if (d.window == self.win.id) drag.cancel(p);
         if (self.lock != .none) _ = self.setPointerLock(.none);
+        _ = self.setIdleInhibit(false);
         if (self.ic) |ic| p.x.XDestroyIC(ic);
         _ = p.x.XDestroyWindow(p.dpy, self.xwin);
         if (self.colormap != 0) _ = p.x.XFreeColormap(p.dpy, self.colormap);
@@ -1766,7 +1787,59 @@ pub const Window = struct {
         if (pw.impl != .x11) return;
         p.setProp32(self.xwin, abi.XA.WM_TRANSIENT_FOR, abi.XA.WINDOW, &.{pw.impl.x11.xwin});
     }
+
+    /// The portal's parent-window form: `x11:` and the id in hex.
+    pub fn exportHandle(self: *Window, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "x11:{x}", .{self.xwin}) catch "";
+    }
+
+    /// Suspend the X screen saver (MIT-SCREEN-SAVER) while any window asks.
+    /// Desktops run idle timers of their own, so this is only part of it.
+    pub fn setIdleInhibit(self: *Window, on: bool) types.IdleInhibit {
+        const p = self.plat;
+        if (on == self.xss_held) return if (on) .partial else .unavailable;
+        if (on and !p.loadXss()) return .unavailable;
+        const xss = p.xss orelse return .unavailable;
+        self.xss_held = on;
+        if (on) p.xss_holds += 1 else p.xss_holds -= 1;
+        if (p.xss_holds == @intFromBool(on)) {
+            xss.XScreenSaverSuspend(p.dpy, @intFromBool(on));
+            _ = p.x.XFlush(p.dpy);
+        }
+        return if (on) .partial else .unavailable;
+    }
+
+    /// Activate with a startup-notification id from elsewhere: put it in
+    /// `_NET_STARTUP_ID`, then ask with the time it carries (`_TIME<n>`),
+    /// which is what lets window managers grant focus.
+    pub fn activateWith(self: *Window, token: []const u8) void {
+        const p = self.plat;
+        p.setProp8(self.xwin, p.atoms._NET_STARTUP_ID, p.atoms.UTF8_STRING, token);
+        const time = startupTime(token) orelse p.last_time;
+        if (p.wm) {
+            p.sendToRoot(self.xwin, p.atoms._NET_ACTIVE_WINDOW, .{ 1, @bitCast(time), 0, 0, 0 });
+        } else {
+            _ = p.x.XRaiseWindow(p.dpy, self.xwin);
+            if (self.mapped) _ = p.x.XSetInputFocus(p.dpy, self.xwin, abi.RevertToParent, abi.CurrentTime);
+        }
+        _ = p.x.XFlush(p.dpy);
+    }
 };
+
+/// The X server time in a startup-notification id (`..._TIME12345`).
+fn startupTime(token: []const u8) ?abi.Time {
+    const at = std.mem.lastIndexOf(u8, token, "_TIME") orelse return null;
+    const digits = token[at + "_TIME".len ..];
+    var end: usize = 0;
+    while (end < digits.len and std.ascii.isDigit(digits[end])) end += 1;
+    return std.fmt.parseInt(abi.Time, digits[0..end], 10) catch null;
+}
+
+test "startup ids carry their time" {
+    try std.testing.expectEqual(@as(?abi.Time, 4242), startupTime("zer0-1234-host-app-0_TIME4242"));
+    try std.testing.expectEqual(@as(?abi.Time, null), startupTime("no time here"));
+    try std.testing.expectEqual(@as(?abi.Time, null), startupTime("x_TIME"));
+}
 
 test "Xft.dpi parsing" {
     try std.testing.expectEqual(@as(?f32, 144), parseXftDpi("Xcursor.size:\t24\nXft.dpi:\t144\n"));

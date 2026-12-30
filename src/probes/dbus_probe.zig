@@ -13,6 +13,14 @@
 //!   watch [--ms N] [--changes K]
 //!                            print what zer0.os reports for the desktop
 //!                            appearance, then every theme change
+//!   desktop [--ms N] [--no-notifications] [--no-inhibit]
+//!                            a fake desktop: the FileChooser, OpenURI,
+//!                            Inhibit and Notification portals,
+//!                            org.freedesktop.Notifications and
+//!                            org.freedesktop.ScreenSaver; logs every call
+//!   client --what SCENARIO [--backend x11|wayland] [--ms N]
+//!                            drive zer0.os's desktop services against it and
+//!                            print what comes back (see `client`)
 const std = @import("std");
 const zer0 = @import("zer0");
 const os = zer0.os;
@@ -31,6 +39,9 @@ pub fn main(init: std.process.Init) !void {
     var scheme: u32 = 1;
     var readone = true;
     var changes: usize = std.math.maxInt(usize);
+    var desk: DesktopOptions = .{};
+    var what: []const u8 = "";
+    var backend: ?os.Backend = null;
     while (args.next()) |a| {
         if (std.mem.eql(u8, a, "--ms")) {
             ms = try std.fmt.parseInt(u64, args.next() orelse return error.MissingValue, 10);
@@ -40,17 +51,28 @@ pub fn main(init: std.process.Init) !void {
             readone = false;
         } else if (std.mem.eql(u8, a, "--changes")) {
             changes = try std.fmt.parseInt(usize, args.next() orelse return error.MissingValue, 10);
+        } else if (std.mem.eql(u8, a, "--no-notifications")) {
+            desk.notifications = false;
+        } else if (std.mem.eql(u8, a, "--no-inhibit")) {
+            desk.inhibit = false;
+        } else if (std.mem.eql(u8, a, "--what")) {
+            what = try gpa.dupe(u8, args.next() orelse return error.MissingValue);
+        } else if (std.mem.eql(u8, a, "--backend")) {
+            backend = std.meta.stringToEnum(os.Backend, args.next() orelse return error.MissingValue) orelse return error.UnknownBackend;
         } else return error.UnknownOption;
     }
     var out_buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(init.io, &out_buf);
     out = &fw.interface;
     defer out.flush() catch {};
-    if (std.mem.eql(u8, mode, "help") or std.mem.eql(u8, mode, "--help")) return say("modes: selftest, serve, portal, watch (see src/probes/dbus_probe.zig)", .{});
+    defer if (what.len > 0) gpa.free(what);
+    if (std.mem.eql(u8, mode, "help") or std.mem.eql(u8, mode, "--help")) return say("modes: selftest, serve, portal, watch, desktop, client (see src/probes/dbus_probe.zig)", .{});
     if (std.mem.eql(u8, mode, "selftest")) return selftest(gpa);
     if (std.mem.eql(u8, mode, "serve")) return serve(gpa, ms);
     if (std.mem.eql(u8, mode, "portal")) return portal(gpa, ms, scheme, readone);
     if (std.mem.eql(u8, mode, "watch")) return watch(gpa, ms, changes);
+    if (std.mem.eql(u8, mode, "desktop")) return desktop(gpa, ms, desk);
+    if (std.mem.eql(u8, mode, "client")) return client(gpa, ms, what, backend);
     return error.UnknownMode;
 }
 
@@ -362,4 +384,486 @@ fn watch(gpa: std.mem.Allocator, ms: u64, max_changes: usize) !void {
             else => {},
         };
     }
+}
+
+// ---- a fake desktop for zer0.os's desktop services -------------------------
+
+const DesktopOptions = struct {
+    /// Own org.freedesktop.Notifications; without it the portal takes them.
+    notifications: bool = true,
+    /// Answer the Inhibit portal; without it the call fails and the
+    /// client falls back to org.freedesktop.ScreenSaver.
+    inhibit: bool = true,
+};
+
+const portal_dest = "org.freedesktop.portal.Desktop";
+const portal_obj = "/org/freedesktop/portal/desktop";
+const request_iface = "org.freedesktop.portal.Request";
+
+/// A live portal request, as the real portal keeps one per call.
+const FakeRequest = struct {
+    path: []u8,
+    what: []const u8,
+};
+
+const Desktop = struct {
+    gpa: std.mem.Allocator,
+    c: *dbus.Connection,
+    opts: DesktopOptions,
+    requests: std.ArrayList(FakeRequest) = .empty,
+    next_note: u32 = 1,
+    next_cookie: u32 = 100,
+
+    fn deinit(self: *Desktop) void {
+        for (self.requests.items) |r| self.gpa.free(r.path);
+        self.requests.deinit(self.gpa);
+    }
+
+    /// The path a request gets: the caller's unique name without ':' and
+    /// with '.' as '_', and its handle_token.
+    fn requestPath(self: *Desktop, sender: []const u8, token: []const u8) ![]u8 {
+        const name = try self.gpa.dupe(u8, sender[1..]);
+        defer self.gpa.free(name);
+        for (name) |*ch| if (ch.* == '.') {
+            ch.* = '_';
+        };
+        return std.fmt.allocPrint(self.gpa, portal_obj ++ "/request/{s}/{s}", .{ name, token });
+    }
+
+    fn track(self: *Desktop, m: *const dbus.Message, token: []const u8, what: []const u8) ![]const u8 {
+        const path = try self.requestPath(m.sender.?, if (token.len > 0) token else "anon");
+        try self.requests.append(self.gpa, .{ .path = path, .what = what });
+        try self.c.writer().put(dbus.ObjectPath{ .path = path });
+        try self.c.reply(m);
+        return path;
+    }
+
+    /// `Response` on a request path, sent to the caller alone as the real
+    /// portal does.
+    fn respond(self: *Desktop, m: *const dbus.Message, path: []const u8, code: u32, results: anytype) !void {
+        const w = self.c.writer();
+        try w.put(code);
+        try w.beginArray("{sv}");
+        try results.write(w);
+        try w.endArray();
+        var h = dbus.signal(path, request_iface, "Response");
+        h.destination = m.sender;
+        _ = try self.c.send(h);
+        self.forget(path);
+    }
+
+    fn forget(self: *Desktop, path: []const u8) void {
+        for (self.requests.items, 0..) |r, i| if (std.mem.eql(u8, r.path, path)) {
+            self.gpa.free(r.path);
+            _ = self.requests.orderedRemove(i);
+            return;
+        };
+    }
+
+    fn find(self: *Desktop, path: []const u8) ?FakeRequest {
+        for (self.requests.items) |r| if (std.mem.eql(u8, r.path, path)) return r;
+        return null;
+    }
+};
+
+const NoResults = struct {
+    fn write(_: NoResults, _: *dbus.Writer) !void {}
+};
+
+const DialogResults = struct {
+    uris: []const []const u8,
+    filter: ?[]const u8,
+    choices: []const [2][]const u8,
+
+    fn write(self: DialogResults, w: *dbus.Writer) !void {
+        try w.put(dbus.DictEntry([]const u8, dbus.Variant([]const []const u8)){ .key = "uris", .value = .{ .value = self.uris } });
+        if (self.filter) |name| try w.put(dbus.DictEntry([]const u8, dbus.Variant(struct { []const u8, []const struct { u32, []const u8 } })){
+            .key = "current_filter",
+            .value = .{ .value = .{ name, &.{} } },
+        });
+        try w.beginDictEntry();
+        try w.string("choices");
+        try w.beginVariant("a(ss)");
+        try w.beginArray("(ss)");
+        for (self.choices) |c| try w.put(.{ c[0], c[1] });
+        try w.endArray();
+        try w.endVariant();
+        try w.endDictEntry();
+    }
+};
+
+extern "c" fn readlink(path: [*:0]const u8, buf: [*]u8, len: usize) isize;
+
+fn desktop(gpa: std.mem.Allocator, ms: u64, opts: DesktopOptions) !void {
+    var c = try dbus.Connection.session(gpa, .{});
+    defer c.deinit();
+    for ([_][]const u8{ portal_dest, "org.freedesktop.ScreenSaver" }) |name| {
+        if (try c.requestName(name, .{ .do_not_queue = true }, second) != .primary_owner) return error.NameTaken;
+    }
+    if (opts.notifications) {
+        if (try c.requestName("org.freedesktop.Notifications", .{ .do_not_queue = true }, second) != .primary_owner) return error.NameTaken;
+    }
+    var d: Desktop = .{ .gpa = gpa, .c = &c, .opts = opts };
+    defer d.deinit();
+    say("ready {s}", .{c.uniqueName()});
+    const deadline = nowNs() + ms * std.time.ns_per_ms;
+    while (nowNs() < deadline) {
+        _ = try c.wait(deadline -| nowNs());
+        while (try c.dispatch()) |m| {
+            if (m.kind != .method_call) continue;
+            if (try c.handlePeer(&m)) continue;
+            desktopCall(&d, &m) catch |err| {
+                say("error {s} in {s}", .{ @errorName(err), m.member.? });
+                c.replyError(&m, invalid_args, @errorName(err)) catch {};
+            };
+        }
+    }
+}
+
+/// Read an `a{sv}` of options into the strings and booleans the fake needs.
+const Opts = struct {
+    token: []const u8 = "",
+    reason: []const u8 = "",
+    multiple: bool = false,
+    directory: bool = false,
+    modal: bool = false,
+    filters: usize = 0,
+    first_filter: []const u8 = "",
+    choices: usize = 0,
+    folder: []const u8 = "",
+    name: []const u8 = "",
+    choice_ids: [4][]const u8 = @splat(""),
+
+    fn read(r: *dbus.Reader) !Opts {
+        var o: Opts = .{};
+        var dict = try r.array();
+        while (dict.more()) {
+            var e = try dict.dictEntry();
+            const key = try e.string();
+            var v = try e.variant();
+            if (std.mem.eql(u8, key, "handle_token")) o.token = try v.string();
+            if (std.mem.eql(u8, key, "reason")) o.reason = try v.string();
+            if (std.mem.eql(u8, key, "multiple")) o.multiple = try v.boolean();
+            if (std.mem.eql(u8, key, "directory")) o.directory = try v.boolean();
+            if (std.mem.eql(u8, key, "modal")) o.modal = try v.boolean();
+            if (std.mem.eql(u8, key, "current_name")) o.name = try v.string();
+            if (std.mem.eql(u8, key, "current_folder")) {
+                const bytes = try v.byteArray();
+                // The portal wants the bytes NUL-terminated.
+                if (bytes.len == 0 or bytes[bytes.len - 1] != 0) return error.FolderNotTerminated;
+                o.folder = bytes[0 .. bytes.len - 1];
+            }
+            if (std.mem.eql(u8, key, "filters")) {
+                if (!std.mem.eql(u8, v.sig, "a(sa(us))")) return error.BadFilters;
+                var list = try v.array();
+                while (list.more()) : (o.filters += 1) {
+                    var f = try list.structure();
+                    const name = try f.string();
+                    if (o.filters == 0) o.first_filter = name;
+                }
+            }
+            if (std.mem.eql(u8, key, "choices")) {
+                if (!std.mem.eql(u8, v.sig, "a(ssa(ss)s)")) return error.BadChoices;
+                var list = try v.array();
+                while (list.more()) : (o.choices += 1) {
+                    var ch = try list.structure();
+                    if (o.choices < o.choice_ids.len) o.choice_ids[o.choices] = try ch.string();
+                }
+            }
+        }
+        return o;
+    }
+};
+
+fn desktopCall(d: *Desktop, m: *const dbus.Message) !void {
+    const c = d.c;
+    var r = m.reader();
+    if (m.isCall("org.freedesktop.portal.FileChooser", "OpenFile") or m.isCall("org.freedesktop.portal.FileChooser", "SaveFile")) {
+        const parent = try r.string();
+        const title = try r.string();
+        const o = try Opts.read(&r);
+        say("dialog {s} parent={s} title={s} token={s} multiple={} directory={} modal={} filters={d} choices={d} folder={s} name={s}", .{
+            m.member.?, if (parent.len > 0) parent else "-", title, o.token, o.multiple, o.directory, o.modal, o.filters, o.choices, if (o.folder.len > 0) o.folder else "-", if (o.name.len > 0) o.name else "-",
+        });
+        const path = try d.track(m, o.token, "dialog");
+        // The title scripts the answer.
+        if (std.mem.eql(u8, title, "hold")) return;
+        if (std.mem.eql(u8, title, "deny")) return d.respond(m, path, 1, NoResults{});
+        var choices: [4][2][]const u8 = undefined;
+        for (0..@min(o.choices, choices.len)) |i| choices[i] = .{ o.choice_ids[i], "picked" };
+        return d.respond(m, path, 0, DialogResults{
+            .uris = &.{ "file:///tmp/zer0%20portal/one.txt", "file:///tmp/two.txt" },
+            .filter = if (o.filters > 0) o.first_filter else null,
+            .choices = choices[0..@min(o.choices, choices.len)],
+        });
+    }
+    if (m.isCall("org.freedesktop.portal.OpenURI", "OpenURI")) {
+        const parent = try r.string();
+        const uri = try r.string();
+        const o = try Opts.read(&r);
+        say("open-uri {s} parent={s}", .{ uri, if (parent.len > 0) parent else "-" });
+        const path = try d.track(m, o.token, "open");
+        return d.respond(m, path, if (std.mem.indexOf(u8, uri, "refuse") != null) 2 else 0, NoResults{});
+    }
+    if (m.isCall("org.freedesktop.portal.OpenURI", "OpenFile") or m.isCall("org.freedesktop.portal.OpenURI", "OpenDirectory")) {
+        const parent = try r.string();
+        const h = try r.read(dbus.UnixFd);
+        const o = try Opts.read(&r);
+        // What the descriptor names, as the real portal checks it.
+        var link_buf: [64]u8 = undefined;
+        const fd = m.fds[h.index];
+        const proc = try std.fmt.bufPrintSentinel(&link_buf, "/proc/self/fd/{d}", .{fd}, 0);
+        var target: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const n = readlink(proc.ptr, &target, target.len);
+        say("open-fd {s} {s} parent={s}", .{ m.member.?, if (n > 0) target[0..@intCast(n)] else "?", if (parent.len > 0) parent else "-" });
+        const path = try d.track(m, o.token, "open");
+        return d.respond(m, path, 0, NoResults{});
+    }
+    if (m.isCall("org.freedesktop.portal.Inhibit", "Inhibit")) {
+        const parent = try r.string();
+        const flags = try r.uint32();
+        const o = try Opts.read(&r);
+        say("inhibit flags={d} reason={s} parent={s}", .{ flags, o.reason, if (parent.len > 0) parent else "-" });
+        if (!d.opts.inhibit) return c.replyError(m, "org.freedesktop.portal.Error.NotAllowed", "inhibiting is off");
+        _ = try d.track(m, o.token, "inhibit");
+        return;
+    }
+    if (m.isCall(request_iface, "Close")) {
+        const req = d.find(m.path.?) orelse {
+            say("close-unknown {s}", .{m.path.?});
+            return c.reply(m);
+        };
+        say("closed {s}", .{req.what});
+        d.forget(m.path.?);
+        return c.reply(m);
+    }
+    if (m.isCall("org.freedesktop.ScreenSaver", "Inhibit")) {
+        const app = try r.string();
+        const reason = try r.string();
+        d.next_cookie += 1;
+        say("screensaver-inhibit app={s} reason={s} cookie={d}", .{ app, reason, d.next_cookie });
+        try c.writer().put(d.next_cookie);
+        return c.reply(m);
+    }
+    if (m.isCall("org.freedesktop.ScreenSaver", "UnInhibit")) {
+        say("screensaver-uninhibit cookie={d}", .{try r.uint32()});
+        return c.reply(m);
+    }
+    if (m.isCall("org.freedesktop.Notifications", "GetCapabilities")) {
+        say("notify-caps", .{});
+        try c.writer().put(@as([]const []const u8, &.{ "actions", "body", "body-markup" }));
+        return c.reply(m);
+    }
+    if (m.isCall("org.freedesktop.Notifications", "Notify")) {
+        const a = try r.readArgs(struct { []const u8, u32, []const u8, []const u8, []const u8 });
+        var actions = try r.array();
+        var first_button: ?[]const u8 = null;
+        var count: usize = 0;
+        while (actions.more()) : (count += 1) {
+            const key = try actions.string();
+            _ = try actions.string();
+            if (first_button == null and !std.mem.eql(u8, key, "default")) first_button = key;
+        }
+        const id = d.next_note;
+        d.next_note += 1;
+        say("notify app={s} summary={s} body={s} actions={d} id={d}", .{ a[0], a[3], a[4], count, id });
+        try c.writer().put(id);
+        try c.reply(m);
+        // A notification with a button is clicked at once.
+        if (first_button) |key| {
+            var tok_buf: [32]u8 = undefined;
+            const tok = try std.fmt.bufPrint(&tok_buf, "token-{d}", .{id});
+            _ = try c.sendArgs(dbus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActivationToken"), .{ id, tok });
+            _ = try c.sendArgs(dbus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "ActionInvoked"), .{ id, key });
+            _ = try c.sendArgs(dbus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed"), .{ id, @as(u32, 2) });
+        }
+        return;
+    }
+    if (m.isCall("org.freedesktop.Notifications", "CloseNotification")) {
+        const id = try r.uint32();
+        say("notify-close id={d}", .{id});
+        try c.reply(m);
+        _ = try c.sendArgs(dbus.signal("/org/freedesktop/Notifications", "org.freedesktop.Notifications", "NotificationClosed"), .{ id, @as(u32, 3) });
+        return;
+    }
+    if (m.isCall("org.freedesktop.portal.Notification", "AddNotification")) {
+        const id = try r.string();
+        var dict = try r.array();
+        var title: []const u8 = "";
+        var button: ?[]const u8 = null;
+        while (dict.more()) {
+            var e = try dict.dictEntry();
+            const key = try e.string();
+            var v = try e.variant();
+            if (std.mem.eql(u8, key, "title")) title = try v.string();
+            if (std.mem.eql(u8, key, "buttons")) {
+                var list = try v.array();
+                if (list.more()) {
+                    var btn = try list.array();
+                    while (btn.more()) {
+                        var be = try btn.dictEntry();
+                        const bk = try be.string();
+                        var bv = try be.variant();
+                        if (std.mem.eql(u8, bk, "action")) button = try bv.string();
+                    }
+                }
+            }
+        }
+        say("portal-notify id={s} title={s}", .{ id, title });
+        try c.reply(m);
+        if (button) |action| {
+            const w = c.writer();
+            try w.args(.{ id, action });
+            try w.beginArray("v");
+            try w.beginVariant("a{sv}");
+            try w.put(@as([]const dbus.DictEntry([]const u8, dbus.Variant([]const u8)), &.{.{ .key = "activation-token", .value = .{ .value = "portal-token" } }}));
+            try w.endVariant();
+            try w.endArray();
+            _ = try c.send(dbus.signal(portal_obj, "org.freedesktop.portal.Notification", "ActionInvoked"));
+        }
+        return;
+    }
+    if (m.isCall("org.freedesktop.portal.Notification", "RemoveNotification")) {
+        say("portal-remove id={s}", .{try r.string()});
+        return c.reply(m);
+    }
+    try c.replyError(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method");
+}
+
+// ---- the client side: zer0.os against the fake desktop ---------------------
+
+/// Pump until `done` says so or `ms` pass, printing every service event.
+fn drive(plat: *os.Platform, ms: u64, ctx: anytype, comptime done: fn (@TypeOf(ctx), os.Event) bool) bool {
+    const deadline = nowNs() + ms * std.time.ns_per_ms;
+    while (true) {
+        while (plat.next()) |ev| {
+            printEvent(ev);
+            if (done(ctx, ev)) return true;
+        }
+        const t = nowNs();
+        if (t >= deadline) return false;
+        plat.pump(deadline - t);
+    }
+}
+
+fn printEvent(ev: os.Event) void {
+    switch (ev.data) {
+        .file_dialog => |f| {
+            var line: [1024]u8 = undefined;
+            var n: usize = 0;
+            for (f.paths) |p| n += (std.fmt.bufPrint(line[n..], "{s};", .{p}) catch break).len;
+            var ch: [256]u8 = undefined;
+            var k: usize = 0;
+            for (f.choices) |c| k += (std.fmt.bufPrint(ch[k..], "{s}={s};", .{ c.id, c.value }) catch break).len;
+            say("file-dialog request={d} status={s} paths={s} uris={d} filter={?d} choices={s}", .{ f.request, @tagName(f.status), line[0..n], f.uris.len, f.filter, ch[0..k] });
+        },
+        .open_result => |o| say("open-result request={d} status={s}", .{ o.request, @tagName(o.status) }),
+        .notification => |n| say("notification id={d} kind={s} action={s} token={s} reason={s}", .{ n.id, @tagName(n.kind), n.action, n.activation_token orelse "-", @tagName(n.reason) }),
+        else => {},
+    }
+}
+
+fn isRequest(req: u32, ev: os.Event) bool {
+    return switch (ev.data) {
+        .file_dialog => |f| f.request == req,
+        .open_result => |o| o.request == req,
+        else => false,
+    };
+}
+
+const NoteWait = struct { id: u32, closed: bool };
+
+fn noteDone(w: NoteWait, ev: os.Event) bool {
+    if (ev.data != .notification or ev.data.notification.id != w.id) return false;
+    return !w.closed or ev.data.notification.kind != .activated;
+}
+
+fn never(_: void, _: os.Event) bool {
+    return false;
+}
+
+/// Scenarios (`--what`):
+///   dialog        an open dialog with filters, choices and a folder
+///   save          a save dialog with a name and a file
+///   deny          a dialog the user cancels
+///   cancel        a dialog the application closes
+///   drop          a dialog open when the bus goes away (the script kills it)
+///   open-uri URI  open a link;  open-file PATH, show-folder PATH
+///   notify        a notification with a button, then one closed by the app
+///   inhibit       hold idle and sleep for a window, then let go
+///   parent        print the window's parent handle, then open a dialog for it
+fn client(gpa: std.mem.Allocator, ms: u64, what: []const u8, backend: ?os.Backend) !void {
+    const plat = try os.Platform.init(.{ .allocator = gpa, .backend = backend orelse .headless, .services = .bus, .app_id = "dev.zer0.probe" });
+    defer plat.deinit();
+    say("client bus={} backend={s}", .{ plat.system.fd() != null, @tagName(plat.backend()) });
+    var words = std.mem.tokenizeScalar(u8, what, ' ');
+    const scenario = words.next() orelse return error.MissingScenario;
+    const arg = words.rest();
+    const filters = [_]os.FileFilter{
+        .{ .name = "Text files", .globs = &.{"*.txt"}, .mimes = &.{"text/plain"} },
+        .{ .name = "Images", .mimes = &.{"image/*"} },
+    };
+    const choices = [_]os.FileChoice{
+        .{ .id = "encoding", .label = "Encoding", .options = &.{ .{ .id = "utf8", .label = "UTF-8" }, .{ .id = "latin1", .label = "Latin-1" } }, .initial = "utf8" },
+        .{ .id = "readonly", .label = "Open read-only", .initial = "false" },
+    };
+    if (std.mem.eql(u8, scenario, "dialog") or std.mem.eql(u8, scenario, "deny") or std.mem.eql(u8, scenario, "save")) {
+        const save = std.mem.eql(u8, scenario, "save");
+        const req = plat.showFileDialog(.{
+            .kind = if (save) .save else .open,
+            .title = if (std.mem.eql(u8, scenario, "deny")) "deny" else "Pick some files",
+            .multiple = !save,
+            .filters = &filters,
+            .current_filter = 1,
+            .choices = &choices,
+            .folder = "/tmp/zer0 portal",
+            .file_name = if (save) "notes.txt" else null,
+        });
+        _ = drive(plat, ms, req, isRequest);
+    } else if (std.mem.eql(u8, scenario, "cancel")) {
+        const req = plat.showFileDialog(.{ .title = "hold" });
+        // Let the portal make the request, then close it.
+        _ = drive(plat, 300, {}, never);
+        say("cancel {}", .{plat.cancelRequest(req)});
+        _ = drive(plat, ms, req, isRequest);
+        _ = drive(plat, 300, {}, never);
+    } else if (std.mem.eql(u8, scenario, "drop")) {
+        const req = plat.showFileDialog(.{ .title = "hold" });
+        _ = drive(plat, 300, {}, never);
+        say("waiting", .{});
+        _ = drive(plat, ms, req, isRequest);
+    } else if (std.mem.eql(u8, scenario, "open-uri")) {
+        _ = drive(plat, ms, plat.openUri(arg, null), isRequest);
+    } else if (std.mem.eql(u8, scenario, "open-file") or std.mem.eql(u8, scenario, "show-folder")) {
+        const how: os.OpenHow = if (scenario[0] == 'o') .open else .show_in_folder;
+        _ = drive(plat, ms, plat.openPath(arg, how, null), isRequest);
+    } else if (std.mem.eql(u8, scenario, "notify")) {
+        const first = plat.notify(.{ .title = "Build finished", .body = "3 < 4 & done", .buttons = &.{.{ .id = "show", .label = "Show" }}, .category = "transfer.complete" });
+        _ = drive(plat, ms, NoteWait{ .id = first, .closed = true }, noteDone);
+        const quiet = plat.notify(.{ .title = "Quiet one" });
+        _ = drive(plat, 300, {}, never);
+        plat.closeNotification(quiet);
+        _ = drive(plat, ms, NoteWait{ .id = quiet, .closed = true }, noteDone);
+    } else if (std.mem.eql(u8, scenario, "inhibit")) {
+        const win = try plat.createWindow(.{ .title = "inhibitor", .size = .{ .width = 200, .height = 100 } });
+        defer win.destroy();
+        _ = drive(plat, 200, {}, never);
+        win.setInhibit(.{ .idle = true, .sleep = true }, "watching a film");
+        _ = drive(plat, 500, {}, never);
+        const held = win.inhibited();
+        say("inhibited idle={} sleep={} logout={} native={s}", .{ held.idle, held.sleep, held.logout, @tagName(win.native_idle) });
+        win.setInhibit(.{}, "");
+        _ = drive(plat, 500, {}, never);
+        const after = win.inhibited();
+        say("released {}", .{!after.any()});
+    } else if (std.mem.eql(u8, scenario, "parent")) {
+        const win = try plat.createWindow(.{ .title = "parent", .size = .{ .width = 200, .height = 100 } });
+        defer win.destroy();
+        _ = drive(plat, 500, {}, never);
+        var buf: [128]u8 = undefined;
+        say("handle {s}", .{win.parentHandle(&buf)});
+        const req = plat.showFileDialog(.{ .parent = win.id, .title = "child" });
+        _ = drive(plat, ms, req, isRequest);
+        _ = drive(plat, ms, plat.openUri("https://example.org/", win), isRequest);
+    } else return error.UnknownScenario;
 }

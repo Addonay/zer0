@@ -100,6 +100,8 @@ pub const Intent = struct {
         /// least size on each side, see `packLimits`.
         resize_x,
         resize_y,
+        /// Open the address in the node's tooltip with the desktop (`link`).
+        open_url,
     };
 
     pub fn eql(a: Intent, b: Intent) bool {

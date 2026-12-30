@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) !void {
         .{ .name = "node-editor", .shader = false },
         .{ .name = "windows", .shader = false },
         .{ .name = "widgets", .shader = false },
+        .{ .name = "desktop", .shader = false },
     }) |spec| {
         // Every example is one self-contained file. Shader examples compile it
         // twice: once for the window and once for each SPIR-V fragment stage.

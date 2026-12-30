@@ -24,6 +24,7 @@ pub const runtime = @import("app/runtime.zig");
 pub const platform = @import("app/platform.zig");
 pub const widget_host = @import("app/widget_host.zig");
 pub const ui_handle = @import("app/ui_handle.zig");
+pub const services = @import("app/services.zig");
 pub const Ui = ui_handle.Ui;
 
 pub const MotionRequest = runtime.MotionRequest;

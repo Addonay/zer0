@@ -20,6 +20,7 @@ const virtual_host_mod = @import("virtual_host.zig");
 const scene_prep = @import("scene_prep.zig");
 const default_fonts = @import("default_fonts.zig");
 const widgets_mod = @import("widget_host.zig");
+const services_mod = @import("services.zig");
 const ui_handle = @import("ui_handle.zig");
 
 const types = @import("types.zig");
@@ -124,6 +125,8 @@ pub fn UiRuntime(comptime App: type) type {
         divider: widgets_mod.Drag = .{},
         handle_core: ui_handle.Core,
         command_scratch: std.ArrayList(ui_handle.Command) = .empty,
+        /// File dialogs, notifications and the like waiting for an answer.
+        services: services_mod.State,
         focus_scratch: std.ArrayList(ui.ids.MountId) = .empty,
         timers: std.ArrayList(widgets_mod.Timer(Action)) = .empty,
         /// Time of the last `advance` or frame, from the host's own start.
@@ -250,6 +253,8 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.handle_core.deinit();
             self.command_scratch = .empty;
             errdefer self.command_scratch.deinit(self.allocator);
+            self.services = .{};
+            errdefer self.services.deinit(self.allocator);
             self.focus_scratch = .empty;
             errdefer self.focus_scratch.deinit(self.allocator);
             self.timers = .empty;
@@ -332,6 +337,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.timers.deinit(self.allocator);
             self.focus_scratch.deinit(self.allocator);
             self.command_scratch.deinit(self.allocator);
+            self.services.deinit(self.allocator);
             self.handle_core.deinit();
             self.looks.deinit();
             self.widgets.deinit();
