@@ -128,6 +128,9 @@ pub const ContainerOptions = struct {
     row_span: u16 = 1,
     /// Which way its rows and text run. `inherit` takes the parent's.
     direction: props_mod.Direction = .inherit,
+    /// Stay at the top edge of the scroll area it is in while its parent is in
+    /// view, pushed away by the parent's end: a section header in a list.
+    sticky: bool = false,
     /// For a scroll area: whether its bars always show, hide at rest, or never show.
     scrollbars: props_mod.ScrollbarMode = .always,
     /// For a scroll area: whether a notched wheel glides (true) or jumps
@@ -864,6 +867,7 @@ pub fn View(comptime Action: type) type {
             const at: grid_mod.Place = .{ .column = opts.column, .row = opts.row, .column_span = opts.column_span, .row_span = opts.row_span };
             if (!at.isDefault()) try self.staged.addProp(node_idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
             if (opts.direction != .inherit) try self.staged.addProp(node_idx, .{ .tag = .direction, .value = .{ .u32_val = @intFromEnum(opts.direction) } });
+            if (opts.sticky) try self.staged.addProp(node_idx, .{ .tag = .sticky, .value = .{ .bool_val = true } });
             if (opts.scrollbars != .always) try self.staged.addProp(node_idx, .{ .tag = .scrollbars, .value = .{ .u32_val = opts.scrollbars.toBits() } });
             if (opts.smooth_wheel) |on| try self.staged.addProp(node_idx, .{ .tag = .smooth_wheel, .value = .{ .u32_val = if (on) 1 else 2 } });
             self.staged.nodes.items[node_idx].visible = opts.visible;

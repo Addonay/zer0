@@ -12,6 +12,7 @@ const editing_mod = @import("editing.zig");
 const input_mod = @import("input.zig");
 const scrollbars = @import("scrollbars.zig");
 const input_host_mod = @import("input_host.zig");
+const sticky_mod = @import("sticky.zig");
 
 const LinearPremul = scene.color_space.LinearPremul;
 
@@ -976,6 +977,10 @@ fn emitTreeWithTheme(
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
                 .enter_delay => enter_delay_ms = prop.value.f32_val,
+                .sticky => if (prop.value.bool_val) {
+                    prop_ty += sticky_mod.shift(ec.tree, ec.scroll, ec.motions, mount);
+                },
+                .grid_place, .direction, .scrollbars, .smooth_wheel, .input_flags, .key_filter => {},
                 else => {
                     if (@backingInt(prop.tag) >= @backingInt(ui.props.PropTag.animate)) has_motion = true;
                     const first = @backingInt(ui.props.PropTag.hover_background);
@@ -1723,10 +1728,17 @@ fn emitTreeWithTheme(
         }
     }
     if (!has_nonzero_z or child_count <= 1) {
+        // Sticky children go last, so rows scrolling under them stay beneath.
+        var stuck = false;
         var child = hn.first_child;
         while (child != ui.hot_node.none_slot) {
             const cn = ec.tree.hot.items[child];
             const cm = ui.ids.MountId.init(child, cn.generation);
+            if (sticky_mod.isSticky(ec.tree, cm)) {
+                stuck = true;
+                child = cn.next_sibling;
+                continue;
+            }
             if (can_scroll_cull and cn.first_child == ui.hot_node.none_slot and
                 (cn.flags & ui.hot_node.HotNode.flag_portal) == 0 and
                 !hasTransformOrShadowProp(ec.tree, cm))
@@ -1742,6 +1754,15 @@ fn emitTreeWithTheme(
             }
             try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, false, palette);
             child = cn.next_sibling;
+        }
+        if (stuck) {
+            child = hn.first_child;
+            while (child != ui.hot_node.none_slot) {
+                const cn = ec.tree.hot.items[child];
+                const cm = ui.ids.MountId.init(child, cn.generation);
+                if (sticky_mod.isSticky(ec.tree, cm)) try emitTreeWithTheme(ec, snap, cm, child_tx, clip_id, eff_id, false, palette);
+                child = cn.next_sibling;
+            }
         }
     } else {
         const ZItem = struct { mount: ui.ids.MountId, z: i32 };

@@ -8,6 +8,7 @@ const ui = @import("../ui/root.zig");
 const scene = @import("../scene/root.zig");
 const renderer_mod = @import("../renderer/root.zig");
 const scene_prep = @import("scene_prep.zig");
+const sticky = @import("sticky.zig");
 const ui_handle = @import("ui_handle.zig");
 const services = @import("services.zig");
 
@@ -144,6 +145,7 @@ pub fn windowRect(rt: anytype, mount: MountId) ?Rect {
         y += rt.virtual_host.row_offsets.get(cur) orelse hn.rect.origin.y;
         if (tree.propOf(cur, .translate_x)) |v| x += v.f32_val;
         if (tree.propOf(cur, .translate_y)) |v| y += v.f32_val;
+        y += sticky.shift(tree, &rt.scroll, &rt.motions, cur);
         // A floating surface already stands in window coordinates.
         if ((hn.flags & HotNode.flag_portal) != 0 or hn.parent == none_slot) break;
         const pn = tree.hot.items[hn.parent];

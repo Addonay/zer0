@@ -271,3 +271,50 @@ test "a finger flung over a kinetic scroll area keeps it going after the lift" {
     try h.advance(300);
     try expect((try h.rt.scrollOffsetOf(.list)) > at_lift + 20);
 }
+
+// ---- sticky ----
+
+const Sections = struct {
+    pub const Action = union(enum) { header: u32, row };
+    headers: u32 = 0,
+    rows: u32 = 0,
+
+    pub fn init(_: *reactive.Graph) !Sections {
+        return .{};
+    }
+
+    pub fn view(_: *Sections, v: *View(Action)) !void {
+        var s = try v.scroll(.list, .{ .width = .{ .px = 200 }, .height = .{ .px = 100 } });
+        for (0..3) |sec| {
+            var section = try s.column(sec, .{});
+            var head = try section.interactive(.head, .{ .height = .{ .px = 30 }, .sticky = true, .background = .val(core.color.Rgba.white) }, .{ .activate = .{ .header = @intCast(sec) }, .accessible_name = "Header" });
+            try head.label(.t, "Section", .{});
+            for (0..5) |i| try section.button(i, .{ .label = "Row", .height = .{ .px = 30 }, .activate = .row });
+        }
+    }
+
+    pub fn onAction(self: *Sections, act: Action) !void {
+        switch (act) {
+            .header => self.headers += 1,
+            .row => self.rows += 1,
+        }
+    }
+};
+
+test "a sticky header stays at the top while its section is in view, then is pushed away" {
+    var h = try testing.Harness(Sections).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.rt.scrollMountTo(try h.find(.list), null, 40);
+    try h.frame();
+    try expectApprox(@as(f32, 0), (try h.rectOf(.{ .list, 0, .head })).origin.y, 0.5);
+    // The header covers the rows scrolling under it, so a press there is on it.
+    try h.click(core.geometry.Point.init(100, 10));
+    try expectEqual(@as(u32, 1), h.app().headers);
+    try expectEqual(@as(u32, 0), h.app().rows);
+
+    // The section ends at 180: its header is pushed up by the next one coming.
+    try h.rt.scrollMountTo(try h.find(.list), null, 170);
+    try h.frame();
+    try expectApprox(@as(f32, -20), (try h.rectOf(.{ .list, 0, .head })).origin.y, 0.5);
+    try expectApprox(@as(f32, 10), (try h.rectOf(.{ .list, 1, .head })).origin.y, 0.5);
+}
