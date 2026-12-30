@@ -54,6 +54,10 @@ pub const Extra = struct {
     last_pointer: core.geometry.Point = .zero,
     /// The pointer or keyboard focus is on a toast, so none times out.
     toasts_held: bool = false,
+    /// Shift and Ctrl as the latest key or pointer event had them, for
+    /// choosing rows.
+    shift: bool = false,
+    ctrl: bool = false,
 };
 
 /// Ids above every timer an app can start.
@@ -516,7 +520,8 @@ pub fn perform(rt: anytype, mount: MountId, in: Intent) anyerror!void {
             try w.setOpen(in.target, false);
         },
         // Only by dragging and keys, see `dragTo` and `navKey`.
-        .resize_x, .resize_y, .thumb, .range_track => {},
+        .resize_x, .resize_y, .thumb, .range_track, .resize_column => {},
+        .select => try sendSelect(rt, mount, @intCast(@max(in.arg, 0)), if (rt.w9.shift) .extend else if (rt.w9.ctrl) .toggle else .replace),
         // A link's address is its tooltip, as in GTK.
         .open_url => if (rt.host.tree.tipOf(mount)) |url| services.openLink(rt, url),
         .step_field => if (rt.host.tree.findPath(in.target)) |m| try rt.stepField(m, in.arg),
@@ -594,6 +599,11 @@ pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) !bool {
             try moveThumb(rt, thumb, at);
             return true;
         },
+        .resize_column => {
+            const cell = rt.host.tree.resolveConst(parentOf(&rt.host.tree, mount) orelse return false) orelse return false;
+            rt.divider = .{ .mount = mount, .start = at, .size = cell.rect.size.width };
+            return true;
+        },
         else => {},
     }
     rt.divider = .{ .mount = mount, .start = at, .size = sizeBefore(rt, mount, v.intent.op) orelse return false };
@@ -603,8 +613,82 @@ pub fn dragStart(rt: anytype, mount: MountId, at: core.geometry.Point) !bool {
 pub fn dragTo(rt: anytype, at: core.geometry.Point) !void {
     const v = rt.host.tree.propOf(rt.divider.mount, .on_drag) orelse return;
     if (v.intent.op == .thumb) return moveThumb(rt, rt.divider.mount, at);
+    if (v.intent.op == .resize_column) return resizeColumn(rt, rt.divider.mount, v.intent, rt.divider.size + at.x - rt.divider.start.x);
     const moved = if (v.intent.op == .resize_x) at.x - rt.divider.start.x else at.y - rt.divider.start.y;
     try resizeTo(rt, rt.divider.mount, v.intent, rt.divider.size + moved);
+}
+
+// ---- tables ----
+
+/// Give the column whose edge `grip` is a new width, kept within its limits,
+/// and tell the app.
+fn resizeColumn(rt: anytype, grip: MountId, in: Intent, want: f32) !void {
+    const tree = &rt.host.tree;
+    const limits = ui.widget.unpackLimits(in.arg);
+    const width = @round(std.math.clamp(want, limits.before, @max(limits.before, limits.after)));
+    const had = rt.widgets.get(in.target);
+    if (had.has_value and had.value == @as(i64, @intFromFloat(width))) return;
+    try rt.widgets.setValue(in.target, @intFromFloat(width));
+    rt.needs_paint = true;
+    const act = rt.actions.get(.{ .mount = grip, .event = .value_change }) orelse return;
+    // The grip's cell is the header's child at the column's place.
+    const cell = parentOf(tree, grip) orelse return;
+    const header = parentOf(tree, cell) orelse return;
+    const column = childIndex(tree, header, cell) orelse return;
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.ColumnWidth{ .column = @intCast(column), .width = width });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+}
+
+/// Send a row's `select` with how it was chosen.
+fn sendSelect(rt: anytype, row: MountId, index: u32, mode: ui.widgets.SelectMode) !void {
+    const act = rt.actions.get(.{ .mount = row, .event = .value_change }) orelse return;
+    rt.stats.actions_dispatched += 1;
+    try rt.dispatchPayload(act, ui.widgets.SelectEvent{ .index = index, .mode = mode });
+    _ = try rt.graph.flushBindings();
+    if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+    rt.needs_paint = true;
+}
+
+/// The row that sends `select`, at or around `m`.
+fn selectRow(tree: *const ui.MountTree, m: MountId) ?struct { row: MountId, index: u32 } {
+    var cur = m;
+    var guard: usize = 0;
+    while (guard < 8) : (guard += 1) {
+        if (tree.propOf(cur, .on_activate)) |v| if (v.intent.op == .select) return .{ .row = cur, .index = @intCast(@max(v.intent.arg, 0)) };
+        cur = parentOf(tree, cur) orelse return null;
+    }
+    return null;
+}
+
+fn multiSelect(tree: *const ui.MountTree, m: MountId) bool {
+    var cur = m;
+    while (parentOf(tree, cur)) |p| {
+        if (tree.propOf(p, .multi_select)) |v| return v.bool_val;
+        if ((tree.resolveConst(p).?.flags & HotNode.flag_portal) != 0) return false;
+        cur = p;
+    }
+    return false;
+}
+
+/// The arrow keys and the rest of `navKey`, plus choosing rows as focus
+/// moves: plain arrows choose the row reached, Shift stretches the choice to
+/// it, Ctrl only moves. Ctrl+A chooses every row of a list that allows more
+/// than one.
+pub fn navKeyWith(rt: anytype, focused: MountId, ev: ui.input_router.KeyEvent) !bool {
+    const tree = &rt.host.tree;
+    if (ev.ctrl and ev.code == .key_a and multiSelect(tree, focused)) {
+        const r = selectRow(tree, focused) orelse return false;
+        try sendSelect(rt, r.row, r.index, .all);
+        return true;
+    }
+    if (!try navKey(rt, focused, ev.code)) return false;
+    const now = rt.host.focus.current();
+    if (now.eql(focused) or ev.ctrl) return true;
+    const r = selectRow(tree, now) orelse return true;
+    try sendSelect(rt, r.row, r.index, if (ev.shift and multiSelect(tree, now)) .extend else .replace);
+    return true;
 }
 
 // ---- range sliders ----
@@ -798,6 +882,16 @@ pub fn navKey(rt: anytype, focused: MountId, code: ui.input_router.KeyCode) !boo
     if (tree.propOf(focused, .on_drag)) |v| {
         if (v.intent.op == .thumb) return thumbKey(rt, focused, code);
         if (v.intent.op == .range_track) return false;
+        if (v.intent.op == .resize_column) {
+            const by: f32 = switch (code) {
+                .arrow_left => -16,
+                .arrow_right => 16,
+                else => return false,
+            };
+            const cell = tree.resolveConst(parentOf(tree, focused) orelse return false) orelse return false;
+            try resizeColumn(rt, focused, v.intent, cell.rect.size.width + by);
+            return true;
+        }
         const across = v.intent.op == .resize_x;
         const by: f32 = switch (code) {
             .arrow_left => if (across) -16 else return false,
@@ -1147,9 +1241,20 @@ pub fn hoverChanged(rt: anytype, target: MountId) !void {
     try perform(rt, item, v.intent);
 }
 
-/// Note every pointer move, so `aimingAtSubmenu` knows where it came from.
-pub fn pointerMoved(rt: anytype, to: core.geometry.Point) void {
-    if (to.x != rt.pointer.x or to.y != rt.pointer.y) rt.w9.last_pointer = rt.pointer;
+/// Note every pointer event: where it came from, for `aimingAtSubmenu`, and
+/// the modifiers, for choosing rows.
+pub fn pointerEvent(rt: anytype, ev: ui.input_router.PointerEvent) void {
+    if (ev.position.x != rt.pointer.x or ev.position.y != rt.pointer.y) rt.w9.last_pointer = rt.pointer;
+    if (ev.kind == .down or ev.kind == .up) {
+        rt.w9.shift = ev.shift;
+        rt.w9.ctrl = ev.ctrl;
+    }
+}
+
+/// Note the modifiers of a key, for choosing rows with Space.
+pub fn keyEvent(rt: anytype, ev: ui.input_router.KeyEvent) void {
+    rt.w9.shift = ev.shift;
+    rt.w9.ctrl = ev.ctrl;
 }
 
 /// Whether the pointer, moving across the menu `rec`, is heading for the

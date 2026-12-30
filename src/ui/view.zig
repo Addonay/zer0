@@ -719,6 +719,7 @@ pub fn View(comptime Action: type) type {
         pub const progressRing = W.progressRing;
         pub const rangeSlider = W.rangeSlider;
         pub const tabBar = W.tabBar;
+        pub const listItem = W.listItem;
         pub const sheet = W.sheet;
         pub const focusFirst = W.focusFirst;
 

@@ -665,3 +665,175 @@ test "W9 a combobox ticks the chosen option and marks another for Enter" {
     try expectEqual(@as(?usize, 2), h.app().chosen);
     try expectEqual(@as(u64, 0), (try h.accessOf(.city)).active_descendant);
 }
+
+// ---- choosing several rows ----
+
+const Files = struct {
+    pub const Action = union(enum) { pick: ui.widgets.SelectEvent, open: usize, width: ui.widgets.ColumnWidth };
+    sel: ui.widgets.Selection = .{},
+    opened: ?usize = null,
+    widths: usize = 0,
+    dirty: bool = false,
+
+    const names = [_][]const u8{ "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta" };
+    const columns = [_]ui.widgets.Column{ .{ .title = "Name", .min_width = 60, .max_width = 300, .width = .{ .px = 120 } }, .{ .title = "Size" } };
+
+    pub fn consumeNeedsRebuild(self: *Files) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Files {
+        return .{};
+    }
+
+    pub fn deinit(self: *Files) void {
+        self.sel.deinit(a);
+    }
+
+    fn row(self: *Files, v: *View(Action), i: usize) anyerror!void {
+        var r = try v.tableRow(i, .{ .columns = &columns, .index = i, .striped = true, .selected = self.sel.contains(i), .select = .to(.pick) });
+        try r.text(names[i]);
+        try r.text("1 KB");
+    }
+
+    pub fn view(self: *Files, v: *View(Action)) !void {
+        var root = try v.row(.root, .{ .padding = .all(8), .gap = 8, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } });
+        var l = try root.list(.files, .{ .multi_select = true, .container = .{ .width = .{ .px = 200 } } });
+        for (names, 0..) |n, i| try l.listItem(i, .{ .label = n, .index = i, .selected = self.sel.contains(i), .select = .to(.pick), .activate = .{ .open = i } });
+        var side = try root.column(.side, .{ .flex_grow = 1, .height = .{ .percent = 1 } });
+        try side.table(.grid, .{ .columns = &columns, .count = names.len, .multi_select = true, .column_resize = .to(.width) }, self, row);
+    }
+
+    pub fn onAction(self: *Files, act: Action) !void {
+        self.dirty = true;
+        switch (act) {
+            .pick => |p| try self.sel.apply(a, p, names.len),
+            .open => |i| self.opened = i,
+            .width => self.widths += 1,
+        }
+    }
+};
+
+fn chosen(h: anytype) [7]bool {
+    var out: [7]bool = undefined;
+    for (&out, 0..) |*o, i| o.* = h.app().sel.contains(i);
+    return out;
+}
+
+test "W9 a list chooses rows with clicks, Ctrl and Shift" {
+    var h = try testing.Harness(Files).init(a, io, .init(800, 400));
+    defer h.deinit();
+    try h.click(.{ .files, 1 });
+    try expectEqual([7]bool{ false, true, false, false, false, false, false }, chosen(&h));
+    try h.clickWith(.{ .files, 3 }, 0, .{ .ctrl = true });
+    try expectEqual([7]bool{ false, true, false, true, false, false, false }, chosen(&h));
+    try h.clickWith(.{ .files, 5 }, 0, .{ .shift = true });
+    try expectEqual([7]bool{ false, false, false, true, true, true, false }, chosen(&h));
+    try expect((try h.accessOf(.{ .files, 4 })).states.selected);
+    try expectEqual(@as(?usize, 5), h.app().opened);
+}
+
+test "W9 the keys choose rows: arrows, Shift, Ctrl, Space and Ctrl+A" {
+    var h = try testing.Harness(Files).init(a, io, .init(800, 400));
+    defer h.deinit();
+    try h.click(.{ .files, 0 });
+    try h.key(.arrow_down, .{});
+    try expectEqual([7]bool{ false, true, false, false, false, false, false }, chosen(&h));
+    try h.key(.arrow_down, .{ .shift = true });
+    try h.key(.arrow_down, .{ .shift = true });
+    try expectEqual([7]bool{ false, true, true, true, false, false, false }, chosen(&h));
+    // Ctrl moves without choosing; Ctrl+Space adds.
+    try h.key(.arrow_down, .{ .ctrl = true });
+    try h.key(.arrow_down, .{ .ctrl = true });
+    try h.expectFocused(.{ .files, 5 });
+    try expectEqual([7]bool{ false, true, true, true, false, false, false }, chosen(&h));
+    try h.key(.space, .{ .ctrl = true });
+    try expectEqual([7]bool{ false, true, true, true, false, true, false }, chosen(&h));
+    try h.key(.key_a, .{ .ctrl = true });
+    try expectEqual([7]bool{ true, true, true, true, true, true, true }, chosen(&h));
+    try h.key(.arrow_up, .{});
+    try expectEqual([7]bool{ false, false, false, false, true, false, false }, chosen(&h));
+}
+
+test "W9 table rows choose with Ctrl and Shift, and stripes are their own colour" {
+    var h = try testing.Harness(Files).init(a, io, .init(800, 400));
+    defer h.deinit();
+    try h.click(.{ .grid, .rows, 2 });
+    try h.clickWith(.{ .grid, .rows, 4 }, 0, .{ .shift = true });
+    try expectEqual([7]bool{ false, false, true, true, true, false, false }, chosen(&h));
+    try h.key(.arrow_down, .{ .shift = true });
+    try expectEqual([7]bool{ false, false, true, true, true, true, false }, chosen(&h));
+    const odd = try h.find(.{ .grid, .rows, 1 });
+    const bg = h.rt.host.tree.propOf(odd, .background_color).?;
+    try expectEqual(@as(u32, @backingInt(ui.ThemeColor.stripe)), @as(u32, @intCast(bg.token)));
+}
+
+test "W9 a table column's edge drags to a new width, kept within its limits, rows following" {
+    var h = try testing.Harness(Files).init(a, io, .init(800, 400));
+    defer h.deinit();
+    try expectEqual(@as(f32, 120), (try h.rectOf(.{ .grid, .header, 0 })).size.width);
+    const edge = try h.rectOf(.{ .grid, .header, 0, .edge });
+    const from = @import("../core/root.zig").geometry.Point.init(edge.origin.x + 3, edge.origin.y + 10);
+    try h.drag(from, @import("../core/root.zig").geometry.Point.init(from.x + 60, from.y));
+    try expectEqual(@as(f32, 180), (try h.rectOf(.{ .grid, .header, 0 })).size.width);
+    try expectEqual(@as(f32, 180), (try h.rectOf(.{ .grid, .rows, 0, .cells, 0 })).size.width);
+    try expect(h.app().widths > 0);
+    const moved = try h.rectOf(.{ .grid, .header, 0, .edge });
+    const again = @import("../core/root.zig").geometry.Point.init(moved.origin.x + 3, moved.origin.y + 10);
+    try h.drag(again, @import("../core/root.zig").geometry.Point.init(again.x + 900, again.y));
+    try expectEqual(@as(f32, 300), (try h.rectOf(.{ .grid, .header, 0 })).size.width);
+    // The keyboard reaches the edge too.
+    h.handle().focus(.edge);
+    try h.frame();
+    try h.key(.arrow_left, .{});
+    try expectEqual(@as(f32, 284), (try h.rectOf(.{ .grid, .header, 0 })).size.width);
+    try expectEqual(@as(f32, 284), (try h.rectOf(.{ .grid, .rows, 3, .cells, 0 })).size.width);
+}
+
+const Folders = struct {
+    pub const Action = union(enum) { pick: ui.widgets.SelectEvent };
+    sel: ui.widgets.Selection = .{},
+    dirty: bool = false,
+
+    pub fn consumeNeedsRebuild(self: *Folders) bool {
+        defer self.dirty = false;
+        return self.dirty;
+    }
+
+    pub fn init(_: *reactive.Graph) !Folders {
+        return .{};
+    }
+
+    pub fn deinit(self: *Folders) void {
+        self.sel.deinit(a);
+    }
+
+    pub fn view(self: *Folders, v: *View(Action)) !void {
+        var t = try v.tree(.tree, .{ .multi_select = true });
+        if (try t.treeItem(.src, .{ .label = "src", .expandable = true, .initially_open = true, .index = 0, .selected = self.sel.contains(0), .select = .to(.pick) })) |u| {
+            var under = u;
+            _ = try under.treeItem(.ui, .{ .label = "ui", .index = 1, .selected = self.sel.contains(1), .select = .to(.pick) });
+            _ = try under.treeItem(.app, .{ .label = "app", .index = 2, .selected = self.sel.contains(2), .select = .to(.pick) });
+        }
+        _ = try t.treeItem(.docs, .{ .label = "docs", .index = 3, .selected = self.sel.contains(3), .select = .to(.pick) });
+    }
+
+    pub fn onAction(self: *Folders, act: Action) !void {
+        self.dirty = true;
+        try self.sel.apply(a, act.pick, 4);
+    }
+};
+
+test "W9 tree items choose with the keys and Shift, and Right still opens" {
+    var h = try testing.Harness(Folders).init(a, io, .init(400, 300));
+    defer h.deinit();
+    try h.click(.src);
+    try expect(h.app().sel.contains(0));
+    try h.key(.arrow_down, .{});
+    try h.key(.arrow_down, .{ .shift = true });
+    try expect(!h.app().sel.contains(0) and h.app().sel.contains(1) and h.app().sel.contains(2));
+    try h.clickWith(.docs, 0, .{ .ctrl = true });
+    try expectEqual(@as(usize, 3), h.app().sel.count());
+    try expect((try h.accessOf(.docs)).states.selected);
+}

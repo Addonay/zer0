@@ -2000,7 +2000,7 @@ pub fn UiRuntime(comptime App: type) type {
             const prev_focus = self.host.focus.current();
             if (ev.kind == .down) self.keyboard_focus_visible = false;
             self.last_input_key = false;
-            widgets_mod.pointerMoved(self, ev.position);
+            widgets_mod.pointerEvent(self, ev);
             self.pointer = ev.position;
             if (ev.kind == .down or ev.kind == .wheel) widgets_mod.hideTip(self);
             if (self.displayed_snap == null) return;
@@ -2272,6 +2272,7 @@ pub fn UiRuntime(comptime App: type) type {
 
         pub fn handleKey(self: *Self, ev: ui.input_router.KeyEvent) !void {
             if (ev.down) {
+                widgets_mod.keyEvent(self, ev);
                 self.last_input_key = true;
                 if (self.tip.visible) {
                     widgets_mod.hideTip(self);
@@ -2413,7 +2414,7 @@ pub fn UiRuntime(comptime App: type) type {
                     if (self.moveTabBarFocus(focused, ev.code)) return;
                 }
             }
-            if (try widgets_mod.navKey(self, focused, ev.code)) {
+            if (try widgets_mod.navKeyWith(self, focused, ev)) {
                 try widgets_mod.focusTip(self);
                 return;
             }

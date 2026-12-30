@@ -120,7 +120,27 @@ pub const MenuOptions = struct {
 pub const ListOptions = struct {
     container: view.ContainerOptions = .{ .gap = 2 },
     accessible_name: []const u8 = "",
+    /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
+    multi_select: bool = false,
 };
+
+pub fn ListItemOptions(comptime Action: type) type {
+    return struct {
+        label: []const u8,
+        /// Smaller text after the label, such as a size or a date.
+        detail: []const u8 = "",
+        glyph: ?widget.Glyph = null,
+        /// Its place in the list, which `select` sends.
+        index: usize = 0,
+        selected: bool = false,
+        enabled: bool = true,
+        /// The row was chosen. Ctrl and Shift say how, see `Selection`.
+        select: ?Handler(Action, SelectEvent) = null,
+        /// Enter, or a click.
+        activate: ?Action = null,
+        secondary_activate: ?Action = null,
+    };
+}
 
 pub fn MenuItemOptions(comptime Action: type) type {
     return struct {
@@ -278,15 +298,24 @@ pub fn TreeItemOptions(comptime Action: type) type {
         enabled: bool = true,
         /// Clicked, or Enter pressed. Without one a click opens and closes it.
         activate: ?Action = null,
+        /// Its place among the items shown, which `select` sends.
+        index: usize = 0,
+        /// The item was chosen. Ctrl and Shift say how, see `Selection`.
+        select: ?Handler(Action, SelectEvent) = null,
     };
 }
 
 pub const Column = struct {
     title: []const u8,
-    /// Logical pixels, or a share of what the fixed ones leave.
+    /// Logical pixels, or a share of what the fixed ones leave. A column the
+    /// user resized keeps the width they gave it.
     width: union(enum) { px: f32, share: f32 } = .{ .share = 1 },
     alignment: enum { start, center, end } = .start,
     sortable: bool = false,
+    /// Its right edge can be dragged.
+    resizable: bool = true,
+    min_width: f32 = 40,
+    max_width: f32 = 2000,
 };
 
 pub const Sort = struct { column: usize, descending: bool = false };
@@ -299,6 +328,11 @@ pub fn TableOptions(comptime Action: type) type {
         sort: ?Sort = null,
         /// A sortable header was pressed. Sends the column.
         sort_change: ?Handler(Action, usize) = null,
+        /// A column's edge was dragged. The table keeps the width itself;
+        /// this is for apps that save it.
+        column_resize: ?Handler(Action, ColumnWidth) = null,
+        /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
+        multi_select: bool = false,
         accessible_name: []const u8 = "",
         container: view.ContainerOptions = .{ .flex_grow = 1 },
     };
@@ -315,6 +349,8 @@ pub fn TableRowOptions(comptime Action: type) type {
         accessible_name: []const u8 = "",
         activate: ?Action = null,
         secondary_activate: ?Action = null,
+        /// The row was chosen. Ctrl and Shift say how, see `Selection`.
+        select: ?Handler(Action, SelectEvent) = null,
     };
 }
 
@@ -509,9 +545,85 @@ pub fn StepperOptions(comptime Action: type) type {
 /// Two ends of a range, as a range slider sends them.
 pub const Range = extern struct { low: f32, high: f32 };
 
+/// How a click or key changes which rows are chosen.
+pub const SelectMode = enum(u8) {
+    /// Only this row: a plain click, or the arrow keys.
+    replace,
+    /// This row in or out, the others kept: Ctrl and a click, or Ctrl+Space.
+    toggle,
+    /// Every row from the last one chosen plainly to this one: Shift.
+    extend,
+    /// Every row: Ctrl+A.
+    all,
+};
+
+/// A row of a list, tree or table was chosen, as `select` sends it.
+pub const SelectEvent = extern struct {
+    index: u32,
+    mode: SelectMode,
+};
+
+/// A table column's new width, as `column_resize` sends it.
+pub const ColumnWidth = extern struct { column: u32, width: f32 };
+
 /// The value structs widgets send inside actions. Hot reload carries them
 /// across as bytes, so they hold no pointers.
-pub const struct_payloads = .{Range};
+pub const struct_payloads = .{ Range, SelectEvent, ColumnWidth };
+
+/// Which rows of a list, tree or table are chosen, kept by the app and fed
+/// the `SelectEvent`s its rows send. Rows are counted from 0.
+pub const Selection = struct {
+    rows: std.DynamicBitSetUnmanaged = .{},
+    /// Where Shift ranges start from: the row chosen last without Shift.
+    anchor: ?usize = null,
+
+    pub fn deinit(self: *Selection, allocator: std.mem.Allocator) void {
+        self.rows.deinit(allocator);
+        self.* = undefined;
+    }
+
+    pub fn contains(self: *const Selection, row: usize) bool {
+        return row < self.rows.bit_length and self.rows.isSet(row);
+    }
+
+    pub fn count(self: *const Selection) usize {
+        return self.rows.count();
+    }
+
+    /// The chosen rows in order.
+    pub fn iterator(self: *const Selection) std.DynamicBitSetUnmanaged.Iterator(.{}) {
+        return self.rows.iterator(.{});
+    }
+
+    pub fn clear(self: *Selection) void {
+        self.rows.unsetAll();
+        self.anchor = null;
+    }
+
+    /// Apply what a row sent. `total` is how many rows there are now.
+    pub fn apply(self: *Selection, allocator: std.mem.Allocator, ev: SelectEvent, total: usize) !void {
+        if (self.rows.bit_length != total) try self.rows.resize(allocator, total, false);
+        if (total == 0) return self.clear();
+        const at = @min(@as(usize, ev.index), total - 1);
+        switch (ev.mode) {
+            .replace => {
+                self.rows.unsetAll();
+                self.rows.set(at);
+                self.anchor = at;
+            },
+            .toggle => {
+                self.rows.toggle(at);
+                self.anchor = at;
+            },
+            .extend => {
+                const from = @min(self.anchor orelse at, total - 1);
+                self.rows.unsetAll();
+                self.rows.setRangeValue(.{ .start = @min(from, at), .end = @max(from, at) + 1 }, true);
+            },
+            .all => self.rows.setRangeValue(.{ .start = 0, .end = total }, true),
+        }
+    }
+};
 
 pub fn RangeSliderOptions(comptime Action: type) type {
     return struct {
@@ -866,7 +978,24 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             w.setRole(.list);
             if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
             try w.arrowKeys(.vertical);
+            if (opts.multi_select) try w.addLateProp(w.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
             return w;
+        }
+
+        /// One row of a `list`: a label, maybe a glyph and a detail.
+        pub fn listItem(self: *Self, key: anytype, opts: ListItemOptions(Action)) !void {
+            const idx = try line_item(self, key, .list_item, .{ .label = opts.label, .detail = opts.detail, .glyph = opts.glyph, .enabled = opts.enabled, .selected = opts.selected });
+            nodeOf(self, idx).selected = opts.selected;
+            if (opts.activate) |act| try self.recordAction(idx, .activate, act);
+            if (opts.secondary_activate) |act| try self.recordAction(idx, .secondary_activate, act);
+            try selectable(self, idx, opts.index, opts.select);
+        }
+
+        /// A row that sends `select` when clicked or reached with the keys.
+        fn selectable(self: *Self, idx: u32, index: usize, handler: ?Handler(Action, SelectEvent)) !void {
+            const h = handler orelse return;
+            try self.recordAction(idx, .value_change, h.action);
+            try react(self, idx, .on_activate, .select, 0, @intCast(@min(index, std.math.maxInt(i32))));
         }
 
         const Face = struct {
@@ -1251,6 +1380,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }, .{ .accessible_name = opts.label, .enabled = .val(opts.enabled), .selected = .val(opts.selected), .activate = opts.activate });
             w.setRole(.tree_item);
             const idx = w.parent_index;
+            try selectable(self, idx, opts.index, opts.select);
             const target = pathOf(self, idx);
             const open = opts.expandable and try openState(self, target, opts.initially_open);
             const ink: Input(Rgba) = .theme(if (opts.enabled) .foreground else .disabled);
@@ -1275,7 +1405,9 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             return under;
         }
 
-        fn cellOptions(c: Column) view.ContainerOptions {
+        fn cellOptions(column: Column, resized: ?f32) view.ContainerOptions {
+            var c = column;
+            if (resized) |w| c.width = .{ .px = w };
             return .{
                 .width = switch (c.width) {
                     .px => |w| .{ .px = w },
@@ -1307,22 +1439,43 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
 
         /// The titles above a table's rows. `table` adds it by itself.
         pub fn tableHeader(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize)) !void {
+            return tableHeaderWith(self, key, columns, sort, change, null);
+        }
+
+        fn tableHeaderWith(self: *Self, key: anytype, columns: []const Column, sort: ?Sort, change: ?Handler(Action, usize), resized: ?Handler(Action, ColumnWidth)) !void {
             var row = try self.row(key, .{ .height = .{ .px = 34 }, .flex_shrink = 0, .background = .theme(.surface) });
             row.setRole(.table_row);
+            const in_table = tableOf(self, self.parent_index);
             for (columns, 0..) |c, i| {
                 const sorted = if (sort) |s| s.column == i else false;
                 const act = if (c.sortable) filled(change, i) else null;
-                var o = cellOptions(c);
+                var o = cellOptions(c, columnWidth(self, in_table, i));
+                o.position = .relative;
                 if (act != null) o.states = .{ .hover = .{ .background = .theme(.surface_raised) } };
-                var cell = if (act) |a| blk: {
-                    const w = try row.interactive(i, o, .{ .accessible_name = c.title, .activate = a });
-                    // The cell is a column, so the line must span it to honour the alignment.
-                    break :blk try @constCast(&w).row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true });
-                } else try row.row(i, o);
+                var head = if (act) |a| try row.interactive(i, o, .{ .accessible_name = c.title, .activate = a }) else try row.row(i, o);
+                // The cell is a column, so the line must span it to honour the alignment.
+                var cell = if (act != null) try head.row(.face, .{ .gap = 4, .align_items = .center, .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .justify_content = o.justify_content, .pointer_transparent = true }) else head;
                 const at = row.lastIndex().?;
                 nodeOf(&row, at).role = .column_header;
+                // Screen readers say which way a sorted column runs.
+                if (sorted) nodeOf(&row, at).tip_slice = if (sort.?.descending) "Sorted descending" else "Sorted ascending";
                 try cell.label(.title, c.title, .{ .font_size = 13, .weight = 600, .color = .theme(if (sorted) .foreground else .muted), .overflow = .ellipsis, .pointer_transparent = act != null });
                 if (sorted) try cell.glyph(.order, if (sort.?.descending) .arrow_down else .arrow_up, .{ .size = 12, .color = .theme(.muted) });
+                if (c.resizable and in_table != null) {
+                    // A thin grip over the column's right edge.
+                    var title_buf: [96]u8 = undefined;
+                    var grip = try head.interactive(.edge, .{
+                        .position = .absolute,
+                        .inset = .{ .right = 0, .top = 0, .bottom = 0 },
+                        .width = .{ .px = 7 },
+                        .cursor = .ew_resize,
+                        .background = .val(.transparent),
+                        .states = .{ .hover = .{ .background = .theme(.border) }, .focused = .{ .background = .theme(.accent) }, .pressed = .{ .background = .theme(.accent) } },
+                    }, .{ .accessible_name = std.fmt.bufPrint(&title_buf, "Resize {s}", .{c.title}) catch "Resize" });
+                    grip.setRole(.separator);
+                    try react(&head, grip.parent_index, .on_drag, .resize_column, columnPath(in_table.?, i), widget.packLimits(c.min_width, c.max_width));
+                    if (resized) |h| try head.recordAction(grip.parent_index, .value_change, h.action);
+                }
             }
         }
 
@@ -1331,11 +1484,14 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             view: Self,
             columns: []const Column,
             next: usize = 0,
+            /// The table it is in, for column widths.
+            table: ?widget.PathId = null,
 
             pub fn cell(r: *TableRow) !Self {
                 const i = r.next;
                 r.next += 1;
-                var w = try r.view.row(i, cellOptions(if (i < r.columns.len) r.columns[i] else .{ .title = "" }));
+                const c: Column = if (i < r.columns.len) r.columns[i] else .{ .title = "" };
+                var w = try r.view.row(i, cellOptions(c, columnWidth(&r.view, r.table, i)));
                 w.setRole(.table_cell);
                 return w;
             }
@@ -1352,10 +1508,10 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                 .height = .{ .px = opts.height },
                 .width = .{ .percent = 1 },
                 .flex_shrink = 0,
-                .background = if (opts.striped and opts.index % 2 == 1) .theme(.surface) else null,
+                .background = if (opts.striped and opts.index % 2 == 1) .theme(.stripe) else null,
                 .states = .{ .hover = .{ .background = .theme(.surface_raised) }, .selected = .{ .background = .theme(.surface_raised) } },
             };
-            var w = if (opts.activate != null or opts.secondary_activate != null) try self.interactive(key, o, .{
+            var w = if (opts.activate != null or opts.secondary_activate != null or opts.select != null) try self.interactive(key, o, .{
                 .accessible_name = if (opts.accessible_name.len > 0) opts.accessible_name else null,
                 .selected = .val(opts.selected),
                 .activate = opts.activate,
@@ -1363,10 +1519,42 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             }) else try self.row(key, o);
             nodeOf(self, w.parent_index).selected = opts.selected;
             w.setRole(.table_row);
+            try selectable(self, w.parent_index, opts.index, opts.select);
+            const actionable = opts.activate != null or opts.secondary_activate != null or opts.select != null;
             // The row lays its cells out side by side, whichever kind it is.
-            const inner = try w.row(.cells, .{ .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .pointer_transparent = opts.activate != null });
+            const inner = try w.row(.cells, .{ .height = .{ .percent = 1 }, .width = .{ .percent = 1 }, .pointer_transparent = actionable });
             self.staged.nodes.items[inner.parent_index].role = .none;
-            return .{ .view = inner, .columns = opts.columns };
+            return .{ .view = inner, .columns = opts.columns, .table = tableOf(self, self.parent_index) };
+        }
+
+        /// The path of the table a row is in, to find the widths the user
+        /// gave its columns.
+        fn tableOf(self: *const Self, from: u32) ?widget.PathId {
+            var i = from;
+            var guard: usize = 0;
+            while (i != descriptor.none_index and guard < 64) : (guard += 1) {
+                const n = self.staged.nodes.items[i];
+                if (n.role == .table) return n.path;
+                i = n.parent_index;
+            }
+            // Rows the runtime builds on their own start at the list, which
+            // `table` left a note on.
+            const store = self.staged.widgets orelse return null;
+            const note = store.map.get(widget.childPath(self.staged.base_path, table_note)) orelse return null;
+            return if (note.has_value) @bitCast(note.value) else null;
+        }
+
+        const table_note: ids.Key = .name("zer0:table");
+
+        fn columnPath(table_path: widget.PathId, column: usize) widget.PathId {
+            return widget.childPath(table_path, ids.Key.item(@as(u64, 0xc0_1000_0000) + column));
+        }
+
+        /// A column's width as the user left it, if they resized it.
+        fn columnWidth(self: *const Self, table_path: ?widget.PathId, column: usize) ?f32 {
+            const t = table_path orelse return null;
+            const s = stateOf(self, columnPath(t, column));
+            return if (s.has_value) @floatFromInt(s.value) else null;
         }
 
         /// A header and as many rows as there are, of which only those in sight
@@ -1382,8 +1570,16 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             var box = try self.column(key, opts.container);
             box.setRole(.table);
             if (opts.accessible_name.len > 0) try box.setName(opts.accessible_name);
-            try tableHeader(&box, .header, opts.columns, opts.sort, opts.sort_change);
+            if (opts.multi_select) try box.addLateProp(box.parent_index, .{ .tag = .multi_select, .value = .{ .bool_val = true } });
+            try tableHeaderWith(&box, .header, opts.columns, opts.sort, opts.sort_change, opts.column_resize);
             try box.divider(.line, .{});
+            if (box.staged.widgets) |store| {
+                // Tell the rows, built later on their own, which table they are in.
+                const list_path = widget.childPath(pathOf(&box, box.parent_index), ids.Key.name("rows"));
+                const note = try store.ptr(widget.childPath(list_path, table_note));
+                note.value = @bitCast(pathOf(&box, box.parent_index));
+                note.has_value = true;
+            }
             try box.virtualList(.rows, .{
                 .container = .{ .flex_grow = 1, .flex_shrink = 1, .flex_basis = .{ .px = 0 }, .min_height = .{ .px = 0 } },
                 .rows = .{ .uniform = .{ .count = opts.count, .height = opts.row_height } },
@@ -1960,6 +2156,43 @@ test "initials, page slots and name colours" {
     try std.testing.expect(colorForName("Ada").eql(colorForName("Ada")));
 }
 
+test "a selection follows plain, Ctrl, Shift and all choices" {
+    const al = std.testing.allocator;
+    var sel: Selection = .{};
+    defer sel.deinit(al);
+    try sel.apply(al, .{ .index = 2, .mode = .replace }, 10);
+    try std.testing.expect(sel.contains(2) and sel.count() == 1);
+    try sel.apply(al, .{ .index = 5, .mode = .toggle }, 10);
+    try std.testing.expect(sel.contains(2) and sel.contains(5) and sel.count() == 2);
+    // Shift stretches from the last row chosen without it.
+    try sel.apply(al, .{ .index = 8, .mode = .extend }, 10);
+    try std.testing.expectEqual(@as(usize, 4), sel.count());
+    try std.testing.expect(sel.contains(5) and sel.contains(8) and !sel.contains(2));
+    try sel.apply(al, .{ .index = 3, .mode = .extend }, 10);
+    try std.testing.expect(sel.contains(3) and sel.contains(5) and !sel.contains(8));
+    try sel.apply(al, .{ .index = 5, .mode = .toggle }, 10);
+    try std.testing.expect(!sel.contains(5));
+    try sel.apply(al, .{ .index = 0, .mode = .all }, 10);
+    try std.testing.expectEqual(@as(usize, 10), sel.count());
+    // Fewer rows than before: the choice shrinks with them.
+    try sel.apply(al, .{ .index = 9, .mode = .replace }, 4);
+    try std.testing.expect(sel.contains(3) and sel.count() == 1);
+    try sel.apply(al, .{ .index = 0, .mode = .replace }, 0);
+    try std.testing.expectEqual(@as(usize, 0), sel.count());
+}
+
+test "table stripes differ from the rows and the surface in both built-in themes" {
+    var reg = @import("style_tokens.zig").ThemeRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    const bt = @import("style_tokens.zig").builtin_tokens;
+    for ([_]ids.ThemeId{ try reg.publishDark(), try reg.publishLight() }) |id| {
+        const t = reg.get(id).?;
+        const stripe = t.getColor(bt.stripe).?;
+        try std.testing.expect(!stripe.eql(t.getColor(bt.surface).?));
+        try std.testing.expect(!stripe.eql(t.getColor(bt.background).?));
+    }
+}
+
 test "dates convert both ways and know their weekday" {
     const d: Date = .{ .year = 2026, .month = 12, .day = 30 };
     try std.testing.expectEqual(@as(u8, 2), d.weekday());
@@ -1988,13 +2221,15 @@ const TestAction = union(enum) {
     day: Date,
     colour: Rgba,
     span: Range,
+    choose: SelectEvent,
+    width: ColumnWidth,
     go,
     stop: u32,
     back,
 };
 
 fn testRow(_: *u8, v: *view.View(TestAction), i: usize) anyerror!void {
-    var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size", .width = .{ .px = 80 } } }, .index = i, .activate = .go });
+    var r = try v.tableRow(i, .{ .columns = &.{ .{ .title = "Name" }, .{ .title = "Size", .width = .{ .px = 80 } } }, .index = i, .striped = true, .activate = .go, .select = .to(.choose) });
     try r.text("a");
     try r.text("b");
 }
@@ -2060,7 +2295,11 @@ fn testBuild(v: *view.View(TestAction)) !void {
         .count = 3,
         .sort = .{ .column = 0 },
         .sort_change = .to(.pick),
+        .column_resize = .to(.width),
+        .multi_select = true,
     }, &ctx, testRow);
+    var items = try v.list(.items, .{ .multi_select = true });
+    try items.listItem(0, .{ .label = "One", .detail = "1 KB", .glyph = .copy, .index = 0, .selected = true, .select = .to(.choose), .activate = .go });
     try testRow(&ctx, v, 1);
     try v.calendar(.month, .{ .value = .{ .year = 2026, .month = 2, .day = 3 }, .change = .to(.day) });
     try v.datePicker(.date, .{ .calendar = .{ .change = .to(.day) } });

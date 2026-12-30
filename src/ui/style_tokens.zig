@@ -63,6 +63,9 @@ pub const builtin_tokens = struct {
     pub const input_bg: ids.StyleTokenId = 17;
     pub const track_bg: ids.StyleTokenId = 18;
     pub const text_disabled: ids.StyleTokenId = 19;
+    /// Every other row of a table: apart from both the rows and the surface
+    /// the table sits on.
+    pub const stripe: ids.StyleTokenId = 20;
 };
 
 /// Theme in effect outside any `View.theme`. Registered first by every runtime.
@@ -87,6 +90,7 @@ pub const ThemeColor = enum(ids.StyleTokenId) {
     warning = builtin_tokens.warning,
     input = builtin_tokens.input_bg,
     track = builtin_tokens.track_bg,
+    stripe = builtin_tokens.stripe,
     _,
 };
 
@@ -165,6 +169,7 @@ pub const ThemeRegistry = struct {
             .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xd97706ff) } },
             .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0x0f172aff) } },
             .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0x334155ff) } },
+            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0x162033ff) } },
             .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
         });
     }
@@ -188,6 +193,7 @@ pub const ThemeRegistry = struct {
             .{ .id = builtin_tokens.warning, .value = .{ .color = core.color.Rgba.fromHex(0xb45309ff) } },
             .{ .id = builtin_tokens.input_bg, .value = .{ .color = core.color.Rgba.fromHex(0xffffffff) } },
             .{ .id = builtin_tokens.track_bg, .value = .{ .color = core.color.Rgba.fromHex(0xcbd5e1ff) } },
+            .{ .id = builtin_tokens.stripe, .value = .{ .color = core.color.Rgba.fromHex(0xeaeff5ff) } },
             .{ .id = builtin_tokens.corner_radius, .value = .{ .length = 8.0 }, .impact = .metrics },
         });
     }

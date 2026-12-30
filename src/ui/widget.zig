@@ -107,6 +107,12 @@ pub const Intent = struct {
         thumb,
         /// A press on a range slider's track moves the nearer thumb there.
         range_track,
+        /// Choose row `arg` of a list, tree or table, with Ctrl and Shift
+        /// deciding how (`widgets.SelectEvent`).
+        select,
+        /// Drag the edge of a table column; the width goes to `target`, `arg`
+        /// holds the least and most width (`packLimits`).
+        resize_column,
     };
 
     pub fn eql(a: Intent, b: Intent) bool {
