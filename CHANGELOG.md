@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.1
+
+### Fixed
+- `.@"system-libs" = false` builds again. Zig could not fetch FreeType from its own server; cozmic
+  0.5.1 gets the same file from SourceForge.
+
 ## 0.10.0
 
 ### Changed
