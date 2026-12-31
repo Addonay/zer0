@@ -51,6 +51,7 @@ pub const StepData = struct {
     }
 };
 
+/// The mark on a toast, and how urgently it is announced.
 pub const ToastKind = enum(u8) { info, success, warning, failure };
 
 pub const Command = union(enum) {
@@ -297,15 +298,22 @@ pub fn Sender(comptime Action: type) type {
     };
 }
 
+/// The handle an app gets in `onStart`, for all that is not part of the view.
+/// Small and safe to copy. Calls are queued, from any thread, and carried out
+/// on the UI thread; text and actions are copied.
 pub fn Ui(comptime Action: type) type {
     return struct {
         core: *Core,
 
         const Self = @This();
 
+        /// A message for `toast`.
         pub const Toast = struct {
+            /// The message.
             title: []const u8,
+            /// More about it, in smaller text.
             body: []const u8 = "",
+            /// The mark beside it, and how urgently it is announced.
             kind: ToastKind = .info,
             /// A button in the toast, such as "Undo".
             button: ?struct { label: []const u8, action: Action } = null,
@@ -338,14 +346,17 @@ pub fn Ui(comptime Action: type) type {
             self.core.push(if (bytesOf(a, action)) |b| .{ .action = b } else |e| e);
         }
 
+        /// Give a widget the keyboard focus, as if it had been tabbed to.
         pub fn focus(self: Self, key: anytype) void {
             self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .focus = k } else |e| e);
         }
 
+        /// Move the focus on, as Tab does.
         pub fn focusNext(self: Self) void {
             self.core.push(.{ .focus_next = false });
         }
 
+        /// Move the focus back, as Shift+Tab does.
         pub fn focusPrevious(self: Self) void {
             self.core.push(.{ .focus_next = true });
         }
@@ -488,6 +499,7 @@ pub fn Ui(comptime Action: type) type {
             } };
         }
 
+        /// Close every toast.
         pub fn closeToasts(self: Self) void {
             self.core.push(.close_toasts);
         }
@@ -508,6 +520,7 @@ pub fn Ui(comptime Action: type) type {
             self.core.push(.{ .window = .{ .chrome = .close } });
         }
 
+        /// Change the title the desktop shows.
         pub fn setWindowTitle(self: Self, title: []const u8) void {
             self.core.push(if (self.core.allocator.dupe(u8, title)) |t| .{ .window = .{ .title = t } } else |e| e);
         }
@@ -549,10 +562,13 @@ pub fn Ui(comptime Action: type) type {
             self.core.push(if (ownKey(self.core.allocator, key)) |k| .{ .open = .{ .key = k, .open = open } } else |e| e);
         }
 
+        /// Close every menu and popover.
         pub fn closeMenus(self: Self) void {
             self.core.push(.close_menus);
         }
 
+        /// Draw another frame, for a canvas whose content changed without the
+        /// view knowing.
         pub fn repaint(self: Self) void {
             self.core.push(.repaint);
         }
@@ -597,6 +613,7 @@ pub fn Ui(comptime Action: type) type {
             return id;
         }
 
+        /// Take back a desktop notification sent with `notify`.
         pub fn closeNotification(self: Self, id: services.NotificationId) void {
             if (id != .none) self.service(.{ .close_notification = id }, null);
         }
@@ -734,6 +751,7 @@ pub fn Ui(comptime Action: type) type {
             _ = try self.spawn(work, args, done, .{});
         }
 
+        /// For `spawn`: which work it replaces and who owns it.
         pub fn SpawnOptions(comptime Result: type) type {
             return struct {
                 /// Latest wins: starting work with the same key cancels

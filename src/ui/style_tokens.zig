@@ -7,6 +7,7 @@ const core = @import("../core/root.zig");
 const ids = @import("ids.zig");
 const errors = @import("errors.zig");
 
+/// How tightly widgets pack.
 pub const Density = enum(u8) { compact, comfortable, spacious };
 
 pub const TokenValue = union(enum) {
@@ -36,6 +37,8 @@ pub const TokenImpact = enum(u8) {
     semantics,
 };
 
+/// A value of a theme, with its name: `TokenDef.color("brand",
+/// .fromHex(0x7c3aedff))`.
 pub const TokenDef = struct {
     id: ids.StyleTokenId,
     value: TokenValue,

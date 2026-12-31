@@ -183,7 +183,11 @@ pub const PipelineCache = struct {
             .vertex = .{ .code = .{ .bytecode = vert_spv }, .entry = desc_override.stages.render.vertex.entry orelse "main" },
             .fragment = .{ .code = .{ .bytecode = frag_spv }, .entry = desc_override.stages.render.fragment.entry orelse "main" },
         } };
-        const sh = try dev.createShader(desc);
+        // WebGL takes no SPIR-V.
+        const sh = if (dev.backend() == .gles)
+            try @import("shaders/glsl.zig").createShader(dev, frag_spv, desc)
+        else
+            try dev.createShader(desc);
         self.shaders.appendAssumeCapacity(sh);
         self.spirv_bytes_compiled += vert_spv.len + frag_spv.len;
         return sh;

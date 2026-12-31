@@ -5,6 +5,7 @@ const std = @import("std");
 const ids = @import("ids.zig");
 const graph_mod = @import("graph.zig");
 
+/// Reads values and remembers which, so that what is computing follows them.
 pub const Reads = struct {
     graph: *graph_mod.Graph,
     collector: *graph_mod.ReadCollector,
@@ -65,6 +66,7 @@ pub const Reads = struct {
         return ptr.*;
     }
 
+    /// How many different values were read so far.
     pub fn recordedCount(self: *const Reads) usize {
         return self.collector.items().len;
     }

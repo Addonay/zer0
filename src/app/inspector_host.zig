@@ -97,7 +97,7 @@ pub const Inspector = struct {
     }
 
     pub fn noteRebuild(self: *Inspector, reason: RebuildReason, anchor: MountId, frame: u64) void {
-        self.rebuilds[self.rebuild_total % self.rebuilds.len] = .{ .reason = reason, .anchor = anchor, .frame = frame };
+        self.rebuilds[@intCast(self.rebuild_total % self.rebuilds.len)] = .{ .reason = reason, .anchor = anchor, .frame = frame };
         self.rebuild_total += 1;
     }
 
@@ -106,7 +106,7 @@ pub const Inspector = struct {
         const n = @min(self.rebuild_total, self.rebuilds.len);
         var k: u64 = 0;
         while (k < n) : (k += 1) {
-            const r = self.rebuilds[(self.rebuild_total - 1 - k) % self.rebuilds.len];
+            const r = self.rebuilds[@intCast((self.rebuild_total - 1 - k) % self.rebuilds.len)];
             if (anchor) |a| {
                 if (r.anchor.eql(a)) return r;
             } else return r;

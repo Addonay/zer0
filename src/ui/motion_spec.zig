@@ -47,17 +47,20 @@ pub const Curve = union(enum) {
     /// that keeps the current velocity, then lands at the new target.
     tween: Tween,
 
+    /// A spring: how fast it answers and how much it bounces.
     pub const Spring = struct {
         response_ms: f32 = 350,
         /// -1 < bounce < 1. Zero is critically damped.
         bounce: f32 = 0,
     };
 
+    /// A fixed time and an easing.
     pub const Tween = struct {
         duration_ms: f32 = 200,
         ease: Ease = .out_cubic,
     };
 
+    /// A spring that suits most things.
     pub const default: Curve = .{ .spring = .{} };
     pub const snappy: Curve = .{ .spring = .{ .response_ms = 220 } };
     pub const gentle: Curve = .{ .spring = .{ .response_ms = 550 } };
@@ -89,7 +92,9 @@ pub fn easeFrom(raw: f32) Ease {
 /// Which visual properties follow their new value with a curve instead of
 /// jumping. Colours cover background, text and border.
 pub const Animate = struct {
+    /// How values travel to their new place.
     curve: Curve = .default,
+    /// Which properties follow. The rest change at once.
     opacity: bool = true,
     translate: bool = true,
     scale: bool = true,
@@ -121,11 +126,15 @@ pub const Animate = struct {
 /// Where a node goes when it is removed or hidden. Its last picture keeps
 /// being drawn, moving and fading, until the time is up; it takes no input.
 pub const Exit = struct {
+    /// Where it ends: how much is still seen, how far it moved, and its
+    /// scale.
     opacity: f32 = 0,
     x: f32 = 0,
     y: f32 = 0,
     scale: f32 = 1,
+    /// How long it takes.
     duration_ms: f32 = 140,
+    /// Wait this long before moving. See `staggered`.
     delay_ms: f32 = 0,
     /// Between each pose and the next, when there are `frames`.
     ease: Ease = .in_cubic,
@@ -194,6 +203,7 @@ pub fn poseAt(from: [4]f32, to: [4]f32, frames: []const Pose, ease: Ease, u: f32
 
 pub const StaggerOrigin = enum(u8) { start, end, center };
 
+/// How a group follows one another, for `stagger`.
 pub const Stagger = struct {
     step_ms: f32 = 45,
     /// Caps the delay of the last item, so long lists do not wait long.
@@ -268,6 +278,7 @@ pub const Keyframe = struct {
     ease: Ease = .linear,
 };
 
+/// Which way something can be dragged.
 pub const DragAxis = enum(u8) { x, y, both };
 
 /// The node follows the pointer while it is dragged, and on release flies to
@@ -275,6 +286,7 @@ pub const DragAxis = enum(u8) { x, y, both };
 /// hears where it came to rest through `InteractiveActions.drag_settled`, and
 /// every move through `onDragEvent`, with the release velocity.
 pub const Drag = struct {
+    /// Which way it can be dragged.
     axis: DragAxis = .y,
     /// Limits of the offset. Past them the node moves less and less (a
     /// rubber band), then springs back on release.
@@ -283,6 +295,7 @@ pub const Drag = struct {
     /// Limits for the cross axis when `axis` is `.both`.
     cross_min: ?f32 = null,
     cross_max: ?f32 = null,
+    /// How far past a limit it can be pulled, in pixels.
     rubber_band: f32 = 80,
     /// Offsets along the axis the node may come to rest at, at most eight.
     /// Empty: it rests wherever it is let go, within its limits. Arrow keys
@@ -290,6 +303,7 @@ pub const Drag = struct {
     stops: []const f32 = &.{},
     /// The stop it rests at. Changing it moves the node there.
     stop: ?u8 = null,
+    /// How it travels to where it comes to rest.
     curve: Curve = .{ .spring = .{ .response_ms = 380, .bounce = 0.08 } },
     /// How quickly a fling slows down, per second, when choosing a stop.
     decay_per_s: f32 = 5.5,
@@ -297,16 +311,24 @@ pub const Drag = struct {
     pub const max_stops = 8;
 };
 
+/// What a loop moves.
 pub const LoopChannel = enum(u8) { opacity, translate_x, translate_y, scale, rotation };
+/// The shape of a loop.
 pub const Wave = enum(u8) { saw, triangle, sine };
 
 /// A value that keeps moving between `from` and `to` while the node is shown,
 /// on a clock that stops while the window is hidden and under reduced motion.
 pub const Loop = struct {
+    /// What moves.
     channel: LoopChannel = .rotation,
+    /// The two ends of the movement. Pixels, radians or a factor, as the
+    /// channel has it.
     from: f32 = 0,
     to: f32 = std.math.tau,
+    /// How long one round takes.
     period_ms: f32 = 1000,
+    /// Jump back to the start (`saw`), or go there and back (`triangle`, or
+    /// softer, `sine`).
     wave: Wave = .saw,
     /// Where in the cycle it starts, 0 to 1; staggers loops of siblings.
     offset: f32 = 0,
@@ -361,6 +383,7 @@ pub const ScrollLink = struct {
     }
 };
 
+/// Where scrolling comes to rest.
 pub const ScrollSnap = union(enum) {
     none,
     /// Rest on multiples of this many points.
@@ -372,11 +395,15 @@ pub const ScrollSnap = union(enum) {
 /// Touchpad and touch scrolling with momentum, a rubber band past the ends
 /// and resting points. A wheel with notches is not affected.
 pub const ScrollMotion = struct {
+    /// Keep going after a flick.
     momentum: bool = true,
     /// How fast a fling slows down, per second.
     friction: f32 = 4.5,
+    /// Pull past the ends, and spring back.
     overscroll: bool = true,
+    /// How far past an end it can be pulled, in pixels.
     rubber_band: f32 = 120,
+    /// Where scrolling comes to rest.
     snap: ScrollSnap = .none,
 };
 
@@ -388,17 +415,25 @@ pub const Particles = struct {
     rate: f32 = 30,
     /// Dots emitted once, when the node first shows.
     burst: u16 = 0,
+    /// The most dots at one time.
     max: u16 = 128,
+    /// The same seed gives the same dots.
     seed: u32 = 1,
+    /// How long a dot lives, between these two.
     lifetime_ms: [2]f32 = .{ 400, 1000 },
+    /// Pixels per second at the start, between these two.
     speed: [2]f32 = .{ 40, 140 },
     /// Direction in degrees, 0 is to the right, 90 is down.
     angle_deg: [2]f32 = .{ 0, 360 },
+    /// Pull downwards, in pixels per second squared. Negative rises.
     gravity: f32 = 200,
+    /// How fast dots slow down. 0 keeps their speed.
     drag: f32 = 0.5,
     /// Where dots start, as a fraction of the node's box.
     origin: [2]f32 = .{ 0.5, 0.5 },
+    /// Diameter at the start and at the end of a dot's life.
     size: [2]f32 = .{ 6, 1 },
+    /// Colour at the start and at the end of a dot's life.
     color_start: core.color.Rgba = core.color.Rgba.white,
     color_end: core.color.Rgba = core.color.Rgba.transparent,
 };

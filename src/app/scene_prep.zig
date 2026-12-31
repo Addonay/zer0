@@ -85,6 +85,8 @@ pub const ThemePalette = struct {
     secondary_press: LinearPremul = Palette.secondary_press,
 
     selected_bg: LinearPremul = Palette.selected_bg,
+    /// How dark `shadow_radius` is. Light surfaces need much less.
+    shadow_alpha: f32 = 0.4,
     selected_border: LinearPremul = Palette.selected_border,
 
     quiet_bg: LinearPremul = Palette.quiet_bg,
@@ -170,12 +172,20 @@ pub const ThemePalette = struct {
         p.secondary_press = p.surface;
         p.input_border = p.subtle_border;
         if (is_light) {
+            p.shadow_alpha = 0.16;
             p.selected_bg = LinearPremul.fromSrgbHex(0x2563eb, 0.16);
             p.selected_border = p.primary_bg;
             p.disabled_bg = LinearPremul.fromSrgbHex(0xe2e8f0, 0.7);
             p.disabled_border = LinearPremul.fromSrgbHex(0xcbd5e1, 0.9);
             p.scrollbar_track = LinearPremul.fromSrgbHex(0xe2e8f0, 0.75);
             p.scrollbar_thumb = LinearPremul.fromSrgbHex(0x94a3b8, 0.9);
+        } else if (!std.meta.eql(p.surface_raised, Palette.secondary_bg)) {
+            // An app's own dark surfaces: what has no token follows them.
+            p.secondary_hover = mix(p.surface_raised, p.text_primary, 0.12);
+            p.disabled_bg = p.surface.scaleAlpha(0.55);
+            p.disabled_border = p.surface_raised.scaleAlpha(0.7);
+            p.scrollbar_track = p.surface.scaleAlpha(0.7);
+            p.scrollbar_thumb = p.text_muted.scaleAlpha(0.6);
         }
         return p;
     }
@@ -1620,7 +1630,7 @@ fn emitTreeWithTheme(
             .local_bounds = local_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(local_rect).expand(scene.geometry.InkBounds.blurHaloPx(shadow_sigma, snap.scale_factor)),
             .radii = radii,
-            .color = .{ .r = 0, .g = 0, .b = 0, .a = 0.4 },
+            .color = .{ .r = 0, .g = 0, .b = 0, .a = palette.shadow_alpha },
             .blur_sigma = shadow_sigma,
             .mount = mount,
         });

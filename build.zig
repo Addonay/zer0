@@ -5,7 +5,6 @@ pub fn build(b: *std.Build) !void {
     @setEvalBranchQuota(10_000);
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const params = .{ .target = target, .optimize = optimize };
     const wuffs = b.addModule("wuffs", .{
         .root_source_file = b.path("src/images/root.zig"),
         .target = target,
@@ -17,66 +16,28 @@ pub fn build(b: *std.Build) !void {
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
     const gpu_debug = b.option(bool, "gpu-debug", "GPU validation");
     const hmr_enabled = b.option(bool, "hmr", "Enable Hot Module Reload (HMR) with sculpted error overlay for run steps (default: false)") orelse false;
-    const opts = b.addOptions();
-    opts.addOption(?bool, "debug", gpu_debug);
-    opts.addOption(bool, "validate_non_fatal", false);
-    opts.addOption(bool, "bundled_fonts", !system_fonts);
-    const gpu_dep = if (gpu_debug) |gd|
-        b.dependency("gpu", .{ .target = target, .optimize = optimize, .@"gpu-debug" = gd })
-    else
-        b.dependency("gpu", .{ .target = target, .optimize = optimize });
     const lib = b.addModule("zer0", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{
-            .{ .name = "gpu", .module = gpu_dep.module("gpu") },
-            .{ .name = "wuffs", .module = wuffs },
-            .{ .name = "zafi", .module = b.dependency("zafi", params).module("zafi") },
-            .{ .name = "cozmic", .module = b.dependency("cozmic", .{ .target = target, .optimize = optimize, .@"system-libs" = system_fonts }).module("cozmic") },
-        },
     });
-    lib.addOptions("build_options", opts);
+    const gpu_module = addLibraryImports(b, lib, .{
+        .target = target,
+        .optimize = optimize,
+        .wuffs = wuffs,
+        .system_fonts = system_fonts,
+        .gpu_debug = gpu_debug,
+    });
 
     // zer0 does not re-export its dependencies. Custom hosts drive windows with
     // `zer0.os` and import the GPU module from the package (`zer0_dep.module("gpu")`).
-    try b.modules.put(b.graph.arena, "gpu", gpu_dep.module("gpu"));
+    try b.modules.put(b.graph.arena, "gpu", gpu_module);
     const host_imports: []const std.Build.Module.Import = &.{
         .{ .name = "zer0", .module = lib },
-        .{ .name = "gpu", .module = gpu_dep.module("gpu") },
+        .{ .name = "gpu", .module = gpu_module },
     };
 
-    // Compile all retained UI and standalone shaders natively from Zig to SPIR-V
-    // via `gpu.addZigShaderImport` (zero GLSL, zero precompiled .spv blobs, zero
-    // runtime SPIR-V assembly).
-    const zer0_shader_specs = [_]struct { import_name: []const u8, file: []const u8, stage: []const u8 }{
-        .{ .import_name = "spv_ui_quad_vert", .file = "src/renderer/shaders/ui.zig", .stage = "ui_quad_vert" },
-        .{ .import_name = "spv_ui_solid_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_solid_frag" },
-        .{ .import_name = "spv_ui_gradient_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_gradient_frag" },
-        .{ .import_name = "spv_ui_shape_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_shape_frag" },
-        .{ .import_name = "spv_ui_textured_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_textured_frag" },
-        .{ .import_name = "spv_ui_glyph_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_glyph_frag" },
-        .{ .import_name = "spv_ui_blur_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_blur_frag" },
-        .{ .import_name = "spv_ui_downsample_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_downsample_frag" },
-        .{ .import_name = "spv_ui_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_foil_frag" },
-        .{ .import_name = "spv_ui_material_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_material_foil_frag" },
-        .{ .import_name = "spv_fullscreen_vert", .file = "src/renderer/shaders/standalone.zig", .stage = "fullscreen_vert" },
-        .{ .import_name = "spv_card_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "card_frag" },
-        .{ .import_name = "spv_solid_color_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "solid_color_frag" },
-        .{ .import_name = "spv_rounded_rect_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "rounded_rect_frag" },
-        .{ .import_name = "spv_textured_quad_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "textured_quad_frag" },
-        .{ .import_name = "spv_blur_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "blur_frag" },
-        .{ .import_name = "spv_foil_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "foil_frag" },
-    };
-    for (zer0_shader_specs) |s| {
-        gpu_build.addZigShaderImport(b, lib, s.import_name, .{
-            .name = b.fmt("zer0-{s}", .{s.stage}),
-            .root_source_file = b.path(s.file),
-            .optimize = optimize,
-            .stage = s.stage,
-        });
-    }
     const spv_target = b.resolveTargetQuery(.{
         .cpu_arch = .spirv32,
         .os_tag = .vulkan,
@@ -242,7 +203,7 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("src/probes/os_probe.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{ .{ .name = "zer0", .module = lib }, .{ .name = "gpu", .module = gpu_dep.module("gpu") } },
+            .imports = &.{ .{ .name = "zer0", .module = lib }, .{ .name = "gpu", .module = gpu_module } },
         }),
     });
     b.installArtifact(os_probe_exe);
@@ -433,6 +394,9 @@ pub fn build(b: *std.Build) !void {
     b.step("bench-widgets", "Time the widgets page's frames by phase").dependOn(&b.addRunArtifact(widgets_bench).step);
     check.dependOn(&widgets_bench.step);
 
+    // The documentation, for work on zer0 itself: it is not part of the package.
+    if (b.dep_prefix.len == 0) check.dependOn(@import("docs/build.zig").addSteps(b, target, optimize, lib));
+
     // ---- Hot Module Reload (HMR) guest SDK, reusable dev host, live dev steps, and .so regression suite ----
     const guest_sdk = b.addModule("zer0_guest", .{
         .root_source_file = b.path("src/guest_root.zig"),
@@ -507,6 +471,74 @@ pub fn build(b: *std.Build) !void {
     check.dependOn(&hmr_fix_v3.step);
     check.dependOn(&hmr_fix_v4.step);
     check.dependOn(&hmr_fix_v5.step);
+}
+
+pub const LibraryOptions = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    wuffs: *std.Build.Module,
+    /// Load FreeType and HarfBuzz from the system instead of building them.
+    system_fonts: bool,
+    gpu_debug: ?bool = null,
+};
+
+/// Give `lib` (`src/root.zig`) what it imports: its packages, its options and
+/// its shaders. Returns the `gpu` module it uses.
+pub fn addLibraryImports(b: *std.Build, lib: *std.Build.Module, options: LibraryOptions) *std.Build.Module {
+    const target = options.target;
+    const optimize = options.optimize;
+    const opts = b.addOptions();
+    opts.addOption(?bool, "debug", options.gpu_debug);
+    opts.addOption(bool, "validate_non_fatal", false);
+    opts.addOption(bool, "bundled_fonts", !options.system_fonts);
+    const gpu_dep = if (options.gpu_debug) |gd|
+        b.dependency("gpu", .{ .target = target, .optimize = optimize, .@"gpu-debug" = gd })
+    else
+        b.dependency("gpu", .{ .target = target, .optimize = optimize });
+    const gpu_module = gpu_dep.module("gpu");
+    lib.addImport("gpu", gpu_module);
+    lib.addImport("wuffs", options.wuffs);
+    lib.addImport("zafi", b.dependency("zafi", .{ .target = target, .optimize = optimize }).module("zafi"));
+    // Bitmap emoji need libpng, which needs setjmp, which WebAssembly lacks.
+    lib.addImport("cozmic", b.dependency("cozmic", .{
+        .target = target,
+        .optimize = optimize,
+        .@"system-libs" = options.system_fonts,
+        .@"color-bitmaps" = !target.result.cpu.arch.isWasm(),
+    }).module("cozmic"));
+    lib.addOptions("build_options", opts);
+
+    // Compile all retained UI and standalone shaders natively from Zig to SPIR-V
+    // via `gpu.addZigShaderImport` (zero GLSL, zero precompiled .spv blobs, zero
+    // runtime SPIR-V assembly).
+    const zer0_shader_specs = [_]struct { import_name: []const u8, file: []const u8, stage: []const u8 }{
+        .{ .import_name = "spv_ui_quad_vert", .file = "src/renderer/shaders/ui.zig", .stage = "ui_quad_vert" },
+        .{ .import_name = "spv_ui_solid_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_solid_frag" },
+        .{ .import_name = "spv_ui_gradient_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_gradient_frag" },
+        .{ .import_name = "spv_ui_shape_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_shape_frag" },
+        .{ .import_name = "spv_ui_textured_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_textured_frag" },
+        .{ .import_name = "spv_ui_glyph_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_glyph_frag" },
+        .{ .import_name = "spv_ui_blur_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_blur_frag" },
+        .{ .import_name = "spv_ui_downsample_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_downsample_frag" },
+        .{ .import_name = "spv_ui_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_foil_frag" },
+        .{ .import_name = "spv_ui_material_foil_frag", .file = "src/renderer/shaders/ui.zig", .stage = "ui_material_foil_frag" },
+        .{ .import_name = "spv_fullscreen_vert", .file = "src/renderer/shaders/standalone.zig", .stage = "fullscreen_vert" },
+        .{ .import_name = "spv_card_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "card_frag" },
+        .{ .import_name = "spv_solid_color_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "solid_color_frag" },
+        .{ .import_name = "spv_rounded_rect_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "rounded_rect_frag" },
+        .{ .import_name = "spv_textured_quad_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "textured_quad_frag" },
+        .{ .import_name = "spv_blur_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "blur_frag" },
+        .{ .import_name = "spv_foil_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "foil_frag" },
+    };
+    for (zer0_shader_specs) |s| {
+        gpu_build.addZigShaderImport(b, lib, s.import_name, .{
+            .name = b.fmt("zer0-{s}", .{s.stage}),
+            .root_source_file = b.path(s.file),
+            .optimize = optimize,
+            .stage = s.stage,
+        });
+    }
+    return gpu_module;
 }
 
 const HmrAppSpec = struct {

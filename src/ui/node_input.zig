@@ -14,6 +14,7 @@ const input_router = @import("input_router.zig");
 
 pub const KeyCode = input_router.KeyCode;
 
+/// The modifier keys held.
 pub const Mods = packed struct(u8) {
     shift: bool = false,
     ctrl: bool = false,
@@ -22,6 +23,7 @@ pub const Mods = packed struct(u8) {
     _pad: u4 = 0,
 };
 
+/// What did it: a mouse, a finger or a pen.
 pub const Source = enum(u8) { mouse, touch, pen };
 
 /// What a pointer handler receives. `extern` so it crosses the hot-reload
@@ -37,9 +39,11 @@ pub const PointerInfo = extern struct {
     button: u8 = 255,
     /// Every button held, one bit per `PointerButton` value.
     buttons: u8 = 0,
+    /// The keys held.
     mods: Mods = .{},
     /// 2 for the second press of a double click.
     clicks: u8 = 1,
+    /// A mouse, a finger or a pen.
     source: Source = .mouse,
 
     pub fn held(self: PointerInfo, button: u8) bool {
@@ -89,15 +93,19 @@ pub const KeyFilter = struct {
 /// ```
 pub fn NodeHandlers(comptime Action: type) type {
     return struct {
+        /// A button was pressed on it, or a finger put down.
         pointer_down: ?payload.Handler(Action, PointerInfo) = null,
         /// Moves over the node, and every move while it holds a press.
         pointer_move: ?payload.Handler(Action, PointerInfo) = null,
+        /// The button was let go, wherever the pointer is by then.
         pointer_up: ?payload.Handler(Action, PointerInfo) = null,
         /// The pointer came over the node or something inside it.
         pointer_enter: ?payload.Handler(Action, PointerInfo) = null,
+        /// The pointer left it.
         pointer_leave: ?payload.Handler(Action, PointerInfo) = null,
         /// Keys while the node or something inside it has focus.
         key_down: ?payload.Handler(Action, KeyInfo) = null,
+        /// A key was let go while it has focus.
         key_up: ?payload.Handler(Action, KeyInfo) = null,
         /// Only these keys reach `key_down` and `key_up`; empty takes all.
         /// At most `max_filter_keys`.

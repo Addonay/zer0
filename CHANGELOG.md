@@ -7,8 +7,18 @@
   `run-data-table`, `run-drag-drop`, `run-window-kinds` and so on. The README lists them.
 - `zer0.images`: decoding picture files to pixels, and an animation frame by frame.
 - Photos are shown the right way up, as their EXIF note says.
+- A documentation site, `zig build docs`: a page for every widget with the widget running beside its
+  code, search, and Markdown and `llms.txt` for agents. A Zig program builds it from the comments in
+  the source, `docs/pages` and `docs/demos`; the demos are zer0 compiled to WebAssembly on WebGL2.
+- Comments on the whole public API. `zig build docs-inline` shows them in Zig's own viewer.
 
 ### Fixed
+- Hot reload did not compile for apps with `onAppearanceChanged`, `onDragEvent`, `onPenEvent`,
+  `onDropEvent`, `onTouchEvent` or `onGestureEvent`.
+- With hot reload, an app whose `Action` has a single value never got it.
+- The chosen day of a calendar was hard to read.
+- The soft shadow under popups and dialogs is lighter in light themes.
+- Hovered, disabled and scrolling parts follow an app's own dark surface colours.
 - Closing a window while one of its pictures was still decoding could crash.
 - Pictures set with `Ui.setTexture` came out too light on most displays.
 - A text field that starts with text showed only the end of it until it was used.

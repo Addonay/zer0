@@ -124,7 +124,9 @@ pub const main = zer0.entry(Counter, .{ .title = "Counter", .width = 320, .heigh
 - `zer0.entry` gives the program's `main`. It accepts `--smoke` (three frames,
   then exit) and `--trace`.
 
-See [docs/guide.md](docs/guide.md) for state, layout, styling, animation,
+`zig build docs` builds the documentation site and serves it: every widget running
+beside its code. `zig build docs-inline` shows the comments in the source as Zig's own
+docs do. See [docs/guide.md](docs/guide.md) for state, layout, styling, animation,
 menus, forms, background work, several windows and hot reload.
 
 ## Test an app

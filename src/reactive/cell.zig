@@ -84,14 +84,19 @@ pub fn Cell(comptime T: type) type {
 
         const Self = @This();
 
+        /// A new cell in `graph`, which owns the value. It lives until its
+        /// owner goes, or as long as the graph.
         pub fn create(graph: *graph_mod.Graph, initial: T) !Self {
             return createWithPolicy(graph, initial, equality.defaultPolicy(T));
         }
 
+        /// As `create`, for floats that must never be NaN or infinite.
         pub fn createFinite(graph: *graph_mod.Graph, initial: T) !Self {
             return createWithPolicy(graph, initial, equality.finitePolicy(T));
         }
 
+        /// As `create`, with a rule of your own for when two values are
+        /// equal.
         pub fn createWithPolicy(
             graph: *graph_mod.Graph,
             initial: T,
@@ -100,14 +105,18 @@ pub fn Cell(comptime T: type) type {
             return .{ .id = try graph.createCell(T, initial, policy), .graph = graph };
         }
 
+        /// A handle that can read the cell but not set it.
         pub fn readOnly(self: Self) Read(T) {
             return Read(T).fromCell(self.id);
         }
 
+        /// The cell's place in the graph.
         pub fn nodeId(self: Self) ids.NodeId {
             return ids.toNodeId(self.id);
         }
 
+        /// Read inside a memo or effect, which then follows the cell.
+        /// `Reads.get` does the same.
         pub fn readWith(self: Self, r: *reads_mod.Reads) anyerror!T {
             return r.getCell(T, self.id);
         }
@@ -136,6 +145,7 @@ pub fn Cell(comptime T: type) type {
             return (rec.value.asConstPtr(T) orelse return error.TypeMismatch).*;
         }
 
+        /// Goes up each time the value changes. Null when the cell is gone.
         pub fn revision(self: Self, graph: *const graph_mod.Graph) ?u64 {
             const rec = graph.resolveNodeConst(self.nodeId()) orelse return null;
             return rec.value_rev;

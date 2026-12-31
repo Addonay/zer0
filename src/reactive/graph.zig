@@ -185,6 +185,7 @@ pub const Graph = struct {
     /// hook publishes once or not at all.
     ambient: ?*tx_mod.Tx = null,
 
+    /// An empty graph. The runtime makes one for an app; tests make their own.
     pub fn init(allocator: std.mem.Allocator) Graph {
         return .{
             .allocator = allocator,
@@ -193,6 +194,7 @@ pub const Graph = struct {
         };
     }
 
+    /// Frees every node in it. Cells and memos made in it are then dead.
     pub fn deinit(self: *Graph) void {
         // First run cleanups for all live effects before releasing boxes/contexts.
         const saved_phase = self.phase;
@@ -228,6 +230,7 @@ pub const Graph = struct {
         self.* = undefined;
     }
 
+    /// Goes up with every published change.
     pub fn currentRevision(self: *const Graph) u64 {
         return self.revision;
     }
@@ -258,10 +261,12 @@ pub const Graph = struct {
         return rec;
     }
 
+    /// Whether the node still exists.
     pub fn isAlive(self: *const Graph, id: ids.NodeId) bool {
         return self.resolveNodeConst(id) != null;
     }
 
+    /// A name for the inspector and error messages. Copied.
     pub fn setDebugName(self: *Graph, id: ids.NodeId, name: []const u8) !void {
         if (!self.isAlive(id)) return error.StaleHandle;
         const owned = try self.allocator.dupe(u8, name);
@@ -271,6 +276,7 @@ pub const Graph = struct {
         }
     }
 
+    /// The name from `setDebugName`.
     pub fn getDebugName(self: *const Graph, id: ids.NodeId) ?[]const u8 {
         const ptr = self.debug_names.getConst(id) orelse return null;
         return ptr.*;

@@ -23,6 +23,7 @@ const task_mod = @import("../reactive/task.zig");
 
 const log = std.log.scoped(.zer0);
 
+/// Where the file is, and what to do about old ones.
 pub const Options = struct {
     /// Use this directory instead of the XDG one, for tests and portable apps.
     dir: ?[]const u8 = null,
@@ -41,6 +42,8 @@ const WriteState = struct {
     failures: u64 = 0,
 };
 
+/// A struct of preferences kept in a file under the XDG config directory.
+/// Fields a file lacks take their default.
 pub fn Settings(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -123,6 +126,7 @@ pub fn Settings(comptime T: type) type {
             self.tasks = &handle.core.tasks;
         }
 
+        /// The settings as they are now.
         pub fn get(self: *Self) T {
             return (self.cell.get() catch unreachable).value;
         }

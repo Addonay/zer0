@@ -74,3 +74,7 @@ pub fn runHmrHost(
         .config = config,
     }, win_opts);
 }
+
+test {
+    _ = guest;
+}

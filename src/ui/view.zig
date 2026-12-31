@@ -42,6 +42,7 @@ pub fn Input(comptime T: type) type {
             return .{ .themed = color };
         }
 
+        /// A fixed value.
         pub fn val(v: T) @This() {
             return .{ .fixed = v };
         }
@@ -61,48 +62,92 @@ pub fn Input(comptime T: type) type {
     };
 }
 
+/// `Handler(Action, T)`: which action gets a control's new value of type `T`,
+/// written `.to(.name)`.
 pub const Handler = payload.Handler;
 pub const ThemeColor = style_tokens.ThemeColor;
 
+/// What every container takes: size, spacing, how children are placed, and how
+/// the box looks. Sizes are logical pixels; anything left out follows the
+/// content.
 pub const ContainerOptions = struct {
+    /// Space between children.
     gap: f32 = 0,
+    /// Space inside the edges. `.all(16)`, `.symmetric(16, 8)` for the sides
+    /// and the ends, or each: `.{ .left = 8 }`.
     padding: ?core.geometry.Insets = null,
+    /// Space outside the edges.
     margin: ?core.geometry.Insets = null,
+    /// Where children sit across the direction they run in.
     align_items: ?props_mod.Align = null,
+    /// As `align_items`, for this one in its parent.
     align_self: ?props_mod.Align = null,
+    /// Where children sit along the direction they run in when there is room
+    /// to spare.
     justify_content: ?props_mod.Justify = null,
+    /// Its share of the room that is left over in its parent. 0 takes none.
     flex_grow: f32 = 0,
+    /// Its share of what has to give when there is not enough room. 0 never
+    /// shrinks.
     flex_shrink: ?f32 = null,
+    /// The size growing and shrinking start from. With `.{ .px = 0 }`,
+    /// siblings share out everything, not only what is left.
     flex_basis: ?props_mod.Length = null,
+    /// Start another line when a row is full.
     flex_wrap: props_mod.FlexWrap = .no_wrap,
+    /// Null takes what the content needs, or what the parent stretches it to.
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
+    /// Limits that hold whatever else is asked for.
     min_width: ?props_mod.Length = null,
     max_width: ?props_mod.Length = null,
     min_height: ?props_mod.Length = null,
     max_height: ?props_mod.Length = null,
+    /// Width divided by height, when only one of them is known.
     aspect_ratio: ?f32 = null,
+    /// `.absolute` takes it out of the row or column, to be placed with
+    /// `inset`.
     position: props_mod.PositionMode = .relative,
+    /// Distance from the parent's edges, for `.absolute`.
     inset: ?props_mod.OptionalInsets = null,
+    /// Higher is drawn later, over its siblings.
     z_index: i32 = 0,
+    /// How round the corners are.
     corner_radius: f32 = 0,
+    /// As `corner_radius`, each corner its own.
     corner_radii: ?core.geometry.CornerRadii = null,
+    /// A line inside the edge.
     border_width: f32 = 0,
+    /// The colour of that line.
     border_color: ?Input(core.color.Rgba) = null,
+    /// A soft shadow of this blur, straight below. For others use `shadows`.
     shadow_radius: f32 = 0,
+    /// Blurs what is behind it, for frosted glass. Needs a background that
+    /// can be seen through.
     backdrop_blur: f32 = 0,
+    /// Colours the blurred part.
     glass_tint: ?Input(core.color.Rgba) = null,
+    /// Blurs the node and all in it.
     content_blur: f32 = 0,
+    /// The fill.
     background: ?Input(core.color.Rgba) = null,
+    /// 0 to 1, for the node and all in it.
     opacity: ?Input(f32) = null,
+    /// Moves, scales and turns the drawing, not its place in the layout.
+    /// Rotation is in radians.
     translate_x: ?Input(f32) = null,
     translate_y: ?Input(f32) = null,
     scale: ?Input(f32) = null,
     rotation: ?Input(f32) = null,
+    /// Cut off children at the edges, straight or along the rounded corners.
     clip: props_mod.ClipMode = .none,
+    /// Corners to clip to. 0 takes `corner_radius`.
     clip_radius: f32 = 0,
+    /// Off, it takes up no room and cannot be reached, but keeps its state.
     visible: bool = true,
+    /// Presses go to what is behind it.
     pointer_transparent: bool = false,
+    /// The pointer over it.
     cursor: ?props_mod.CursorShape = null,
     /// Colours while the pointer is over it, it is pressed, and so on.
     states: StateStyles = .{},
@@ -149,6 +194,7 @@ pub const ContainerOptions = struct {
     /// negative ones from the end. Null lets the grid place it.
     column: ?i16 = null,
     row: ?i16 = null,
+    /// How many columns and rows of the grid it covers.
     column_span: u16 = 1,
     row_span: u16 = 1,
     /// Which way its rows and text run. `inherit` takes the parent's.
@@ -174,12 +220,14 @@ pub const GridOptions = struct {
     /// The columns: `.{ .count = 3 }`, `.{ .tracks = &.{ .px(120), .fr(1) } }`,
     /// or `.autoFill(&.{ .minmax(.{ .px = 160 }, .{ .fr = 1 }) })`.
     columns: grid_mod.Template = .none,
+    /// The rows, in the same way. Usually left to the content.
     rows: grid_mod.Template = .none,
     /// Size of the rows (columns) made for children past the template.
     auto_rows: []const grid_mod.Track = &.{},
     auto_columns: []const grid_mod.Track = &.{},
     /// The order children without a place fill the cells in.
     flow: grid_mod.Flow = .row,
+    /// Space between columns and rows.
     gap: f32 = 0,
     /// Space between columns, and between rows. Null takes `gap`.
     column_gap: ?f32 = null,
@@ -187,25 +235,33 @@ pub const GridOptions = struct {
     /// Where children sit horizontally in their cells. Vertically is
     /// `container.align_items`.
     justify_items: grid_mod.ItemAlign = .stretch,
+    /// The box around it: size, spacing, colours.
     container: ContainerOptions = .{},
 };
 
+/// A colour and where it is on the way, 0 to 1.
 pub const GradientStop = struct {
     /// 0 at the start of the gradient, 1 at the end.
     position: f32,
     color: Input(core.color.Rgba),
 };
 
+/// A gradient fill for a container. Points are 0 to 1 across the box.
 pub const Gradient = struct {
+    /// Along a line, out from a point, or round it.
     kind: props_mod.GradientKind = .linear,
+    /// The colours on the way, two to eight.
     stops: []const GradientStop,
     /// In 0..1 box units. Linear `(x0, y0, x1, y1)`; radial `(cx, cy, radius,
     /// 0)`; conic `(cx, cy, start_angle_radians, 0)`, clockwise from the right.
     axis: [4]f32 = .{ 0.0, 0.0, 1.0, 0.0 },
 };
 
+/// A shadow of a box. Several may be given; the first is on top.
 pub const Shadow = struct {
+    /// Usually see-through black.
     color: Input(core.color.Rgba) = .val(.{ .r = 0, .g = 0, .b = 0, .a = 0.35 }),
+    /// How far it falls from the box.
     offset_x: f32 = 0,
     offset_y: f32 = 2,
     /// Blur radius in logical pixels, as in CSS: the Gaussian's sigma is half
@@ -252,6 +308,7 @@ pub const StateStyle = struct {
     border: ?Input(core.color.Rgba) = null,
 };
 
+/// Colours for each state of a control or container.
 pub const StateStyles = struct {
     hover: StateStyle = .{},
     pressed: StateStyle = .{},
@@ -262,20 +319,28 @@ pub const StateStyles = struct {
 
 /// The look of one control. What is left out follows the theme.
 pub const ControlStyle = struct {
+    /// The fill.
     background: ?Input(core.color.Rgba) = null,
+    /// Text and marks.
     foreground: ?Input(core.color.Rgba) = null,
+    /// The line around it.
     border: ?Input(core.color.Rgba) = null,
+    /// How wide that line is.
     border_width: ?f32 = null,
+    /// Colours while the pointer is over it, it is pressed, and so on.
     states: StateStyles = .{},
+    /// Milliseconds its colours take to follow a state change.
     transition_ms: f32 = 0,
 };
 
 /// Where a widget starts from when it first shows.
 pub const Enter = struct {
+    /// Where it starts: how much is seen, how far away, and its scale.
     opacity: f32 = 0,
     x: f32 = 0,
     y: f32 = 0,
     scale: f32 = 1,
+    /// How long it takes.
     duration_ms: f32 = 140,
     /// Wait this long before moving. See `staggered`.
     delay_ms: f32 = 0,
@@ -293,22 +358,40 @@ pub const Enter = struct {
     }
 };
 
+/// Options of `View.label`.
 pub const LabelOptions = struct {
+    /// The kind of text, which sets its size and font.
     role: props_mod.TextRole = .body,
+    /// The theme's text colour, unless set.
     color: ?Input(core.color.Rgba) = null,
+    /// In logical pixels. Null takes the size of its role.
     font_size: ?f32 = null,
+    /// 1 to 6 makes it a heading screen readers can jump to; `View.heading`
+    /// sets it.
     heading_level: u8 = 0,
+    /// What screen readers say in the place of the text.
     accessible_name: ?[]const u8 = null,
+    /// Break long lines at words, or anywhere. Without it the text is one
+    /// line.
     wrap: props_mod.TextWrap = .none,
+    /// Where lines sit in the width of the box.
     text_align: props_mod.TextAlign = .left,
+    /// Cut the text after this many lines.
     max_lines: ?usize = null,
+    /// What the cut end looks like: just cut, or three dots.
     overflow: props_mod.TextOverflow = .clip,
+    /// 400 is normal, 700 bold.
     weight: u16 = 400,
+    /// Slanted.
     italic: bool = false,
+    /// Extra space between letters, in ems: 0.05 is a twentieth of the font size. Negative tightens.
     letter_spacing: f32 = 0,
     /// Also the width that wrapped text breaks at.
     max_width: ?props_mod.Length = null,
+    /// A font by name. Null takes the app's first font.
     family: ?[]const u8 = null,
+    /// Presses go to what is behind it, for text on something that can be
+    /// pressed.
     pointer_transparent: bool = false,
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
@@ -325,22 +408,37 @@ pub const LabelOptions = struct {
     selectable: bool = false,
     /// Its colour follows a new value with a curve.
     animate: ?motion_spec.Animate = null,
+    /// How it appears when it is first shown.
     enter: ?Enter = null,
+    /// How it leaves when it is removed.
     exit: ?motion_spec.Exit = null,
 };
 
+/// Options of `View.richText`.
 pub fn RichTextOptions(comptime Action: type) type {
     return struct {
+        /// The kind of text, which sets its size and font.
         role: props_mod.TextRole = .body,
+        /// The theme's text colour, unless set.
         color: ?Input(core.color.Rgba) = null,
+        /// In logical pixels. Null takes the size of its role.
         font_size: ?f32 = null,
+        /// 400 is normal, 700 bold.
         weight: u16 = 400,
+        /// Slanted.
         italic: bool = false,
+        /// A font by name. Null takes the app's first font.
         family: ?[]const u8 = null,
+        /// What screen readers say in the place of the text.
         accessible_name: ?[]const u8 = null,
+        /// Break long lines at words, or anywhere. Without it the text is one
+        /// line.
         wrap: props_mod.TextWrap = .word,
+        /// Where lines sit in the width of the box.
         text_align: props_mod.TextAlign = .left,
+        /// Cut the text after this many lines.
         max_lines: ?usize = null,
+        /// What the cut end looks like: just cut, or three dots.
         overflow: props_mod.TextOverflow = .clip,
         max_width: ?props_mod.Length = null,
         width: ?props_mod.Length = null,
@@ -349,8 +447,11 @@ pub fn RichTextOptions(comptime Action: type) type {
         margin: ?core.geometry.Insets = null,
         align_self: ?props_mod.Align = null,
         flex_grow: f32 = 0,
+        /// OpenType features, such as tabular figures (`tnum`).
         features: []const rich_text.Feature = &.{},
+        /// Variable-font axes.
         variations: []const rich_text.Variation = &.{},
+        /// The text can be selected and copied.
         selectable: bool = false,
         /// Sent with a run's `link` text when that run is clicked.
         /// `.link = .to(.open_url)` sends `.{ .open_url = "https://…" }`.
@@ -358,6 +459,7 @@ pub fn RichTextOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.number`.
 pub const NumberOptions = struct {
     role: props_mod.TextRole = .number,
     font_size: ?f32 = null,
@@ -371,38 +473,60 @@ pub const NumberOptions = struct {
     flex_grow: f32 = 0,
 };
 
+/// Options of `View.button`.
 pub fn ButtonOptions(comptime Action: type) type {
     return struct {
+        /// The words on it.
         label: []const u8,
+        /// What screen readers say in the place of the label.
         accessible_name: ?[]const u8 = null,
+        /// How much it stands out.
         variant: props_mod.ButtonVariant = .primary,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
         flex_grow: f32 = 0,
+        /// How round its corners are.
         corner_radius: f32 = 8,
+        /// In logical pixels.
         font_size: ?f32 = null,
+        /// What it started is still going on: it cannot be pressed, and is
+        /// announced as busy.
         busy: bool = false,
+        /// Drawn as chosen, for one of a group.
         selected: Input(bool) = .val(false),
+        /// Moves over it reach `onDragEvent` while it is held.
         draggable: bool = false,
+        /// The pointer over it. Null takes the usual one.
         cursor: ?props_mod.CursorShape = null,
+        /// Moves the drawing, not its place in the layout.
         offset_x: ?Input(f32) = null,
         offset_y: ?Input(f32) = null,
+        /// Colours other than the theme's.
         style: ControlStyle = .{},
+        /// Sent when it is pressed: a click, Space or Enter.
         activate: ?Action = null,
+        /// Sent for a right click.
         secondary_activate: ?Action = null,
+        /// Sent when the pointer comes over it.
         hover_enter: ?Action = null,
+        /// Sent when the pointer leaves it.
         hover_leave: ?Action = null,
         min_width: ?props_mod.Length = null,
         max_width: ?props_mod.Length = null,
         margin: ?core.geometry.Insets = null,
         align_self: ?props_mod.Align = null,
+        /// Let its place and colours follow new values with a curve.
         animate: ?motion_spec.Animate = null,
+        /// How it appears when it is first shown.
         enter: ?Enter = null,
+        /// How it leaves when it is removed.
         exit: ?motion_spec.Exit = null,
     };
 }
 
+/// What `View.interactive` sends.
 pub fn InteractiveActions(comptime Action: type) type {
     return struct {
         accessible_name: ?[]const u8 = null,
@@ -424,14 +548,22 @@ pub const PointerInfo = node_input.PointerInfo;
 pub const KeyInfo = node_input.KeyInfo;
 pub const NodeHandlers = node_input.NodeHandlers;
 
+/// Options of `View.checkbox`.
 pub fn CheckboxOptions(comptime Action: type) type {
     return struct {
+        /// The words beside it.
         label: []const u8 = "",
+        /// What screen readers say in the place of the label.
         accessible_name: ?[]const u8 = null,
+        /// Whether it is ticked.
         checked: Input(bool) = .val(false),
+        /// Neither: a dash, for some of what it stands for.
         indeterminate: bool = false,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// Of the label, in logical pixels.
         font_size: ?f32 = null,
+        /// Sent when it is pressed. The app flips its own state.
         activate: ?Action = null,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
@@ -443,13 +575,20 @@ pub fn CheckboxOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.toggleSwitch`.
 pub fn SwitchOptions(comptime Action: type) type {
     return struct {
+        /// The words beside it.
         label: []const u8 = "",
+        /// What screen readers say in the place of the label.
         accessible_name: ?[]const u8 = null,
+        /// Whether it is on.
         checked: Input(bool) = .val(false),
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// Of the label, in logical pixels.
         font_size: ?f32 = null,
+        /// Sent when it is pressed. The app flips its own state.
         activate: ?Action = null,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
@@ -461,13 +600,20 @@ pub fn SwitchOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.radio`.
 pub fn RadioOptions(comptime Action: type) type {
     return struct {
+        /// The words beside it.
         label: []const u8 = "",
+        /// What screen readers say in the place of the label.
         accessible_name: ?[]const u8 = null,
+        /// Whether it is the chosen one.
         selected: Input(bool) = .val(false),
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// Of the label, in logical pixels.
         font_size: ?f32 = null,
+        /// Sent when it is chosen.
         activate: ?Action = null,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
@@ -479,16 +625,24 @@ pub fn RadioOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.slider`.
 pub fn SliderOptions(comptime Action: type) type {
     return struct {
+        /// What screen readers call it.
         accessible_name: ?[]const u8 = null,
+        /// Where the thumb is. Bind a cell to follow it without running the
+        /// view.
         value: Input(f32) = .val(0.0),
+        /// The two ends.
         min: f32 = 0.0,
         max: f32 = 1.0,
+        /// The values between that it can take, and how far an arrow key
+        /// moves.
         step: f32 = 0.05,
         width: ?props_mod.Length = .{ .px = 180 },
         height: ?props_mod.Length = .{ .px = 28 },
         flex_grow: f32 = 0,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
         /// `.change = .to(.volume_changed)` sends `.{ .volume_changed = value }`.
         change: ?Handler(Action, f32) = null,
@@ -499,14 +653,20 @@ pub fn SliderOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.progress`.
 pub const ProgressOptions = struct {
+    /// What screen readers call it.
     accessible_name: ?[]const u8 = null,
+    /// 0 to 1.
     value: Input(f32) = .{ .fixed = 0.0 },
     width: ?props_mod.Length = .{ .px = 180 },
     height: ?props_mod.Length = .{ .px = 8 },
     flex_grow: f32 = 0,
+    /// How round the ends are.
     corner_radius: f32 = 4,
+    /// The part that is done.
     color: ?Input(core.color.Rgba) = null,
+    /// The part that is not.
     track_color: ?Input(core.color.Rgba) = null,
     min_width: ?props_mod.Length = null,
     max_width: ?props_mod.Length = null,
@@ -514,13 +674,20 @@ pub const ProgressOptions = struct {
     align_self: ?props_mod.Align = null,
 };
 
+/// Options of `View.tab`.
 pub fn TabOptions(comptime Action: type) type {
     return struct {
+        /// The words on it.
         label: []const u8,
+        /// What screen readers say in the place of the label.
         accessible_name: ?[]const u8 = null,
+        /// Whether its panel is the one shown.
         selected: Input(bool) = .val(false),
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// In logical pixels.
         font_size: ?f32 = null,
+        /// Sent when it is chosen.
         activate: ?Action = null,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
@@ -532,6 +699,7 @@ pub fn TabOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.divider`.
 pub const DividerOptions = struct {
     axis: props_mod.DividerAxis = .horizontal,
     thickness: f32 = 1.0,
@@ -539,9 +707,13 @@ pub const DividerOptions = struct {
     margin: ?core.geometry.Insets = null,
 };
 
+/// Options of `View.badge`.
 pub const BadgeOptions = struct {
+    /// What it says by its colour.
     variant: props_mod.BadgeVariant = .neutral,
+    /// In logical pixels.
     font_size: f32 = 12.0,
+    /// How round its corners are.
     corner_radius: f32 = 10.0,
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
@@ -556,11 +728,16 @@ pub const BadgeOptions = struct {
 /// app's own. See `image_source.Source`.
 pub const ImageSource = image_source.Source;
 
+/// Options of `View.image`.
 pub const ImageOptions = struct {
+    /// The box it is drawn in. With one of the two, or none, the picture's
+    /// own proportions fill in the rest.
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
     flex_grow: f32 = 0,
+    /// Rounds the picture's corners.
     corner_radius: f32 = 0,
+    /// As `corner_radius`, each corner its own.
     corner_radii: ?core.geometry.CornerRadii = null,
     /// How the image fills the box: stretched (`fill`), whole and
     /// letterboxed (`contain`), cropped to fill (`cover`), at its own size
@@ -572,6 +749,7 @@ pub const ImageOptions = struct {
     alignment: [2]f32 = .{ 0.5, 0.5 },
     /// How it is enlarged: smoothly, or with hard pixels for pixel art.
     sampling: enum { linear, nearest } = .linear,
+    /// Multiplies the colours, to dim or colour it.
     tint: Input(core.color.Rgba) = .val(core.color.Rgba.white),
     /// The part of the texture to show, as for a sprite sheet.
     source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
@@ -582,7 +760,9 @@ pub const ImageOptions = struct {
     show_error: bool = true,
     /// Squircle corners for `corner_radius`.
     continuous_corners: bool = false,
+    /// What it shows. Without one, screen readers skip it.
     accessible_name: ?[]const u8 = null,
+    /// Presses go to what is behind it.
     pointer_transparent: bool = false,
     min_width: ?props_mod.Length = null,
     max_width: ?props_mod.Length = null,
@@ -590,6 +770,7 @@ pub const ImageOptions = struct {
     align_self: ?props_mod.Align = null,
 };
 
+/// Options of `View.gradient`.
 pub const GradientOptions = struct {
     kind: props_mod.GradientKind = .linear,
     start_color: Input(core.color.Rgba) = .val(core.color.Rgba.transparent),
@@ -605,19 +786,27 @@ pub const GradientOptions = struct {
     container: ContainerOptions = .{},
 };
 
+/// Options of `View.canvasWith`.
 pub const CanvasOptions = struct {
     width: ?props_mod.Length = null,
     height: ?props_mod.Length = null,
     flex_grow: f32 = 0,
+    /// Rounds the background.
     corner_radius: f32 = 0,
+    /// Painted behind what the app paints.
     background: ?Input(core.color.Rgba) = null,
+    /// What it shows, for screen readers. Needed unless it is decoration.
     accessible_name: []const u8 = "",
+    /// Handed to the functions below, usually the app.
     ctx: ?*anyopaque = null,
+    /// Fills the `PaintList`, each time a frame is drawn. It must not change
+    /// state.
     paint_fn: ?descriptor.CanvasPaintFn = null,
     /// The size it takes where `width` or `height` is not set, given the
     /// width there is when that is known, and `ctx`. Asked again when
     /// `revision` changes.
     measure_fn: ?descriptor.CanvasMeasureFn = null,
+    /// Change it when the size from `measure_fn` would be another.
     revision: u32 = 0,
     /// What it is to a screen reader, such as `.image` for a chart.
     role: semantics_mod.Role = .canvas,
@@ -626,6 +815,7 @@ pub const CanvasOptions = struct {
     hit: enum { bounds, painted } = .bounds,
     /// Decides instead, given the point in canvas coordinates and `ctx`.
     hit_fn: ?descriptor.CanvasHitFn = null,
+    /// Presses go to what is behind it.
     pointer_transparent: bool = false,
     min_width: ?props_mod.Length = null,
     max_width: ?props_mod.Length = null,
@@ -633,6 +823,7 @@ pub const CanvasOptions = struct {
     align_self: ?props_mod.Align = null,
 };
 
+/// Options of `View.control`.
 pub fn ControlOptions(comptime Action: type) type {
     return struct {
         behavior: props_mod.ControlBehavior = .button,
@@ -653,21 +844,32 @@ pub fn ControlOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.textField`.
 pub fn TextFieldOptions(comptime Action: type) type {
     return struct {
+        /// Shown while it is empty.
         placeholder: []const u8 = "",
+        /// What it is for, when no `formField` around it says so.
         accessible_name: ?[]const u8 = null,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// The text can be selected and copied, not changed.
         read_only: bool = false,
+        /// Shows dots, and keeps the text off the clipboard.
         password: bool = false,
+        /// The most it holds, in bytes of UTF-8.
         max_bytes: ?usize = null,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
+        /// In logical pixels.
         font_size: ?f32 = null,
+        /// What it holds the first time it is shown. After that the field
+        /// keeps its own text.
         initial_text: []const u8 = "",
         /// Keep the field showing this text. Pass what `change` last sent to
         /// let the user type, or something else to correct them.
         value: ?[]const u8 = null,
+        /// Colours other than the theme's.
         style: ControlStyle = .{},
         /// `.change = .to(.query_changed)` sends `.{ .query_changed = text }`.
         /// The text is borrowed: copy it if it must outlive `onAction`.
@@ -690,12 +892,18 @@ pub fn TextFieldOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.textArea`.
 pub fn TextAreaOptions(comptime Action: type) type {
     return struct {
+        /// Shown while it is empty.
         placeholder: []const u8 = "",
+        /// What it is for, when no `formField` around it says so.
         accessible_name: ?[]const u8 = null,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// The text can be selected and copied, not changed.
         read_only: bool = false,
+        /// The most it holds, in bytes of UTF-8.
         max_bytes: ?usize = null,
         /// Lines shown before the text scrolls; sets the height unless
         /// `height` is given.
@@ -710,17 +918,23 @@ pub fn TextAreaOptions(comptime Action: type) type {
         submit_on_enter: bool = false,
         width: ?props_mod.Length = null,
         height: ?props_mod.Length = null,
+        /// In logical pixels.
         font_size: ?f32 = null,
+        /// What it holds the first time it is shown. After that the field
+        /// keeps its own text.
         initial_text: []const u8 = "",
         /// Keep the area showing this text, as `TextFieldOptions.value`.
         value: ?[]const u8 = null,
+        /// Colours other than the theme's.
         style: ControlStyle = .{},
         /// Sends the whole text after each edit, borrowed for `onAction`.
         change: ?Handler(Action, []const u8) = null,
         /// Sends where the caret is when it or the selection moves, once per
         /// frame, and when the field first shows. For line and column numbers.
         caret: ?Handler(Action, text_field.TextCaret) = null,
+        /// Sent by Ctrl+Enter, or Enter with `submit_on_enter`.
         submit: ?Action = null,
+        /// Sent by Escape.
         cancel: ?Action = null,
         min_width: ?props_mod.Length = null,
         max_width: ?props_mod.Length = null,
@@ -730,6 +944,7 @@ pub fn TextAreaOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.icon`.
 pub const IconOptions = struct {
     name: ?[]const u8 = null,
     tint: ?Input(core.color.Rgba) = null,
@@ -743,6 +958,7 @@ pub const IconOptions = struct {
     flex_grow: f32 = 0,
 };
 
+/// Options of `View.glyph`.
 pub const GlyphOptions = struct {
     size: f32 = 16,
     color: ?Input(core.color.Rgba) = null,
@@ -751,25 +967,36 @@ pub const GlyphOptions = struct {
     align_self: ?props_mod.Align = null,
 };
 
+/// Options of `View.iconButton`.
 pub fn IconButtonOptions(comptime Action: type) type {
     return struct {
+        /// The mark on it.
         glyph: widget.Glyph,
+        /// What it does, for screen readers. It has no words of its own.
         accessible_name: []const u8,
+        /// How much it stands out.
         variant: props_mod.ButtonVariant = .bare,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
+        /// Drawn as chosen, for one of a group.
         selected: Input(bool) = .val(false),
         /// Width and height.
         size: f32 = 32,
+        /// How round its corners are.
         corner_radius: f32 = 6,
+        /// Sent when it is pressed.
         activate: ?Action = null,
         margin: ?core.geometry.Insets = null,
         align_self: ?props_mod.Align = null,
     };
 }
 
+/// Options of `View.dialog`.
 pub fn DialogOptions(comptime Action: type) type {
     return struct {
+        /// What it is about.
         title: []const u8,
+        /// Off, nothing is built. An `if` around the call does the same.
         open: bool = true,
         /// Escape asks for it to close. Without one only the app closes it.
         dismiss: ?Action = null,
@@ -822,6 +1049,7 @@ pub fn View(comptime Action: type) type {
 
         const Self = @This();
 
+        /// The view of a whole window. The runtime calls it.
         pub fn root(
             staged: *descriptor.StagedTree,
             graph: *reactive.Graph,
@@ -1102,34 +1330,45 @@ pub fn View(comptime Action: type) type {
             return self.childWriter(idx);
         }
 
+        /// Children side by side.
         pub fn row(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.emitContainer(.row, key, opts, .none);
         }
 
+        /// As `row`, naming the source line for the inspector: pass `@src()`.
         pub fn rowAt(self: *Self, key: anytype, opts: ContainerOptions, loc: std.builtin.SourceLocation) !Self {
             return self.emitContainer(.row, key, opts, source_loc.SourceLoc.fromBuiltin(loc));
         }
 
+        /// Children under each other.
         pub fn column(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.emitContainer(.column, key, opts, .none);
         }
 
+        /// As `column`, naming the source line for the inspector: pass
+        /// `@src()`.
         pub fn columnAt(self: *Self, key: anytype, opts: ContainerOptions, loc: std.builtin.SourceLocation) !Self {
             return self.emitContainer(.column, key, opts, source_loc.SourceLoc.fromBuiltin(loc));
         }
 
+        /// Children on top of each other, the last one in front.
         pub fn overlay(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.emitContainer(.overlay, key, opts, .none);
         }
 
+        /// A column meant to be seen: a box with a fill, corners, a border.
         pub fn panel(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.emitContainer(.panel, key, opts, .none);
         }
 
+        /// A container drawn as a layer of its own, for content that moves as
+        /// one.
         pub fn layer(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.emitContainer(.layer, key, opts, .none);
         }
 
+        /// A container drawn above the whole window, outside the clips of
+        /// what is around it. `floating` and `popover` build on it.
         pub fn portal(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             const portal_view = try self.emitContainer(.portal, key, opts, .none);
             self.staged.nodes.items[portal_view.parent_index].portal = true;
@@ -1222,6 +1461,7 @@ pub fn View(comptime Action: type) type {
             self.staged.nodes.items[self.parent_index].role = role;
         }
 
+        /// What screen readers call this container.
         pub fn setName(self: *Self, name: []const u8) !void {
             try self.ensureEpoch();
             self.staged.nodes.items[self.parent_index].accessible_name_slice = try self.staged.copyString(name);
@@ -1314,6 +1554,8 @@ pub fn View(comptime Action: type) type {
             return portal_view;
         }
 
+        /// A container whose content uses another theme, such as
+        /// `zer0.light_theme`.
         pub fn theme(self: *Self, key: anytype, theme_id: ids.ThemeId) !Self {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .theme, .none);
@@ -1348,6 +1590,7 @@ pub fn View(comptime Action: type) type {
             return w;
         }
 
+        /// Text in one style. See `LabelOptions` for wrapping and cutting it.
         pub fn label(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .label, .none);
@@ -1428,6 +1671,8 @@ pub fn View(comptime Action: type) type {
             }
         }
 
+        /// A title. Screen readers can jump between them; `heading_level` says
+        /// how deep it is.
         pub fn heading(self: *Self, key: anytype, text: []const u8, opts: LabelOptions) !void {
             var hopts = opts;
             if (hopts.heading_level == 0) hopts.heading_level = 1;
@@ -1459,6 +1704,8 @@ pub fn View(comptime Action: type) type {
             }
         }
 
+        /// A button with words on it. It sends `activate` for a click, Space
+        /// or Enter.
         pub fn button(self: *Self, key: anytype, opts: ButtonOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .button, .none);
@@ -1546,6 +1793,8 @@ pub fn View(comptime Action: type) type {
             }
         }
 
+        /// A box to tick. It sends `activate`; the app flips its own state
+        /// and passes it back as `checked`.
         pub fn checkbox(self: *Self, key: anytype, opts: CheckboxOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .checkbox, .none);
@@ -1568,6 +1817,8 @@ pub fn View(comptime Action: type) type {
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
+        /// A switch for a setting that applies at once. It works as
+        /// `checkbox` does.
         pub fn toggleSwitch(self: *Self, key: anytype, opts: SwitchOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .toggle_switch, .none);
@@ -1589,6 +1840,8 @@ pub fn View(comptime Action: type) type {
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
+        /// One option of several. For a whole group with one tab stop, use
+        /// `radioGroup`.
         pub fn radio(self: *Self, key: anytype, opts: RadioOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .radio, .none);
@@ -1611,6 +1864,7 @@ pub fn View(comptime Action: type) type {
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
+        /// A thumb on a line. `change` sends the value while it moves.
         pub fn slider(self: *Self, key: anytype, opts: SliderOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .slider, .none);
@@ -1630,6 +1884,8 @@ pub fn View(comptime Action: type) type {
             if (opts.change) |h| try self.recordAction(idx, .value_change, h.action);
         }
 
+        /// A bar that shows how far something is. `progressRing` is the round
+        /// one.
         pub fn progress(self: *Self, key: anytype, opts: ProgressOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .progress, .none);
@@ -1643,6 +1899,8 @@ pub fn View(comptime Action: type) type {
             try self.setProp(idx, .progress_value, opts.value);
         }
 
+        /// Holds `tab`s, side by side, as one tab stop. `tabBar` does all of it
+        /// for you.
         pub fn tabs(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.tabsWith(key, opts, .{});
         }
@@ -1656,6 +1914,7 @@ pub fn View(comptime Action: type) type {
             return child_w;
         }
 
+        /// One tab. Show its panel yourself, by the state it changes.
         pub fn tab(self: *Self, key: anytype, opts: TabOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .tab, .none);
@@ -1677,6 +1936,7 @@ pub fn View(comptime Action: type) type {
             if (opts.activate) |act| try self.recordAction(idx, .activate, act);
         }
 
+        /// A thin line between things.
         pub fn divider(self: *Self, key: anytype, opts: DividerOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .divider, .none);
@@ -1694,6 +1954,7 @@ pub fn View(comptime Action: type) type {
             if (opts.margin) |m| try self.staged.addProp(idx, .{ .tag = .margin, .value = .{ .insets = m } });
         }
 
+        /// A word or number on a coloured pill.
         pub fn badge(self: *Self, key: anytype, text: []const u8, opts: BadgeOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .badge, .none);
@@ -1786,6 +2047,8 @@ pub fn View(comptime Action: type) type {
             return child_w;
         }
 
+        /// An interactive box to build a control of your own in: it takes
+        /// focus, sends `activate`, and has the states of a button.
         pub fn control(self: *Self, key: anytype, opts: ControlOptions(Action)) !Self {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .control, .none);
@@ -1817,6 +2080,8 @@ pub fn View(comptime Action: type) type {
             return self.childWriter(idx);
         }
 
+        /// A glyph of an icon font the app ships. For the built-in marks use
+        /// `glyph`.
         pub fn icon(self: *Self, key: anytype, icon_id: u32, opts: IconOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .icon, .none);
@@ -1828,6 +2093,8 @@ pub fn View(comptime Action: type) type {
             if (opts.tint) |value| try self.setProp(idx, .foreground_color, value);
         }
 
+        /// The ring that shows where the keyboard focus is, for a control of
+        /// your own.
         pub fn focusRing(self: *Self, key: anytype, offset: f32) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .focus_ring, .none);
@@ -1835,6 +2102,7 @@ pub fn View(comptime Action: type) type {
             try self.staged.addProp(idx, .{ .tag = .border_width, .value = .{ .f32_val = offset } });
         }
 
+        /// Empty room. With `.fill`, it pushes what follows to the end.
         pub fn spacer(self: *Self, key: anytype, size: props_mod.Length) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .spacer, .none);
@@ -1848,6 +2116,7 @@ pub fn View(comptime Action: type) type {
             }
         }
 
+        /// A plain field. `textField` can do more.
         pub fn input(self: *Self, key: anytype, placeholder: []const u8, enabled: bool) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .input, .none);
@@ -1861,6 +2130,8 @@ pub fn View(comptime Action: type) type {
             }
         }
 
+        /// A line of text to edit. The field keeps its own text: `change` tells
+        /// the app, `Ui.setText` replaces it.
         pub fn textField(self: *Self, key: anytype, opts: TextFieldOptions(Action)) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .input, .none);
@@ -2095,6 +2366,7 @@ pub fn View(comptime Action: type) type {
             try self.addLateProp(idx, .{ .tag = .grid_place, .value = .{ .f32x4 = at.toRaw() } });
         }
 
+        /// Options of `View.adaptive`.
         pub const AdaptiveOptions = struct {
             container: ContainerOptions = .{},
             /// Widths at which the layout changes, smallest first, up to four.
@@ -2149,10 +2421,12 @@ pub fn View(comptime Action: type) type {
             try self.addLateProp(idx, .{ .tag = .adaptive_how, .value = .{ .f32x4 = .{ @max(opts.hysteresis, 0), if (opts.by_height) 1 else 0, 0, 0 } } });
         }
 
+        /// A column that scrolls when its content is higher than it is.
         pub fn scroll(self: *Self, key: anytype, opts: ContainerOptions) !Self {
             return self.scrollWith(key, opts, .vertical);
         }
 
+        /// As `scroll`, sideways or both ways.
         pub fn scrollWith(self: *Self, key: anytype, opts: ContainerOptions, direction: props_mod.ScrollDirection) !Self {
             const child_w = try self.emitContainer(.scroll, key, opts, .none);
             const idx = child_w.parent_index;
@@ -2163,8 +2437,11 @@ pub fn View(comptime Action: type) type {
             return child_w;
         }
 
+        /// Options of `View.virtualList`.
         pub const VirtualListOptions = struct {
+            /// The scroll area. Give it a height, or let it grow into one.
             container: ContainerOptions = .{},
+            /// How many rows there are, and how high.
             rows: union(enum) {
                 /// `count` rows of equal height.
                 uniform: struct { count: usize, height: f32 },
@@ -2191,6 +2468,7 @@ pub fn View(comptime Action: type) type {
             active_index: ?Input(u64) = null,
             /// Changing this value reveals the active row.
             reveal_seq: Input(u64) = .val(0),
+            /// Keep the active row in view when the list changes its height.
             reveal_on_resize: bool = true,
         };
 
@@ -2296,10 +2574,14 @@ pub fn View(comptime Action: type) type {
             }.call;
         }
 
+        /// Options of `View.virtualGrid`.
         pub const VirtualGridOptions = struct {
+            /// The scroll area. Give it a size, or let it grow into one.
             container: ContainerOptions = .{},
+            /// How many rows and columns there are.
             rows: usize,
             columns: usize,
+            /// The size of every cell, unless the options below say otherwise.
             row_height: f32 = 28,
             column_width: f32 = 100,
             /// One height per row, or one width per column, copied during the call.
@@ -2312,6 +2594,7 @@ pub fn View(comptime Action: type) type {
             /// Extra rows and columns built beyond each edge of the view.
             overscan_rows: usize = 2,
             overscan_columns: usize = 1,
+            /// What screen readers call it.
             accessible_name: ?[]const u8 = null,
         };
 
@@ -2412,10 +2695,13 @@ pub fn View(comptime Action: type) type {
             try motion_spec.stageParticles(self.staged, idx, opts);
         }
 
+        /// An empty canvas. `canvasWith` paints.
         pub fn canvas(self: *Self, key: anytype, accessible_name: []const u8) !void {
             return self.canvasWith(key, .{ .accessible_name = accessible_name });
         }
 
+        /// A box the app paints itself, through `paint_fn`. It draws with every
+        /// frame, and nothing is built for what it paints.
         pub fn canvasWith(self: *Self, key: anytype, opts: CanvasOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .canvas, .none);
