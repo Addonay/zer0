@@ -9,6 +9,7 @@ const reactive = @import("../reactive/root.zig");
 const scene = @import("../scene/root.zig");
 const testing = @import("../testing.zig");
 const image_cache = @import("../app/image_cache.zig");
+const svg_image = @import("../app/svg_image.zig");
 
 const ImageApp = struct {
     pub const Action = union(enum) { none };
@@ -20,6 +21,8 @@ const ImageApp = struct {
     show: bool = false,
     fit: ui.props.ImageFit = .fill,
     sized: bool = true,
+    side: f32 = 100,
+    mask: bool = false,
 
     pub fn init(_: *reactive.Graph) !ImageApp {
         return .{};
@@ -30,9 +33,10 @@ const ImageApp = struct {
         if (!self.show) return;
         const src: ui.view.ImageSource = if (self.path) |p| .{ .path = p } else .{ .bytes = self.bytes };
         try root.image(.pic, src, .{
-            .width = if (self.sized) .{ .px = 100 } else null,
-            .height = if (self.sized) .{ .px = 100 } else null,
+            .width = if (self.sized) .{ .px = self.side } else null,
+            .height = if (self.sized) .{ .px = self.side } else null,
             .fit = self.fit,
+            .mask = self.mask,
             .corner_radius = 4,
             .accessible_name = "picture",
         });
@@ -280,4 +284,116 @@ test "a photo is shown the right way up, as its EXIF note says" {
     // Red at the top, blue at the bottom.
     try std.testing.expect(px[0] > 200 and px[2] < 60);
     try std.testing.expect(px[px.len - 4] < 60 and px[px.len - 2] > 200);
+}
+
+const drop_svg =
+    \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 12"><rect width="12" height="12" fill="#f00"/></svg>
+;
+
+fn settle(h: *H) !void {
+    h.rt.awaitImages();
+    try h.frame();
+}
+
+/// The size in pixels of the texture the picture is drawn with.
+fn textureOf(h: *H, target: anytype) !struct { u32, u32, []const u8 } {
+    const t = h.rt.owned_textures.get((try imageOp(h, target)).texture_id).?;
+    return .{ t.width, t.height, t.pixels };
+}
+
+test "an SVG is drawn for the size it is shown at" {
+    var h = try H.init(std.testing.allocator, std.testing.io, .init(400, 400));
+    defer h.deinit();
+    h.app().bytes = drop_svg;
+    h.app().show = true;
+    h.app().fit = .contain;
+    try rebuild(&h);
+    // Its own size first, then the size of the box.
+    try settle(&h);
+    try std.testing.expectEqual(@as(u32, 24), h.rt.imageEntry(try h.find(.pic)).?.width);
+    try expectRect(.init(0, 25, 100, 50), (try imageOp(&h, .pic)).local_bounds);
+    try settle(&h);
+    var w, var ht, var px = try textureOf(&h, .pic);
+    try std.testing.expectEqual([2]u32{ 100, 50 }, .{ w, ht });
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, px[(10 * 100 + 49) * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, px[(10 * 100 + 50) * 4 ..][0..4]);
+
+    // Larger: the size it has shows until the new one is there.
+    h.app().side = 300;
+    try rebuild(&h);
+    try std.testing.expect((try imageOp(&h, .pic)).texture_id != 0);
+    try settle(&h);
+    w, ht, px = try textureOf(&h, .pic);
+    try std.testing.expectEqual([2]u32{ 300, 150 }, .{ w, ht });
+    try std.testing.expectEqual(@as(u64, 1), h.rt.images.stats.decodes_started);
+
+    // Many sizes, as in a resized window: only a few are kept.
+    for (0..12) |i| {
+        h.app().side = 100 + @as(f32, @floatFromInt(i)) * 10;
+        try rebuild(&h);
+        try settle(&h);
+    }
+    const e = h.rt.imageEntry(try h.find(.pic)).?;
+    try std.testing.expect(e.sizes.items.len <= 4);
+    try std.testing.expectEqual(e.bytes, h.rt.images.resident_bytes);
+    try std.testing.expectEqual(1 + e.sizes.items.len, h.rt.owned_textures.count());
+}
+
+test "an SVG without a size takes its own, and two sizes of one SVG share it" {
+    var h = try H.init(std.testing.allocator, std.testing.io, .init(400, 400));
+    defer h.deinit();
+    h.app().bytes = drop_svg;
+    h.app().second = drop_svg;
+    h.app().sized = false;
+    h.app().show = true;
+    try rebuild(&h);
+    try settle(&h);
+    try settle(&h);
+    const r = try h.rectOf(.pic);
+    try std.testing.expectEqual([2]f32{ 24, 12 }, .{ r.size.width, r.size.height });
+    try std.testing.expectEqual(@as(u32, 24), (try textureOf(&h, .pic))[0]);
+    // The other node stretches it to a square.
+    const w, const ht, _ = try textureOf(&h, .twin);
+    try std.testing.expectEqual([2]u32{ 50, 50 }, .{ w, ht });
+    try std.testing.expectEqual(@as(u64, 1), h.rt.images.stats.decodes_started);
+}
+
+test "a mask keeps the shape and takes the tint" {
+    var h = try H.init(std.testing.allocator, std.testing.io, .init(400, 400));
+    defer h.deinit();
+    h.app().bytes = drop_svg;
+    h.app().second = drop_svg;
+    h.app().mask = true;
+    h.app().show = true;
+    try rebuild(&h);
+    try settle(&h);
+    try settle(&h);
+    const w, _, const px = try textureOf(&h, .pic);
+    try std.testing.expectEqual(@as(u32, 100), w);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, px[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, px[99 * 4 ..][0..4]);
+    // The same file without a mask is a picture of its own, in its colours.
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, (try textureOf(&h, .twin))[2][0..4]);
+    // No tint given: the theme's text colour, not white.
+    const c = (try imageOp(&h, .pic)).color;
+    const plain = (try imageOp(&h, .twin)).color;
+    try std.testing.expectApproxEqAbs(@as(f32, 1), plain.r, 1e-4);
+    try std.testing.expect(@abs(c.r - plain.r) + @abs(c.g - plain.g) + @abs(c.b - plain.b) > 0.01);
+}
+
+test "a broken SVG fails, and one with text finds a font" {
+    var h = try H.init(std.testing.allocator, std.testing.io, .init(400, 400));
+    defer h.deinit();
+    svg_image.fonts.add(std.testing.io, @embedFile("fonts/Roboto-Regular.ttf"));
+    h.app().bytes = "<svg xmlns='http://www.w3.org/2000/svg'><rect";
+    h.app().second = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><text y='40' font-size='40' font-family='Roboto'>M</text></svg>";
+    h.app().show = true;
+    try rebuild(&h);
+    try settle(&h);
+    try std.testing.expectEqual(image_cache.State.failed, h.rt.imageEntry(try h.find(.pic)).?.state);
+    _, _, const px = try textureOf(&h, .twin);
+    var ink: usize = 0;
+    var i: usize = 3;
+    while (i < px.len) : (i += 4) ink += @intFromBool(px[i] > 128);
+    try std.testing.expect(ink > 200);
 }

@@ -458,7 +458,7 @@ pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.Scene
                         const images = ec.images orelse continue;
                         const e = images.get(key) orelse continue;
                         if (e.state != .ready) continue;
-                        break :blk e.texture_id;
+                        break :blk scene_prep.pictureTexture(ec, snap, key, im.dest, im.opts.uv);
                     },
                 };
                 try snap.paint.emit(.{

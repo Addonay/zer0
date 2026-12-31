@@ -14,7 +14,7 @@ pub const Fit = props.ImageFit;
 pub const Source = union(enum) {
     /// A file on disk, read and decoded off the UI thread.
     path: []const u8,
-    /// Encoded bytes (PNG, JPEG, WebP, GIF, BMP, QOI, ...). The view keeps a
+    /// Encoded bytes (SVG, PNG, JPEG, WebP, GIF, BMP, QOI, ...). The view keeps a
     /// copy for the cache, so a temporary buffer is fine.
     bytes: []const u8,
     /// Encoded bytes that live as long as the window, such as `@embedFile`.
@@ -24,6 +24,11 @@ pub const Source = union(enum) {
     /// A texture the app registered itself with `Ui.setTexture`.
     texture: u32,
 };
+
+/// The cache identity of a picture reduced to its shape (`ImageOptions.mask`).
+pub fn maskKey(key: u64) u64 {
+    return (key ^ 0x9e37_79b9_7f4a_7c15) | 1;
+}
 
 /// The cache identity of `src`. Two nodes with the same source share one
 /// decode and one texture. Never 0, which stands for "no cached image".

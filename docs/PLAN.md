@@ -89,7 +89,7 @@ Written after the merge (`src/tests/presentation.zig` tests all of it):
 | M6 Windows and macOS | Out of scope for now |
 | Colour emoji on systems whose emoji font is COLRv1 (Fedora) | Open: they are left blank. `cozmic` draws COLRv1 only with its own FreeType (`-Dsystem-libs=false`), not the system's |
 | Layer shell windows (panels, docks, overlays on Wayland) | Open: not offered. ZUI's example of one is the only one not carried over |
-| SVG files | Open: `examples/small/vector_icon.zig` draws a path's `d` on a canvas |
+| SVG files | Done in 0.9.0 with zvg: `View.image`, `src/app/svg_image.zig`. Open: speed of zvg (profiling, SIMD) |
 
 ## 0.3 What was asked for in this round, in Don's words, and the order
 

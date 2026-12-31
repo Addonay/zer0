@@ -1,7 +1,8 @@
-//! An animated GIF (`zig build run-gif`). `zer0.images` decodes it frame by
+//! An animated GIF (`zig build run-gif`). wuffz decodes it frame by
 //! frame, and a timer puts the next one in a texture when its time is up. Pass
 //! a path to play your own.
 const std = @import("std");
+const wuffz = @import("wuffz");
 const zer0 = @import("zer0");
 
 const Gif = struct {
@@ -11,12 +12,12 @@ const Gif = struct {
 
     allocator: std.mem.Allocator,
     bytes: []const u8,
-    frames: zer0.images.Image.Decoder,
+    frames: wuffz.Image.Decoder,
     ui: ?zer0.Ui(Action) = null,
     playing: zer0.Cell(bool),
 
     pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, bytes: []const u8) !Gif {
-        return .{ .allocator = allocator, .bytes = bytes, .frames = try zer0.images.Image.frames(allocator, bytes, .rgba8), .playing = try .create(graph, true) };
+        return .{ .allocator = allocator, .bytes = bytes, .frames = try wuffz.Image.frames(allocator, bytes, .rgba8), .playing = try .create(graph, true) };
     }
 
     pub fn deinit(self: *Gif) void {
@@ -32,7 +33,7 @@ const Gif = struct {
     fn show(self: *Gif) !void {
         const frame = try self.frames.nextFrame() orelse blk: {
             // The end: start again.
-            const again = try zer0.images.Image.frames(self.allocator, self.bytes, .rgba8);
+            const again = try wuffz.Image.frames(self.allocator, self.bytes, .rgba8);
             self.frames.deinit();
             self.frames = again;
             break :blk try self.frames.nextFrame() orelse return error.EmptyGif;

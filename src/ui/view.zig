@@ -749,8 +749,11 @@ pub const ImageOptions = struct {
     alignment: [2]f32 = .{ 0.5, 0.5 },
     /// How it is enlarged: smoothly, or with hard pixels for pixel art.
     sampling: enum { linear, nearest } = .linear,
-    /// Multiplies the colours, to dim or colour it.
-    tint: Input(core.color.Rgba) = .val(core.color.Rgba.white),
+    /// Multiplies the picture's colours. White, which changes nothing, unless set.
+    tint: ?Input(core.color.Rgba) = null,
+    /// Use only the picture's shape, filled with `tint` or else the theme's
+    /// text colour: for icons of one colour. Not for `.texture` sources.
+    mask: bool = false,
     /// The part of the texture to show, as for a sprite sheet.
     source_uv: core.geometry.Rect = core.geometry.Rect.init(0, 0, 1, 1),
     /// Shown while the image loads and when it cannot be shown. Defaults to
@@ -1973,7 +1976,8 @@ pub fn View(comptime Action: type) type {
         /// are decoded on another thread and cached for the window: nodes
         /// showing the same source share one decode and one texture. Until it
         /// is ready the node shows `placeholder`; a node without a width or
-        /// height of its own takes the picture's size once it is known.
+        /// height of its own takes the picture's size once it is known. An SVG
+        /// is drawn for the size it is shown at, so it is always sharp.
         pub fn image(self: *Self, key: anytype, source: ImageSource, opts: ImageOptions) !void {
             try self.ensureEpoch();
             const idx = try self.staged.appendNode(self.parent_index, ids.normalizeKey(key), .image, .none);
@@ -1983,20 +1987,22 @@ pub fn View(comptime Action: type) type {
             switch (source) {
                 .texture => |id| try self.staged.addProp(idx, .{ .tag = .image_id, .value = .{ .u32_val = id } }),
                 else => {
-                    const k = image_source.keyOf(source);
+                    const plain = image_source.keyOf(source);
+                    const k = if (opts.mask) image_source.maskKey(plain) else plain;
                     const kept: ImageSource = switch (source) {
                         .path => |p| .{ .path = try self.staged.copyString(p) },
                         .bytes => |b| .{ .bytes = try self.staged.copyString(b) },
                         else => source,
                     };
-                    try self.staged.images.append(self.staged.allocator, .{ .node_index = idx, .source = kept, .key = k });
+                    try self.staged.images.append(self.staged.allocator, .{ .node_index = idx, .source = kept, .key = k, .mask = opts.mask });
                     try self.staged.addProp(idx, .{ .tag = .image_key, .value = .{ .u32_val = @truncate(k) } });
                 },
             }
             try self.staged.addProp(idx, .{ .tag = .image_fit, .value = .{ .image_fit_val = opts.fit } });
             try self.staged.addProp(idx, .{ .tag = .image_align, .value = .{ .f32x4 = .{ opts.alignment[0], opts.alignment[1], if (opts.show_error) 1 else 0, if (opts.sampling == .nearest) 1 else 0 } } });
             try self.staged.addProp(idx, .{ .tag = .source_uv, .value = .{ .rect = opts.source_uv } });
-            try self.setProp(idx, .foreground_color, opts.tint);
+            const tint: Input(core.color.Rgba) = opts.tint orelse if (opts.mask) .{ .themed = .foreground } else .val(core.color.Rgba.white);
+            try self.setProp(idx, .foreground_color, tint);
             if (opts.placeholder) |c| try self.setProp(idx, .image_placeholder, c);
             if (opts.continuous_corners) try self.staged.addProp(idx, .{ .tag = .continuous_corners, .value = .{ .bool_val = true } });
             try self.applyLayout(idx, opts);

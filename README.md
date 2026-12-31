@@ -202,8 +202,12 @@ Backends and their contract are in [src/os/BACKENDS.md](src/os/BACKENDS.md).
 
 `zer0` exports one module, from [src/root.zig](src/root.zig). Its text, layout,
 image, GPU and windowing dependencies are implementation details and are not
-re-exported. `gpu` is also published as a separate module of this package, for
-custom render passes.
+re-exported. An app that needs one of them adds it to its own `build.zig.zon`:
+[gpu](https://github.com/Addonay/gpu) for custom render passes,
+[wuffz](https://github.com/Addonay/wuffz) for the pixels of picture files,
+[zvg](https://github.com/Addonay/zvg) for the shapes in SVG files. Name the same
+commit as zer0's `build.zig.zon` does, and pass the same `target` and `optimize`,
+so that both share one copy and their types match.
 
 ## Examples
 
@@ -293,5 +297,6 @@ For a Mesa software driver with `Xvfb`, see the software-driver notes in
 The repository does not yet contain a licence file. Until one is added, the
 terms of use are not stated.
 
-Third-party code is listed in [SOURCES.md](SOURCES.md). Wuffs (the image
-decoders in [src/images](src/images/README.md)) is MIT licensed.
+Third-party code is listed in [SOURCES.md](SOURCES.md). Pictures are decoded by
+[wuffz](https://github.com/Addonay/wuffz), a Zig port of Wuffs, which is MIT licensed,
+and SVG files by [zvg](https://github.com/Addonay/zvg), a Zig port of resvg.

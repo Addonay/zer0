@@ -397,7 +397,7 @@ pub const RichSpan = struct {
     size: ?f32 = null,
     underline: bool = false,
     strike: bool = false,
-    /// Carried onto every glyph of the run (`LayoutGlyph.metadata`), so a
+    /// Carried onto every glyph of the run (`GlyphStyle.metadata`), so a
     /// hit can tell which run it landed in. Zero means nothing.
     tag: usize = 0,
 };
@@ -927,7 +927,7 @@ pub const ShapedLabel = struct {
                         cached.rect.u1 - cached.rect.u0,
                         cached.rect.v1 - cached.rect.v0,
                     );
-                    const explicit_col: ?scene.color_space.LinearPremul = if (g.color_opt) |c|
+                    const explicit_col: ?scene.color_space.LinearPremul = if (g.style.color_opt) |c|
                         scene.color_space.LinearPremul.fromSrgbHex(
                             (@as(u32, c.r()) << 16) | (@as(u32, c.g()) << 8) | c.b(),
                             @as(f32, @floatFromInt(c.a())) / 255.0,
@@ -1051,7 +1051,7 @@ pub const ShapedLabel = struct {
                     .effect = effect,
                     .local_bounds = rect_logical,
                     .ink_bounds = scene.geometry.InkBounds.fromRect(rect_logical),
-                    .color = if (cached.color) scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a) else if (g.color_opt) |c| scene.color_space.LinearPremul.fromSrgbHex(
+                    .color = if (cached.color) scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a) else if (g.style.color_opt) |c| scene.color_space.LinearPremul.fromSrgbHex(
                         (@as(u32, c.r()) << 16) | (@as(u32, c.g()) << 8) | c.b(),
                         @as(f32, @floatFromInt(c.a())) / 255.0,
                     ) else color,
@@ -1081,7 +1081,7 @@ pub const ShapedLabel = struct {
             remaining -= 1;
             if (y < run.line_top or y >= run.line_top + run.line_height) continue;
             for (run.glyphs) |g| {
-                if (x >= g.x and x < g.x + g.w) return g.metadata;
+                if (x >= g.x and x < g.x + g.w) return g.style.metadata;
             }
         }
         return 0;

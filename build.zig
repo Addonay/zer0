@@ -5,14 +5,6 @@ pub fn build(b: *std.Build) !void {
     @setEvalBranchQuota(10_000);
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const wuffs = b.addModule("wuffs", .{
-        .root_source_file = b.path("src/images/root.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const image_tests = b.addTest(.{ .name = "wuffs", .root_module = wuffs });
-    const test_images = b.step("test-images", "Run the standalone Wuffs tests");
-    test_images.dependOn(&b.addRunArtifact(image_tests).step);
     const system_fonts = b.option(bool, "system-libs", "Load system FreeType and HarfBuzz at runtime") orelse (target.result.os.tag == .linux);
     const gpu_debug = b.option(bool, "gpu-debug", "GPU validation");
     const hmr_enabled = b.option(bool, "hmr", "Enable Hot Module Reload (HMR) with sculpted error overlay for run steps (default: false)") orelse false;
@@ -25,17 +17,17 @@ pub fn build(b: *std.Build) !void {
     const gpu_module = addLibraryImports(b, lib, .{
         .target = target,
         .optimize = optimize,
-        .wuffs = wuffs,
         .system_fonts = system_fonts,
         .gpu_debug = gpu_debug,
     });
 
-    // zer0 does not re-export its dependencies. Custom hosts drive windows with
-    // `zer0.os` and import the GPU module from the package (`zer0_dep.module("gpu")`).
-    try b.modules.put(b.graph.arena, "gpu", gpu_module);
+    // zer0 does not re-export its dependencies: not as modules here, and not as
+    // names in `src/root.zig`. A project that needs one depends on it itself, as
+    // the examples and probes do.
     const host_imports: []const std.Build.Module.Import = &.{
         .{ .name = "zer0", .module = lib },
         .{ .name = "gpu", .module = gpu_module },
+        .{ .name = "wuffz", .module = lib.import_table.get("wuffz").? },
     };
 
     const spv_target = b.resolveTargetQuery(.{
@@ -255,9 +247,7 @@ pub fn build(b: *std.Build) !void {
     const test_lib = b.step("test-lib", "Run only the zer0 library tests");
     test_lib.dependOn(&run_tests.step);
     test_all.dependOn(test_lib);
-    test_all.dependOn(test_images);
     const check = b.step("check", "Check library, tests and demos");
-    check.dependOn(&image_tests.step);
     const chrome = b.addExecutable(.{
         .name = "zer0-chrome-probe",
         .root_module = b.createModule(.{
@@ -476,7 +466,6 @@ pub fn build(b: *std.Build) !void {
 pub const LibraryOptions = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
-    wuffs: *std.Build.Module,
     /// Load FreeType and HarfBuzz from the system instead of building them.
     system_fonts: bool,
     gpu_debug: ?bool = null,
@@ -497,14 +486,18 @@ pub fn addLibraryImports(b: *std.Build, lib: *std.Build.Module, options: Library
         b.dependency("gpu", .{ .target = target, .optimize = optimize });
     const gpu_module = gpu_dep.module("gpu");
     lib.addImport("gpu", gpu_module);
-    lib.addImport("wuffs", options.wuffs);
+    // Pictures are decoded on a thread, which a page does not have.
+    const web = target.result.cpu.arch.isWasm();
+    if (!web) for ([_][]const u8{ "wuffz", "zvg" }) |name| {
+        lib.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
+    };
     lib.addImport("zafi", b.dependency("zafi", .{ .target = target, .optimize = optimize }).module("zafi"));
     // Bitmap emoji need libpng, which needs setjmp, which WebAssembly lacks.
     lib.addImport("cozmic", b.dependency("cozmic", .{
         .target = target,
         .optimize = optimize,
         .@"system-libs" = options.system_fonts,
-        .@"color-bitmaps" = !target.result.cpu.arch.isWasm(),
+        .@"color-bitmaps" = !web,
     }).module("cozmic"));
     lib.addOptions("build_options", opts);
 
@@ -530,7 +523,14 @@ pub fn addLibraryImports(b: *std.Build, lib: *std.Build.Module, options: Library
         .{ .import_name = "spv_blur_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "blur_frag" },
         .{ .import_name = "spv_foil_frag", .file = "src/renderer/shaders/standalone.zig", .stage = "foil_frag" },
     };
+    // WebGL has shaders of its own and finds them by these, which is all that
+    // stands in for the SPIR-V there. See `shaders/glsl.zig`.
+    const stand_ins = if (web) b.addWriteFiles() else null;
     for (zer0_shader_specs) |s| {
+        if (stand_ins) |files| {
+            lib.addAnonymousImport(s.import_name, .{ .root_source_file = files.add(s.import_name, s.stage) });
+            continue;
+        }
         gpu_build.addZigShaderImport(b, lib, s.import_name, .{
             .name = b.fmt("zer0-{s}", .{s.stage}),
             .root_source_file = b.path(s.file),

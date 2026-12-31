@@ -1,19 +1,27 @@
 .{
     .name = .zer0,
-    .version = "0.8.0",
+    .version = "0.11.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .cozmic = .{
-            .url = "git+https://github.com/Addonay/cozmic.git#60f33b6259c4f76bcae2ea9335afb3835c8fc17d",
-            .hash = "cozmic-0.3.0-wv6CLbh_KQCkqYgSyzeZSvg9vsqXwjSRRRc85HkUYyaQ",
+            .url = "git+https://github.com/Addonay/cozmic.git?ref=0.5.1#da4b379b084253eea5275046fc3d09d845152510",
+            .hash = "cozmic-0.5.1-wv6CLZfZKQC3XaPDQ0UQF77w6RL7KqYjwDgdEEmdUwGv",
         },
         .zafi = .{
-            .url = "git+https://github.com/Addonay/zafi.git#fcc8d7e9db3a3c7962f472fe48aa0b64b5f116be",
-            .hash = "zafi-0.5.1-gvFdNkVSGAAdRGMif_-lDCinaFZ3tORaQscl5lsMA8-o",
+            .url = "git+https://github.com/Addonay/zafi.git?ref=v0.6.2#97ee0f0853882ad1b8565afffbdb86249b137e03",
+            .hash = "zafi-0.6.2-gvFdNoOcGgDMsVF6ssLu7GBqTN8BkR_vTWpHwbUxl9hp",
         },
         .gpu = .{
             .url = "git+https://github.com/Addonay/gpu.git#9527ec429e9c8e889853e9ccbe0615199f3a6088",
             .hash = "gpu-0.1.0-ZvSp6VuDKACKQ-RYPR0hNdNwTMIkJXUOpfaanyx0pl_z",
+        },
+        .wuffz = .{
+            .url = "git+https://github.com/Addonay/wuffz.git?ref=v0.1.0#daf472979a2a12b5749ac833c21fde1cb6c0feba",
+            .hash = "wuffz-0.1.0-Xe_Wf_LmLQDu65l9jj-7-yvIRYNyuM_f1YmQ5eb-6JjQ",
+        },
+        .zvg = .{
+            .url = "git+https://github.com/Addonay/zvg.git?ref=v0.1.1#c66114e98cb53c91a5ea15f9d889c1c95f37917c",
+            .hash = "zvg-0.1.1-xUR0mGneIQAVhUPPxXNBzuo4arzlvNJ_jco66PqWuJAt",
         },
     },
     .paths = .{ "src", "examples", "SOURCES.md", "build.zig", "build.zig.zon" },

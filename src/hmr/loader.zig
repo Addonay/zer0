@@ -123,11 +123,27 @@ pub const GuestModule = struct {
     /// Caller MUST guarantee zero live code/rodata pointers into this module!
     pub fn unload(self: *GuestModule) void {
         _ = std.c.dlclose(self.handle);
+        forgetUnwindInfo();
         _ = std.c.unlink(self.copy_path_z.ptr);
         self.allocator.free(self.copy_path_z);
         self.* = undefined;
     }
 };
+
+/// Zig's stack traces, which the debug allocator takes at every allocation,
+/// remember where each library was loaded. The next one may be mapped over
+/// where this one was, and walking its frames would read what is gone; with
+/// the list empty, Zig makes it again.
+fn forgetUnwindInfo() void {
+    if (builtin.object_format != .elf or std.debug.SelfInfo == void) return;
+    const info = std.debug.getSelfDebugInfo() catch return;
+    if (!@hasField(std.debug.SelfInfo, "ranges")) return;
+    const io = std.Options.debug_io;
+    info.rwlock.lockUncancelable(io);
+    defer info.rwlock.unlock(io);
+    info.ranges.clearRetainingCapacity();
+    if (std.debug.SelfInfo.can_unwind) if (info.unwind_cache) |cache| @memset(cache, .empty);
+}
 
 fn writeDiag(buf_opt: ?[]u8, len_opt: ?*usize, comptime fmt: []const u8, args: anytype) void {
     const buf = buf_opt orelse return;

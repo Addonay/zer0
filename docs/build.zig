@@ -73,11 +73,9 @@ fn addWeb(b: *std.Build) *std.Build.Step.Compile {
     const gpu = root.addLibraryImports(b, lib, .{
         .target = target,
         .optimize = optimize,
-        .wuffs = b.createModule(.{ .root_source_file = b.path("src/images/root.zig"), .target = target, .optimize = optimize }),
         .system_fonts = false,
     });
     adaptTextLibraries(b, lib.import_table.get("cozmic").?);
-    adaptLayout(b, lib.import_table.get("zafi").?);
 
     const demos = b.createModule(.{
         .root_source_file = b.path("docs/demos/all.zig"),
@@ -88,7 +86,7 @@ fn addWeb(b: *std.Build) *std.Build.Step.Compile {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .strip = true,
+        .strip = b.option(bool, "docs-names", "Keep function names in the demos, to see what takes room") != true,
         .imports = &.{
             .{ .name = "zer0", .module = lib },
             .{ .name = "gpu", .module = gpu },
@@ -119,6 +117,11 @@ fn adaptLinked(b: *std.Build, binding: *std.Build.Module) void {
         const module = library.root_module;
         if (std.mem.eql(u8, library.name, "cozmic_harfbuzz")) {
             module.addCMacro("HB_NO_MT", "1");
+            // What no font on the site has: a page loads faster without it.
+            for ([_][]const u8{ "AAT", "LEGACY", "BUFFER_SERIALIZE", "BUFFER_VERIFY", "BUFFER_MESSAGE", "MATH", "META", "STYLE", "LAYOUT_UNUSED", "LAYOUT_RARELY_USED", "VERTICAL", "CFF" }) |part| {
+                module.addCMacro(b.fmt("HB_NO_{s}", .{part}), "1");
+            }
+            for ([_][]const u8{ "HB_OPTIMIZE_SIZE", "HB_OPTIMIZE_SIZE_MORE" }) |macro| module.addCMacro(macro, "1");
             // Its stand-in for errno clashes with the C library's own.
             for (module.c_macros.items, 0..) |macro, i| if (std.mem.startsWith(u8, macro, "-DHB_NO_ERRNO")) {
                 _ = module.c_macros.orderedRemove(i);
@@ -131,21 +134,4 @@ fn adaptLinked(b: *std.Build, binding: *std.Build.Module) void {
             };
         }
     }
-}
-
-/// zafi keeps a pointer in 64 bits and takes it back without a cast, which a
-/// 32-bit target refuses. Build a copy with the cast.
-fn adaptLayout(b: *std.Build, zafi: *std.Build.Module) void {
-    const file = "src/style/compact_length.zig";
-    const wrong = "@ptrFromInt(self.bits & payload_mask)";
-    const right = "@ptrFromInt(@as(usize, @intCast(self.bits & payload_mask)))";
-    const from = zafi.owner;
-    const root_dir = from.root;
-    const path = b.pathJoin(&.{ root_dir.sub_path, file });
-    const source = root_dir.root_dir.handle.readFileAlloc(b.graph.io, path, b.graph.arena, .limited(1 << 20)) catch @panic("cannot read zafi");
-    if (std.mem.find(u8, source, wrong) == null) return; // Fixed there.
-    const copy = b.addWriteFiles();
-    _ = copy.addCopyDirectory(from.path("src"), "src", .{ .exclude_extensions = &.{"compact_length.zig"} });
-    _ = copy.add(file, std.mem.replaceOwned(u8, b.graph.arena, source, wrong, right) catch @panic("OOM"));
-    zafi.root_source_file = copy.getDirectory().path(b, "src/root.zig");
 }

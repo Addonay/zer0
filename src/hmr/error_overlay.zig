@@ -9,14 +9,14 @@
 //!   sRGB/linear swapchain color-space fidelity (`.srgb8a8` on hardware sRGB targets,
 //!   `.rgba8` on UNORM targets) so colors match `#0F0F0F` / `#FFFFFF` to the exact byte.
 //! - Real MIT-licensed Lucide + official Zig + `zer0` retina 64x64 icons bundled in
-//!   `src/hmr/assets/icons/` and decoded once via `wuffs` into tinted GPU textures.
+//!   `src/hmr/assets/icons/` and decoded once via `wuffz` into tinted GPU textures.
 //! - Nested code-frame sub-card with common-indent dedenting, `[↗]` Open-in-Editor,
 //!   flush left crimson accent bar, and pixel-exact monospace `^~~~~` caret alignment.
 //! - Call Stack section with count pill, clickable frames, and `Show N ignore-listed
 //!   frame(s)` toggle.
 //! - Persistent dark-charcoal bottom-left floating issue capsule (`0 | N Issue(s) | <`).
 const std = @import("std");
-const wuffs = @import("wuffs");
+const wuffz = @import("wuffz");
 const core = @import("../core/root.zig");
 const scene = @import("../scene/root.zig");
 const ui = @import("../ui/root.zig");
@@ -415,7 +415,7 @@ pub const ErrorOverlayState = struct {
         if (self.icons_ready) return;
         for (0..icon_asset_count) |i| {
             const asset: IconAsset = @fromBackingInt(@intCast(i));
-            var img = try wuffs.Image.decode(self.allocator, asset.pngBytes(), .rgba8);
+            var img = try wuffz.Image.decode(self.allocator, asset.pngBytes(), .rgba8);
             defer img.deinit();
             try runtime.createRgbaTexture(asset.texId(), img.width, img.height, img.pixels);
         }
@@ -1140,7 +1140,7 @@ pub fn emitOverlay(
                 .background = .{ .fixed = pal.green_dot },
                 .pointer_transparent = true,
             });
-            try ver_pill.label(.hmr_ver_txt, "zer0 0.8.0", .{
+            try ver_pill.label(.hmr_ver_txt, "zer0 0.11.0", .{
                 .font_size = 12,
                 .weight = 500,
                 .color = .{ .fixed = pal.text_secondary },
