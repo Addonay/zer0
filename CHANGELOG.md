@@ -3,7 +3,7 @@
 ## 0.11.0
 
 ### Added
-- A documentation site, `zig build docs`: a page for every widget with the widget running beside its
+- A documentation site, [zer0-ui.vercel.app](https://zer0-ui.vercel.app) or `zig build docs`: a page for every widget with the widget running beside its
   code, search, and Markdown and `llms.txt` for agents. A Zig program builds it from the comments in
   the source, `docs/pages` and `docs/demos`; the demos are zer0 compiled to WebAssembly on WebGL2.
 - Comments on the public API that apps use. `zig build docs-inline` shows them in Zig's own viewer.
