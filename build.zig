@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) !void {
         b.dependency("gpu", .{ .target = target, .optimize = optimize, .@"gpu-debug" = gd })
     else
         b.dependency("gpu", .{ .target = target, .optimize = optimize });
+    const wuffz = b.dependency("wuffz", params).module("wuffz");
     const lib = b.addModule("zer0", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -24,7 +25,7 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "gpu", .module = gpu_dep.module("gpu") },
-            .{ .name = "wuffz", .module = b.dependency("wuffz", params).module("wuffz") },
+            .{ .name = "wuffz", .module = wuffz },
             .{ .name = "zvg", .module = b.dependency("zvg", params).module("zvg") },
             .{ .name = "zafi", .module = b.dependency("zafi", params).module("zafi") },
             .{ .name = "cozmic", .module = b.dependency("cozmic", .{ .target = target, .optimize = optimize, .@"system-libs" = system_fonts }).module("cozmic") },
@@ -32,12 +33,13 @@ pub fn build(b: *std.Build) !void {
     });
     lib.addOptions("build_options", opts);
 
-    // zer0 does not re-export its dependencies. Custom hosts drive windows with
-    // `zer0.os` and import the GPU module from the package (`zer0_dep.module("gpu")`).
-    try b.modules.put(b.graph.arena, "gpu", gpu_dep.module("gpu"));
+    // zer0 does not re-export its dependencies: not as modules here, and not as
+    // names in `src/root.zig`. A project that needs one depends on it itself, as
+    // the examples and probes do.
     const host_imports: []const std.Build.Module.Import = &.{
         .{ .name = "zer0", .module = lib },
         .{ .name = "gpu", .module = gpu_dep.module("gpu") },
+        .{ .name = "wuffz", .module = wuffz },
     };
 
     // Compile all retained UI and standalone shaders natively from Zig to SPIR-V

@@ -174,7 +174,6 @@ built with `.plus`.
 | State | `zer0.Cell`, `zer0.Memo`, `zer0.Tx`, `zer0.Graph` | Reactive values; several changes applied as one update |
 | Background work | `zer0.Ui(Action)`: `run`, `spawn`, `after`, `every`, `toast`, `showFileDialog` | Work on other threads that reports back as an action |
 | Forms | `zer0.Form` | Fields with rules, touched and dirty flags, and a submit gate |
-| Pictures | `zer0.images`, `zer0.svg` | Decoding picture files, and reading and drawing SVG, outside `View.image` |
 | Settings | `zer0.Settings` | Preferences saved in the XDG config directory |
 | Undo | `zer0.History` | Undo and redo for app state, with Ctrl+Z and Ctrl+Shift+Z |
 | Testing | `zer0.testing.Harness` | Clicks, keys, typing, time and rendered captures without a window |
@@ -201,8 +200,12 @@ Backends and their contract are in [src/os/BACKENDS.md](src/os/BACKENDS.md).
 
 `zer0` exports one module, from [src/root.zig](src/root.zig). Its text, layout,
 image, GPU and windowing dependencies are implementation details and are not
-re-exported. `gpu` is also published as a separate module of this package, for
-custom render passes.
+re-exported. An app that needs one of them adds it to its own `build.zig.zon`:
+[gpu](https://github.com/Addonay/gpu) for custom render passes,
+[wuffz](https://github.com/Addonay/wuffz) for the pixels of picture files,
+[zvg](https://github.com/Addonay/zvg) for the shapes in SVG files. Name the same
+commit as zer0's `build.zig.zon` does, and pass the same `target` and `optimize`,
+so that both share one copy and their types match.
 
 ## Examples
 

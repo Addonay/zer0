@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.0
+
+### Changed
+- zer0 no longer exports libraries that are packages of their own. Add the ones you use to your own
+  `build.zig.zon`, at the commit that zer0's names, and pass them the same `target` and `optimize`:
+  - `zer0_dep.module("gpu")` is gone: use [gpu](https://github.com/Addonay/gpu).
+  - `zer0.images` is gone: use [wuffz](https://github.com/Addonay/wuffz).
+  - `zer0.svg` is gone: use [zvg](https://github.com/Addonay/zvg).
+
+  `View.image` still shows pictures and SVG files by itself.
+- Uses zafi 0.6.1 and cozmic 0.5.0.
+
 ## 0.9.0
 
 ### Added
