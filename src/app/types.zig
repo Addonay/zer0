@@ -6,6 +6,7 @@ const scene = @import("../scene/root.zig");
 const ids = @import("../ui/ids.zig");
 const os = @import("../os/types.zig");
 
+/// Where a drag is: it began, moved, ended, or was given up.
 pub const DragPhase = enum(u8) {
     begin,
     update,
@@ -13,6 +14,8 @@ pub const DragPhase = enum(u8) {
     cancel,
 };
 
+/// A `draggable` widget being moved, for `onDragEvent`. Distances are in
+/// logical pixels, speeds in pixels per second.
 pub const DragEvent = struct {
     phase: DragPhase,
     gesture_id: u64,
@@ -37,6 +40,8 @@ pub const MotionRequest = struct {
     user_key: u64 = 0,
 };
 
+/// Files or text dragged in from another app, for `onDropEvent`. Paths and text
+/// are borrowed: copy what you keep.
 pub const OsDropEvent = union(enum) {
     begin,
     position: core.geometry.Point,
@@ -52,12 +57,14 @@ pub const TouchEventKind = enum(u8) {
     cancel,
 };
 
+/// One finger, for `onTouchEvent`.
 pub const TouchEvent = struct {
     id: u8,
     kind: TouchEventKind,
     position: core.geometry.Point,
 };
 
+/// A touchpad pinch or turn, for `onGestureEvent`.
 pub const GestureEvent = union(enum) {
     zoom: f32,
     rotate: f32,
@@ -65,24 +72,43 @@ pub const GestureEvent = union(enum) {
     cancel,
 };
 
+/// Title, size and behaviour of a window.
 pub const WindowOptions = struct {
+    /// The window can be seen through where the app draws nothing.
     transparent: bool = false,
+    /// The app draws its own title bar and frame, with `View.titleBar` and
+    /// `window_drag`. The desktop adds none.
     custom_chrome: bool = false,
+    /// Blend colours in linear light, which keeps thin text and soft edges
+    /// even.
     linear_blending: bool = true,
+    /// Take glyphs the app's fonts lack, such as other scripts and emoji,
+    /// from the system's fonts.
     system_fallback: bool = true,
+    /// Shown by the desktop. `Ui.setWindowTitle` changes it.
     title: []const u8 = "zer0",
+    /// The name of the app's `.desktop` file without the ending: it is how
+    /// the desktop finds the icon and groups windows.
     app_id: [:0]const u8 = "zer0",
+    /// Size of the content when it opens, in logical pixels.
     width: u16 = 520,
     height: u16 = 400,
+    /// How small and how large the user can make it. Null sets no limit.
     min_width: ?u16 = null,
     min_height: ?u16 = null,
     max_width: ?u16 = null,
     max_height: ?u16 = null,
+    /// Whether the user can change its size.
     resizable: bool = true,
+    /// Off, the desktop draws no title bar or frame around it.
     bordered: bool = true,
+    /// Stay above other windows, where the desktop allows it.
     always_on_top: bool = false,
+    /// The whole window, 0 to 1.
     opacity: f32 = 1.0,
+    /// Take files and text dropped from other apps, see `onDropEvent`.
     accept_drops: bool = true,
+    /// Normal, maximised or fullscreen when it opens.
     mode: os.WindowMode = .normal,
     /// False opens the window hidden; `window.setVisible(true)` shows it.
     visible: bool = true,
@@ -90,7 +116,9 @@ pub const WindowOptions = struct {
     parent: os.WindowId = .none,
     /// See `os.Window.setIcon`.
     icon: []const os.Image = &.{},
+    /// Close after this many frames, for tests.
     frame_limit: ?usize = null,
+    /// Print what each frame did (`--trace`).
     trace: bool = false,
     /// Testing aid: report the GPU device lost once this many frames have
     /// been presented, to exercise recovery (`--lose-device` in examples).
@@ -100,13 +128,18 @@ pub const WindowOptions = struct {
     /// Reduce motion even when the desktop does not ask for it. When it does,
     /// zer0 follows.
     reduce_motion: bool = false,
+    /// Escape closes the window when no menu, dialog or drag takes it first.
+    /// Turn it off for apps where a stray Escape must not end the work.
     escape_quits: bool = true,
+    /// Animations to start with, by the key of the node they move.
     initial_motions: []const MotionRequest = &.{},
+    /// Behind everything the app draws, in linear light.
     clear_color: scene.color_space.LinearPremul = .{ .r = 0.014, .g = 0.017, .b = 0.026, .a = 1.0 },
 };
 
 /// Built-in themes, registered by every runtime at these fixed ids.
 pub const dark_theme = ids.ThemeId.init(0, 1);
+/// See `dark_theme`.
 pub const light_theme = ids.ThemeId.init(1, 1);
 
 /// A font an app ships, for `pub const ui_fonts: []const zer0.FontFace` on

@@ -51,6 +51,7 @@ pub const Tx = struct {
     /// commit hands its writes and commands to `parent` instead of publishing.
     parent: ?*Tx = null,
 
+    /// Start a change. `apply` publishes it; without that, `deinit` drops it.
     pub fn begin(graph: *graph_mod.Graph) !Tx {
         if (graph.ambient) |outer| {
             if (graph.phase == .transaction and !outer.committed and !outer.rolled_back) {
@@ -77,6 +78,7 @@ pub const Tx = struct {
         };
     }
 
+    /// Ends the change. What was not applied is dropped.
     pub fn deinit(self: *Tx) void {
         if (!self.committed and !self.rolled_back) {
             self.rollback();

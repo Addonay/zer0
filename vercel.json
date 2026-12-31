@@ -1,0 +1,8 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "bash docs/web/install-zig.sh",
+  "buildCommand": "/tmp/zig/zig build docs-site",
+  "outputDirectory": "zig-out/docs",
+  "trailingSlash": true
+}

@@ -3,8 +3,10 @@
 const std = @import("std");
 const vec = @import("vec.zig");
 
+/// A place in logical pixels, from the top left.
 pub const Point = vec.Vec2f;
 
+/// Width and height in logical pixels.
 pub const Size = struct {
     width: f32,
     height: f32,
@@ -186,6 +188,7 @@ pub const Corners = struct {
     }
 };
 
+/// A place and a size. The right and bottom edges are not part of it.
 pub const Rect = struct {
     origin: Point,
     size: Size,

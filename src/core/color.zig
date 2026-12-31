@@ -1,6 +1,7 @@
 //! Colors in floating point, byte form, sRGB and linear light.
 const std = @import("std");
 
+/// A colour in sRGB, each part 0 to 1, alpha not multiplied in.
 pub const Rgba = struct {
     r: f32,
     g: f32,
@@ -80,6 +81,7 @@ pub const Rgba = struct {
         return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
     }
 
+    /// Between two colours, 0 to 1.
     pub fn lerp(a: Rgba, b: Rgba, t: f32) Rgba {
         return .{
             .r = a.r + (b.r - a.r) * t,
@@ -94,6 +96,7 @@ pub const Rgba = struct {
         return .{ .r = a.r * b.r, .g = a.g * b.g, .b = a.b * b.b, .a = a.a * b.a };
     }
 
+    /// The same colour, more or less see-through.
     pub fn withAlpha(self: Rgba, alpha: f32) Rgba {
         return .{ .r = self.r, .g = self.g, .b = self.b, .a = alpha };
     }
@@ -153,6 +156,7 @@ pub fn luminance(color: Rgba) f32 {
     return 0.2126 * linear.r + 0.7152 * linear.g + 0.0722 * linear.b;
 }
 
+/// WCAG contrast, 1 to 21. Text wants at least 4.5.
 pub fn contrastRatio(a: Rgba, b: Rgba) f32 {
     const la = luminance(a);
     const lb = luminance(b);

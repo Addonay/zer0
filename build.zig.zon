@@ -1,6 +1,6 @@
 .{
     .name = .zer0,
-    .version = "0.10.1",
+    .version = "0.11.0",
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .cozmic = .{
@@ -8,8 +8,8 @@
             .hash = "cozmic-0.5.1-wv6CLZfZKQC3XaPDQ0UQF77w6RL7KqYjwDgdEEmdUwGv",
         },
         .zafi = .{
-            .url = "git+https://github.com/Addonay/zafi.git?ref=v0.6.1#34e00a9f9de79b49653d1742668ecc666506ca94",
-            .hash = "zafi-0.6.1-gvFdNlmcGgCGGVhMpF2xUqsCJBArd8edNffGqhvZtfU3",
+            .url = "git+https://github.com/Addonay/zafi.git?ref=v0.6.2#97ee0f0853882ad1b8565afffbdb86249b137e03",
+            .hash = "zafi-0.6.2-gvFdNoOcGgDMsVF6ssLu7GBqTN8BkR_vTWpHwbUxl9hp",
         },
         .gpu = .{
             .url = "git+https://github.com/Addonay/gpu.git#9527ec429e9c8e889853e9ccbe0615199f3a6088",

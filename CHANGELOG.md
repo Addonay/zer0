@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.11.0
+
+### Added
+- A documentation site, [zer0-ui.vercel.app](https://zer0-ui.vercel.app) or `zig build docs`: a page for every widget with the widget running beside its
+  code, search, and Markdown and `llms.txt` for agents. A Zig program builds it from the comments in
+  the source, `docs/pages` and `docs/demos`; the demos are zer0 compiled to WebAssembly on WebGL2.
+- Comments on the public API that apps use. `zig build docs-inline` shows them in Zig's own viewer.
+
+### Changed
+- The soft shadow under popups and dialogs is lighter in light themes.
+- Uses zafi 0.6.2, which also builds for 32-bit targets such as WebAssembly.
+
+### Fixed
+- Hot reload did not compile for apps with `onAppearanceChanged`, `onDragEvent`, `onPenEvent`,
+  `onDropEvent`, `onTouchEvent` or `onGestureEvent`.
+- With hot reload, an app whose `Action` has a single value never got it.
+- The chosen day of a calendar was hard to read.
+- Hovered, disabled and scrolling parts follow an app's own dark surface colours.
+
 ## 0.10.1
 
 ### Fixed

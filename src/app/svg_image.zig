@@ -1,7 +1,14 @@
 //! SVG pictures for the image cache: telling them from other files, parsing
 //! them once, and drawing them at the size they are shown, with zvg.
 const std = @import("std");
-const zvg = @import("zvg");
+const builtin = @import("builtin");
+/// A web page decodes no pictures, see `image_cache.can_decode`.
+const zvg = if (builtin.cpu.arch.isWasm()) struct {
+    const Tree = struct {
+        fn deinit(_: *Tree) void {}
+    };
+    const FontDb = void;
+} else @import("zvg");
 
 /// A parsed SVG, shared by the cache and the workers that draw it.
 pub const Doc = struct {

@@ -30,7 +30,8 @@ fn writeErr(err: anyerror, buf: [*]u8, cap: usize, out_len: *usize) i32 {
 }
 
 fn decodeAction(comptime Action: type, ptr: [*]const u8, len: usize) ?Action {
-    if (@sizeOf(Action) == 0) return undefined;
+    // Only the action is undefined here, not whether there is one.
+    if (@sizeOf(Action) == 0) return @as(Action, undefined);
     if (len < @sizeOf(Action)) return null;
     var act: Action = undefined;
     @memcpy(std.mem.asBytes(&act), ptr[0..@sizeOf(Action)]);
@@ -40,6 +41,12 @@ fn decodeAction(comptime Action: type, ptr: [*]const u8, len: usize) ?Action {
 /// Export `App` as a hot-reloadable `zer0` guest shared library.
 /// Call inside a `comptime { ... }` block (typically gated on `builtin.output_mode == .Lib`).
 pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
+    @export(&Guest(App, opts).entry, .{ .name = abi.ENTRY_SYMBOL });
+}
+
+/// `App` behind a table of functions, `Guest(App, opts).vtable`, so that one
+/// host can run apps of any type. The documentation's demos use it too.
+pub fn Guest(comptime App: type, comptime opts: WindowOptions) type {
     const Action = App.Action;
     comptime {
         if (@sizeOf(Action) > abi.OpaqueAction.max_bytes) {
@@ -47,7 +54,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
         }
     }
 
-    const Impl = struct {
+    return struct {
         fn create(
             allocator: *const std.mem.Allocator,
             graph: *reactive.Graph,
@@ -208,7 +215,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
         fn onDragEvent(raw_app: *anyopaque, ptr: [*]const u8, len: usize, ev: *const abi.HmrDragEvent) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
             const act = decodeAction(Action, ptr, len) orelse return @backingInt(abi.StatusCode.err);
-            const DragType = @typeInfo(@TypeOf(App.onDragEvent)).@"fn".param_types[2];
+            const DragType = @typeInfo(@TypeOf(App.onDragEvent)).@"fn".param_types[2].?;
             const typed: DragType = .{
                 .phase = @fromBackingInt(@intCast(ev.phase)),
                 .gesture_id = ev.gesture_id,
@@ -250,7 +257,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
 
         fn onAppearanceChanged(raw_app: *anyopaque, a: *const abi.HmrAppearance) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
-            const Appearance = @typeInfo(@TypeOf(App.onAppearanceChanged)).@"fn".param_types[1];
+            const Appearance = @typeInfo(@TypeOf(App.onAppearanceChanged)).@"fn".param_types[1].?;
             const typed: Appearance = .{
                 .theme = @fromBackingInt(@intCast(a.theme)),
                 .accent = if (a.has_accent) a.accent else null,
@@ -265,7 +272,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
 
         fn onPenEvent(raw_app: *anyopaque, ev: *const abi.HmrPenEvent) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
-            const PenType = @typeInfo(@TypeOf(App.onPenEvent)).@"fn".param_types[1];
+            const PenType = @typeInfo(@TypeOf(App.onPenEvent)).@"fn".param_types[1].?;
             const typed: PenType = .{
                 .pen = ev.pen_id,
                 .tool = @fromBackingInt(@intCast(ev.tool)),
@@ -285,7 +292,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
 
         fn onDropEvent(raw_app: *anyopaque, kind: u8, x: f32, y: f32, pptr: [*]const u8, plen: usize) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
-            const DropType = @typeInfo(@TypeOf(App.onDropEvent)).@"fn".param_types[1];
+            const DropType = @typeInfo(@TypeOf(App.onDropEvent)).@"fn".param_types[1].?;
             const ev: DropType = switch (kind) {
                 0 => .begin,
                 1 => .{ .position = core.geometry.Point.init(x, y) },
@@ -299,7 +306,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
 
         fn onTouchEvent(raw_app: *anyopaque, id: u8, kind: u8, x: f32, y: f32) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
-            const TouchType = @typeInfo(@TypeOf(App.onTouchEvent)).@"fn".param_types[1];
+            const TouchType = @typeInfo(@TypeOf(App.onTouchEvent)).@"fn".param_types[1].?;
             const ev: TouchType = .{
                 .id = id,
                 .kind = @fromBackingInt(@intCast(kind)),
@@ -311,7 +318,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
 
         fn onGestureEvent(raw_app: *anyopaque, kind: u8, value: f32) callconv(.c) i32 {
             const app_ptr: *App = @ptrCast(@alignCast(raw_app));
-            const GestType = @typeInfo(@TypeOf(App.onGestureEvent)).@"fn".param_types[1];
+            const GestType = @typeInfo(@TypeOf(App.onGestureEvent)).@"fn".param_types[1].?;
             const ev: GestType = switch (kind) {
                 0 => .{ .zoom = value },
                 1 => .{ .rotate = value },
@@ -334,7 +341,7 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return @backingInt(abi.StatusCode.ok);
         }
 
-        const vtable: abi.GuestVTable = .{
+        pub const vtable: abi.GuestVTable = .{
             .abi_version = abi.ABI_VERSION,
             .abi_hash = abi.abi_hash,
             .app_schema_hash = state.appSchemaHash(App),
@@ -385,6 +392,9 @@ pub fn exportApp(comptime App: type, comptime opts: WindowOptions) void {
             return &vtable;
         }
     };
+}
 
-    @export(&Impl.entry, .{ .name = abi.ENTRY_SYMBOL });
+test "an action type with a single value is still an action" {
+    const One = enum { press };
+    try std.testing.expectEqual(@as(?One, .press), decodeAction(One, &[0]u8{}, 0));
 }

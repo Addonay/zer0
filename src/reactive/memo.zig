@@ -8,6 +8,8 @@ const value_store = @import("value_store.zig");
 const reads_mod = @import("reads.zig");
 const cell_mod = @import("cell.zig");
 
+/// A value computed from cells and other memos. It runs when it is read after
+/// one of them changed, and those who follow it only hear of a new result.
 pub fn Memo(comptime T: type) type {
     return struct {
         pub const ValueType = T;
@@ -97,10 +99,12 @@ pub fn Memo(comptime T: type) type {
             return .{ .id = id, .graph = graph };
         }
 
+        /// The memo's place in the graph.
         pub fn nodeId(self: Self) ids.NodeId {
             return ids.toNodeId(self.id);
         }
 
+        /// The same as a `Read(T)`, for code that takes either.
         pub fn readOnly(self: Self) cell_mod.Read(T) {
             return cell_mod.Read(T).fromMemo(self.id);
         }
@@ -123,6 +127,7 @@ pub fn Memo(comptime T: type) type {
             return (rec.value.asConstPtr(T) orelse return error.TypeMismatch).*;
         }
 
+        /// Goes up each time the result changes. Null when the memo is gone.
         pub fn revision(self: Self, graph: *const graph_mod.Graph) ?u64 {
             const rec = graph.resolveNodeConst(self.nodeId()) orelse return null;
             return rec.value_rev;

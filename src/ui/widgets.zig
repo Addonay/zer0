@@ -90,80 +90,113 @@ pub const Date = struct {
 pub const month_names = [12][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
 const weekday_names = [7][]const u8{ "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
 
+/// Options of `View.popover`.
 pub const PopoverOptions = struct {
+    /// The side of the control it opens on, if there is room.
     side: @import("floating.zig").Side = .bottom,
+    /// Which edge it lines up with.
     alignment: @import("floating.zig").Alignment = .start,
+    /// Distance from the control.
     gap: u8 = 4,
     /// At least as wide as what it opens from.
     match_width: bool = false,
     /// Move focus into it when it opens.
     takes_focus: bool = true,
+    /// What screen readers call it.
     accessible_name: []const u8 = "",
+    /// The box around it: size, spacing, colours.
     container: view.ContainerOptions = .{ .padding = .all(12), .gap = 8 },
 };
 
+/// Options of `View.menu`.
 pub const MenuOptions = struct {
+    /// The words on the button.
     label: []const u8 = "",
     /// Shown instead of a label.
     glyph: ?widget.Glyph = null,
+    /// Needed when it shows only a mark.
     accessible_name: ?[]const u8 = null,
     /// A small arrow after the label.
     chevron: bool = true,
+    /// How much the button stands out.
     variant: props.ButtonVariant = .quiet,
+    /// Off, it is greyed out and cannot be used.
     enabled: Input(bool) = .val(true),
     height: f32 = 34,
+    /// Which edge of the button the list lines up with.
     alignment: @import("floating.zig").Alignment = .start,
     /// Width of the list that opens.
     min_width: f32 = 200,
 };
 
+/// Options of `View.list`.
 pub const ListOptions = struct {
+    /// The box around it: size, spacing, colours.
     container: view.ContainerOptions = .{ .gap = 2 },
+    /// What screen readers call it.
     accessible_name: []const u8 = "",
     /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
     multi_select: bool = false,
 };
 
+/// Options of `View.listItem`.
 pub fn ListItemOptions(comptime Action: type) type {
     return struct {
+        /// The words of the row.
         label: []const u8,
         /// Smaller text after the label, such as a size or a date.
         detail: []const u8 = "",
+        /// A mark before them.
         glyph: ?widget.Glyph = null,
         /// Its place in the list, which `select` sends.
         index: usize = 0,
+        /// Whether it is chosen.
         selected: bool = false,
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
         /// The row was chosen. Ctrl and Shift say how, see `Selection`.
         select: ?Handler(Action, SelectEvent) = null,
         /// Enter, or a click.
         activate: ?Action = null,
+        /// Sent for a right click.
         secondary_activate: ?Action = null,
     };
 }
 
+/// Options of `View.menuItem`.
 pub fn MenuItemOptions(comptime Action: type) type {
     return struct {
+        /// What it does.
         label: []const u8,
         /// Shown at the right, such as "Ctrl+S". It does not bind the key.
         shortcut: []const u8 = "",
+        /// A mark before it.
         glyph: ?widget.Glyph = null,
         /// Set for items that turn something on and off.
         checked: ?bool = null,
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
+        /// Drawn in red, for what destroys something.
         danger: bool = false,
         /// Leave the menu open, for items people flip several of.
         keep_open: bool = false,
+        /// Sent when it is chosen.
         activate: ?Action = null,
     };
 }
 
+/// Options of `View.select`.
 pub fn SelectOptions(comptime Action: type) type {
     return struct {
+        /// What there is to choose from.
         options: []const []const u8,
+        /// The position of the chosen one. Null shows the placeholder.
         selected: ?usize = null,
+        /// Shown while nothing is chosen.
         placeholder: []const u8 = "Select",
+        /// What screen readers call it.
         accessible_name: ?[]const u8 = null,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
         width: ?props.Length = .{ .px = 200 },
         height: f32 = 36,
@@ -174,20 +207,26 @@ pub fn SelectOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.autocomplete`.
 pub fn AutocompleteOptions(comptime Action: type) type {
     return struct {
         /// What to offer for the text typed so far. The app filters: it gets
         /// each edit through `change`.
         options: []const []const u8,
+        /// The text in the field, as `change` last sent it.
         value: ?[]const u8 = null,
         /// The option chosen last, ticked in the list. Up and Down mark
         /// another for Enter without choosing it.
         selected: ?usize = null,
+        /// Shown while it is empty.
         placeholder: []const u8 = "",
+        /// What screen readers call it.
         accessible_name: ?[]const u8 = null,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
         width: ?props.Length = .{ .px = 240 },
         height: ?props.Length = .{ .px = 36 },
+        /// The text was edited. It is borrowed: copy it.
         change: ?Handler(Action, []const u8) = null,
         /// An option was chosen, by its position in `options`.
         choose: ?Handler(Action, usize) = null,
@@ -196,88 +235,125 @@ pub fn AutocompleteOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.disclosure`.
 pub const DisclosureOptions = struct {
+    /// The words to press.
     title: []const u8,
     /// Whether it is open the first time it is shown.
     initially_open: bool = false,
+    /// Off, it is greyed out and cannot be used.
     enabled: bool = true,
+    /// The box around what opens.
     container: view.ContainerOptions = .{ .padding = .{ .left = 24, .top = 4, .bottom = 8, .right = 0 }, .gap = 8 },
 };
 
+/// Options of `View.split`.
 pub const SplitOptions = struct {
     /// Which way the panes sit beside each other.
     axis: enum { horizontal, vertical } = .horizontal,
     /// Size of the first pane until the user moves the divider.
     initial: f32 = 240,
+    /// How small each pane can be made.
     min_first: f32 = 80,
     min_second: f32 = 80,
+    /// What screen readers call the divider.
     accessible_name: []const u8 = "Resize",
+    /// The box around it: size, spacing, colours.
     container: view.ContainerOptions = .{ .flex_grow = 1, .width = .{ .percent = 1 }, .height = .{ .percent = 1 } },
 };
 
+/// Options of `View.segmented`.
 pub fn SegmentedOptions(comptime Action: type) type {
     return struct {
+        /// The words on each segment.
         options: []const []const u8,
+        /// The position of the chosen one.
         selected: usize = 0,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
         height: f32 = 34,
+        /// Sends the position of the one chosen.
         change: ?Handler(Action, usize) = null,
     };
 }
 
+/// Options of `View.searchField`.
 pub fn SearchOptions(comptime Action: type) type {
     return struct {
+        /// Shown while it is empty.
         placeholder: []const u8 = "Search",
         /// The current query. Pass it to show the button that clears it.
         value: ?[]const u8 = null,
+        /// What screen readers call it.
         accessible_name: ?[]const u8 = null,
         width: ?props.Length = .{ .px = 240 },
         flex_grow: f32 = 0,
+        /// The text was edited. It is borrowed: copy it.
         change: ?Handler(Action, []const u8) = null,
+        /// Sent by Enter.
         submit: ?Action = null,
+        /// Sent by Escape and by the button that clears it.
         cancel: ?Action = null,
     };
 }
 
+/// Options of `View.numberField`.
 pub fn NumberFieldOptions(comptime Action: type) type {
     return struct {
+        /// The number shown.
         value: f64 = 0,
+        /// The ends it is kept between.
         min: f64 = -1e9,
         max: f64 = 1e9,
+        /// How far the arrow keys and the buttons go.
         step: f64 = 1,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
         width: ?props.Length = .{ .px = 132 },
         /// Sends the number, kept within `min` and `max`.
         change: ?Handler(Action, f64) = null,
+        /// Sent by Enter.
         submit: ?Action = null,
     };
 }
 
+/// Options of `View.link`.
 pub fn LinkOptions(comptime Action: type) type {
     return struct {
         /// Opened with the user's browser (or the file's application) when the
         /// link is activated, before `activate` runs. It is also the link's
         /// tooltip and description, as in GTK; a later `tip` replaces it.
         url: ?[]const u8 = null,
+        /// Sent when it is followed.
         activate: ?Action = null,
+        /// In logical pixels.
         font_size: ?f32 = null,
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
         margin: ?Insets = null,
     };
 }
 
+/// Options of `View.confirm`.
 pub fn ConfirmOptions(comptime Action: type) type {
     return struct {
+        /// The question.
         title: []const u8,
+        /// What happens if they say yes.
         message: []const u8 = "",
+        /// Say what it does, such as "Delete", not "OK".
         confirm_label: []const u8 = "OK",
         /// Empty leaves the button out, for plain messages.
         cancel_label: []const u8 = "Cancel",
         /// The confirming button destroys something.
         danger: bool = false,
+        /// Sent by the confirming button.
         confirm: Action,
+        /// Sent by the other one, and by Escape.
         cancel: Action,
         width: f32 = 380,
         /// Which button has focus when it opens. Null puts it on the first.
@@ -287,14 +363,20 @@ pub fn ConfirmOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.treeItem`.
 pub fn TreeItemOptions(comptime Action: type) type {
     return struct {
+        /// The words of the item.
         label: []const u8,
+        /// A mark before them.
         glyph: ?widget.Glyph = null,
         /// Has, or may have, items under it.
         expandable: bool = false,
+        /// Open the first time it is shown.
         initially_open: bool = false,
+        /// Whether it is chosen.
         selected: bool = false,
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
         /// Clicked, or Enter pressed. Without one a click opens and closes it.
         activate: ?Action = null,
@@ -305,12 +387,16 @@ pub fn TreeItemOptions(comptime Action: type) type {
     };
 }
 
+/// A column of a table.
 pub const Column = struct {
+    /// The words at the top.
     title: []const u8,
     /// Logical pixels, or a share of what the fixed ones leave. A column the
     /// user resized keeps the width they gave it.
     width: union(enum) { px: f32, share: f32 } = .{ .share = 1 },
+    /// Where cells and the title sit in the column.
     alignment: enum { start, center, end } = .start,
+    /// The title can be pressed, which sends `sort_change`.
     sortable: bool = false,
     /// Its right edge can be dragged.
     resizable: bool = true,
@@ -318,13 +404,19 @@ pub const Column = struct {
     max_width: f32 = 2000,
 };
 
+/// The column a table is sorted by, for its arrow.
 pub const Sort = struct { column: usize, descending: bool = false };
 
+/// Options of `View.table`.
 pub fn TableOptions(comptime Action: type) type {
     return struct {
+        /// From left to right.
         columns: []const Column,
+        /// How many rows there are.
         count: usize,
+        /// The same for all of them.
         row_height: f32 = 34,
+        /// The column with the arrow. The app does the sorting.
         sort: ?Sort = null,
         /// A sortable header was pressed. Sends the column.
         sort_change: ?Handler(Action, usize) = null,
@@ -336,56 +428,78 @@ pub fn TableOptions(comptime Action: type) type {
         /// Headers can be dragged, or moved with Alt+Left and Alt+Right, to
         /// reorder the columns. The app reorders its columns and cells.
         column_move: ?Handler(Action, DropMove) = null,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
+        /// The box around it: size, spacing, colours.
         container: view.ContainerOptions = .{ .flex_grow = 1 },
     };
 }
 
+/// Options of `View.tableRow`.
 pub fn TableRowOptions(comptime Action: type) type {
     return struct {
+        /// The same ones the table has.
         columns: []const Column,
         /// Tint every other row.
         striped: bool = false,
+        /// Its place in the table, which `select` sends.
         index: usize = 0,
+        /// Whether it is chosen.
         selected: bool = false,
         height: f32 = 34,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
+        /// Sent by a click or Enter.
         activate: ?Action = null,
+        /// Sent for a right click.
         secondary_activate: ?Action = null,
         /// The row was chosen. Ctrl and Shift say how, see `Selection`.
         select: ?Handler(Action, SelectEvent) = null,
     };
 }
 
+/// Options of `View.calendar`.
 pub fn CalendarOptions(comptime Action: type) type {
     return struct {
+        /// The chosen day.
         value: ?Date = null,
         /// Marked, and the month shown when there is no value.
         today: ?Date = null,
+        /// Days before and after these cannot be chosen.
         min: ?Date = null,
         max: ?Date = null,
         /// 0 is Monday, 6 Sunday.
         first_weekday: u8 = 0,
+        /// Sends the day that was chosen.
         change: ?Handler(Action, Date) = null,
     };
 }
 
+/// Options of `View.datePicker`.
 pub fn DatePickerOptions(comptime Action: type) type {
     return struct {
+        /// The calendar that opens, with the value in it.
         calendar: CalendarOptions(Action) = .{},
+        /// Shown while no day is chosen.
         placeholder: []const u8 = "Pick a date",
+        /// What screen readers call it.
         accessible_name: ?[]const u8 = null,
         width: ?props.Length = .{ .px = 180 },
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
     };
 }
 
+/// Options of `View.colorPicker`.
 pub fn ColorPickerOptions(comptime Action: type) type {
     return struct {
+        /// The colour it shows.
         value: Rgba,
+        /// Offer a slider for how see-through it is.
         alpha: bool = false,
         /// Offered below the sliders.
         swatches: []const Rgba = &.{},
+        /// Sends the colour, also while a slider moves.
         change: ?Handler(Action, Rgba) = null,
     };
 }
@@ -407,13 +521,17 @@ pub fn withChannel(base: Rgba, channel: ColorChannel, v: f32) Rgba {
     return core.color.fromHsv(hsv, base.a);
 }
 
+/// Options of `View.formField`.
 pub const FormFieldOptions = struct {
+    /// Shown above the control, and its name for screen readers.
     label: []const u8,
     /// Shown below the control.
     help: []const u8 = "",
     /// Replaces the help text and is announced. Empty when all is well.
     problem: []const u8 = "",
+    /// Marks the label.
     required: bool = false,
+    /// The box around it: size, spacing, colours.
     container: view.ContainerOptions = .{ .gap = 6 },
 };
 
@@ -430,14 +548,18 @@ fn toneColor(t: Tone) view.ThemeColor {
     };
 }
 
+/// Options of `View.toggleButton`.
 pub fn ToggleButtonOptions(comptime Action: type) type {
     return struct {
+        /// The words on it.
         label: []const u8 = "",
         /// Shown before the label, or alone.
         glyph: ?widget.Glyph = null,
         /// Needed when there is no label.
         accessible_name: ?[]const u8 = null,
+        /// Whether it is down.
         pressed: bool = false,
+        /// Off, it is greyed out and cannot be used.
         enabled: Input(bool) = .val(true),
         height: f32 = 34,
         width: ?props.Length = null,
@@ -447,27 +569,39 @@ pub fn ToggleButtonOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.radioGroup`.
 pub fn RadioGroupOptions(comptime Action: type) type {
     return struct {
+        /// The words beside each.
         options: []const []const u8,
+        /// The position of the chosen one. Null when none is.
         selected: ?usize = null,
         /// How the options line up, and so which arrow keys move between them.
         axis: enum { vertical, horizontal } = .vertical,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
+        /// Space between options.
         gap: f32 = 6,
         /// Sends the position of the option chosen, by a click or the arrow keys.
         change: ?Handler(Action, usize) = null,
     };
 }
 
+/// Options of `View.banner`.
 pub fn BannerOptions(comptime Action: type) type {
     return struct {
+        /// What kind of message it is, which sets the mark and how it is
+        /// announced.
         tone: Tone = .info,
+        /// The message.
         title: []const u8,
+        /// More about it.
         body: []const u8 = "",
         /// A button on the banner. Empty leaves it out.
         action_label: []const u8 = "",
+        /// Sent by that button.
         action: ?Action = null,
         /// With one, the banner has a close button that sends it. The app
         /// stops showing the banner.
@@ -476,10 +610,12 @@ pub fn BannerOptions(comptime Action: type) type {
     };
 }
 
+/// Options of `View.avatar`.
 pub const AvatarOptions = struct {
     /// The person or thing it stands for. Its initials are shown, and
     /// screen readers say it.
     name: []const u8,
+    /// Width and height.
     size: f32 = 32,
     /// A picture to show instead of initials: a file, encoded bytes or a texture.
     picture: ?view.ImageSource = null,
@@ -488,57 +624,80 @@ pub const AvatarOptions = struct {
     margin: ?Insets = null,
 };
 
+/// Options of `View.card`.
 pub fn CardOptions(comptime Action: type) type {
     return struct {
+        /// At the top of the card. Empty leaves it out.
         title: []const u8 = "",
+        /// Under the title, quieter.
         subtitle: []const u8 = "",
         /// Makes the whole card a control.
         activate: ?Action = null,
+        /// Drawn as the chosen one.
         selected: bool = false,
+        /// What screen readers call it.
         accessible_name: ?[]const u8 = null,
+        /// The box around it: size, spacing, colours.
         container: view.ContainerOptions = .{ .padding = .all(16), .gap = 8 },
     };
 }
 
+/// Options of `View.emptyState`.
 pub fn EmptyStateOptions(comptime Action: type) type {
     return struct {
+        /// What is missing.
         title: []const u8,
+        /// What to do about it.
         body: []const u8 = "",
+        /// A mark above the words.
         glyph: ?widget.Glyph = .info,
+        /// A button below them. Empty leaves it out.
         action_label: []const u8 = "",
+        /// Sent by that button.
         action: ?Action = null,
+        /// The box around it: size, spacing, colours.
         container: view.ContainerOptions = .{ .padding = .all(32), .gap = 8, .align_items = .center, .justify_content = .center, .flex_grow = 1 },
     };
 }
 
+/// Options of `View.breadcrumb`.
 pub fn BreadcrumbOptions(comptime Action: type) type {
     return struct {
         /// From the top down. The last is where the user is.
         items: []const []const u8,
+        /// What screen readers call it.
         accessible_name: []const u8 = "Breadcrumb",
         /// One above the last was chosen. Sends its position.
         navigate: ?Handler(Action, usize) = null,
     };
 }
 
+/// Options of `View.pagination`.
 pub fn PaginationOptions(comptime Action: type) type {
     return struct {
         /// Counting from 0.
         page: usize,
+        /// How many pages there are.
         count: usize,
         /// Pages shown on each side of the current one before a gap.
         around: usize = 1,
+        /// What screen readers call it.
         accessible_name: []const u8 = "Pages",
+        /// Sends the page to go to, counting from 0.
         change: ?Handler(Action, usize) = null,
     };
 }
 
+/// Options of `View.stepper`.
 pub fn StepperOptions(comptime Action: type) type {
     return struct {
+        /// The name of each step.
         steps: []const []const u8,
         /// The step being done. Those before it are complete.
         current: usize = 0,
+        /// Which way they run.
         axis: enum { horizontal, vertical } = .horizontal,
+        /// What screen readers call it.
         accessible_name: []const u8 = "Progress",
         /// A step was chosen. Only complete steps and the current one can be.
         change: ?Handler(Action, usize) = null,
@@ -614,16 +773,20 @@ pub const ZoneSpec = struct {
     }
 };
 
+/// Options of `View.dropZone`.
 pub fn DropZoneOptions(comptime Action: type) type {
     return struct {
         /// Which list this is, in the `DropMove`s it sends.
         id: u32 = 0,
         /// Items move between zones of the same group, and stay out of others.
         group: u16 = 0,
+        /// Which way the items run.
         axis: @import("drag_drop.zig").Axis = .vertical,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
         /// Rows are chosen with Ctrl and Shift too, and Ctrl+A chooses all.
         multi_select: bool = false,
+        /// The box around it: size, spacing, colours.
         container: view.ContainerOptions = .{ .gap = 2 },
         /// An item was dropped here, or moved with Alt and the arrow keys.
         move: ?Handler(Action, DropMove) = null,
@@ -685,18 +848,25 @@ pub const Selection = struct {
     }
 };
 
+/// Options of `View.rangeSlider`.
 pub fn RangeSliderOptions(comptime Action: type) type {
     return struct {
+        /// Where the two thumbs are.
         low: f32,
         high: f32,
+        /// The two ends.
         min: f32 = 0,
         max: f32 = 1,
+        /// The values between that the thumbs can take.
         step: f32 = 0.01,
         /// Least distance the two thumbs keep.
         min_gap: f32 = 0,
+        /// What screen readers call it.
         accessible_name: []const u8 = "Range",
+        /// What screen readers call each thumb.
         low_name: []const u8 = "Minimum",
         high_name: []const u8 = "Maximum",
+        /// Off, it is greyed out and cannot be used.
         enabled: bool = true,
         width: ?props.Length = .{ .px = 240 },
         flex_grow: f32 = 0,
@@ -710,20 +880,26 @@ pub fn RangeSliderOptions(comptime Action: type) type {
 /// pointer position into a value.
 pub const thumb_size: f32 = 18;
 
+/// Options of `View.tabBar`.
 pub fn TabBarOptions(comptime Action: type) type {
     return struct {
+        /// The words on each tab.
         tabs: []const []const u8,
+        /// The position of the one shown.
         selected: usize = 0,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
         /// Show a tab as soon as the arrow keys reach it. Off, Enter or Space
         /// shows it, for tabs that are slow to fill.
         follow_focus: bool = true,
+        /// The box around it: size, spacing, colours.
         container: view.ContainerOptions = .{ .gap = 4 },
         /// Sends the position of the tab to show.
         change: ?Handler(Action, usize) = null,
     };
 }
 
+/// Options of `View.windowControls`.
 pub const WindowControlsOptions = struct {
     /// Show restore instead of maximise.
     maximized: bool = false,
@@ -734,6 +910,7 @@ pub const WindowControlsOptions = struct {
     height: f32 = 32,
 };
 
+/// Options of `View.titleBar`.
 pub const TitleBarOptions = struct {
     title: []const u8 = "",
     maximized: bool = false,
@@ -742,15 +919,20 @@ pub const TitleBarOptions = struct {
     container: view.ContainerOptions = .{ .padding = .{ .left = 12 }, .gap = 8 },
 };
 
+/// Options of `View.progressRing`.
 pub const ProgressRingOptions = struct {
     /// 0 to 1. Null for work whose length is not known: the ring turns.
     value: ?f32 = null,
+    /// Width and height.
     size: f32 = 32,
+    /// What screen readers call it.
     accessible_name: []const u8 = "Progress",
+    /// The part that is done.
     color: ?Input(Rgba) = null,
     margin: ?Insets = null,
 };
 
+/// Options of `View.sheet`.
 pub fn SheetOptions(comptime Action: type) type {
     return struct {
         /// The window edge it slides in from.
@@ -759,6 +941,7 @@ pub fn SheetOptions(comptime Action: type) type {
         size: f32 = 360,
         /// Nothing behind it can be used, and a press there closes it.
         modal: bool = true,
+        /// What screen readers call it.
         accessible_name: []const u8 = "",
         /// Escape, or a press beside a modal sheet. Without one only the app
         /// closes it, by no longer calling `sheet`.
@@ -768,6 +951,7 @@ pub fn SheetOptions(comptime Action: type) type {
         initial_focus: ?[]const u8 = null,
         /// Give focus back to what had it when the sheet closes.
         restore_focus: bool = true,
+        /// The box around it: size, spacing, colours.
         container: view.ContainerOptions = .{ .padding = .all(20), .gap = 12 },
     };
 }
@@ -1749,8 +1933,8 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
                         // Focus lands on the chosen day when the calendar opens.
                         .selected = .val(chosen),
                         .style = .{
-                            .background = if (chosen) .theme(.accent) else null,
-                            .foreground = .theme(if (chosen) .background else if (d.month != month) .disabled else if (is_today) .accent else .foreground),
+                            // The chosen day has the fill of anything selected.
+                            .foreground = .theme(if (chosen) .foreground else if (d.month != month) .disabled else if (is_today) .accent else .foreground),
                             .border = if (is_today) .theme(.accent) else null,
                             .border_width = if (is_today) 1 else null,
                         },

@@ -32,26 +32,34 @@ pub const Length = union(enum) {
     }
 };
 
+/// Where children sit across the direction they run in.
 pub const Align = enum(u8) { start, center, end, stretch, baseline };
+/// Where children sit along the direction they run in.
 pub const Justify = enum(u8) { start, center, end, space_between, space_around, space_evenly };
+/// Whether a full row starts another line.
 pub const FlexWrap = enum(u8) { no_wrap, wrap, wrap_reverse };
 pub const PositionMode = enum(u8) { relative, absolute };
 pub const ClipMode = enum(u8) { none, bounds, rounded };
 /// `bare` has no frame or fill until the pointer is over it.
 pub const ButtonVariant = enum(u8) { primary, secondary, quiet, destructive, bare };
+/// The colour of a badge.
 pub const BadgeVariant = enum(u8) { neutral, accent, success, warning, destructive };
 pub const ControlBehavior = enum(u8) { none, button, toggle, checkbox, radio, input, combobox, option, dialog, tab, slider, progress };
+/// The kind of text, which sets its size and font.
 pub const TextRole = enum(u8) { body, caption, title, heading1, heading2, heading3, mono, number };
+/// Where long text breaks into lines.
 pub const TextWrap = enum(u8) { none, word, glyph };
 /// `start` and `end` follow the direction text runs in: `start` is the left
 /// edge left to right and the right edge right to left.
 pub const TextAlign = enum(u8) { left, center, right, start, end };
+/// What the end of cut text looks like.
 pub const TextOverflow = enum(u8) { clip, ellipsis };
 pub const ScrollDirection = enum(u8) { vertical, horizontal, both };
 /// Which way text and rows run. `inherit` takes the parent's, and at the top
 /// the window's.
 pub const Direction = enum(u8) { inherit, ltr, rtl };
 pub const DividerAxis = enum(u8) { horizontal, vertical };
+/// How a picture fills its box when their proportions differ.
 pub const ImageFit = enum(u8) { contain, cover, fill, none, scale_down };
 pub const GradientKind = enum(u8) { linear, radial, mesh, conic };
 /// The pointer over a node. Same names as `os.Cursor`.

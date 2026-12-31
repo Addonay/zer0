@@ -12,13 +12,21 @@ const core = @import("../core/root.zig");
 
 /// One run of a paragraph. Unset fields take the paragraph's style.
 pub const Span = struct {
+    /// The words of this run.
     text: []const u8,
+    /// What this run changes from the paragraph. Null keeps it.
     weight: ?u16 = null,
+    /// Slanted or upright.
     italic: ?bool = null,
+    /// Its own colour.
     color: ?core.color.Rgba = null,
+    /// In logical pixels.
     size: ?f32 = null,
+    /// Another font.
     family: ?[]const u8 = null,
+    /// A line under it.
     underline: bool = false,
+    /// A line through it.
     strike: bool = false,
     /// Makes the run a link. Activating it sends the paragraph's `link`
     /// action with this text as its payload.

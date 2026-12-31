@@ -17,10 +17,14 @@ const Rect = core.geometry.Rect;
 const Point = core.geometry.Point;
 const Rgba = core.color.Rgba;
 
+/// What is inside a path that crosses itself.
 pub const FillRule = enum(u8) { nonzero, even_odd };
+/// How a stroke ends.
 pub const LineCap = enum(u8) { butt, round, square };
+/// How a stroke turns a corner.
 pub const LineJoin = enum(u8) { miter, round, bevel };
 
+/// A colour in a gradient.
 pub const Stop = struct {
     /// 0 at the start of the gradient, 1 at the end.
     position: f32,
@@ -41,6 +45,7 @@ pub const Paint = union(enum) {
     }
 };
 
+/// Width, ends, corners and dashes of a stroke.
 pub const StrokeStyle = struct {
     width: f32 = 1,
     cap: LineCap = .butt,
@@ -170,10 +175,13 @@ pub const PaintList = struct {
     /// Copies of stops, dashes, text and image bytes the commands refer to.
     arena: std.heap.ArenaAllocator,
 
+    /// The runtime makes the list a canvas paints into. Make one yourself
+    /// only to test a paint function.
     pub fn init(allocator: std.mem.Allocator, clip_bounds: Rect, scale: f32) PaintList {
         return .{ .allocator = allocator, .clip_bounds = clip_bounds, .scale = scale, .arena = .init(allocator) };
     }
 
+    /// Frees everything recorded.
     pub fn deinit(self: *PaintList) void {
         self.commands.deinit(self.allocator);
         self.elems.deinit(self.allocator);
@@ -190,42 +198,50 @@ pub const PaintList = struct {
         self.transform_depth = 0;
     }
 
+    /// A filled rectangle, with corners rounded by `radius`.
     pub fn fillRect(self: *PaintList, rect: Rect, color: Rgba, radius: f32) !void {
         try self.commands.append(self.allocator, .{ .fill_rect = .{ .rect = rect, .color = color, .radius = radius } });
     }
 
+    /// The outline of a rectangle.
     pub fn strokeRect(self: *PaintList, rect: Rect, color: Rgba, width: f32) !void {
         try self.commands.append(self.allocator, .{ .stroke_rect = .{ .rect = rect, .color = color, .width = width } });
     }
 
+    /// A straight line.
     pub fn line(self: *PaintList, from: Point, to: Point, color: Rgba, width: f32) !void {
         try self.commands.append(self.allocator, .{ .line = .{ .from = from, .to = to, .color = color, .width = width } });
     }
 
+    /// Draw only inside `rect` until `popClip`.
     pub fn pushClip(self: *PaintList, rect: Rect) !void {
         if (self.clip_depth >= max_depth) return error.ClipTooDeep;
         try self.commands.append(self.allocator, .{ .push_clip = rect });
         self.clip_depth += 1;
     }
 
+    /// As `pushClip`, with rounded corners.
     pub fn pushRoundedClip(self: *PaintList, rect: Rect, radius: f32) !void {
         if (self.clip_depth >= max_depth) return error.ClipTooDeep;
         try self.commands.append(self.allocator, .{ .push_rounded_clip = .{ .rect = rect, .radius = radius } });
         self.clip_depth += 1;
     }
 
+    /// End the last clip.
     pub fn popClip(self: *PaintList) !void {
         if (self.clip_depth == 0) return error.UnbalancedClip;
         try self.commands.append(self.allocator, .pop_clip);
         self.clip_depth -= 1;
     }
 
+    /// Move, turn or scale what is drawn until `popTransform`.
     pub fn pushTransform(self: *PaintList, t: Affine) !void {
         if (self.transform_depth >= max_depth) return error.TransformTooDeep;
         try self.commands.append(self.allocator, .{ .push_transform = t });
         self.transform_depth += 1;
     }
 
+    /// End the last transform.
     pub fn popTransform(self: *PaintList) !void {
         if (self.transform_depth == 0) return error.UnbalancedTransform;
         try self.commands.append(self.allocator, .pop_transform);
@@ -237,10 +253,12 @@ pub const PaintList = struct {
         return .{ .list = self, .start = @intCast(self.elems.items.len) };
     }
 
+    /// Fill a path. `rule` says what is inside where it crosses itself.
     pub fn fill(self: *PaintList, p: Path, paint: Paint, rule: FillRule) !void {
         try self.commands.append(self.allocator, .{ .fill_path = .{ .path = p, .paint = try self.ownPaint(paint), .rule = rule } });
     }
 
+    /// Draw along a path: width, caps, joins and dashes are in `style`.
     pub fn stroke(self: *PaintList, p: Path, paint: Paint, style: StrokeStyle) !void {
         var st = style;
         st.dash = try self.arena.allocator().dupe(f32, style.dash);
@@ -280,6 +298,7 @@ pub const PaintList = struct {
         }
     }
 
+    /// The moves and lines of a path, as recorded.
     pub fn elemsOf(self: *const PaintList, p: Path) []const PathElem {
         return self.elems.items[p.start..][0..p.len];
     }

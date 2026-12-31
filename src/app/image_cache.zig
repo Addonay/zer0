@@ -15,6 +15,9 @@
 //! sharp at every size and scale; until that is done the nearest size shows.
 const std = @import("std");
 const wuffz = @import("wuffz");
+/// Decoding needs a thread, which a web page does not have, so the decoders
+/// are left out there.
+const can_decode = !@import("builtin").cpu.arch.isWasm();
 const exif = @import("exif.zig");
 const svg_image = @import("svg_image.zig");
 const ui = @import("../ui/root.zig");
@@ -164,6 +167,7 @@ pub const Job = struct {
     }
 
     fn decode(self: *Job) !void {
+        if (!can_decode) return error.NoDecoder;
         if (self.cancelled.load(.acquire)) return error.Canceled;
         const a = self.cache.allocator;
         var owned_file: ?[]u8 = null;

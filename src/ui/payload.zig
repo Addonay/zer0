@@ -8,6 +8,8 @@ pub fn Handler(comptime Action: type, comptime Payload: type) type {
     return struct {
         action: Action,
 
+        /// The action that takes the value: `.to(.volume)` for `volume: f32` in
+        /// the `Action` union. Checked when compiling.
         pub fn to(comptime tag: anytype) @This() {
             const name = @tagName(tag);
             const placeholder: Payload = if (Payload == []const u8)

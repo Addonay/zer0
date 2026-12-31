@@ -24,8 +24,10 @@ const graph_mod = @import("graph.zig");
 const cell_mod = @import("cell.zig");
 const tx_mod = @import("tx.zig");
 
+/// Names a value in the history.
 pub const CheckpointId = u64;
 
+/// A value and what was said about it.
 pub fn HistoryEntry(comptime T: type) type {
     return struct {
         value: T,
@@ -36,6 +38,7 @@ pub fn HistoryEntry(comptime T: type) type {
     };
 }
 
+/// How much to keep, and how to copy and free a value that owns memory.
 pub fn HistoryOptions(comptime T: type) type {
     _ = T;
     return struct {
@@ -68,6 +71,7 @@ pub fn History(comptime T: type) type {
 
         const Self = @This();
 
+        /// A history starting at `initial`.
         pub fn init(graph: *graph_mod.Graph, initial: T, options: HistoryOptions(T)) !Self {
             std.debug.assert(options.max_entries >= 2);
             var entries: std.ArrayList(HistoryEntry(T)) = .empty;
@@ -98,6 +102,7 @@ pub fn History(comptime T: type) type {
             };
         }
 
+        /// Frees the values it holds.
         pub fn deinit(self: *Self) void {
             self.entries.deinit(self.graph.allocator);
             self.steps.deinit(self.graph.allocator);
@@ -108,30 +113,38 @@ pub fn History(comptime T: type) type {
             self.* = undefined;
         }
 
+        /// The value now.
         pub fn current(self: *const Self) T {
             return self.entries.items[self.cursor].value;
         }
 
+        /// Whether there is something to take back.
         pub fn canUndo(self: *const Self) bool {
             return self.cursor > 0;
         }
 
+        /// Whether there is something to put back.
         pub fn canRedo(self: *const Self) bool {
             return self.cursor + 1 < self.entries.items.len;
         }
 
+        /// How many steps can be taken back.
         pub fn depth(self: *const Self) usize {
             return self.entries.items.len;
         }
 
+        /// The value, for a view to follow.
         pub fn valueCell(self: *const Self) cell_mod.Read(T) {
             return self.value_cell.readOnly();
         }
 
+        /// `canUndo`, for a view to follow, such as in the `enabled` of a
+        /// button.
         pub fn canUndoCell(self: *const Self) cell_mod.Read(bool) {
             return self.can_undo_cell.readOnly();
         }
 
+        /// `canRedo`, for a view to follow.
         pub fn canRedoCell(self: *const Self) cell_mod.Read(bool) {
             return self.can_redo_cell.readOnly();
         }
@@ -145,6 +158,7 @@ pub fn History(comptime T: type) type {
             self.group_depth += 1;
         }
 
+        /// The next `push` starts a new step, whatever it is grouped by.
         pub fn endGroup(self: *Self, now: core.time.Instant) !void {
             if (self.group_depth == 0) return;
             self.group_depth -= 1;
@@ -226,6 +240,8 @@ pub fn History(comptime T: type) type {
             return id;
         }
 
+        /// Go back a step. Returns the value now, or null when there was none
+        /// to take.
         pub fn undo(self: *Self) !?T {
             if (!self.canUndo()) return null;
             self.cursor -= 1;
@@ -233,6 +249,8 @@ pub fn History(comptime T: type) type {
             return self.current();
         }
 
+        /// Go forward again. Returns the value now, or null when there was none
+        /// to take.
         pub fn redo(self: *Self) !?T {
             if (!self.canRedo()) return null;
             self.cursor += 1;
@@ -252,6 +270,7 @@ pub fn History(comptime T: type) type {
             return null;
         }
 
+        /// Forget the steps, such as after opening another file.
         pub fn clearHistoryKeepingCurrent(self: *Self) !void {
             const tip = self.entries.items[self.cursor];
             const tip_step = self.steps.items[self.cursor];

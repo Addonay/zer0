@@ -1745,13 +1745,16 @@ pub const GpuRenderer = struct {
             self.dev.writeBuffer(self.vbuf, 0, std.mem.sliceAsBytes(prepared.vertices));
         }
 
+        const gles = self.dev.backend() == .gles;
         for (prepared.passes) |plan| {
+            // OpenGL draws into textures upside down, see `shaders/glsl.zig`.
+            const flip = gles and !(plan.target == .root and target == .swapchain);
             const frame_ubo: abi.FrameUniforms = .{
                 .viewport_scale = .{
                     @floatFromInt(plan.width),
                     @floatFromInt(plan.height),
                     prepared.scale_factor,
-                    0.0,
+                    if (flip) 1.0 else 0.0,
                 },
             };
             const pass_desc: gpu.PassDesc = switch (plan.target) {
@@ -1813,7 +1816,7 @@ pub const GpuRenderer = struct {
             var current_pipe: gpu.Pipeline = .invalid;
             const pkts = prepared.packets[plan.packet_start .. plan.packet_start + plan.packet_len];
             for (pkts) |pkt| {
-                pass.setScissor(pkt.scissor, .top_left);
+                pass.setScissor(pkt.scissor, if (flip) .bottom_left else .top_left);
                 if (pkt.pipeline != current_pipe) {
                     pass.setPipeline(pkt.pipeline);
                     current_pipe = pkt.pipeline;

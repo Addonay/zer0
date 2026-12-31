@@ -337,6 +337,7 @@ pub fn Form(comptime Values: type) type {
             return field_types[index(name)];
         }
 
+        /// A form holding `initial`. Text values are copied.
         pub fn init(allocator: std.mem.Allocator, graph: *graph_mod.Graph, initial: Values) !Self {
             var self: Self = .{
                 .allocator = allocator,
@@ -369,6 +370,7 @@ pub fn Form(comptime Values: type) type {
             return self;
         }
 
+        /// Frees the copies and the cells.
         pub fn deinit(self: *Self) void {
             inline for (0..names.len) |i| {
                 self.fields[i].deinit();
@@ -414,6 +416,7 @@ pub fn Form(comptime Values: type) type {
             }
         }
 
+        /// The state of one field, for reading its cells directly.
         pub fn field(self: *Self, comptime name: Name) *FieldState(TypeOf(name)) {
             return &self.fields[index(name)];
         }
@@ -442,16 +445,19 @@ pub fn Form(comptime Values: type) type {
             try tx.apply();
         }
 
+        /// The value of a field now.
         pub fn get(self: *Self, comptime name: Name) !TypeOf(name) {
             return self.field(name).value();
         }
 
+        /// All values at once. Text is borrowed until the field changes.
         pub fn values(self: *Self) !Values {
             var out: Values = undefined;
             inline for (names, 0..) |n, i| @field(out, n) = try self.fields[i].value();
             return out;
         }
 
+        /// Whether any field differs from what it started with.
         pub fn isDirty(self: *Self) !bool {
             inline for (0..names.len) |i| if (try self.fields[i].isDirty()) return true;
             return false;

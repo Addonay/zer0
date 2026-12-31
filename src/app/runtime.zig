@@ -1035,6 +1035,21 @@ pub fn UiRuntime(comptime App: type) type {
                 if (!own) self.primary_family = f.family;
                 own = true;
             };
+            // A host without system fonts, such as a web page, brings its own:
+            // `pub const zer0_default_fonts: []const zer0.FontFace` in the root
+            // file. A family called "monospace" is the fixed-width one.
+            const root = @import("root");
+            if (@hasDecl(root, "zer0_default_fonts")) {
+                for (@as([]const types.FontFace, root.zer0_default_fonts)) |f| {
+                    const mono = std.mem.eql(u8, f.family, "monospace");
+                    _ = self.text.loadFontMemory(f.bytes, .{ .family = f.family, .weight = f.weight, .style = if (f.italic) .italic else .normal, .mono = mono }) catch continue;
+                    if (!own and !mono) {
+                        self.primary_family = f.family;
+                        own = true;
+                    }
+                }
+                return;
+            }
             if (!own) for (default_fonts.sans) |face| {
                 if (!self.loadDefaultFace(face, face.family, false)) continue;
                 self.primary_family = face.family;

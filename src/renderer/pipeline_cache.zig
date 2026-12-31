@@ -171,11 +171,15 @@ pub const PipelineCache = struct {
         frag_spv: []align(4) const u8,
         desc_override: gpu.ShaderDesc,
     ) !gpu.Shader {
-        if (vert_spv.len < 20 or frag_spv.len < 20 or (vert_spv.len & 3) != 0 or (frag_spv.len & 3) != 0) {
-            return error.InvalidSpirv;
+        // On the web they only stand for the GLSL, see `build.zig`.
+        const web = comptime @import("builtin").cpu.arch.isWasm();
+        if (!web) {
+            if (vert_spv.len < 20 or frag_spv.len < 20 or (vert_spv.len & 3) != 0 or (frag_spv.len & 3) != 0) {
+                return error.InvalidSpirv;
+            }
+            _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, vert_spv));
+            _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, frag_spv));
         }
-        _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, vert_spv));
-        _ = try spirv.validator.validate(self.allocator, std.mem.bytesAsSlice(u32, frag_spv));
         try self.shaders.ensureUnusedCapacity(self.allocator, 1);
 
         var desc = desc_override;
@@ -183,7 +187,11 @@ pub const PipelineCache = struct {
             .vertex = .{ .code = .{ .bytecode = vert_spv }, .entry = desc_override.stages.render.vertex.entry orelse "main" },
             .fragment = .{ .code = .{ .bytecode = frag_spv }, .entry = desc_override.stages.render.fragment.entry orelse "main" },
         } };
-        const sh = try dev.createShader(desc);
+        // WebGL takes no SPIR-V.
+        const sh = if (web or dev.backend() == .gles)
+            try @import("shaders/glsl.zig").createShader(dev, frag_spv, desc)
+        else
+            try dev.createShader(desc);
         self.shaders.appendAssumeCapacity(sh);
         self.spirv_bytes_compiled += vert_spv.len + frag_spv.len;
         return sh;

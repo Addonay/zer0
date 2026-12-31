@@ -7,8 +7,10 @@ const std = @import("std");
 const core = @import("../core/root.zig");
 const props = @import("props.zig");
 
+/// How a picture fills its box when their proportions differ.
 pub const Fit = props.ImageFit;
 
+/// Where a picture comes from.
 pub const Source = union(enum) {
     /// A file on disk, read and decoded off the UI thread.
     path: []const u8,

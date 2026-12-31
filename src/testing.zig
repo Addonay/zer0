@@ -73,6 +73,8 @@ pub const Error = error{
 /// Length of one frame while `advance` moves the clock.
 pub const frame_ms: u64 = 16;
 
+/// Runs an app without a window, on a clock the test moves. A target is a key,
+/// or a tuple of keys from outer to inner.
 pub fn Harness(comptime App: type) type {
     return struct {
         const Self = @This();
@@ -132,6 +134,7 @@ pub fn Harness(comptime App: type) type {
             return self;
         }
 
+        /// Ends the app as closing its window would.
         pub fn deinit(self: *Self) void {
             self.access_arena.deinit();
             self.rt.destroy();
@@ -142,10 +145,12 @@ pub fn Harness(comptime App: type) type {
             self.* = undefined;
         }
 
+        /// The app itself, for looking at its state.
         pub fn app(self: *Self) *App {
             return &self.rt.app;
         }
 
+        /// Counters of what the runtime did: rebuilds, layouts, actions.
         pub fn stats(self: *const Self) runtime_mod.RuntimeStats {
             return self.rt.stats;
         }
@@ -227,10 +232,12 @@ pub fn Harness(comptime App: type) type {
             return true;
         }
 
+        /// Fails unless `target` exists and can be seen.
         pub fn expectShown(self: *const Self, target: anytype) !void {
             if (!try self.isShown(target)) return failed(error.ExpectedShown, "expected {any} to be shown", .{target});
         }
 
+        /// Fails if `target` can be seen.
         pub fn expectHidden(self: *const Self, target: anytype) !void {
             if (try self.isShown(target)) return failed(error.ExpectedHidden, "expected {any} to be hidden", .{target});
         }
@@ -255,11 +262,13 @@ pub fn Harness(comptime App: type) type {
             return self.rt.host.tree.keyOf(f);
         }
 
+        /// Whether `target` has the keyboard focus.
         pub fn isFocused(self: *const Self, target: anytype) !bool {
             const m = (try self.lookup(target)) orelse return false;
             return self.rt.host.focus.current().eql(m);
         }
 
+        /// Fails, naming what has it, unless `target` has the focus.
         pub fn expectFocused(self: *const Self, target: anytype) !void {
             if (!try self.isFocused(target)) {
                 const k = self.focusedKey();
@@ -272,6 +281,7 @@ pub fn Harness(comptime App: type) type {
             return self.rt.tip.visible;
         }
 
+        /// What the tooltip on show says.
         pub fn tipText(self: *const Self) ?[]const u8 {
             if (!self.rt.tip.visible) return null;
             return self.rt.host.tree.tipOf(self.rt.tip.mount);
@@ -337,6 +347,7 @@ pub fn Harness(comptime App: type) type {
             try self.frame();
         }
 
+        /// Let go of a button pressed with `press`.
         pub fn release(self: *Self, button: u8, mods: Mods) !void {
             try self.pointer_event(.up, button, mods);
             try self.frame();
@@ -347,10 +358,12 @@ pub fn Harness(comptime App: type) type {
             try self.clickWith(target, PointerButton.left, .{});
         }
 
+        /// As `click`, with the right button.
         pub fn rightClick(self: *Self, target: anytype) !void {
             try self.clickWith(target, PointerButton.right, .{});
         }
 
+        /// As `click`, with any button and with keys held.
         pub fn clickWith(self: *Self, target: anytype, button: u8, mods: Mods) !void {
             try self.hover(target);
             try self.press(button, mods);
