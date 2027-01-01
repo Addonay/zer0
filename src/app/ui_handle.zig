@@ -179,7 +179,7 @@ pub const Core = struct {
     next_note: u32 = 1,
     /// Work started with `Ui.run` and `Ui.spawn`, and resources' fetches.
     tasks: task_mod.Registry,
-    /// Interrupts the event loop's wait. Set by the window host.
+    /// Interrupts the event loop's wait, see `connect`.
     wake_ctx: ?*anyopaque = null,
     wake_fn: ?*const fn (*anyopaque) void = null,
     /// A command was lost because memory ran out.
@@ -252,8 +252,22 @@ pub const Core = struct {
         self.dropped = true;
     }
 
+    /// Say how to interrupt the event loop's wait. Work started before may
+    /// already be finishing on another thread.
+    pub fn connect(self: *Core, ctx: *anyopaque, wake_fn: *const fn (*anyopaque) void) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.wake_ctx = ctx;
+        self.wake_fn = wake_fn;
+    }
+
+    /// Have the event loop look at the queue, from any thread.
     pub fn wake(self: *Core) void {
-        if (self.wake_fn) |f| f(self.wake_ctx.?);
+        self.mutex.lockUncancelable(self.io);
+        const call = self.wake_fn;
+        const ctx = self.wake_ctx;
+        self.mutex.unlock(self.io);
+        if (call) |f| f(ctx.?);
     }
 
     /// Move everything queued so far into `out`.
@@ -827,6 +841,28 @@ pub const TaskHandle = struct {
         return self.tasks.isRunning(self.id);
     }
 };
+
+test "finished work wakes the event loop" {
+    const Action = union(enum) { done, sum: u32 };
+    const Loop = struct {
+        woken: std.Io.Event = .unset,
+
+        fn wake(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.woken.set(std.testing.io);
+        }
+        fn add(a: u32, b: u32) u32 {
+            return a + b;
+        }
+    };
+    var loop: Loop = .{};
+    var core = Core.init(std.testing.allocator, std.testing.io);
+    defer core.deinit();
+    core.connect(&loop, Loop.wake);
+    const h: Ui(Action) = .{ .core = &core };
+    try h.run(Loop.add, .{ 2, 3 }, .to(.sum));
+    try loop.woken.wait(std.testing.io);
+}
 
 test "calls are queued in order with their own copies" {
     const Action = union(enum) { tick, picked: u32 };

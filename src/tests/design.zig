@@ -924,3 +924,50 @@ test "design: an app hears of focus, scale and the end of the desktop" {
     try t.expectEqual(0, told.others);
     try t.expect(!window.blursBehind());
 }
+
+/// An app that has its `Application` in itself, at the same address.
+const Whole = extern struct {
+    const UI = z.UI(Whole);
+    pub const Key = enum(c_int) { count };
+
+    app: [@sizeOf(z.Application)]u8 align(@alignOf(z.Application)) = undefined,
+    count: u32 = 0,
+
+    fn application(self: *Whole) *z.Application {
+        return @ptrCast(&self.app);
+    }
+    pub fn view(self: *const Whole, ui: *UI) UI.Node {
+        return ui.number(.{ .key = .count, .value = self.count });
+    }
+    fn more(self: *Whole) void {
+        self.count += 1;
+    }
+    fn nothing() void {}
+};
+
+test "design: a root that starts with its application is shown anew" {
+    var whole: Whole = .{};
+    const app = whole.application();
+    app.* = headless(.{});
+    defer app.deinit();
+    const user = z.testing.user(Whole, try app.open(&whole, .{}));
+    try t.expectEqualStrings("0", try user.textOf(.count));
+    app.after(&whole, .more, 100, Whole.more);
+    try user.wait(150);
+    try t.expectEqualStrings("1", try user.textOf(.count));
+}
+
+test "design: work in the background may return nothing" {
+    var app = headless(.{});
+    defer app.deinit();
+    var whole: Whole = .{};
+    const user = z.testing.user(Whole, try app.open(&whole, .{}));
+    try app.background(&whole, Whole.nothing, .{}, Whole.more);
+    try app.backgroundLatest(&whole, .nothing, Whole.nothing, .{}, Whole.more);
+    for (0..200) |_| {
+        if (whole.count == 2) break;
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+        try user.wait(1);
+    }
+    try t.expectEqual(2, whole.count);
+}

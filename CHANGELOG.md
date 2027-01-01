@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.13.2
+
+### Fixed
+- Work in the background that finished was not noticed until the next event or timer. Now `done` is called
+  at once. The same goes for pictures that were decoded.
+- `background` and `backgroundLatest` ended the app when the work returned nothing.
+- The view did not follow its handlers when the root has its `Application` as a field and both had the same
+  address.
+
+### Changed
+- `onEvent` is not called for `wake`, which zer0 now uses itself.
+
 ## 0.13.1
 
 What an app needs to know of its window.
