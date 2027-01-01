@@ -33,7 +33,7 @@ def await_text(note, expected):
     raise AssertionError(f"Expected {expected!r}, got {actual!r}")
 
 
-def exercise(name, folder):
+def exercise(name, folder, client):
     exe = ROOT / "zig-out/bin" / ("zer0-" + name)
     proc = sp.Popen([exe], cwd=folder)
     try:
@@ -104,7 +104,7 @@ def exercise(name, folder):
             move(715, 20)
             xdo("click", 1)
         else:
-            xdo("windowquit", wid)
+            sp.run([client, "close", wid], check=True, timeout=8, stdout=sp.DEVNULL)
         assert proc.wait(timeout=5) == 0
         print(f"PASS {name}", flush=True)
     finally:
@@ -116,11 +116,13 @@ def exercise(name, folder):
 def main():
     folder = Path(tempfile.mkdtemp(prefix="zer0-gallery-"))
     print(f"Captures in {folder}", flush=True)
+    client = folder / "client"
+    sp.run(["gcc", "-O1", "-o", client, ROOT / "scripts/verify_os_x11_client.c", "-lX11", "-lXfixes"], check=True)
     wm = sp.Popen(["openbox"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     try:
         time.sleep(.5)
         for name in NAMES:
-            exercise(name, folder)
+            exercise(name, folder, client)
     finally:
         wm.terminate()
         wm.wait(timeout=5)

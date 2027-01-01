@@ -336,7 +336,7 @@ if command -v sway >/dev/null; then
         PIDS+=($!)
         wait_for "$DIR/wl-watch.log" '^watching' 5
         "$PROBE" do More >/dev/null 2>&1
-        "$PROBE" focus Decrement >/dev/null 2>&1
+        "$PROBE" focus Less >/dev/null 2>&1
         wait_for "$DIR/wl-watch.log" '^ok watch' 6
         "$PROBE" tree >"$DIR/wl-tree.log" 2>&1
         check "Wayland: DoAction updates the count" "$DIR/wl-tree.log" ' label "1" .*text="1"'
