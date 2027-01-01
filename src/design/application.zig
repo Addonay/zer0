@@ -1148,6 +1148,8 @@ pub const Host = struct {
         const window = self.window;
         switch (event.data) {
             .clipboard_data => |data| if (try window.app.clipboard.answer(data)) return,
+            // A refresh wakes the loop, so this must not end in one.
+            .wake => return,
             .focus => |focused| return self.focusChanged(focused),
             .resized => |to| return self.scaleChanged(to.scale),
             .desktop_gone => if (window.root.on_desktop_gone) |call| {
@@ -1205,9 +1207,10 @@ pub const Host = struct {
     }
 
     pub fn onAction(self: *Host, event: Event) !void {
-        // Looking at a theme file shows by itself what came of it.
-        const app = self.window.app;
-        defer if (event.target != @as(*anyopaque, app)) app.refresh();
+        // Looking at a theme file shows by itself what came of it. It is told
+        // by its function: an app's root can be where its `Application` is.
+        const looks = event.function == @intFromPtr(&Application.checkThemeFile);
+        defer if (!looks) self.window.app.refresh();
         try event.run();
     }
 

@@ -420,6 +420,7 @@ pub fn WindowHost(comptime App: type) type {
             const runtime = try RuntimeT.createInGraph(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx, application.graph);
             self.runtime = runtime;
             errdefer runtime.destroy();
+            runtime.handle_core.connect(plat, wakePlatform);
             for (application.materials.items, 0..) |desc, i| try runtime.registerMaterialAt(@fromBackingInt(@as(u16, @intCast(i))), desc);
             // Pictures decoded before the first frame are uploaded for the
             // swapchain's colour space, which is known now.
@@ -448,6 +449,11 @@ pub fn WindowHost(comptime App: type) type {
             }
             std.debug.print("zer0 {s} / Vulkan / {s}\n", .{ @tagName(native), self.ctx.device_label() });
             return self;
+        }
+
+        fn wakePlatform(raw: *anyopaque) void {
+            const plat: *os.Platform = @ptrCast(@alignCast(raw));
+            plat.wake();
         }
 
         /// The Vulkan instance and device, the window's swapchain, and the

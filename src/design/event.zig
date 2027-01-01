@@ -76,6 +76,8 @@ pub const Event = struct {
     /// takes another type. Called by the runtime, see `ui/payload.zig`.
     pub fn withPayload(self: Event, value: anytype) ?Event {
         const T = @TypeOf(value);
+        // Such as work in the background that returns nothing.
+        if (T == void) return if (self.takes == null) self else null;
         if (@sizeOf(T) > max_value) return null;
         if (self.takes != typeId(T)) return null;
         var out = self;
