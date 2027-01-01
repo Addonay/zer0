@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.13.1
+
+What an app needs to know of its window.
+
+### Added
+- `onFocus` and `Window.isFocused`.
+- `onScale` and `Window.scale`, for pictures made in pixels of the screen.
+- `onDesktopGone`, to save what is not saved when the desktop ends or crashes. After it all windows close
+  and `app.run()` returns. On X11 such an app was ended at once before, and on Wayland it was asked to close.
+- `Window.blursBehind` and `Window.setBlurBehind`.
+- `.inspector` of the application's options.
+- `focusWindow` for the user of `z.testing`.
+
+### Changed
+- Ctrl+Shift+I opens the inspector in debug builds only, unless `.inspector` is set.
+- The `.corner_radius` of a transparent window is cut out of it on X11 without a compositor.
+
 ## 0.13.0
 
 Enough for an app that draws its own editor, terminal or map.

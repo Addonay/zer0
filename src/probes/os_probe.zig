@@ -14,6 +14,8 @@
 //!   --no-decorations                 ask for an undecorated window
 //!   --vulkan                         present frames through a Vulkan swapchain
 //!   --transparent                    ask for an alpha-capable window
+//!   --blur                           blur what is behind it, and print whether that works
+//!   --radius N                       round corners of N logical pixels
 //!   --lock locked|confined           constrain the pointer once mapped or entered
 //!   --mode MODE                      initial normal|maximized|fullscreen|minimized
 //!   --set-mode MODE                  change the mode after the first frame
@@ -98,6 +100,8 @@ pub fn main(init: std.process.Init) !void {
     var decorations: os.Decorations = .system;
     var vulkan = false;
     var transparent = false;
+    var blur = false;
+    var radius: f32 = 0;
     var lock: os.PointerLock = .none;
     var mode: os.WindowMode = .normal;
     var set_mode: ?os.WindowMode = null;
@@ -145,6 +149,10 @@ pub fn main(init: std.process.Init) !void {
             decorations = .none;
         } else if (std.mem.eql(u8, a, "--transparent")) {
             transparent = true;
+        } else if (std.mem.eql(u8, a, "--blur")) {
+            blur = true;
+        } else if (std.mem.eql(u8, a, "--radius")) {
+            radius = try std.fmt.parseFloat(f32, args.next().?);
         } else if (std.mem.eql(u8, a, "--mode")) {
             mode = std.meta.stringToEnum(os.WindowMode, args.next() orelse return error.MissingValue) orelse return error.BadMode;
         } else if (std.mem.eql(u8, a, "--set-mode")) {
@@ -184,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
 
     const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "dev.zer0.probe", .backend = backend });
     defer plat.deinit();
-    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode, .transparent = transparent, .visible = !hidden });
+    const win = try plat.createWindow(.{ .title = title, .size = size, .decorations = decorations, .mode = mode, .transparent = transparent, .blur_behind = blur, .corner_radius = radius, .visible = !hidden });
     defer win.destroy();
     var out_buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(init.io, &out_buf);
@@ -239,11 +247,12 @@ pub fn main(init: std.process.Init) !void {
         while (plat.next()) |ev| {
             try printEvent(out, ev);
             switch (ev.data) {
-                .close_requested => {
+                .close_requested, .desktop_gone => {
                     try out.flush();
                     return;
                 },
                 .frame => {
+                    if (blur) try out.print("blurs {}\n", .{win.blursBehind()});
                     if (frames or presenter != null) win.requestFrame();
                     if (presenter) |p| p.draw(win);
                     if (set_mode) |m| {

@@ -189,6 +189,7 @@ fn windowHints(raw: *anyopaque, out: *abi.WindowHints) callconv(.c) void {
         .blur_behind = options.blur_behind,
         .corner_radius = options.corner_radius,
         .linear_blending = options.linear_blending,
+        .inspector = options.inspector,
         .clear_color = options.clear_color,
     };
 }

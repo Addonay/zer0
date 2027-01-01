@@ -25,7 +25,7 @@ lacks() { ! grep -qF -- "$2" "$1" || { echo "unexpected: $2"; return 1; }; }
 
 echo "building probe and helper client"
 zig build install >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; exit 1; }
-gcc -O1 -o "$TMP/client" scripts/verify_os_x11_client.c -lX11 -lXfixes || exit 1
+gcc -O1 -o "$TMP/client" scripts/verify_os_x11_client.c -lX11 -lXfixes -lXext || exit 1
 PROBE=./zig-out/bin/zer0-os-probe
 CLIENT="$TMP/client"
 
@@ -66,6 +66,18 @@ check "custom pointer image with its hot spot" has "$TMP/cursor.txt" "cursor 16x
 probe "$TMP/hide.log" 1400 --hide-show
 finish
 check "setVisible hides and shows the window again" bash -c "grep '^event visible' $TMP/hide.log | tr '\n' ' ' | grep -q 'visible true event visible false event visible true'"
+
+probe "$TMP/shape.log" 2600 --frames --transparent --blur --radius 12
+sleep 0.3
+"$CLIENT" shape "$WIN" >"$TMP/shape.txt"
+"$CLIENT" compositor 700 &
+sleep 0.4
+"$CLIENT" shape "$WIN" >>"$TMP/shape.txt"
+sleep 0.7
+"$CLIENT" shape "$WIN" >>"$TMP/shape.txt"
+finish
+check "round corners are cut out only without a compositor" bash -c "sed -n 1p $TMP/shape.txt | grep -Eq '^rows [1-9][0-9]+ first [1-9][0-9]*,0 ' && sed -n 2p $TMP/shape.txt | grep -qx 'rows 1 first 0,0 480x320' && sed -n 3p $TMP/shape.txt | grep -Eq '^rows [1-9][0-9]+ first [1-9]'"
+check "blursBehind follows the compositor" bash -c "grep '^blurs' $TMP/shape.log | uniq | tr '\n' ' ' | grep -qx 'blurs false blurs true blurs false '"
 
 # ---- dragging out of the window ----------------------------------------------
 # drag_out LOG TARGET-ACTION PROBE-ARGS...: press in the probe, move over a
@@ -285,6 +297,17 @@ if vulkaninfo --summary 2>/dev/null | grep -q VK_KHR_xlib_surface; then
 else
     echo "SKIP Vulkan checks (no VK_KHR_xlib_surface)"
 fi
+
+# ---- a lost X server -----------------------------------------------------------
+Xvfb "$DPY"9 -screen 0 640x480x24 -noreset -nolisten tcp >/dev/null 2>&1 &
+LOST=$!
+sleep 1
+DISPLAY="$DPY"9 "$PROBE" --backend x11 --ms 8000 --frames >"$TMP/lost.log" 2>&1 &
+LOST_PROBE=$!
+sleep 1
+kill -9 "$LOST"
+wait "$LOST_PROBE"
+check "a lost X server is an event, not the end" bash -c "test $? -eq 0 && grep -q '^event desktop_gone' $TMP/lost.log"
 
 # ---- library tests -------------------------------------------------------------
 check "zig build test-lib" zig build test-lib

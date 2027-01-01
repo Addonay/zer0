@@ -848,3 +848,79 @@ test "design: words are measured as they are drawn" {
     const wrapped = window.measureText(.{ .value = "wide wide", .max_width = one.width + 4 });
     try t.expectApproxEqAbs(one.height * 2, wrapped.height, 1);
 }
+
+const Told = struct {
+    const UI = z.UI(Told);
+    pub const Key = enum { state };
+
+    window: ?*z.Window = null,
+    focused: ?bool = null,
+    scale: f32 = 0,
+    gone: u32 = 0,
+    others: u32 = 0,
+    asked: u32 = 0,
+
+    pub fn onOpen(self: *Told, window: *z.Window) void {
+        self.window = window;
+    }
+    pub fn onFocus(self: *Told, focused: bool) void {
+        self.focused = focused;
+    }
+    pub fn onScale(self: *Told, scale: f32) void {
+        self.scale = scale;
+    }
+    pub fn onDesktopGone(self: *Told) void {
+        self.gone += 1;
+    }
+    pub fn onCloseRequested(self: *Told) bool {
+        self.asked += 1;
+        return false;
+    }
+    pub fn onEvent(self: *Told, _: z.WindowEvent) void {
+        self.others += 1;
+    }
+
+    pub fn view(self: *const Told, ui: *UI) UI.Node {
+        const focused = if (self.window) |window| window.isFocused() else true;
+        return ui.text(.{ .key = .state, .value = if (focused) "here" else "away" });
+    }
+};
+
+test "design: an app hears of focus, scale and the end of the desktop" {
+    var app = headless(.{});
+    defer app.deinit();
+    var told: Told = .{};
+    const window = try app.open(&told, .{});
+    const user = z.testing.user(Told, window);
+    try t.expectEqualStrings("here", try user.textOf(.state));
+    try t.expectEqual(null, told.focused);
+
+    // The view follows by itself.
+    try user.focusWindow(false);
+    try t.expectEqual(false, told.focused);
+    try t.expectEqualStrings("away", try user.textOf(.state));
+    try user.focusWindow(true);
+    try t.expectEqual(true, told.focused);
+    try t.expectEqualStrings("here", try user.textOf(.state));
+
+    // Another size alone is not another scale.
+    const host = &user.harness().rt.app;
+    const size: @import("../os/types.zig").Event.Resize = .{
+        .logical = .{ .width = 300, .height = 200 },
+        .pixels = .{ .width = 300, .height = 200 },
+        .scale = 1,
+    };
+    try host.onOsEvent(.{ .data = .{ .resized = size } });
+    try t.expectEqual(0, told.scale);
+    var larger = size;
+    larger.scale = 1.5;
+    try host.onOsEvent(.{ .data = .{ .resized = larger } });
+    try t.expectEqual(1.5, told.scale);
+    try t.expectEqual(1.5, window.scale());
+
+    try host.onOsEvent(.{ .data = .desktop_gone });
+    try t.expectEqual(1, told.gone);
+    try t.expectEqual(0, told.asked);
+    try t.expectEqual(0, told.others);
+    try t.expect(!window.blursBehind());
+}

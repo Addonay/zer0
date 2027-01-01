@@ -118,6 +118,8 @@ pub fn setDecorations(self: *Window, decorations: types.Decorations) void
 pub fn setMode(self: *Window, mode: types.WindowMode) void
 pub fn setVisible(self: *Window, visible: bool) void
 pub fn setAlwaysOnTop(self: *Window, on_top: bool) void              // no-op on Wayland
+pub fn setBlurBehind(self: *Window, on: bool) void
+pub fn blursBehind(self: *const Window) bool
 pub fn setOpacity(self: *Window, opacity: f32) void                  // no-op on Wayland
 pub fn setCursor(self: *Window, cursor: types.Cursor) void
 pub fn setCursorImage(self: *Window, cursor: types.CursorImage) error{ OutOfMemory, Unsupported }!void
@@ -181,6 +183,7 @@ them itself.
 | Event | Pushed by (Wayland / X11) | Notes |
 |---|---|---|
 | `close_requested` | both | title-bar button, Alt+F4, `WM_DELETE_WINDOW` |
+| `desktop_gone` | both | the connection is lost; X11 needs libX11 1.7, before that Xlib ends the program |
 | `focus` | both | `root.zig` also forwards it to the accessibility bridge |
 | `visible` | both | mapped, minimized, occluded |
 | `resized` | both | logical, pixel and scale together |
@@ -319,7 +322,11 @@ again whenever it changes.
   window's size, inside `corner_radius` (`round_region.zig`), and square while
   maximized. Wayland uses `ext_background_effect_manager_v1` or KDE's older
   protocol, X11 sets `_KDE_NET_WM_BLUR_BEHIND_REGION`. Without any of them
-  nothing happens.
+  nothing happens. `setBlurBehind` switches it, and `blursBehind` tells whether
+  it is done: by the protocol's `capabilities`, or on X11 by the property KWin
+  sets on the root window.
+- **Round corners.** `corner_radius` of a transparent window is cut out of it
+  on X11 (`syncShape`) while no compositor owns `_NET_WM_CM_Sn`.
 - **Window-control glyphs.** `window_icons.zig` draws minimize, maximize,
   restore and close as geometry; the Wayland frame uses it.
 

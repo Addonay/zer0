@@ -53,6 +53,7 @@ pub fn runHmrHost(
         .blur_behind = hints.blur_behind,
         .corner_radius = hints.corner_radius,
         .linear_blending = hints.linear_blending,
+        .inspector = hints.inspector,
         .frame_limit = overrides.frame_limit,
         .trace = overrides.trace,
         .clear_color = hints.clear_color,

@@ -117,7 +117,7 @@ def main():
     folder = Path(tempfile.mkdtemp(prefix="zer0-gallery-"))
     print(f"Captures in {folder}", flush=True)
     client = folder / "client"
-    sp.run(["gcc", "-O1", "-o", client, ROOT / "scripts/verify_os_x11_client.c", "-lX11", "-lXfixes"], check=True)
+    sp.run(["gcc", "-O1", "-o", client, ROOT / "scripts/verify_os_x11_client.c", "-lX11", "-lXfixes", "-lXext"], check=True)
     wm = sp.Popen(["openbox"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
     try:
         time.sleep(.5)

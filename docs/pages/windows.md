@@ -37,6 +37,9 @@ A struct can have these functions. All of them are optional.
 | `onOpen(self, window: *z.Window) void` | once, before the first view |
 | `onClose(self) void` | when the window is gone |
 | `onCloseRequested(self) bool` | when someone wants to close it; `false` keeps it open |
+| `onDesktopGone(self) void` | when the desktop has ended or crashed, before the window closes |
+| `onFocus(self, focused: bool) void` | when the window gets the keyboard or loses it |
+| `onScale(self, scale: f32) void` | when it has more or fewer pixels for its size, as on another screen |
 | `onKey(self, key: z.KeyEvent) bool` | for every key, before the control with the focus; `true` keeps it from that |
 | `onDrop(self, drop: z.DropEvent) void` | when files or text are dropped on the window |
 | `onAppearance(self, appearance: z.Appearance) void` | when the desktop changes to dark, or asks for less motion |
@@ -44,6 +47,10 @@ A struct can have these functions. All of them are optional.
 | `onError(self, err: anyerror) void` | when something wrapped in `UI.attempt`, or one of these, failed |
 
 Each of them can also return an error, such as `!void` or `!bool`, which then goes to `onError`.
+
+`onFocus` and `onScale` tell of changes after `onOpen`. `Window.isFocused` and `Window.scale` tell how it is now, in `onOpen` too.
+
+Nobody can answer a question after `onDesktopGone`, so `onCloseRequested` is not asked. It is the last chance to write down what is not saved. Every window hears of it, then they all close and `app.run()` returns.
 
 ## A title bar of your own
 
@@ -67,7 +74,7 @@ A double click on the bar maximises the window and a right click opens its menu,
 
 ## Seeing through it
 
-With `.transparent` the desktop shows where the app draws nothing. `.blur_behind` blurs it, on KDE, recent GNOME and other desktops with the Wayland protocol for that. Draw round corners and say how round, so that the blur keeps within them:
+With `.transparent` the desktop shows where the app draws nothing. `.blur_behind` blurs it, on KDE, recent GNOME and other desktops with the Wayland protocol for that. Draw round corners and say how round, so that the blur keeps within them. On X11 without a compositor nothing shows through, and the corners are cut out of the window.
 
 ```zig
 _ = try app.open(&panel, .{
@@ -79,6 +86,8 @@ _ = try app.open(&panel, .{
     .icon = .embed(@embedFile("panel.svg")),
 });
 ```
+
+Text over a blurred background is easy to read, and over a sharp one it is not. `Window.blursBehind` tells which it is, for a more solid background where nothing is blurred.
 
 {{options Blending}}
 

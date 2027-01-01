@@ -112,6 +112,10 @@ const frame: screen.Frame.Calls = .{
     .set_title = setTitle,
     .resize = resize,
     .size = size,
+    .scale = scale,
+    .is_focused = isFocused,
+    .blurs_behind = blursBehind,
+    .set_blur_behind = setBlurBehind,
     .move_to = moveTo,
     .set_visible = setVisible,
     .start_resize = startResize,
@@ -147,6 +151,22 @@ fn resize(raw: *anyopaque, width: u16, height: u16) void {
 fn size(raw: *anyopaque) core.geometry.Size {
     const logical = of(raw).window.logicalSize();
     return .init(logical.width, logical.height);
+}
+
+fn scale(raw: *anyopaque) f32 {
+    return of(raw).window.scale();
+}
+
+fn isFocused(raw: *anyopaque) bool {
+    return of(raw).window.isFocused();
+}
+
+fn blursBehind(raw: *anyopaque) bool {
+    return of(raw).window.blursBehind();
+}
+
+fn setBlurBehind(raw: *anyopaque, on: bool) void {
+    of(raw).window.setBlurBehind(on);
 }
 
 fn moveTo(raw: *anyopaque, x: f32, y: f32) void {

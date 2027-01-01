@@ -211,7 +211,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb xdotool xclip x11-utils x11-xserver-utils openbox imagemagick \
-            libx11-dev libxfixes-dev libglib2.0-dev gcc \
+            libx11-dev libxfixes-dev libxext-dev libglib2.0-dev gcc \
             libx11-6 libxrandr2 libxi6 libxcursor1 libxss1 \
             dbus-daemon at-spi2-core \
             sway wtype wl-clipboard \

@@ -11,7 +11,7 @@
 //! while (true) {
 //!     plat.pump(null); // sleep until something happens
 //!     while (plat.next()) |ev| switch (ev.data) {
-//!         .close_requested => return,
+//!         .close_requested, .desktop_gone => return,
 //!         .key => |k| if (k.down and k.key == .escape) return,
 //!         else => {},
 //!     };
@@ -171,6 +171,7 @@ pub const Platform = struct {
     headless_clipboard: [2]?payload.Payload = .{ null, null },
     a11y: ?*Accessibility = null,
     a11y_tried: bool = false,
+    gone: bool = false,
 
     pub fn init(options: Options) InitError!*Platform {
         const self = try options.allocator.create(Platform);
@@ -273,6 +274,11 @@ pub const Platform = struct {
         return std.meta.activeTag(self.impl);
     }
 
+    /// The connection to the display server is lost, see `Event.desktop_gone`.
+    pub fn isGone(self: *const Platform) bool {
+        return self.gone;
+    }
+
     // ---- events --------------------------------------------------------
 
     /// Read pending OS events into the queue. With events already queued this
@@ -335,6 +341,7 @@ pub const Platform = struct {
         switch (e.data) {
             .key => |k| self.mods = k.mods,
             .modifiers => |m| self.mods = m,
+            .desktop_gone => self.gone = true,
             else => {},
         }
         if (e.window != .none) {
@@ -1059,6 +1066,21 @@ pub const Window = struct {
     /// application. Without a token the system may only mark it urgent.
     pub fn activateWith(self: *Window, token: []const u8) void {
         self.call("activateWith", .{token});
+    }
+
+    /// Blur what is behind a transparent window, or stop it. It is the same as
+    /// `WindowOptions.blur_behind`.
+    pub fn setBlurBehind(self: *Window, on: bool) void {
+        self.call("setBlurBehind", .{on});
+    }
+
+    /// Whether the system blurs what is behind the window now. X11 tells only
+    /// with KWin.
+    pub fn blursBehind(self: *const Window) bool {
+        return switch (self.impl) {
+            .headless => false,
+            inline else => |w| w.blursBehind(),
+        };
     }
 };
 
