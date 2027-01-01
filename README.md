@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
 ```
 
 `main` is your own. For hot reload, add one step, see
-[the page about it](https://zer0-ui.vercel.app/hot-reload).
+[the page about it](https://zer0-ui.vercel.app/docs/hot-reload).
 
 ## A small app
 
