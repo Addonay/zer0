@@ -48,7 +48,7 @@ const MountId = ui.ids.MountId;
 const Point = core.geometry.Point;
 const Rect = core.geometry.Rect;
 const Size = core.geometry.Size;
-const PointerButton = ui.input_router.PointerButton;
+pub const PointerButton = ui.input_router.PointerButton;
 
 /// Keys held down with a key press or a click.
 pub const Mods = struct {

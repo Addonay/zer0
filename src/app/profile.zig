@@ -1,4 +1,4 @@
-//! `--profile` (PLAN F.1): where each frame's time goes, printed as one line
+//! `ZER0_PROFILE` (PLAN F.1): where each frame's time goes, printed as one line
 //! per presented frame, so optimisation can be measured before and after.
 //!
 //! ```

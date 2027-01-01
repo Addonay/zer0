@@ -143,6 +143,45 @@ pub const ZafiBridge = struct {
 
     /// Translate a mount's `HotNode` flags + `NodeProps` into a concrete `zafi.Style`.
     pub fn buildStyle(tree: *const tree_mod.MountTree, mount: ids.MountId) zafi.Style {
+        var style = ownStyle(tree, mount);
+        const hn = tree.resolveConst(mount) orelse return style;
+        if (style.display == .none) return style;
+        if (hn.parent != hot_node.none_slot) {
+            const parent = tree.hot.items[hn.parent];
+            if (parent.isAlive() and parent.kindId() == .overlay) inStack(&style);
+        }
+        if (hn.kindId() == .overlay) asStack(&style);
+        return style;
+    }
+
+    /// The children of an overlay share one cell, as big as the biggest of
+    /// them or as the overlay itself. In it they are placed as in a column.
+    fn asStack(style: *zafi.Style) void {
+        const room = comptime grid_mod.trackToZafi(.minmax(.{ .px = 0 }, .{ .fr = 1 }));
+        const cell = comptime [1]zafi.GridTemplateComponent{.{ .single = room }};
+        style.display = .grid;
+        style.grid_template_columns = &cell;
+        style.grid_template_rows = &cell;
+        style.justify_items = style.align_items;
+        style.align_items = switch (style.justify_content.keyword) {
+            .center => .center,
+            .end => .end,
+            else => .start,
+        };
+        style.justify_content = .NORMAL;
+    }
+
+    fn inStack(style: *zafi.Style) void {
+        style.justify_self = style.align_self;
+        style.align_self = null;
+        if (style.position == .absolute) return;
+        const cell: grid_mod.Place = .{ .column = 1, .row = 1 };
+        style.grid_column = cell.columnLine();
+        style.grid_row = cell.rowLine();
+        if (style.flex_grow > 0) style.align_self = .stretch;
+    }
+
+    fn ownStyle(tree: *const tree_mod.MountTree, mount: ids.MountId) zafi.Style {
         var style: zafi.Style = .{
             // Match `ContainerOptions.position = .relative` and `emitTree`'s
             // parent-relative transform hierarchy so `position = .absolute`
@@ -395,6 +434,9 @@ pub const ZafiBridge = struct {
                     if (prop.tag == .text_wrap and prop.value == .text_wrap_val and prop.value.text_wrap_val != .none) {
                         return true;
                     }
+                    // Aligned within the width it gets, so that may be more
+                    // than its own.
+                    if (prop.tag == .text_align and prop.value.text_align_val != .left) return true;
                 }
             }
         }

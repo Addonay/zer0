@@ -3,9 +3,11 @@ summary: A part of the window that scrolls.
 ---
 {{demo scroll 320}}
 
+`ui.scroll` is a column that scrolls up and down, and takes what every [box](layout#box-options) does. It needs a height to scroll within, or `s.grow()`. `.scrolling` says what else there is to say: another direction, momentum, when to show the bars.
 
-`scroll` is up and down, and `scrollWith(key, options, .horizontal)` or `.both` the rest. It takes what every [container](layout#container-options) does, and needs a height to scroll within.
+`s.sticky()` on a child keeps it in sight at the top.
 
-`scroll_motion` adds momentum, a rubber band and resting points. `sticky` on a child keeps it in sight at the top.
+## Scrolling
 
+{{options behaviour.zig:ScrollOptions}}
 {{options motion_spec.zig:ScrollMotion}}

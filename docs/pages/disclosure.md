@@ -3,9 +3,14 @@ summary: A title that opens what is under it.
 ---
 {{demo disclosure 240}}
 
-
-Several under each other make an accordion. It returns null while closed.
-
 ## Options
 
 {{options DisclosureOptions}}
+
+## Accordion
+
+The same, for when the app keeps whether it is open: to have one open at a time, or to save it.
+
+{{demo accordion 260}}
+
+{{options AccordionOptions}}

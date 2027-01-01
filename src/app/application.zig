@@ -86,7 +86,7 @@ pub const Application = struct {
         return &host.handle;
     }
 
-    /// A custom shader material for `View.material` in every window, open
+    /// A custom shader material for every window, open
     /// now or later. `desc.fragment` must outlive the application.
     pub fn registerMaterial(self: *Application, desc: materials_mod.MaterialDesc) !materials_mod.MaterialId {
         if (self.materials.items.len >= materials_mod.window_ids_start) return error.TooManyMaterials;
@@ -265,7 +265,7 @@ pub fn WindowHost(comptime App: type) type {
         services_bridge: services.OsBridge,
         a11y_arena: std.heap.ArenaAllocator,
         a11y_stamp: ?u64 = null,
-        /// `--profile`: the runtime adds its phases, the host events,
+        /// `ZER0_PROFILE`: the runtime adds its phases, the host events,
         /// upload and submit, and prints a line per presented frame.
         profile: ?profile_mod.Profile = null,
         physical: os.PixelSize,
@@ -392,6 +392,9 @@ pub fn WindowHost(comptime App: type) type {
             try self.initGpu(allocator, native);
             errdefer self.deinitGpu();
 
+            // The app is built in there, and may already ask for things of its
+            // window, such as a place on the screen.
+            if (@hasDecl(App, "connect")) App.connect(init_ctx, &self.handle);
             const logical = window.logicalSize();
             const runtime = try RuntimeT.createInGraph(allocator, io, &self.dev, 1, core.geometry.Size.init(logical.width, logical.height), init_ctx, application.graph);
             self.runtime = runtime;

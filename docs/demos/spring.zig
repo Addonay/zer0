@@ -1,41 +1,65 @@
 //! Press the panel, and press it again before the ball arrives: it turns
 //! round and keeps its speed.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { next, bounce: f32 };
+    const UI = z.UI(App);
+    const colors = [_]u24{ 0x3e63dd, 0xd6409f, 0xf76b15 };
 
-    place: zer0.Cell(u8),
-    bounce: zer0.Cell(f32),
+    place: usize = 0,
+    bounce: f32 = 0.35,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .place = try .create(graph, 0), .bounce = try .create(graph, 0.35) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const place = try v.read(self.place);
-        const bounce = try v.read(self.bounce);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var track = try page.interactive(.track, .{ .width = .{ .px = 320 }, .padding = .all(16), .corner_radius = 40, .background = .theme(.surface) }, .{ .accessible_name = "Move", .activate = .next });
-        _ = try track.panel(.ball, .{
-            .width = .{ .px = 48 },
-            .height = .{ .px = 48 },
-            .corner_radius = 24,
-            .background = .val(.rgbHex(([_]u24{ 0x3e63dd, 0xd6409f, 0xf76b15 })[place], 1)),
-            .translate_x = .val(@as(f32, @floatFromInt(place)) * 120),
-            .animate = .{ .curve = .{ .spring = .{ .response_ms = 500, .bounce = bounce } } },
-            .pointer_transparent = true,
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.button(.{
+                    .label = "Move",
+                    .variant = .bare,
+                    .onClick = next,
+                    .style = s.wPx(320).p(4).items(.start).rounded(.full).bg(.surface),
+                    .content = self.ball(ui),
+                }),
+                ui.text(.{ .value = "Bounce", .style = s.fg(.muted) }),
+                ui.slider(.{
+                    .label = "Bounce",
+                    .value = self.bounce,
+                    .max = 0.9,
+                    .step = 0.05,
+                    .onChange = setBounce,
+                    .style = s.wPx(220),
+                }),
+            },
         });
-        try page.label(.name, "Bounce", .{ .color = .theme(.muted) });
-        try page.slider(.bounce, .{ .accessible_name = "Bounce", .value = .bind(self.bounce), .min = 0, .max = 0.9, .step = 0.05, .width = .{ .px = 220 }, .change = .to(.bounce) });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .next => try self.place.set((try self.place.get() + 1) % 3),
-            .bounce => |b| try self.bounce.set(b),
-        }
+    fn ball(self: *const App, ui: *UI) UI.Node {
+        const x = @as(f32, @floatFromInt(self.place)) * 120;
+        return ui.box(.{
+            .style = s.size(12).rounded(.full).bg(.hex(colors[self.place])).offsetPx(x, 0),
+            .motion = .{ .animate = .{ .curve = .{ .spring = .{
+                .response_ms = 500,
+                .bounce = self.bounce,
+            } } } },
+        });
+    }
+
+    fn next(self: *App) void {
+        self.place = (self.place + 1) % colors.len;
+    }
+
+    fn setBounce(self: *App, bounce: f32) void {
+        self.bounce = bounce;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Spring", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Spring", .width = 480, .height = 300 });
+    try app.run();
+}

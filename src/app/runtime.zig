@@ -210,13 +210,16 @@ pub fn UiRuntime(comptime App: type) type {
         announcements: std.ArrayList(Announcement) = .empty,
         /// The Ctrl+Shift+I overlay and the clock it can pause.
         inspector: inspector_host.Inspector = .{},
-        /// Per-frame timings for `--profile`, owned by the window host.
+        /// Per-frame timings for `ZER0_PROFILE`, owned by the window host.
         profile: ?*profile_mod.Profile = null,
-        staged_to_mount: std.AutoHashMapUnmanaged(u32, ui.ids.MountId) = .empty,
+        staged_to_mount: types.MountOfStaged = .empty,
         reusable_to_remove: std.ArrayList(ActionKey) = .empty,
         reusable_sreads: std.ArrayList(reactive.ids.ReadEntry) = .empty,
         reusable_dirty_anchors: std.ArrayList(ui.ids.MountId) = .empty,
         reusable_vlist_pending: std.AutoHashMapUnmanaged(PendingActionKey, Action) = .empty,
+        /// The maps of the build before the last, for the next one to fill.
+        spare_actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty,
+        spare_owners: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.ids.MountId) = .empty,
         drag: input_mod.DragState = .{},
         next_gesture_id: u64 = 1,
         pending_reveal_focus: bool = false,
@@ -415,6 +418,10 @@ pub fn UiRuntime(comptime App: type) type {
             self.reusable_dirty_anchors = .empty;
             errdefer self.reusable_dirty_anchors.deinit(self.allocator);
             self.reusable_vlist_pending = .empty;
+            self.spare_actions = .empty;
+            errdefer self.spare_actions.deinit(self.allocator);
+            self.spare_owners = .empty;
+            errdefer self.spare_owners.deinit(self.allocator);
             errdefer self.reusable_vlist_pending.deinit(self.allocator);
             self.drag = .{};
             self.next_gesture_id = 1;
@@ -507,6 +514,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.virtual_host.deinit();
             self.action_owner.deinit(self.allocator);
             self.actions.deinit(self.allocator);
+            self.spare_actions.deinit(self.allocator);
+            self.spare_owners.deinit(self.allocator);
             self.scroll.deinit();
             self.frame_arena.deinit();
             self.canvas_host.deinit();
@@ -1418,8 +1427,7 @@ pub fn UiRuntime(comptime App: type) type {
         ///
         /// Transactional invariants:
         /// - All action/owner/lookup storage is pre-allocated BEFORE `commitStaged()`.
-        /// - `actions_moved` disarms `next_actions`/`next_owners` cleanup immediately
-        ///   upon transfer into `self` so later fallible steps can NEVER free live maps.
+        /// - The new maps change places with the live ones in one step.
         /// - If `view()` or `commitStaged()` fails, the prior tree, actions, and read
         ///   edges remain completely intact.
         /// - Drag cancel action is captured before swapping `actions` and fired afterward.
@@ -1433,8 +1441,13 @@ pub fn UiRuntime(comptime App: type) type {
 
         fn rebuildAndCommitWith(self: *Self, diag: *ui.errors.Diagnostic) !void {
             if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
-            var rctx: RecorderCtx = .{ .alloc = self.allocator };
-            defer rctx.pending.deinit(self.allocator);
+            self.reusable_vlist_pending.clearRetainingCapacity();
+            var rctx: RecorderCtx = .{
+                .alloc = self.allocator,
+                .pending = self.reusable_vlist_pending,
+            };
+            self.reusable_vlist_pending = .empty;
+            defer self.reusable_vlist_pending = rctx.pending;
 
             self.host.reconciler.diagnostic.clear();
             self.graph.diagnostic.clear();
@@ -1465,15 +1478,13 @@ pub fn UiRuntime(comptime App: type) type {
             }
             self.host.staged.end();
 
-            var next_actions: std.AutoHashMapUnmanaged(ActionKey, Action) = .empty;
-            var next_owners: std.AutoHashMapUnmanaged(ui.ids.MountId, ui.ids.MountId) = .empty;
-            var actions_moved = false;
-            errdefer if (!actions_moved) {
-                next_actions.deinit(self.allocator);
-                next_owners.deinit(self.allocator);
-            };
-            try next_actions.ensureTotalCapacity(self.allocator, @intCast(rctx.pending.count()));
-            try next_owners.ensureTotalCapacity(self.allocator, @intCast(rctx.pending.count()));
+            const next_actions = &self.spare_actions;
+            const next_owners = &self.spare_owners;
+            next_actions.clearRetainingCapacity();
+            next_owners.clearRetainingCapacity();
+            const wanted: u32 = @intCast(rctx.pending.count());
+            try next_actions.ensureTotalCapacity(self.allocator, wanted);
+            try next_owners.ensureTotalCapacity(self.allocator, wanted);
 
             // Pre-reserve lookup capacity BEFORE mutating the live tree.
             try self.staged_to_mount.ensureTotalCapacity(self.allocator, @intCast(self.host.staged.nodes.items.len));
@@ -1517,12 +1528,8 @@ pub fn UiRuntime(comptime App: type) type {
                 }
             }
 
-            // Commit the swap atomically and disarm `errdefer` ownership immediately!
-            self.actions.deinit(self.allocator);
-            self.actions = next_actions;
-            self.action_owner.deinit(self.allocator);
-            self.action_owner = next_owners;
-            actions_moved = true;
+            std.mem.swap(@TypeOf(self.actions), &self.actions, next_actions);
+            std.mem.swap(@TypeOf(self.action_owner), &self.action_owner, next_owners);
 
             if (cancel_payload) |cp| {
                 if (cp.started) {
@@ -1904,6 +1911,9 @@ pub fn UiRuntime(comptime App: type) type {
                 const t = virtual_host_mod.offsetForIndex(&self.virtual_host, vl, index, alignment, self.scroll.getOffset(mount), view_h, insets.top, insets.bottom);
                 try self.scroll.offsets.put(self.allocator, mount, t);
                 self.scroll.scroll_events += 1;
+                // A rebuild before the next layout keeps the view on this row.
+                const room = virtual_host_mod.contentHeight(&self.virtual_host, vl) + insets.top + insets.bottom - view_h;
+                virtual_host_mod.noteAnchor(&self.virtual_host, vl, t, @floatCast(@max(0, room)), insets.top);
                 vl.at_end = false;
                 if (vl.estimated) vl.scroll_request = .{ .index = index, .alignment = alignment };
                 self.needs_paint = true;
@@ -2318,8 +2328,11 @@ pub fn UiRuntime(comptime App: type) type {
             const hn = self.host.tree.resolveConst(mount) orelse return;
             if (!hn.isEnabled()) return;
             const cfg = self.readSliderConfig(mount);
-            const track_w = @max(hn.rect.size.width - 16.0, 1.0);
-            const t = std.math.clamp((local_x - 8.0) / track_w, 0.0, 1.0);
+            var look: ui.props.SliderLook = .{};
+            if (self.host.tree.propOf(mount, .slider_shape)) |value| look.setShape(value);
+            const thumb = look.thumb;
+            const track_w = @max(hn.rect.size.width - thumb, 1.0);
+            const t = std.math.clamp((local_x - thumb * 0.5) / track_w, 0.0, 1.0);
             const raw = cfg.min + t * (cfg.max - cfg.min);
             try self.setSliderValueAndDispatch(mount, quantizeSliderValue(raw, cfg));
         }
@@ -2378,7 +2391,8 @@ pub fn UiRuntime(comptime App: type) type {
 
         fn dispatchDragEvent(self: *Self, mount: ui.ids.MountId, ev: input_mod.DragEvent) !void {
             if (!@hasDecl(App, "onDragEvent")) return;
-            const act = self.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
+            const act = self.actions.get(.{ .mount = mount, .event = .drag }) orelse
+                self.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
             try self.runHook(void, App.onDragEvent, .{ &self.app, act, ev });
             _ = try self.graph.flushBindings();
             self.needs_paint = true;
@@ -3273,7 +3287,9 @@ pub fn UiRuntime(comptime App: type) type {
                     // A text area is as tall as its rows of text.
                     const rows = self.host.tree.propOf(mount, .visible_lines) orelse return core.geometry.Size.init(220.0, 38.0);
                     const fs = self.labels.text_scale * if (self.host.tree.propOf(mount, .font_size)) |p| p.f32_val else scene_prep.defaultFontSizeFor(.body, null);
-                    return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * fs * 1.25 + 16.0);
+                    const line = fs * if (self.host.tree.propOf(mount, .line_height)) |p| p.f32_val else scene_prep.usual_leading;
+                    const room = if (self.host.tree.propOf(mount, .padding)) |p| p.insets.top * 2 else 16;
+                    return core.geometry.Size.init(220.0, @as(f32, @floatFromInt(rows.u32_val)) * line + room);
                 },
                 .canvas => {
                     const sc = self.canvases.get(mount) orelse return core.geometry.Size.zero;

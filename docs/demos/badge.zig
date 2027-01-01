@@ -1,23 +1,30 @@
 //! Small marks beside other things.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.row(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.badge(.{ .label = "Draft" }),
+                ui.badge(.{ .label = "New", .tone = .primary }),
+                ui.badge(.{ .label = "Live", .tone = .success }),
+                ui.badge(.{ .label = "Due today", .tone = .warning }),
+                ui.badge(.{ .label = "Failed", .tone = .danger }),
+            },
+        });
     }
-
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.badge(.draft, "Draft", .{});
-        try page.badge(.new, "New", .{ .variant = .accent });
-        try page.badge(.live, "Live", .{ .variant = .success });
-        try page.badge(.late, "Due today", .{ .variant = .warning });
-        try page.badge(.failed, "Failed", .{ .variant = .destructive });
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
 };
 
-pub const main = zer0.entry(App, .{ .title = "Badge", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Badge", .width = 480, .height = 300 });
+    try app.run();
+}

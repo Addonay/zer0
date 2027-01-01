@@ -3,7 +3,6 @@ summary: A number, typed or stepped.
 ---
 {{demo number_field 200}}
 
-
 What it sends is always between `min` and `max`.
 
 ## Keyboard

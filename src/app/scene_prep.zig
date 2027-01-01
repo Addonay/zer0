@@ -3,6 +3,7 @@
 //! emission, editable `TextField` rendering, 2D scrollbars, virtualized list row
 //! positioning, and frontmost unclipped portal pass for `UiRuntime`.
 const std = @import("std");
+const editing = @import("editing.zig");
 const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const scene = @import("../scene/root.zig");
@@ -62,6 +63,24 @@ pub const Palette = struct {
     pub const scrollbar_thumb = LinearPremul.fromSrgbHex(0x64748b, 0.9);
 };
 
+/// Colours of parts of widgets, named as their tokens are.
+const Parts = struct {
+    placeholder: ?LinearPremul = null,
+    slider_track: ?LinearPremul = null,
+    slider_fill: ?LinearPremul = null,
+    slider_thumb: ?LinearPremul = null,
+    slider_thumb_border: ?LinearPremul = null,
+    switch_track: ?LinearPremul = null,
+    switch_on: ?LinearPremul = null,
+    switch_thumb: ?LinearPremul = null,
+    check_border: ?LinearPremul = null,
+    check_on: ?LinearPremul = null,
+    check_mark: ?LinearPremul = null,
+    progress_track: ?LinearPremul = null,
+    progress_fill: ?LinearPremul = null,
+    caret_width: f32 = 1.5,
+};
+
 /// Resolved linear-premultiplied palette cascading through `v.theme(...)` subtrees.
 pub const ThemePalette = struct {
     background: LinearPremul = Palette.background_dark,
@@ -113,6 +132,8 @@ pub const ThemePalette = struct {
     scrollbar_track: LinearPremul = Palette.scrollbar_track,
     scrollbar_thumb: LinearPremul = Palette.scrollbar_thumb,
     default_radius: f32 = 8.0,
+    /// What a theme says about parts of widgets, over the colours above.
+    parts: Parts = .{},
     theme: ?*const ui.style_tokens.Theme = null,
 
     pub fn dark() ThemePalette {
@@ -153,6 +174,7 @@ pub const ThemePalette = struct {
             p.input_focus_border = p.focus_ring;
         }
         if (theme.getColor(bt.danger)) |c| p.destructive_bg = rgbaToLin(c);
+        if (theme.getColor(bt.on_accent)) |c| p.on_accent = rgbaToLin(c);
         if (theme.getColor(bt.success)) |c| p.success = rgbaToLin(c);
         if (theme.getColor(bt.warning)) |c| p.warning = rgbaToLin(c);
         if (theme.getColor(bt.input_bg)) |c| p.input_bg = rgbaToLin(c);
@@ -187,6 +209,17 @@ pub const ThemePalette = struct {
             p.scrollbar_track = p.surface.scaleAlpha(0.7);
             p.scrollbar_thumb = p.text_muted.scaleAlpha(0.6);
         }
+        inline for (@typeInfo(Parts).@"struct".field_names) |name| {
+            if (@FieldType(Parts, name) != ?LinearPremul) continue;
+            if (theme.getColor(@field(bt, name))) |c| @field(p.parts, name) = rgbaToLin(c);
+        }
+        if (theme.get(bt.caret_width)) |tv| {
+            if (tv == .length) p.parts.caret_width = tv.length;
+        }
+        if (theme.getColor(bt.caret)) |c| p.caret_col = rgbaToLin(c);
+        if (theme.getColor(bt.selection)) |c| p.selection_bg = rgbaToLin(c);
+        if (theme.getColor(bt.scrollbar_track)) |c| p.scrollbar_track = rgbaToLin(c);
+        if (theme.getColor(bt.scrollbar_thumb)) |c| p.scrollbar_thumb = rgbaToLin(c);
         return p;
     }
 };
@@ -203,6 +236,9 @@ pub fn encodeForTarget(c: LinearPremul, target_is_srgb: bool) LinearPremul {
     const s = c.toSrgbStraight();
     return .{ .r = s[0] * s[3], .g = s[1] * s[3], .b = s[2] * s[3], .a = s[3] };
 }
+
+/// From one line to the next, in font sizes.
+pub const usual_leading = 1.25;
 
 pub fn defaultFontSizeFor(role: ui.props.TextRole, explicit: ?f32) f32 {
     if (explicit) |fs| return fs;
@@ -424,6 +460,7 @@ pub const LabelCache = struct {
         var weight: u16 = if (kind == .heading) 600 else 400;
         var italic = false;
         var letter_spacing: f32 = 0;
+        var leading: f32 = usual_leading;
         var explicit_max_w: ?f32 = null;
         var fam_override: ?[]const u8 = null;
 
@@ -447,6 +484,7 @@ pub const LabelCache = struct {
                     .font_weight => weight = @intCast(@min(prop.value.u32_val, 1000)),
                     .font_italic => italic = prop.value.bool_val,
                     .letter_spacing => letter_spacing = prop.value.f32_val,
+                    .line_height => leading = prop.value.f32_val,
                     .max_width => switch (prop.value.length) {
                         .px, .dp => |v| if (v > 0) {
                             explicit_max_w = v;
@@ -459,7 +497,7 @@ pub const LabelCache = struct {
         }
 
         const fs = defaultFontSizeFor(role, explicit_fs);
-        const lh = fs * 1.25;
+        const lh = fs * leading;
         var max_w: ?f32 = null;
         if (override_max_w) |ow| {
             max_w = if (explicit_max_w) |ew| @min(ow, ew) else ow;
@@ -632,7 +670,7 @@ pub const LabelCache = struct {
                     }
                 }
                 const fs = defaultFontSizeFor(.body, explicit_fs);
-                const inner_w = @max(hn.rect.size.width - 20.0, 16.0);
+                const inner_w = @max(hn.rect.size.width - editing.sidePadding(tree, mid) * 2, 16.0);
                 if (try fields.shapeField(text_engine, tree, mid, family, fs, inner_w)) {
                     self.text_reshapes += 1;
                 }
@@ -655,7 +693,7 @@ pub const LabelCache = struct {
                     }
                 }
                 const fs = defaultFontSizeFor(.body, explicit_fs);
-                const inner_w = @max(hn.rect.size.width - 20.0, 16.0);
+                const inner_w = @max(hn.rect.size.width - editing.sidePadding(tree, mid) * 2, 16.0);
                 if (try fields.shapeField(text_engine, tree, mid, family, fs, inner_w)) {
                     self.text_reshapes += 1;
                 }
@@ -729,7 +767,7 @@ fn emitTextArea(
         }
     }
     if (entry.shaped) |sh| {
-        const txt_col = if (!hn.isEnabled()) palette.text_disabled else if (has_content) palette.text_primary else palette.text_muted;
+        const txt_col = if (!hn.isEnabled()) palette.text_disabled else if (has_content) palette.text_primary else palette.parts.placeholder orelse palette.text_muted;
         _ = try sh.emitLines(ec.text, snap, tx, text_clip, eff_id, ox, oy, encodeForTarget(txt_col, ec.target_is_srgb), mount, ec.frame_num, visible);
     }
     if (entry.field.composing and entry.display_preedit_end > entry.display_preedit_start) {
@@ -742,7 +780,7 @@ fn emitTextArea(
     }
     if (is_focused and hn.isEnabled() and entry.caret_visible) {
         const box = entry.caretBox(hn.rect.size.height);
-        try snap.paint.emitSolidRect(tx, text_clip, eff_id, .init(box.x, box.y, 1.5, box.height), encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
+        try snap.paint.emitSolidRect(tx, text_clip, eff_id, .init(box.x, box.y, palette.parts.caret_width, box.height), encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
     }
 }
 const motion_host_mod = @import("motion_host.zig");
@@ -786,6 +824,26 @@ pub const EmitContext = struct {
     image_bindings: ?*const std.AutoHashMapUnmanaged(ui.ids.MountId, u64) = null,
 };
 
+/// Opacity, scale and ring of each interaction state, in the order of the
+/// state props. Below 0 is left alone.
+const StateEffects = struct {
+    any: bool = false,
+    values: [5][4]f32 = @splat(@splat(-1)),
+    rings: [5]LinearPremul = @splat(LinearPremul.transparent),
+
+    const Ring = struct { width: f32, offset: f32, color: LinearPremul };
+
+    /// The ring of the last state in `order` that is on and has one.
+    fn ring(self: *const StateEffects, on: [5]bool, order: [5]usize) ?Ring {
+        var found: ?Ring = null;
+        if (!self.any) return found;
+        for (order) |s| if (on[s] and self.values[s][2] >= 0) {
+            found = .{ .width = self.values[s][2], .offset = @max(self.values[s][3], 0), .color = self.rings[s] };
+        };
+        return found;
+    }
+};
+
 /// Colours on their way to a new interaction state, and nodes on their way in.
 pub const Looks = struct {
     allocator: std.mem.Allocator,
@@ -799,6 +857,30 @@ pub const Looks = struct {
         since: i64 = 0,
         shown_at: i64 = 0,
         frame: u64 = 0,
+        /// Opacity and scale on their way to a new state.
+        effect_from: [2]f32 = .{ 1, 1 },
+        effect_to: ?[2]f32 = null,
+        effect_since: i64 = 0,
+
+        /// Where opacity and scale are now, on the way to `want`.
+        fn follow(self: *Look, want: [2]f32, now: i64, dur_ms: f32, ease: ui.motion_spec.Ease, moving: *bool) [2]f32 {
+            const to = self.effect_to orelse {
+                self.effect_to = want;
+                return want;
+            };
+            const t = if (self.effect_since == 0) 1 else eased(self.effect_since, now, dur_ms, ease);
+            const shown: [2]f32 = .{
+                self.effect_from[0] + (to[0] - self.effect_from[0]) * t,
+                self.effect_from[1] + (to[1] - self.effect_from[1]) * t,
+            };
+            if (!std.meta.eql(want, to)) {
+                self.effect_from = shown;
+                self.effect_to = want;
+                self.effect_since = now;
+                moving.* = true;
+            } else if (t < 1) moving.* = true;
+            return shown;
+        }
     };
 
     pub fn deinit(self: *Looks) void {
@@ -825,10 +907,9 @@ pub const Looks = struct {
         return .{ .look = e.value_ptr, .fresh = !e.found_existing };
     }
 
-    fn eased(since: i64, now: i64, dur_ms: f32) f32 {
+    fn eased(since: i64, now: i64, dur_ms: f32, ease: ui.motion_spec.Ease) f32 {
         const t = @as(f32, @floatFromInt(@max(0, now - since))) / (dur_ms * std.time.ns_per_ms);
-        const k = 1 - std.math.clamp(t, 0, 1);
-        return 1 - k * k * k;
+        return ui.motion_spec.easeEval(ease, std.math.clamp(t, 0, 1));
     }
 };
 
@@ -898,7 +979,8 @@ pub fn paletteFor(ec: *const EmitContext, mount: ui.ids.MountId) ThemePalette {
         }
         slot = n.parent;
     }
-    return if (ec.themes.get(ui.style_tokens.default_theme)) |t| .{ .theme = t } else ThemePalette.dark();
+    const window = ec.themes.get(ui.style_tokens.default_theme) orelse return .dark();
+    return .fromTheme(window);
 }
 
 pub fn emitTree(
@@ -1224,6 +1306,7 @@ fn emitTreeWithTheme(
     var slider_max: f32 = 1.0;
     var progress_val: f32 = 0.0;
     var track_col_override: ?LinearPremul = null;
+    var slider_look: ui.props.SliderLook = .{};
     var indeterminate = false;
     var glyph: ?ui.widget.Glyph = null;
     var ring: ?f32 = null;
@@ -1232,6 +1315,7 @@ fn emitTreeWithTheme(
     var by_state: [5][3]?LinearPremul = @splat(@splat(null));
     var has_states = false;
     var transition_ms: f32 = 0;
+    var transition_ease: ui.motion_spec.Ease = .out_cubic;
     var enter_from: ?[4]f32 = null;
     var enter_ms: f32 = 0;
     var enter_delay_ms: f32 = 0;
@@ -1241,6 +1325,8 @@ fn emitTreeWithTheme(
     var link_b: [4]f32 = @splat(0);
     var own_border_w: ?f32 = null;
     var has_motion = false;
+    var css_states = false;
+    var effects: StateEffects = .{};
 
     if (ec.tree.getPropsConst(mount)) |np| {
         for (np.items.items) |prop| {
@@ -1258,6 +1344,8 @@ fn emitTreeWithTheme(
                     border_col = palette.color(prop.value);
                     own[2] = border_col;
                 },
+                .slider_shape => slider_look.setShape(prop.value),
+                .slider_thumb => slider_look.setThumb(prop.value),
                 .track_color => track_col_override = palette.color(prop.value),
                 .border_width => {
                     border_w = prop.value.f32_val;
@@ -1321,6 +1409,15 @@ fn emitTreeWithTheme(
                 // Read by the runtime, not painted.
                 .roving, .initial_focus, .highlighted, .drop_zone, .window_chrome, .multi_select => {},
                 .transition => transition_ms = prop.value.f32_val,
+                .transition_ease => transition_ease = @fromBackingInt(@intCast(prop.value.u32_val)),
+                .state_rules => css_states = true,
+                .hover_effect, .pressed_effect, .focused_effect, .selected_effect, .disabled_effect => {
+                    effects.any = true;
+                    effects.values[@backingInt(prop.tag) - @backingInt(ui.props.PropTag.hover_effect)] = prop.value.f32x4;
+                },
+                .hover_ring, .pressed_ring, .focused_ring, .selected_ring, .disabled_ring => {
+                    effects.rings[@backingInt(prop.tag) - @backingInt(ui.props.PropTag.hover_ring)] = palette.color(prop.value);
+                },
                 .enter_from => enter_from = prop.value.f32x4,
                 .enter_ms => enter_ms = prop.value.f32_val,
                 .enter_delay => enter_delay_ms = prop.value.f32_val,
@@ -1345,6 +1442,37 @@ fn emitTreeWithTheme(
                     }
                 },
             }
+        }
+    }
+
+    const is_hovered = ec.input.hovered.eql(mount);
+    const is_pressed = ec.input.captured.eql(mount) and is_hovered;
+    const is_focused = ec.focus.current().eql(mount);
+    const is_selected = (hn.flags & ui.hot_node.HotNode.flag_selected) != 0;
+    const is_checked = (hn.flags & ui.hot_node.HotNode.flag_checked) != 0;
+    // Hover, pressed, focused, selected, disabled: as the state props.
+    const state_on = [5]bool{
+        hn.isEnabled() and is_hovered,
+        hn.isEnabled() and is_pressed,
+        hn.isEnabled() and if (css_states)
+            is_focused and ec.keyboard_focus_visible
+        else
+            (is_focused or (hn.first_child != ui.hot_node.none_slot and focusWithin(ec, mount))),
+        is_selected and (css_states or hn.isEnabled()),
+        !hn.isEnabled(),
+    };
+    const state_order: [5]usize = if (css_states) .{ 0, 3, 1, 2, 4 } else .{ 3, 2, 0, 1, 4 };
+    if (effects.any) {
+        for (state_order) |s| if (state_on[s]) {
+            const v = effects.values[s];
+            if (v[0] >= 0) opacity = v[0];
+            if (v[1] >= 0) prop_scale = v[1];
+        };
+        if (transition_ms > 0 and !ec.reduce_motion) {
+            const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
+            const shown = l.look.follow(.{ opacity, prop_scale }, ec.now_ns, transition_ms, transition_ease, &ec.looks.moving);
+            opacity = shown[0];
+            prop_scale = shown[1];
         }
     }
 
@@ -1415,11 +1543,6 @@ fn emitTreeWithTheme(
     }
 
     const kind = hn.kindId();
-    const is_hovered = ec.input.hovered.eql(mount);
-    const is_pressed = ec.input.captured.eql(mount) and is_hovered;
-    const is_focused = ec.focus.current().eql(mount);
-    const is_selected = (hn.flags & ui.hot_node.HotNode.flag_selected) != 0;
-    const is_checked = (hn.flags & ui.hot_node.HotNode.flag_checked) != 0;
 
     if (kind == .button or kind == .option_row) {
         if (!hn.isEnabled() and variant == .bare) {
@@ -1517,18 +1640,15 @@ fn emitTreeWithTheme(
         }
         if (own_border_w) |w| border_w = w;
     }
+    var sets_fg = own[1] != null;
     if (has_states) {
-        const on = [5]bool{
-            hn.isEnabled() and is_hovered,
-            hn.isEnabled() and is_pressed,
-            hn.isEnabled() and (is_focused or (hn.first_child != ui.hot_node.none_slot and focusWithin(ec, mount))),
-            hn.isEnabled() and is_selected,
-            !hn.isEnabled(),
-        };
         // Selection and focus are states of rest, the pointer goes on top.
-        for ([_]usize{ 3, 2, 0, 1, 4 }) |s| if (on[s]) {
+        for (state_order) |s| if (state_on[s]) {
             if (by_state[s][0]) |c| bg_col = c;
-            if (by_state[s][1]) |c| fg_col = c;
+            if (by_state[s][1]) |c| {
+                fg_col = c;
+                sets_fg = true;
+            }
             if (by_state[s][2]) |c| {
                 border_col = c;
                 if (border_w == 0) border_w = 1;
@@ -1538,7 +1658,7 @@ fn emitTreeWithTheme(
     if (transition_ms > 0 and !ec.reduce_motion) {
         const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
         const want = [3]LinearPremul{ bg_col, fg_col, border_col };
-        const t = if (l.fresh) 1 else Looks.eased(l.look.since, ec.now_ns, transition_ms);
+        const t = if (l.fresh) 1 else Looks.eased(l.look.since, ec.now_ns, transition_ms, transition_ease);
         var shown: [3]LinearPremul = undefined;
         for (&shown, l.look.from, l.look.to) |*out, a, b| out.* = mix(a, b, t);
         if (l.fresh) {
@@ -1804,17 +1924,17 @@ fn emitTreeWithTheme(
         const fill = if (!hn.isEnabled())
             palette.disabled_bg
         else if (active_box)
-            (if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg)
+            palette.parts.check_on orelse (if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg)
         else
             palette.input_bg;
         const bcol = if (!hn.isEnabled())
             palette.disabled_border
         else if (active_box)
-            palette.primary_bg
+            palette.parts.check_on orelse palette.primary_bg
         else if (is_hovered)
             palette.focus_ring
         else
-            palette.subtle_border;
+            palette.parts.check_border orelse palette.subtle_border;
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = box_rect,
             .radii = scene.geometry.CornerRadii.uniform(4.0),
@@ -1831,7 +1951,7 @@ fn emitTreeWithTheme(
             .color = encodeForTarget(bcol, ec.target_is_srgb),
             .mount = mount,
         });
-        const mark_col = encodeForTarget(if (hn.isEnabled()) palette.on_accent else palette.text_disabled, ec.target_is_srgb);
+        const mark_col = encodeForTarget(if (hn.isEnabled()) palette.parts.check_mark orelse palette.on_accent else palette.text_disabled, ec.target_is_srgb);
         if (indeterminate) {
             try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
                 .rect = scene.geometry.Rect.init(4.0, box_y + 7.75, 10.0, 2.5),
@@ -1849,15 +1969,15 @@ fn emitTreeWithTheme(
         const track_fill = if (!hn.isEnabled())
             palette.disabled_bg
         else if (is_checked)
-            (if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg)
+            palette.parts.switch_on orelse (if (is_pressed) palette.primary_press else if (is_hovered) palette.primary_hover else palette.primary_bg)
         else
-            (if (is_hovered) palette.subtle_border else palette.track_bg);
+            palette.parts.switch_track orelse (if (is_hovered) palette.subtle_border else palette.track_bg);
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = track_rect,
             .radii = scene.geometry.CornerRadii.uniform(11.0),
         }, encodeForTarget(track_fill, ec.target_is_srgb), mount);
         const thumb_x: f32 = if (is_checked) 19.0 else 3.0;
-        const thumb_fill = if (hn.isEnabled()) palette.on_accent else palette.text_disabled;
+        const thumb_fill = if (hn.isEnabled()) palette.parts.switch_thumb orelse palette.on_accent else palette.text_disabled;
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = scene.geometry.Rect.init(thumb_x, track_y + 3.0, 16.0, 16.0),
             .radii = scene.geometry.CornerRadii.uniform(8.0),
@@ -1868,11 +1988,11 @@ fn emitTreeWithTheme(
         const bcol = if (!hn.isEnabled())
             palette.disabled_border
         else if (is_selected or is_checked)
-            palette.primary_bg
+            palette.parts.check_on orelse palette.primary_bg
         else if (is_hovered)
             palette.focus_ring
         else
-            palette.subtle_border;
+            palette.parts.check_border orelse palette.subtle_border;
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = box_rect,
             .radii = scene.geometry.CornerRadii.uniform(9.0),
@@ -1890,7 +2010,7 @@ fn emitTreeWithTheme(
             .mount = mount,
         });
         if (is_selected or is_checked) {
-            const dot_col = if (hn.isEnabled()) palette.primary_bg else palette.text_disabled;
+            const dot_col = if (hn.isEnabled()) palette.parts.check_on orelse palette.primary_bg else palette.text_disabled;
             try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
                 .rect = scene.geometry.Rect.init(5.0, box_y + 5.0, 8.0, 8.0),
                 .radii = scene.geometry.CornerRadii.uniform(4.0),
@@ -1899,31 +2019,45 @@ fn emitTreeWithTheme(
     } else if (kind == .slider) {
         const span = @max(slider_max - slider_min, 1e-6);
         const t = std.math.clamp((slider_val - slider_min) / span, 0.0, 1.0);
-        const track_x: f32 = 8.0;
-        const track_w: f32 = @max(hn.rect.size.width - 16.0, 4.0);
-        const track_y: f32 = (hn.rect.size.height - 6.0) * 0.5;
-        const track_rect = scene.geometry.Rect.init(track_x, track_y, track_w, 6.0);
+        const thumb = slider_look.thumb;
+        const thick = slider_look.track;
+        const track_radii = scene.geometry.CornerRadii.uniform(@min(slider_look.track_radius, thick * 0.5));
+        const track_x: f32 = thumb * 0.5;
+        const track_w: f32 = @max(hn.rect.size.width - thumb, 4.0);
+        const track_y: f32 = (hn.rect.size.height - thick) * 0.5;
+        const track_rect = scene.geometry.Rect.init(track_x, track_y, track_w, thick);
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = track_rect,
-            .radii = scene.geometry.CornerRadii.uniform(3.0),
-        }, encodeForTarget(track_col_override orelse palette.track_bg, ec.target_is_srgb), mount);
+            .radii = track_radii,
+        }, encodeForTarget(track_col_override orelse palette.parts.slider_track orelse palette.track_bg, ec.target_is_srgb), mount);
         const fill_w = track_w * t;
         if (fill_w > 0.5) {
-            const fill_col = if (hn.isEnabled()) palette.primary_bg else palette.disabled_border;
+            const fill_col = if (hn.isEnabled()) palette.parts.slider_fill orelse palette.primary_bg else palette.disabled_border;
             try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
-                .rect = scene.geometry.Rect.init(track_x, track_y, fill_w, 6.0),
-                .radii = scene.geometry.CornerRadii.uniform(3.0),
+                .rect = scene.geometry.Rect.init(track_x, track_y, fill_w, thick),
+                .radii = track_radii,
             }, encodeForTarget(fill_col, ec.target_is_srgb), mount);
         }
         const thumb_cx = track_x + fill_w;
         const thumb_cy = hn.rect.size.height * 0.5;
-        const thumb_rect = scene.geometry.Rect.init(thumb_cx - 8.0, thumb_cy - 8.0, 16.0, 16.0);
+        const grown = thumb * (if (!hn.isEnabled())
+            1
+        else if (is_pressed)
+            slider_look.active_scale
+        else if (is_hovered)
+            slider_look.hover_scale
+        else
+            1);
+        const thumb_radii = scene.geometry.CornerRadii.uniform(@min(slider_look.thumb_radius, grown * 0.5));
+        const thumb_rect = scene.geometry.Rect.init(thumb_cx - grown * 0.5, thumb_cy - grown * 0.5, grown, grown);
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = thumb_rect,
-            .radii = scene.geometry.CornerRadii.uniform(8.0),
-        }, encodeForTarget(if (hn.isEnabled()) palette.on_accent else palette.disabled_bg, ec.target_is_srgb), mount);
+            .radii = thumb_radii,
+        }, encodeForTarget(if (hn.isEnabled()) palette.parts.slider_thumb orelse palette.on_accent else palette.disabled_bg, ec.target_is_srgb), mount);
         const thumb_border = if (!hn.isEnabled())
             palette.disabled_border
+        else if (palette.parts.slider_thumb_border) |border|
+            border
         else if (is_pressed or is_hovered)
             palette.primary_hover
         else
@@ -1935,8 +2069,8 @@ fn emitTreeWithTheme(
             .effect = eff_id,
             .local_bounds = thumb_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(thumb_rect).expand(1.0),
-            .radii = scene.geometry.CornerRadii.uniform(8.0),
-            .border_width = 2.0,
+            .radii = thumb_radii,
+            .border_width = slider_look.thumb_border,
             .color = encodeForTarget(thumb_border, ec.target_is_srgb),
             .mount = mount,
         });
@@ -1946,10 +2080,10 @@ fn emitTreeWithTheme(
         try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
             .rect = local_rect,
             .radii = pradii,
-        }, encodeForTarget(track_col_override orelse palette.track_bg, ec.target_is_srgb), mount);
+        }, encodeForTarget(track_col_override orelse palette.parts.progress_track orelse palette.track_bg, ec.target_is_srgb), mount);
         const fill_w = hn.rect.size.width * t;
         if (fill_w > 0.5) {
-            const bar_col = if (has_explicit_fg) fg_col else palette.primary_bg;
+            const bar_col = if (has_explicit_fg) fg_col else palette.parts.progress_fill orelse palette.primary_bg;
             try snap.paint.emitRoundedRect(tx, clip_id, eff_id, .{
                 .rect = scene.geometry.Rect.init(0, 0, fill_w, hn.rect.size.height),
                 .radii = pradii,
@@ -1979,8 +2113,16 @@ fn emitTreeWithTheme(
             .mount = mount,
         });
     }
-    if (is_focused and hn.isEnabled() and ec.keyboard_focus_visible and kind != .input) {
-        const ring_rect = scene.geometry.Rect.init(-3.0, -3.0, hn.rect.size.width + 6.0, hn.rect.size.height + 6.0);
+    const keyboard_focus = is_focused and hn.isEnabled() and ec.keyboard_focus_visible and kind != .input;
+    const own_ring = effects.ring(state_on, state_order);
+    if (keyboard_focus or own_ring != null) {
+        // The library's own ring always marks keyboard focus, unless the app
+        // gave the focused state another.
+        const chosen = if (keyboard_focus and effects.values[2][2] < 0) null else own_ring;
+        const ring_w: f32 = if (chosen) |r| r.width else 2.5;
+        const ring_col = if (chosen) |r| r.color else palette.focus_ring;
+        const out: f32 = if (chosen) |r| r.width + r.offset else ring_w + 0.5;
+        const ring_rect = scene.geometry.Rect.init(-out, -out, hn.rect.size.width + out * 2, hn.rect.size.height + out * 2);
         try snap.paint.emit(.{
             .kind = .border,
             .transform = tx,
@@ -1989,13 +2131,13 @@ fn emitTreeWithTheme(
             .local_bounds = ring_rect,
             .ink_bounds = scene.geometry.InkBounds.fromRect(ring_rect).expand(1.0),
             .radii = .{
-                .tl = radii.tl + 3.0,
-                .tr = radii.tr + 3.0,
-                .br = radii.br + 3.0,
-                .bl = radii.bl + 3.0,
+                .tl = radii.tl + out,
+                .tr = radii.tr + out,
+                .br = radii.br + out,
+                .bl = radii.bl + out,
             },
-            .border_width = 2.5,
-            .color = encodeForTarget(palette.focus_ring, ec.target_is_srgb),
+            .border_width = ring_w,
+            .color = encodeForTarget(ring_col, ec.target_is_srgb),
             .mount = mount,
         });
     }
@@ -2047,7 +2189,7 @@ fn emitTreeWithTheme(
                 else if (has_content)
                     palette.text_primary
                 else
-                    palette.text_muted;
+                    palette.parts.placeholder orelse palette.text_muted;
                 _ = try sh.emitToSnapshot(ec.text, snap, tx, text_clip, eff_id, ox, oy, encodeForTarget(txt_col, ec.target_is_srgb), mount, ec.frame_num);
 
                 // Distinct underline under active IME preedit span.
@@ -2060,7 +2202,7 @@ fn emitTreeWithTheme(
             }
             if (is_focused and hn.isEnabled() and entry.caret_visible) {
                 const box = entry.caretBox(hn.rect.size.height);
-                const crect = scene.geometry.Rect.init(box.x, box.y, 1.5, box.height);
+                const crect = scene.geometry.Rect.init(box.x, box.y, palette.parts.caret_width, box.height);
                 try snap.paint.emitSolidRect(tx, text_clip, eff_id, crect, encodeForTarget(palette.caret_col, ec.target_is_srgb), mount);
             }
         }
@@ -2095,6 +2237,13 @@ fn emitTreeWithTheme(
             ec.frame_num,
         );
     }
+
+    // Text and marks inside follow the container's own text colour, in
+    // whatever state it is, unless they set one.
+    if (sets_fg) switch (kind) {
+        .row, .column, .panel, .scroll, .virtual_list, .overlay, .layer, .stack, .portal => palette.text_primary = fg_col,
+        else => {},
+    };
 
     // Emit children in DOM order (zero-alloc fast path) or stable `z_index` order
     // when any direct child specifies a non-zero `z_index`.

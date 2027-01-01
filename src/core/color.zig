@@ -36,13 +36,18 @@ pub const Rgba = struct {
     }
 
     /// Construct from `0xRRGGBB` sRGB hex and alpha in `0..1`.
-    pub fn rgbHex(rgb: u24, alpha: f32) Rgba {
+    pub fn rgbHex(rgb: u24, opacity: f32) Rgba {
         return .{
             .r = @as(f32, @floatFromInt(@as(u8, @truncate(rgb >> 16)))) / 255,
             .g = @as(f32, @floatFromInt(@as(u8, @truncate(rgb >> 8)))) / 255,
             .b = @as(f32, @floatFromInt(@as(u8, @truncate(rgb)))) / 255,
-            .a = alpha,
+            .a = opacity,
         };
+    }
+
+    /// An opaque colour from `0xRRGGBB`.
+    pub fn hex(rgb: u24) Rgba {
+        return rgbHex(rgb, 1);
     }
 
     /// Read "#rgb", "#rrggbb" or "#rrggbbaa", with or without the "#".
@@ -97,9 +102,12 @@ pub const Rgba = struct {
     }
 
     /// The same colour, more or less see-through.
-    pub fn withAlpha(self: Rgba, alpha: f32) Rgba {
-        return .{ .r = self.r, .g = self.g, .b = self.b, .a = alpha };
+    pub fn withAlpha(self: Rgba, value: f32) Rgba {
+        return .{ .r = self.r, .g = self.g, .b = self.b, .a = value };
     }
+
+    /// Short for `withAlpha`: `ink.alpha(0.4)`.
+    pub const alpha = withAlpha;
 };
 
 pub const Rgba8 = struct {

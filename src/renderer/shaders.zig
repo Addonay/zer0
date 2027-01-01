@@ -26,7 +26,6 @@ pub const ui_foil_frag align(4) = @embedFile("spv_ui_foil_frag").*;
 pub const ui_material_foil_frag align(4) = @embedFile("spv_ui_material_foil_frag").*;
 
 pub const fullscreen_vert align(4) = @embedFile("spv_fullscreen_vert").*;
-pub const card_frag align(4) = @embedFile("spv_card_frag").*;
 pub const solid_color_frag align(4) = @embedFile("spv_solid_color_frag").*;
 pub const rounded_rect_frag align(4) = @embedFile("spv_rounded_rect_frag").*;
 pub const textured_quad_frag align(4) = @embedFile("spv_textured_quad_frag").*;
@@ -67,9 +66,6 @@ pub fn buildUiFoilFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
 pub fn buildFullscreenVert(allocator: std.mem.Allocator) ![]align(4) u8 {
     return dupeAligned(allocator, &fullscreen_vert);
 }
-pub fn buildCardFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
-    return dupeAligned(allocator, &card_frag);
-}
 pub fn buildSolidColorFrag(allocator: std.mem.Allocator) ![]align(4) u8 {
     return dupeAligned(allocator, &solid_color_frag);
 }
@@ -100,7 +96,6 @@ test "all native Zig SPIR-V shaders pass structural validator, reflection, and H
         .{ .name = "ui_foil_frag", .bytes = &ui_foil_frag, .model = .fragment, .entry = "main" },
         .{ .name = "ui_material_foil_frag", .bytes = &ui_material_foil_frag, .model = .fragment, .entry = "main" },
         .{ .name = "fullscreen_vert", .bytes = &fullscreen_vert, .model = .vertex, .entry = "main" },
-        .{ .name = "card_frag", .bytes = &card_frag, .model = .fragment, .entry = "main" },
         .{ .name = "solid_color_frag", .bytes = &solid_color_frag, .model = .fragment, .entry = "main" },
         .{ .name = "rounded_rect_frag", .bytes = &rounded_rect_frag, .model = .fragment, .entry = "main" },
         .{ .name = "textured_quad_frag", .bytes = &textured_quad_frag, .model = .fragment, .entry = "main" },

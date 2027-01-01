@@ -1,49 +1,57 @@
 //! A list that narrows as you type.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
-const cities = [_][]const u8{ "Amsterdam", "Athens", "Bangkok", "Berlin", "Bogotá", "Cairo", "Lagos", "Lima", "Lisbon", "London", "Nairobi", "Osaka", "Oslo", "Paris", "Quito", "Seoul" };
-
-/// The text a field sends is borrowed, so this keeps a copy.
-const Text = struct {
-    bytes: [40]u8 = @splat(0),
-    len: usize = 0,
-
-    fn of(text: []const u8) Text {
-        var t: Text = .{ .len = @min(text.len, 40) };
-        @memcpy(t.bytes[0..t.len], text[0..t.len]);
-        return t;
-    }
+const cities = [_][]const u8{
+    "Amsterdam", "Athens",  "Bangkok", "Berlin",
+    "Bogotá",
+    "Cairo",     "Lagos",   "Lima",    "Lisbon",
+    "London",    "Nairobi", "Osaka",   "Oslo",
+    "Paris",     "Quito",   "Seoul",
 };
 
 pub const App = struct {
-    pub const Action = union(enum) { query: []const u8, clear };
+    const UI = z.UI(App);
 
-    query: zer0.Cell(Text),
+    query: z.TextBuffer(40) = .{},
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .query = try .create(graph, .{}) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const query = try v.read(self.query);
-        const typed = query.bytes[0..query.len];
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 10, .align_items = .center, .padding = .all(20) });
-        try page.searchField(.search, .{ .placeholder = "Search cities", .value = typed, .width = .{ .px = 280 }, .change = .to(.query), .cancel = .clear });
-
-        var found = try page.scroll(.found, .{ .width = .{ .px = 280 }, .flex_grow = 1, .flex_basis = .{ .px = 0 } });
-        for (cities, 0..) |city, i| {
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        const typed = self.query.text();
+        var found = ui.beginScroll(.{ .style = s.wPx(280).grow() });
+        for (cities) |city| {
             if (!std.ascii.startsWithIgnoreCase(city, typed)) continue;
-            try found.label(i, city, .{ .margin = .symmetric(10, 5) });
+            found.append(ui.text(.{ .value = city, .style = s.mx(2.5).my(1) }));
         }
+        return ui.col(.{
+            .style = s.fill().p(5).gap(2.5).items(.center),
+            .children = &.{
+                ui.search(.{
+                    .placeholder = "Search cities",
+                    .value = typed,
+                    .onChange = search,
+                    .onCancel = clear,
+                    .style = s.wPx(280),
+                }),
+                found.end(),
+            },
+        });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.query.set(switch (action) {
-            .query => |text| .of(text),
-            .clear => .{},
-        });
+    fn search(self: *App, text: []const u8) void {
+        self.query.set(text);
+    }
+
+    fn clear(self: *App) void {
+        self.query.clear();
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Search field", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Search field", .width = 480, .height = 300 });
+    try app.run();
+}

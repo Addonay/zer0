@@ -1,24 +1,39 @@
 //! The smallest window: centred text and a row of coloured squares
 //! (`zig build run-hello-world`).
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-hello-world" });
+    defer app.deinit();
+
+    var hello: Hello = .{};
+    _ = try app.open(&hello, .{ .title = "Hello, World!", .width = 500, .height = 300 });
+    try app.run();
+}
 
 const Hello = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(Hello);
+    const colors = [_]u24{ 0xe5484d, 0x46a758, 0x3e63dd, 0xffd60a, 0x000000, 0xffffff };
 
-    pub fn init(_: *zer0.Graph) !Hello {
-        return .{};
+    pub fn view(_: *const Hello, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3.5),
+            .children = &.{
+                ui.text(.{ .value = "Hello, World!", .style = s.text(.xl).font(.semibold) }),
+                squares(ui),
+            },
+        });
     }
 
-    pub fn view(_: *Hello, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .align_items = .center, .justify_content = .center, .gap = 14 });
-        try page.heading(.greeting, "Hello, World!", .{ .font_size = 24, .weight = 600 });
-        var squares = try page.row(.squares, .{ .gap = 8 });
-        for ([_]u24{ 0xe5484d, 0x46a758, 0x3e63dd, 0xffd60a, 0x000000, 0xffffff }, 0..) |rgb, i| {
-            _ = try squares.panel(i, .{ .width = .{ .px = 32 }, .height = .{ .px = 32 }, .corner_radius = 6, .background = .val(.rgbHex(rgb, 1)), .border_width = 1, .border_color = .theme(.border) });
+    fn squares(ui: *UI) UI.Node {
+        var row = ui.beginRow(.{ .style = s.gap(2) });
+        for (colors) |rgb| {
+            row.append(ui.box(.{
+                .style = s.size(8).rounded(.md).bg(.hex(rgb)).border(.border),
+            }));
         }
+        return row.end();
     }
-
-    pub fn onAction(_: *Hello, _: Action) !void {}
 };
-
-pub const main = zer0.entry(Hello, .{ .title = "Hello, World!", .app_id = "zer0-hello-world", .width = 500, .height = 300 });

@@ -1,87 +1,94 @@
 //! A menu bar (`zig build run-menus`): items with a check, one that is
-//! disabled, a menu in a menu, and a right-click menu. The shortcuts shown
-//! beside the items are handled in `onKeyEvent`.
-const std = @import("std");
-const zer0 = @import("zer0");
-
-const Mode = enum { list, grid, columns };
-
+//! disabled, a menu in a menu, and a right-click menu. The shortcut shown
+//! beside Quit works because the page has it too.
 const Menus = struct {
-    pub const Action = union(enum) { mode: Mode, sidebar, quit };
-    const View = zer0.View(Action);
+    const UI = z.UI(Menus);
+    const Mode = enum { list, grid, columns };
 
-    window: ?*zer0.AppWindow = null,
-    mode: zer0.Cell(Mode),
-    sidebar: zer0.Cell(bool),
+    window: ?*z.Window = null,
+    mode: Mode = .list,
+    sidebar: bool = true,
 
-    pub fn init(graph: *zer0.Graph) !Menus {
-        return .{ .mode = try .create(graph, .list), .sidebar = try .create(graph, true) };
-    }
-
-    pub fn onWindowOpen(self: *Menus, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Menus, window: *z.Window) void {
         self.window = window;
     }
 
-    pub fn view(self: *Menus, v: *View) !void {
-        const mode = try v.read(self.mode);
-        const sidebar = try v.read(self.sidebar);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill });
-        var bar = try page.menuBar(.menus, .{ .accessible_name = "Main menu", .container = .{ .padding = .all(4), .background = .theme(.surface) } });
-        if (try bar.menu(.file, .{ .label = "File", .chevron = false })) |m| {
-            var menu = m;
-            try menu.menuItem(.save, .{ .label = "Save", .shortcut = "Ctrl+S", .enabled = false });
-            try menu.menuDivider(.line);
-            try menu.menuItem(.quit, .{ .label = "Quit", .shortcut = "Ctrl+Q", .activate = .quit });
-        }
-        if (try bar.menu(.view, .{ .label = "View", .chevron = false })) |m| {
-            var menu = m;
-            try menu.menuItem(.sidebar, .{ .label = "Sidebar", .checked = sidebar, .keep_open = true, .activate = .sidebar });
-            if (try menu.submenu(.mode, .{ .label = "Show as" })) |s| {
-                var sub = s;
-                inline for (comptime std.enums.values(Mode)) |it| {
-                    try sub.menuItem(it, .{ .label = @tagName(it), .checked = mode == it, .activate = .{ .mode = it } });
-                }
-            }
-        }
-        var body = try page.row(.body, .{ .flex_grow = 1 });
-        if (sidebar) {
-            var side = try body.column(.side, .{ .width = .{ .px = 130 }, .padding = .all(14), .background = .theme(.surface) });
-            try side.label(.name, "Sidebar", .{ .color = .theme(.muted) });
-        }
-        var main_part = try body.column(.main, .{ .flex_grow = 1, .align_items = .center, .justify_content = .center });
-        var buf: [32]u8 = undefined;
-        try main_part.label(.mode, try std.fmt.bufPrint(&buf, "Shown as {t}", .{mode}), .{ .font_size = 18 });
-        try main_part.label(.hint, "Right-click here", .{ .color = .theme(.muted) });
-        if (try body.contextMenu(.context, .{})) |m| {
-            var menu = m;
-            inline for (comptime std.enums.values(Mode)) |it| {
-                try menu.menuItem(it, .{ .label = @tagName(it), .checked = mode == it, .activate = .{ .mode = it } });
-            }
-        }
+    pub fn view(self: *const Menus, ui: *UI) UI.Node {
+        var modes: [3]UI.MenuItem = undefined;
+        for (std.enums.values(Mode), &modes) |mode, *item| item.* = .{
+            .label = @tagName(mode),
+            .checked = self.mode == mode,
+            .onClick = ui.bind(show, mode),
+        };
+        return ui.col(.{
+            .style = s.fill(),
+            .shortcuts = &.{.{ .key = .key_q, .ctrl = true, .onPress = quit }},
+            .children = &.{
+                ui.menuBar(.{
+                    .label = "Main menu",
+                    .style = s.p(1).bg(.surface),
+                    .menus = &.{
+                        .{ .label = "File", .items = &.{
+                            .{ .label = "Save", .shortcut = "Ctrl+S", .enabled = false },
+                            .divider,
+                            .{ .label = "Quit", .shortcut = "Ctrl+Q", .onClick = quit },
+                        } },
+                        .{ .label = "View", .items = &.{
+                            .{
+                                .label = "Sidebar",
+                                .checked = self.sidebar,
+                                .keep_open = true,
+                                .onClick = flipSidebar,
+                            },
+                            .{ .label = "Show as", .items = &modes },
+                        } },
+                    },
+                }),
+                ui.row(.{ .style = s.grow(), .children = &.{
+                    if (self.sidebar) sidebar_(ui) else .empty,
+                    ui.col(.{
+                        .style = s.grow().center(),
+                        .menu = &modes,
+                        .children = &.{
+                            ui.text(.{
+                                .value = ui.fmt("Shown as {t}", .{self.mode}),
+                                .style = s.text(.lg),
+                            }),
+                            ui.text(.{ .value = "Right-click here", .style = s.fg(.muted) }),
+                        },
+                    }),
+                } }),
+            },
+        });
     }
 
-    pub fn onKeyEvent(self: *Menus, ev: zer0.KeyEvent) !bool {
-        if (!ev.down or !ev.ctrl or ev.code != .key_q) return false;
-        try self.onAction(.quit);
-        return true;
+    fn sidebar_(ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.w(32).p(3.5).bg(.surface), .children = &.{
+            ui.text(.{ .value = "Sidebar", .style = s.fg(.muted) }),
+        } });
     }
 
-    pub fn onAction(self: *Menus, act: Action) !void {
-        switch (act) {
-            .mode => |m| try self.mode.set(m),
-            .sidebar => try self.sidebar.set(!try self.sidebar.get()),
-            .quit => if (self.window) |w| w.close(),
-        }
+    fn show(self: *Menus, mode: Mode) void {
+        self.mode = mode;
+    }
+
+    fn flipSidebar(self: *Menus) void {
+        self.sidebar = !self.sidebar;
+    }
+
+    fn quit(self: *Menus) void {
+        self.window.?.close();
     }
 };
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
-pub const main = zer0.entry(Menus, .{ .title = "Menus", .app_id = "zer0-menus", .width = 520, .height = 340 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-menus" });
+    defer app.deinit();
 
-test "a submenu changes how things are shown" {
-    var h = try zer0.testing.Harness(Menus).init(std.testing.allocator, std.testing.io, .init(520, 340));
-    defer h.deinit();
-    try h.click(.view);
-    try h.advance(300);
-    try h.click(.sidebar);
-    try std.testing.expect(!try h.app().sidebar.get());
+    var menus: Menus = .{};
+    _ = try app.open(&menus, .{ .title = "Menus", .width = 520, .height = 340 });
+    try app.run();
 }

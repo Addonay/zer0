@@ -3,12 +3,11 @@ summary: Columns that sort and resize, and any number of rows.
 ---
 {{demo table 360}}
 
-
-The table asks for the rows that are in sight, so ten thousand cost as much as twenty. The app does the sorting: a heading sends its column.
+`cell` is called for the rows in sight, so ten thousand cost as much as twenty. `row` may say more about one: whether it is selected, and what a click does. The app does the sorting: a heading sends its column.
 
 ## Keyboard
 
-Up, Down, Page Up, Page Down, Home and End move through the rows. On a heading, Enter sorts, and Alt with Left or Right moves the column when `column_move` is set.
+Up, Down, Page Up, Page Down, Home and End move through the rows. On a heading, Enter sorts, and Alt with Left or Right moves the column when there is an `onMove`.
 
 ## Options
 

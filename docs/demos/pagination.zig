@@ -1,24 +1,29 @@
 //! Twelve pages, with gaps where they do not fit.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { page: usize };
+    const UI = z.UI(App);
 
-    page: zer0.Cell(usize),
+    page: usize = 4,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .page = try .create(graph, 4) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().center(), .children = &.{
+            ui.pagination(.{ .page = self.page, .count = 12, .onChange = goTo }),
+        } });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const current = try v.read(self.page);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.pagination(.pages, .{ .page = current, .count = 12, .change = .to(.page) });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.page.set(action.page);
+    fn goTo(self: *App, page: usize) void {
+        self.page = page;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Pagination", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Pagination", .width = 480, .height = 300 });
+    try app.run();
+}

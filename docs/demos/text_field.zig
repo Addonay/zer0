@@ -1,52 +1,50 @@
 //! A field that greets whoever is named in it.
 const std = @import("std");
-const zer0 = @import("zer0");
-
-/// The text a field sends is borrowed, so this keeps a copy.
-const Text = struct {
-    bytes: [40]u8 = @splat(0),
-    len: usize = 0,
-
-    fn of(text: []const u8) Text {
-        var t: Text = .{ .len = @min(text.len, 40) };
-        @memcpy(t.bytes[0..t.len], text[0..t.len]);
-        return t;
-    }
-};
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { name: []const u8, clear };
+    const UI = z.UI(App);
 
-    name: zer0.Cell(Text),
+    name: z.TextBuffer(40) = .{},
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .name = try .create(graph, .{}) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const name = try v.read(self.name);
-        var buf: [64]u8 = undefined;
-        const greeting = if (name.len == 0) "Who is there?" else try std.fmt.bufPrint(&buf, "Hello, {s}.", .{name.bytes[0..name.len]});
-
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.label(.greeting, greeting, .{ .font_size = 22 });
-        try page.textField(.name, .{
-            .placeholder = "Your name",
-            .accessible_name = "Your name",
-            .value = name.bytes[0..name.len],
-            .max_bytes = 40,
-            .width = .{ .px = 260 },
-            .change = .to(.name),
-            .cancel = .clear,
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.text(.{
+                    .value = if (self.name.len == 0)
+                        "Who is there?"
+                    else
+                        ui.fmt("Hello, {s}.", .{self.name.text()}),
+                    .style = s.text(.xl),
+                }),
+                ui.input(.{
+                    .label = "Your name",
+                    .placeholder = "Your name",
+                    .value = self.name.text(),
+                    .onChange = rename,
+                    .onCancel = clear,
+                    .style = s.wPx(260),
+                }),
+            },
         });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.name.set(switch (action) {
-            .name => |text| .of(text),
-            .clear => .{},
-        });
+    fn rename(self: *App, text: []const u8) void {
+        self.name.set(text);
+    }
+
+    fn clear(self: *App) void {
+        self.name.clear();
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Text field", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Text field", .width = 480, .height = 300 });
+    try app.run();
+}

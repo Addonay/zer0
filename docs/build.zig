@@ -52,6 +52,7 @@ fn addSite(b: *std.Build) std.Build.LazyPath {
     for ([_][]const u8{ "src", "docs/pages", "docs/demos" }) |dir| {
         _ = input.addCopyDirectory(b.path(dir), dir, .{ .include_extensions = &.{ ".zig", ".md", ".txt", ".html" } });
     }
+    _ = input.addCopyFile(b.path("build.zig"), "build.zig");
     const gen = tool(b, "main");
     gen.addDirectoryArg(input.getDirectory());
     const pages = gen.addOutputDirectoryArg("pages");
@@ -74,6 +75,7 @@ fn addWeb(b: *std.Build) *std.Build.Step.Compile {
         .target = target,
         .optimize = optimize,
         .system_fonts = false,
+        .hosted = true,
     });
     adaptTextLibraries(b, lib.import_table.get("cozmic").?);
 

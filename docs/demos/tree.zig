@@ -1,34 +1,59 @@
 //! Items under items. Right opens one and Left closes it.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { open: usize };
+    const UI = z.UI(App);
+    const File = enum { view, text, root, build };
 
-    file: zer0.Cell(usize),
+    file: File = .view,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .file = try .create(graph, 1) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().p(4), .children = &.{
+            ui.tree(.{
+                .label = "Files",
+                .style = s.wPx(280).gapPx(1),
+                .children = &.{
+                    folder(ui, "src", &.{
+                        folder(ui, "ui", &.{
+                            self.item(ui, .view),
+                            self.item(ui, .text),
+                        }),
+                        self.item(ui, .root),
+                    }),
+                    self.item(ui, .build),
+                },
+            }),
+        } });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const file = try v.read(self.file);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(16) });
-        var tree = try page.tree(.files, .{ .accessible_name = "Files", .container = .{ .gap = 1, .width = .{ .px = 280 } } });
-        if (try tree.treeItem(.src, .{ .label = "src", .expandable = true, .initially_open = true })) |s| {
-            var src = s;
-            if (try src.treeItem(.ui, .{ .label = "ui", .expandable = true, .initially_open = true })) |u| {
-                var ui = u;
-                _ = try ui.treeItem(.view, .{ .label = "view.zig", .selected = file == 1, .activate = .{ .open = 1 } });
-                _ = try ui.treeItem(.text, .{ .label = "text.zig", .selected = file == 2, .activate = .{ .open = 2 } });
-            }
-            _ = try src.treeItem(.root, .{ .label = "root.zig", .selected = file == 3, .activate = .{ .open = 3 } });
-        }
-        _ = try tree.treeItem(.build, .{ .label = "build.zig", .selected = file == 4, .activate = .{ .open = 4 } });
+    fn folder(ui: *UI, name: []const u8, children: []const UI.Node) UI.Node {
+        return ui.treeItem(.{
+            .label = name,
+            .initially_open = true,
+            .children = children,
+        });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.file.set(action.open);
+    fn item(self: *const App, ui: *UI, file: File) UI.Node {
+        return ui.treeItem(.{
+            .label = ui.fmt("{t}.zig", .{file}),
+            .selected = self.file == file,
+            .onClick = ui.bind(open, file),
+        });
+    }
+
+    fn open(self: *App, file: File) void {
+        self.file = file;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Tree", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Tree", .width = 480, .height = 300 });
+    try app.run();
+}

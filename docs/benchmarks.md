@@ -1,9 +1,11 @@
 # Benchmarks
 
+These are measurements of 0.7.0 to 0.9.0, kept as they were. `zig build bench -Doptimize=fast`
+times the frames of a few apps today.
+
 ## Text areas
 
-`zig build bench-text -Doptimize=ReleaseFast [-- LINES...]` runs the document
-editor (`examples/document.zig`) through the whole app on the dummy GPU, so
+This ran the document editor through the whole app on the dummy GPU, so
 these are CPU times without drawing on a real GPU. Each number is the median of
 nine runs in microseconds; "open" and "clear all" are single runs.
 
@@ -33,8 +35,7 @@ ones needs estimated heights for the rest.
 
 ## A page of widgets
 
-`zig build bench-widgets -Doptimize=ReleaseFast` runs the widgets page
-(`examples/widgets.zig`, 682 nodes) the same way and prints the time of a frame
+This ran the widgets example (682 nodes) the same way and prints the time of a frame
 by phase. Each number is the median of 60 frames, in microseconds, on the same
 machine and day.
 

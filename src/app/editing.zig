@@ -20,9 +20,16 @@ pub const FieldKeyOutcome = enum {
     clipboard_paste_request,
 };
 
+/// The room at each side of a field's text.
+pub fn sidePadding(tree: *const ui.tree.MountTree, mount: ui.ids.MountId) f32 {
+    return if (tree.propOf(mount, .padding)) |p| p.insets.left else 10;
+}
+
 pub const FieldEntry = struct {
     field: ui.text_field.TextField,
     scroll_x: f32 = 0,
+    /// From one line to the next, in font sizes.
+    leading: f32 = 1.25,
     preedit_cursor: [2]u16 = .{ 0, 0 },
     selecting: bool = false,
     initialized_from_mount: bool = false,
@@ -819,12 +826,24 @@ pub const FieldRegistry = struct {
         text_engine: *renderer_mod.TextEngine,
         tree: *ui.tree.MountTree,
         mount: ui.ids.MountId,
-        family: ?[]const u8,
+        usual_family: ?[]const u8,
         asked_size: f32,
         inner_w: f32,
     ) !bool {
+        const family = tree.familyOf(mount) orelse usual_family;
         const font_size = asked_size * self.text_scale;
         const entry = try self.ensureField(tree, mount);
+        entry.leading = if (tree.propOf(mount, .line_height)) |p| p.f32_val else 1.25;
+        if (tree.propOf(mount, .padding)) |p| {
+            entry.pad_x = p.insets.left;
+            entry.pad_y = p.insets.top;
+        }
+        const weight: u16 = if (entry.field.text().len > 0)
+            400
+        else if (tree.propOf(mount, .placeholder_weight)) |p|
+            @intCast(@min(p.u32_val, 1000))
+        else
+            400;
         const disp = try entry.ensureDisplayText(self.allocator);
         // Before its first layout a text area has no width to wrap at. It is
         // shaped once it has one, see `reflow`.
@@ -832,7 +851,7 @@ pub const FieldRegistry = struct {
             if (tree.resolveConst(mount)) |hn| if (hn.rect.size.width <= 0) return false;
         }
         if (entry.shaped == null) {
-            entry.shaped = try renderer_mod.ShapedLabel.init(self.allocator, font_size, font_size * 1.25);
+            entry.shaped = try renderer_mod.ShapedLabel.init(self.allocator, font_size, font_size * entry.leading);
         }
         const txt = if (disp.len > 0) disp else entry.placeholder();
         if (entry.field.multiline) {
@@ -846,10 +865,11 @@ pub const FieldRegistry = struct {
         const reshaped = try entry.shaped.?.update(text_engine, .{
             .text = txt,
             .font_size = font_size,
-            .line_height = font_size * 1.25,
+            .line_height = font_size * entry.leading,
             .max_width = null,
             .wrap = .none,
             .family = family,
+            .weight = weight,
         });
         entry.revealCaret(inner_w);
         return reshaped;
@@ -886,7 +906,7 @@ pub const FieldRegistry = struct {
         return .{
             .text = txt,
             .font_size = font_size,
-            .line_height = font_size * 1.25,
+            .line_height = font_size * entry.leading,
             .max_width = if (entry.soft_wrap) @max(inner_w, 16.0) else null,
             .wrap = if (entry.soft_wrap) .word_or_glyph else .none,
             .family = family,
@@ -897,7 +917,7 @@ pub const FieldRegistry = struct {
     /// Rebuild the visual lines from the shaped display text. While the
     /// placeholder shows, the text is empty: one empty line.
     pub fn buildLayout(allocator: std.mem.Allocator, entry: *FieldEntry, disp: []const u8, font_size: f32) !void {
-        const lh = font_size * 1.25;
+        const lh = font_size * entry.leading;
         if (disp.len == 0) {
             entry.layout.clear();
             entry.layout_shape = 0;

@@ -110,9 +110,10 @@ pub const PaintRecord = struct {
     }
 
     pub fn emit(self: *PaintRecord, raw_op: PaintOp) !void {
-        var op = raw_op;
-        op.insertion_order = @intCast(self.ops.items.len);
-        try self.ops.append(self.allocator, op);
+        const order: u32 = @intCast(self.ops.items.len);
+        const op = try self.ops.addOne(self.allocator);
+        op.* = raw_op;
+        op.insertion_order = order;
         if (op.ink_bounds.unknown) {
             self.has_unknown_ink = true;
             self.total_ink = geometry.InkBounds.unknown_bounds;

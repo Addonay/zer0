@@ -1,10 +1,8 @@
-//! Reusable `zer0` HMR dev host executable (`zer0-hmr-host`).
-//!
-//! Compiled ONCE with the full engine (`zer0.os`, Vulkan, `GpuRenderer`, Cozmic,
-//! Zafi, Wuffs) and dynamically loads/reloads any lightweight guest `.so`
-//! exported via `zer0.hmr.exportApp(...)`.
+//! `zer0-hmr-host`, the program with the window of a hot-reloaded app. It is
+//! compiled once, and runs any app built as a library by `addHotReload` in
+//! zer0's `build.zig`.
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 
 pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
@@ -68,7 +66,7 @@ pub fn main(init: std.process.Init) !void {
         return error.MissingLibPath;
     };
 
-    try zer0.hmr.runHmrHost(init, .{
+    try zer0.hmr.runHmrHost(&init, .{
         .lib_path = lib,
         .watch_source = watch_source,
         .watch_spv_dir = watch_spv_dir,

@@ -1,114 +1,159 @@
 //! Drawing by hand (`zig build run-painting`). Drag to draw a line; hold
 //! Shift for a straight one. The buttons draw a scribble and a grid of short
 //! lines, make every line dashed, or clear the page.
-const std = @import("std");
-const zer0 = @import("zer0");
-
 const Painting = struct {
-    pub const Action = union(enum) { down: zer0.ui.view.PointerInfo, move: zer0.ui.view.PointerInfo, dashed, scribble, grid, clear };
-    const Line = std.ArrayList(zer0.Point);
+    pub const Key = enum { paper, scribble, clear };
+    const UI = z.UI(Painting);
+    const Line = std.ArrayList(z.Point);
 
-    allocator: std.mem.Allocator,
+    gpa: std.mem.Allocator = undefined,
     lines: std.ArrayList(Line) = .empty,
     dashed: bool = false,
-    /// Goes up with every change, so the canvas knows to paint again.
-    revision: u32 = 0,
-    dirty: bool = false,
 
-    pub fn initWith(allocator: std.mem.Allocator, _: *zer0.Graph, _: void) !Painting {
-        return .{ .allocator = allocator };
+    pub fn onOpen(self: *Painting, window: *z.Window) void {
+        self.gpa = window.app.gpa;
     }
 
-    pub fn deinit(self: *Painting) void {
+    pub fn onClose(self: *Painting) void {
         self.clear();
-        self.lines.deinit(self.allocator);
+        self.lines.deinit(self.gpa);
+    }
+
+    pub fn view(self: *const Painting, ui: *UI) UI.Node {
+        const tool: UI.ButtonOptions = .{ .label = "", .variant = .secondary };
+        return ui.col(.{ .style = s.fill().p(4).gap(3), .children = &.{
+            ui.row(.{ .style = s.gap(2).items(.center), .children = &.{
+                ui.text(.{
+                    .value = "Drag to draw, with Shift for a straight line",
+                    .style = s.grow().fg(.muted),
+                }),
+                ui.toggleButton(.{ .label = "Dashed", .on = self.dashed, .onClick = dash }),
+                ui.button(.{
+                    .key = .scribble,
+                    .label = "Scribble",
+                    .variant = tool.variant,
+                    .onClick = UI.attempt(scribble),
+                }),
+                ui.button(.{
+                    .label = "Grid",
+                    .variant = tool.variant,
+                    .onClick = UI.attempt(grid),
+                }),
+                ui.button(.{
+                    .key = .clear,
+                    .label = "Clear",
+                    .variant = .ghost,
+                    .onClick = clear,
+                }),
+            } }),
+            ui.canvas(.{
+                .key = .paper,
+                .alt = "Paper",
+                .data = self,
+                .paint = paint,
+                .pointer = UI.Pointer{
+                    .onDown = UI.attempt(down),
+                    .onMove = UI.attempt(move),
+                },
+                .style = s.grow().wFull().rounded(.lg).bg(.hex(0xfbfaf6)),
+            }),
+        } });
+    }
+
+    fn paint(canvas: *z.Canvas, self: *const Painting) void {
+        for (self.lines.items) |line| {
+            var path = canvas.path();
+            for (line.items, 0..) |at, i| {
+                if (i == 0) path.moveTo(at.x, at.y) else path.lineTo(at.x, at.y);
+            }
+            // A press without a drag is a dot.
+            if (line.items.len == 1) path.lineTo(line.items[0].x + 0.1, line.items[0].y);
+            path.stroke(.{
+                .color = .hex(0x23283a),
+                .width = 2.5,
+                .cap = .round,
+                .join = .round,
+                .dash = if (self.dashed) &.{ 8, 7 } else &.{},
+            });
+        }
+    }
+
+    fn down(self: *Painting, pointer: z.PointerInfo) !void {
+        if (pointer.button != 0) return;
+        try self.begin();
+        try self.add(pointer.x, pointer.y);
+    }
+
+    fn move(self: *Painting, pointer: z.PointerInfo) !void {
+        if (!pointer.held(0) or self.lines.items.len == 0) return;
+        const line = &self.lines.items[self.lines.items.len - 1];
+        // Straight: only the start and where the pointer is now.
+        if (pointer.mods.shift) line.shrinkRetainingCapacity(1);
+        try self.add(pointer.x, pointer.y);
+    }
+
+    fn dash(self: *Painting) void {
+        self.dashed = !self.dashed;
+    }
+
+    fn scribble(self: *Painting) !void {
+        try self.begin();
+        for (0..240) |i| {
+            const t: f32 = @floatFromInt(i);
+            const x = 60 + t * 1.6 + 34 * @cos(t * 0.31);
+            const y = 130 + 60 * @sin(t * 0.31) + 18 * @sin(t * 0.05);
+            try self.add(x, y);
+        }
+    }
+
+    fn grid(self: *Painting) !void {
+        for (0..12) |row| for (0..18) |col| {
+            const x = 30 + @as(f32, @floatFromInt(col)) * 32;
+            const y = 30 + @as(f32, @floatFromInt(row)) * 28;
+            try self.begin();
+            try self.add(x, y);
+            try self.add(x + 18, y + 10);
+        };
     }
 
     fn clear(self: *Painting) void {
-        for (self.lines.items) |*l| l.deinit(self.allocator);
+        for (self.lines.items) |*line| line.deinit(self.gpa);
         self.lines.clearRetainingCapacity();
     }
 
-    pub fn consumeNeedsRebuild(self: *Painting) bool {
-        defer self.dirty = false;
-        return self.dirty;
+    fn begin(self: *Painting) !void {
+        try self.lines.append(self.gpa, .empty);
     }
 
-    pub fn view(self: *Painting, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(16), .gap = 12 });
-        var bar = try page.row(.bar, .{ .gap = 8, .align_items = .center });
-        try bar.label(.hint, "Drag to draw, with Shift for a straight line", .{ .color = .theme(.muted), .flex_grow = 1 });
-        try bar.button(.dashed, .{ .label = "Dashed", .variant = .secondary, .selected = .val(self.dashed), .activate = .dashed });
-        try bar.button(.scribble, .{ .label = "Scribble", .variant = .secondary, .activate = .scribble });
-        try bar.button(.grid, .{ .label = "Grid", .variant = .secondary, .activate = .grid });
-        try bar.button(.clear, .{ .label = "Clear", .variant = .quiet, .activate = .clear });
-        try page.canvasWith(.paper, .{ .flex_grow = 1, .width = .fill, .corner_radius = 10, .background = .val(.rgbHex(0xfbfaf6, 1)), .ctx = self, .paint_fn = paint, .revision = self.revision, .accessible_name = "Paper" });
-        try page.on(.{ .pointer_down = .to(.down), .pointer_move = .to(.move) });
-    }
-
-    fn paint(raw: ?*anyopaque, list: *zer0.PaintList) anyerror!void {
-        const self: *Painting = @ptrCast(@alignCast(raw.?));
-        for (self.lines.items) |line| {
-            var p = list.path();
-            for (line.items, 0..) |at, i| if (i == 0) try p.moveTo(at.x, at.y) else try p.lineTo(at.x, at.y);
-            // A press without a drag is a dot.
-            if (line.items.len == 1) try p.lineTo(line.items[0].x + 0.1, line.items[0].y);
-            try list.stroke(p.end(), .color(.rgbHex(0x23283a, 1)), .{ .width = 2.5, .cap = .round, .join = .round, .dash = if (self.dashed) &.{ 8, 7 } else &.{} });
-        }
-    }
-
-    pub fn onAction(self: *Painting, act: Action) !void {
-        switch (act) {
-            .down => |p| if (p.button == 0) {
-                try self.lines.append(self.allocator, .empty);
-                try self.add(.init(p.x, p.y));
-            },
-            .move => |p| {
-                if (!p.held(0) or self.lines.items.len == 0) return;
-                const line = &self.lines.items[self.lines.items.len - 1];
-                // Straight: only the start and where the pointer is now.
-                if (p.mods.shift) line.shrinkRetainingCapacity(1);
-                try self.add(.init(p.x, p.y));
-            },
-            .dashed => self.dashed = !self.dashed,
-            .scribble => {
-                try self.lines.append(self.allocator, .empty);
-                for (0..240) |i| {
-                    const t: f32 = @floatFromInt(i);
-                    try self.add(.init(60 + t * 1.6 + 34 * @cos(t * 0.31), 130 + 60 * @sin(t * 0.31) + 18 * @sin(t * 0.05)));
-                }
-            },
-            .grid => for (0..12) |row| for (0..18) |col| {
-                const x = 30 + @as(f32, @floatFromInt(col)) * 32;
-                const y = 30 + @as(f32, @floatFromInt(row)) * 28;
-                try self.lines.append(self.allocator, .empty);
-                try self.add(.init(x, y));
-                try self.add(.init(x + 18, y + 10));
-            },
-            .clear => self.clear(),
-        }
-        self.revision += 1;
-        self.dirty = true;
-    }
-
-    fn add(self: *Painting, at: zer0.Point) !void {
-        try self.lines.items[self.lines.items.len - 1].append(self.allocator, at);
+    fn add(self: *Painting, x: f32, y: f32) !void {
+        try self.lines.items[self.lines.items.len - 1].append(self.gpa, .init(x, y));
     }
 };
 
-pub const main = zer0.entry(Painting, .{ .title = "Painting", .app_id = "zer0-painting", .width = 720, .height = 520 });
-
 test "a drag draws a line and Clear removes it" {
-    var h = try zer0.testing.Harness(Painting).init(std.testing.allocator, std.testing.io, .init(720, 520));
-    defer h.deinit();
-    try h.click(.scribble);
-    try h.moveTo(.init(200, 300));
-    try h.press(0, .{});
-    try h.moveTo(.init(260, 330));
-    try h.moveTo(.init(300, 300));
-    try h.release(0, .{});
-    try std.testing.expectEqual(2, h.app().lines.items.len);
-    try std.testing.expectEqual(3, h.app().lines.items[1].items.len);
-    try h.click(.clear);
-    try std.testing.expectEqual(0, h.app().lines.items.len);
+    const t = std.testing;
+    var painting: Painting = .{};
+    var app = z.testing.application(t.allocator, t.io, .{});
+    defer app.deinit();
+    const window = try app.open(&painting, .{ .width = 720, .height = 520 });
+    const user = z.testing.user(Painting, window);
+
+    try user.click(.scribble);
+    try user.drag(.paper, &.{ .init(200, 200), .init(260, 230), .init(300, 200) });
+    try t.expectEqual(2, painting.lines.items.len);
+    try t.expectEqual(4, painting.lines.items[1].items.len);
+    try user.click(.clear);
+    try t.expectEqual(0, painting.lines.items.len);
+}
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-painting" });
+    defer app.deinit();
+
+    var painting: Painting = .{};
+    _ = try app.open(&painting, .{ .title = "Painting", .width = 720, .height = 520 });
+    try app.run();
 }

@@ -1,30 +1,48 @@
 //! Buttons that stay down. The app keeps which ones are.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { flip: u8 };
+    const UI = z.UI(App);
+    const names = [_][]const u8{ "Bold", "Italic", "Underline" };
 
-    styles: zer0.Cell([3]bool),
+    on: [3]bool = .{ true, false, false },
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .styles = try .create(graph, .{ true, false, false }) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        var row = ui.beginRow(.{ .style = s.gap(1.5) });
+        for (names, self.on, 0..) |name, on, i| row.append(ui.toggleButton(.{
+            .label = name,
+            .on = on,
+            .onClick = ui.bind(flip, i),
+        }));
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                row.end(),
+                ui.richText(.{
+                    .spans = &.{.{
+                        .text = "The quick brown fox",
+                        .weight = if (self.on[0]) .bold else .regular,
+                        .italic = self.on[1],
+                        .underline = self.on[2],
+                    }},
+                    .style = s.textPx(20),
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const styles = try v.read(self.styles);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var row = try page.row(.row, .{ .gap = 6 });
-        for ([_][]const u8{ "Bold", "Italic", "Underline" }, styles, 0..) |label, on, i| {
-            try row.toggleButton(i, .{ .label = label, .pressed = on, .activate = .{ .flip = @intCast(i) } });
-        }
-        try page.richText(.sample, &.{.{ .text = "The quick brown fox", .weight = if (styles[0]) 700 else 400, .italic = styles[1], .underline = styles[2] }}, .{ .font_size = 20 });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        var styles = try self.styles.get();
-        styles[action.flip] = !styles[action.flip];
-        try self.styles.set(styles);
+    fn flip(self: *App, index: usize) void {
+        self.on[index] = !self.on[index];
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Toggle button", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Toggle button", .width = 480, .height = 300 });
+    try app.run();
+}

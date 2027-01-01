@@ -171,7 +171,40 @@ pub const multiline_no_wrap: u32 = 1;
 pub const multiline_tab_inserts: u32 = 2;
 pub const multiline_enter_submits: u32 = 4;
 
-/// Property identifiers owning their invalidation classification.
+/// The shape of a slider, in logical pixels. The track ends half a thumb
+/// before the edges.
+pub const SliderLook = struct {
+    track: f32 = 6,
+    track_radius: f32 = 9999,
+    thumb: f32 = 16,
+    thumb_radius: f32 = 9999,
+    thumb_border: f32 = 2,
+    /// How much larger the thumb is under the pointer, and while it is held.
+    hover_scale: f32 = 1,
+    active_scale: f32 = 1,
+
+    pub fn shape(self: SliderLook) PropValue {
+        return .{ .f32x4 = .{ self.track, self.thumb, self.track_radius, self.thumb_radius } };
+    }
+
+    pub fn thumbOf(self: SliderLook) PropValue {
+        return .{ .f32x4 = .{ self.hover_scale, self.active_scale, self.thumb_border, 0 } };
+    }
+
+    pub fn setShape(self: *SliderLook, value: PropValue) void {
+        self.track = value.f32x4[0];
+        self.thumb = value.f32x4[1];
+        self.track_radius = value.f32x4[2];
+        self.thumb_radius = value.f32x4[3];
+    }
+
+    pub fn setThumb(self: *SliderLook, value: PropValue) void {
+        self.hover_scale = value.f32x4[0];
+        self.active_scale = value.f32x4[1];
+        self.thumb_border = value.f32x4[2];
+    }
+};
+
 pub const PropTag = enum(ids.PropId) {
     background_color = 1,
     foreground_color = 2,
@@ -255,6 +288,8 @@ pub const PropTag = enum(ids.PropId) {
     font_weight = 80,
     font_italic = 81,
     letter_spacing = 82,
+    /// As many times the font size.
+    line_height = 662,
     slider_value = 83,
     slider_min = 84,
     slider_max = 85,
@@ -393,6 +428,30 @@ pub const PropTag = enum(ids.PropId) {
     window_chrome = 605,
     /// On a list, tree or table: rows are chosen with Ctrl and Shift too.
     multi_select = 606,
+    /// Interaction states resolve as `zer0.Style` describes them: hover,
+    /// selected, pressed, then focus, which counts only from the keyboard.
+    /// A selected control stays selected while it is disabled.
+    state_rules = 610,
+    /// Per state: opacity, scale and ring width, each below 0 when the state
+    /// leaves it alone. In the order of `hover_background` and its siblings.
+    hover_effect = 611,
+    pressed_effect = 612,
+    focused_effect = 613,
+    selected_effect = 614,
+    disabled_effect = 615,
+    /// The colour of a state's ring.
+    hover_ring = 616,
+    pressed_ring = 617,
+    focused_ring = 618,
+    selected_ring = 619,
+    disabled_ring = 620,
+    /// See `SliderLook`.
+    slider_shape = 621,
+    slider_thumb = 622,
+    /// A `motion_spec.Ease`, for `transition`.
+    transition_ease = 623,
+    /// The weight of a field's text while it shows its placeholder.
+    placeholder_weight = 624,
     /// Drawing (images, gradients, shadows, tilt, materials). Numbered apart
     /// so other additions do not collide.
     /// Colour shown while an image loads or after it failed.
@@ -520,6 +579,21 @@ pub const PropTag = enum(ids.PropId) {
             .scrollbars,
             .highlighted,
             .ring_value,
+            .state_rules,
+            .hover_effect,
+            .pressed_effect,
+            .focused_effect,
+            .selected_effect,
+            .disabled_effect,
+            .hover_ring,
+            .pressed_ring,
+            .focused_ring,
+            .selected_ring,
+            .disabled_ring,
+            .slider_shape,
+            .slider_thumb,
+            .transition_ease,
+            .placeholder_weight,
             .image_placeholder,
             .image_align,
             .gradient_stop_0,
@@ -622,7 +696,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.paint);
                 mask.insert(.semantics);
             },
-            .text_role, .font_size, .text_wrap, .text_align, .max_lines, .text_overflow, .font_weight, .font_italic, .letter_spacing => {
+            .text_role, .font_size, .text_wrap, .text_align, .max_lines, .text_overflow, .font_weight, .font_italic, .letter_spacing, .line_height => {
                 mask.insert(.text);
                 mask.insert(.measure);
                 mask.insert(.layout);

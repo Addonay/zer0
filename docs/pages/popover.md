@@ -1,10 +1,9 @@
 title: Popover
-summary: A panel that hangs from the control before it.
+summary: A panel that hangs from a button.
 ---
 {{demo popover 280}}
 
-
-It opens when that control is pressed, stays on the screen by flipping sides, and closes on Escape or a press outside. One can open from inside another.
+It opens when the trigger is pressed, stays on the screen by flipping sides, and closes on Escape or a press outside. One can open from inside another.
 
 ## Options
 

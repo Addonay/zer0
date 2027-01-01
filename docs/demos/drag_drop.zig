@@ -1,42 +1,62 @@
 //! Drag a card to another place or list, or move it with Alt and the arrow
 //! keys.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { moved: zer0.ui.widgets.DropMove };
+    const UI = z.UI(App);
     const names = [_][]const u8{ "To do", "Done" };
     const cards = [_][]const u8{ "Write it down", "Draw it", "Build it", "Ship it" };
 
-    allocator: std.mem.Allocator,
+    gpa: std.mem.Allocator = undefined,
     lists: [2]std.ArrayList(u8) = .{ .empty, .empty },
-    changes: zer0.Cell(u32),
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !App {
-        var app: App = .{ .allocator = allocator, .changes = try .create(graph, 0) };
-        try app.lists[0].appendSlice(allocator, &.{ 0, 1, 2, 3 });
-        return app;
+    pub fn onOpen(self: *App, window: *z.Window) void {
+        self.gpa = window.app.gpa;
+        self.lists[0].appendSlice(self.gpa, &.{ 0, 1, 2, 3 }) catch {};
     }
 
-    pub fn deinit(self: *App) void {
-        for (&self.lists) |*list| list.deinit(self.allocator);
+    pub fn onClose(self: *App) void {
+        for (&self.lists) |*list| list.deinit(self.gpa);
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        _ = try v.read(self.changes);
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 16, .padding = .all(20), .justify_content = .center });
-        for (names, self.lists, 0..) |name, list, id| {
-            var column = try page.column(id, .{ .width = .{ .px = 190 }, .gap = 8 });
-            try column.label(.name, name, .{ .weight = 600 });
-            var zone = try column.dropZone(.zone, .{ .id = @intCast(id), .group = 1, .accessible_name = name, .move = .to(.moved), .container = .{ .gap = 4, .padding = .all(6), .min_height = .{ .px = 180 }, .corner_radius = 12, .background = .theme(.surface) } });
-            for (list.items) |card| try zone.listItem(@as(u64, card), .{ .label = cards[card] });
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.row(.{
+            .style = s.fill().p(5).gap(4).justify(.center),
+            .children = &.{ self.column(ui, 0), self.column(ui, 1) },
+        });
+    }
+
+    fn column(self: *const App, ui: *UI, id: u32) UI.Node {
+        const list = self.lists[id].items;
+        var items = ui.nodes();
+        for (list) |card| {
+            items.append(ui.listItem(.{ .key = .item(card), .label = cards[card] }));
         }
+        return ui.col(.{ .style = s.wPx(190).gap(2), .children = &.{
+            ui.text(.{ .value = names[id], .style = s.font(.semibold) }),
+            ui.dropList(.{
+                .label = names[id],
+                .id = id,
+                .group = 1,
+                .onMove = UI.attempt(move),
+                .style = s.gap(1).p(1.5).minH(45).rounded(.xl).bg(.surface),
+                .children = items.all(),
+            }),
+        } });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try action.moved.apply(u8, self.allocator, &.{ &self.lists[0], &self.lists[1] });
-        try self.changes.set(try self.changes.get() + 1);
+    fn move(self: *App, m: z.DropMove) !void {
+        try m.apply(u8, self.gpa, &.{ &self.lists[0], &self.lists[1] });
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Drag drop", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Drag and drop", .width = 480, .height = 300 });
+    try app.run();
+}

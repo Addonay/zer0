@@ -21,17 +21,17 @@ pub const Affinity = enum { upstream, downstream };
 /// What the last edit was, for merging typing into one undo step.
 const Group = enum { none, typing, deleting_back, deleting_forward };
 
-/// A field's caret, as `TextAreaOptions.caret` sends it. The offsets are bytes
+/// A field's caret, as `onCaret` sends it. The offsets are bytes
 /// of its text; they are the same when nothing is selected.
 pub const TextCaret = extern struct {
     /// The end of the selection that moves.
-    caret: u32,
+    caret: u32 = 0,
     /// The end that stays.
-    anchor: u32,
+    anchor: u32 = 0,
     /// Counted from 1, by line breaks and not by wrapping.
-    line: u32,
+    line: u32 = 1,
     /// Counted from 1, in characters as people see them.
-    column: u32,
+    column: u32 = 1,
 };
 
 pub const TextField = struct {

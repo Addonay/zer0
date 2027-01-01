@@ -1,22 +1,40 @@
-//! The roles a label can have, and wrapping with an end.
-const zer0 = @import("zer0");
+//! Sizes and weights, and wrapping with an end.
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
+    const long = "Judge my vow. This paragraph wraps at the words, takes two lines " ++
+        "at most, and ends in dots when there is more to say than there is room " ++
+        "to say it in, as there is here.";
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(6).gap(2.5),
+            .children = &.{
+                ui.text(.{
+                    .value = "Sphinx of black quartz",
+                    .heading = 1,
+                    .style = s.text(.xl3).font(.semibold).tracking(-0.02),
+                }),
+                ui.text(.{ .value = long, .style = s.lines(2) }),
+                ui.text(.{
+                    .value = "Quieter, and you can select it",
+                    .selectable = true,
+                    .style = s.fg(.muted),
+                }),
+                ui.text(.{ .value = "const answer = 42;", .style = s.face(.mono) }),
+            },
+        });
     }
-
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(24), .gap = 10 });
-        try page.heading(.title, "Sphinx of black quartz", .{ .font_size = 28, .weight = 650, .letter_spacing = -0.02 });
-        try page.label(.body, "Judge my vow. This paragraph wraps at the words, takes two lines at most, and ends in dots when there is more to say than there is room to say it in, as there is here.", .{ .wrap = .word, .max_lines = 2, .overflow = .ellipsis });
-        try page.label(.muted, "Quieter, and you can select it", .{ .color = .theme(.muted), .selectable = true });
-        try page.label(.mono, "const answer = 42;", .{ .role = .mono });
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
 };
 
-pub const main = zer0.entry(App, .{ .title = "Text", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Text", .width = 480, .height = 300 });
+    try app.run();
+}

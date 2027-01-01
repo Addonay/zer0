@@ -1,24 +1,35 @@
 //! One of a list that opens.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { size: usize };
+    const UI = z.UI(App);
 
-    size: zer0.Cell(?usize),
+    size: ?usize = null,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .size = try .create(graph, null) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().items(.center).p(7), .children = &.{
+            ui.select(.{
+                .label = "Size",
+                .options = &.{ "Small", "Medium", "Large", "Extra large" },
+                .selected = self.size,
+                .placeholder = "Pick a size",
+                .onChange = choose,
+            }),
+        } });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const size = try v.read(self.size);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .align_items = .center, .padding = .all(28) });
-        try page.select(.size, .{ .options = &.{ "Small", "Medium", "Large", "Extra large" }, .selected = size, .placeholder = "Pick a size", .accessible_name = "Size", .change = .to(.size) });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.size.set(action.size);
+    fn choose(self: *App, size: usize) void {
+        self.size = size;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Select", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Select", .width = 480, .height = 300 });
+    try app.run();
+}

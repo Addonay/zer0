@@ -1,30 +1,41 @@
 //! The same card under both themes, and one colour of its own.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.row(.{ .style = s.fill(), .children = &.{
+            ui.theme(.{ .theme = &z.dark, .content = half(ui) }),
+            ui.theme(.{ .theme = &z.light, .content = half(ui) }),
+        } });
     }
 
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill });
-        try half(&page, .dark, zer0.dark_theme);
-        try half(&page, .light, zer0.light_theme);
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
-
-    fn half(parent: *zer0.View(Action), key: anytype, theme: zer0.ui.ids.ThemeId) !void {
-        var side = try parent.column(key, .{ .flex_grow = 1, .flex_basis = .{ .px = 0 } });
-        var themed = try side.theme(.themed, theme);
-        var back = try themed.column(.back, .{ .width = .fill, .height = .fill, .background = .theme(.background), .align_items = .center, .justify_content = .center });
-        var card = try back.column(.card, .{ .padding = .all(18), .gap = 10, .corner_radius = 14, .border_width = 1, .border_color = .theme(.border), .background = .theme(.surface) });
-        try card.label(.title, "Theme colours", .{ .weight = 600 });
-        try card.label(.note, "Named, not fixed", .{ .color = .theme(.muted) });
-        try card.button(.brand, .{ .label = "Mine", .style = .{ .background = .val(.rgbHex(0xd6409f, 1)), .foreground = .val(.white) } });
+    fn half(ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.grow().hFull().center().bg(.background),
+            .children = &.{ui.col(.{
+                .style = s.p(4.5).gap(2.5).rounded(.xl).border(.border).bg(.surface),
+                .children = &.{
+                    ui.text(.{ .value = "Theme colours", .style = s.font(.semibold) }),
+                    ui.text(.{ .value = "Named, not fixed", .style = s.fg(.muted) }),
+                    ui.button(.{
+                        .label = "Mine",
+                        .style = s.bg(.hex(0xd6409f)).fg(.white),
+                    }),
+                },
+            })},
+        });
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Theme", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Theme", .width = 480, .height = 300 });
+    try app.run();
+}

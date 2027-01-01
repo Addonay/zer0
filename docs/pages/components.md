@@ -1,32 +1,60 @@
 title: Components
-summary: Pieces of a view that are built on their own, with or without state of their own.
+summary: Parts of a view in functions and files of their own, with or without state.
 ---
-A piece of a view is a function that takes a `View`. That is enough most of the time.
+A component is a function that returns a `UI.Node`. Put it wherever it reads best: in the app, or in a file of its own.
 
 ```zig
-fn section(parent: *zer0.View(Action), key: anytype, title: []const u8) !zer0.View(Action) {
-    var box = try parent.column(key, .{ .gap = 8 });
-    try box.heading(.title, title, .{ .font_size = 15 });
-    return box.column(.body, .{ .gap = 8 });
+// components/section.zig
+const z = @import("zer0");
+const s = z.style;
+const UI = @import("../main.zig").App.UI;
+
+pub fn view(ui: *UI, title: []const u8, content: UI.Node) UI.Node {
+    return ui.col(.{
+        .style = s.gap(2),
+        .children = &.{
+            ui.text(.{ .value = title, .style = s.font(.semibold) }),
+            content,
+        },
+    });
 }
 ```
 
+```zig
+section.view(ui, "Sound", self.soundSettings(ui))
+```
+
+## Something, or nothing
+
+A node that is not there is `.empty`:
+
+```zig
+.children = &.{
+    header(ui),
+    if (self.open) details(ui) else .empty,
+}
+```
+
+## Many
+
+`beginCol`, `beginRow`, `beginStack` and `beginScroll` take their children one by one:
+
+```zig
+var list = ui.beginCol(.{ .style = s.gap(2) });
+for (self.tracks) |*track| list.append(row(ui, track));
+return list.end();
+```
+
+`ui.nodes()` collects them for a part that has no `begin` of its own, such as a grid:
+
+{{method nodes}}
+
+For more rows than fit in the window there is the [virtual list](virtual-list).
+
 ## Components with state
 
-`component` gives the piece an owner. What it `remember`s stays while the piece is shown, and is gone after. Each place it is used has its own.
+A component with fields is a struct with a `view`, as an app is. Whoever uses it owns it, and its handlers get the component and not the app.
 
 {{demo component 220}}
 
 {{method component}}
-
-## Scopes
-
-`scope` is a component without an owner: what it reads builds only it again, not the view around it. Put one around a part that changes far more often than the rest.
-
-{{method scope}}
-
-## Components with their own actions
-
-`child` builds a view with another `Action` type, and wraps what it sends.
-
-{{method child}}

@@ -1,35 +1,66 @@
 //! The tile flies from its place in one view to its place in the next.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { open: u8, close };
+    const UI = z.UI(App);
+    const colors = [_]u24{ 0x3e63dd, 0xd6409f, 0xf76b15, 0x2b9a66 };
+    const names = [_][]const u8{ "Blue", "Pink", "Orange", "Green" };
 
-    open: zer0.Cell(?u8),
+    open: ?usize = null,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .open = try .create(graph, null) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const colors = [_]u24{ 0x3e63dd, 0xd6409f, 0xf76b15, 0x2b9a66 };
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        if (try v.read(self.open)) |i| {
-            var big = try page.interactive(.big, .{ .width = .{ .px = 300 }, .height = .{ .px = 180 }, .corner_radius = 24, .background = .val(.rgbHex(colors[i], 1)), .transition_key = ([_][]const u8{ "a", "b", "c", "d" })[i] }, .{ .accessible_name = "Close", .activate = .close });
-            try big.label(.hint, "Press to go back", .{ .color = .val(.white), .margin = .all(18), .pointer_transparent = true, .enter = .{ .duration_ms = 300, .delay_ms = 150 } });
-        } else {
-            var row = try page.row(.row, .{ .gap = 12 });
-            for (colors, 0..) |color, i| {
-                _ = try row.interactive(i, .{ .width = .{ .px = 64 }, .height = .{ .px = 64 }, .corner_radius = 16, .background = .val(.rgbHex(color, 1)), .transition_key = ([_][]const u8{ "a", "b", "c", "d" })[i] }, .{ .accessible_name = "Open", .activate = .{ .open = @intCast(i) } });
-            }
-        }
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.open.set(switch (action) {
-            .open => |i| i,
-            .close => null,
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center(),
+            .children = &.{if (self.open) |i| large(ui, i) else tiles(ui)},
         });
+    }
+
+    fn tiles(ui: *UI) UI.Node {
+        var row = ui.beginRow(.{ .style = s.gap(3) });
+        for (colors, names, 0..) |color, name, i| row.append(ui.button(.{
+            .label = name,
+            .variant = .bare,
+            .content = .empty,
+            .onClick = ui.bind(show, i),
+            .motion = .{ .shared = name },
+            .style = s.size(16).rounded(.xl2).bg(.hex(color)),
+        }));
+        return row.end();
+    }
+
+    fn large(ui: *UI, i: usize) UI.Node {
+        return ui.button(.{
+            .label = "Close",
+            .variant = .bare,
+            .onClick = close,
+            .motion = .{ .shared = names[i] },
+            .style = s.wPx(300).hPx(180).p(4.5).items(.start)
+                .rounded(.xl3).bg(.hex(colors[i])),
+            .content = ui.box(.{
+                .motion = .{ .enter = .{ .duration_ms = 300, .delay_ms = 150 } },
+                .children = &.{
+                    ui.text(.{ .value = "Press to go back", .style = s.fg(.white) }),
+                },
+            }),
+        });
+    }
+
+    fn show(self: *App, index: usize) void {
+        self.open = index;
+    }
+
+    fn close(self: *App) void {
+        self.open = null;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Shared", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Shared", .width = 480, .height = 300 });
+    try app.run();
+}

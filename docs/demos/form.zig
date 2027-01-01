@@ -1,57 +1,77 @@
 //! A form with a rule for each field. Problems show once a field was touched
 //! or the form was sent.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { name: []const u8, email: []const u8, send };
-    const Values = struct { name: []const u8, email: []const u8 };
-    const Field = zer0.ui.widgets.FormFieldOptions;
-    const Result = zer0.reactive.form.ValidationResult;
+    const UI = z.UI(App);
 
-    form: zer0.Form(Values),
-    sent: zer0.Cell(bool),
+    form: z.Form(Order) = .{},
+    done: bool = false,
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !App {
-        var form = try zer0.Form(Values).init(allocator, graph, .{ .name = "", .email = "" });
-        errdefer form.deinit();
-        try form.rule(.name, required);
-        try form.rule(.email, address);
-        return .{ .form = form, .sent = try .create(graph, false) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().center(), .children = &.{
+            ui.col(.{ .style = s.wPx(300).gap(3.5), .children = &.{
+                ui.field(.{
+                    .label = "Name",
+                    .required = true,
+                    .problem = self.form.problem(.name),
+                    .control = ui.input(.{
+                        .label = "Name",
+                        .value = self.form.values.name.text(),
+                        .onChange = setName,
+                    }),
+                }),
+                ui.field(.{
+                    .label = "Email",
+                    .help = "Only for the receipt.",
+                    .required = true,
+                    .problem = self.form.problem(.email),
+                    .control = ui.input(.{
+                        .label = "Email",
+                        .value = self.form.values.email.text(),
+                        .onChange = setEmail,
+                    }),
+                }),
+                ui.button(.{ .label = if (self.done) "Sent" else "Send", .onClick = send }),
+            } }),
+        } });
     }
 
-    pub fn deinit(self: *App) void {
-        self.form.deinit();
+    fn setName(self: *App, text: []const u8) void {
+        self.form.set(.name, text);
     }
 
-    fn required(text: []const u8) Result {
-        return if (text.len == 0) .{ .invalid = "A name is needed." } else .valid;
+    fn setEmail(self: *App, text: []const u8) void {
+        self.form.set(.email, text);
     }
 
-    fn address(text: []const u8) Result {
-        return if (std.mem.findScalar(u8, text, '@') == null) .{ .invalid = "An address has an @." } else .valid;
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var box = try page.column(.box, .{ .gap = 14, .width = .{ .px = 300 } });
-        var name = try self.form.formField(&box, .name_field, .name, Field{ .label = "Name", .required = true });
-        try name.textField(.input, .{ .change = .to(.name), .width = .fill });
-        var email = try self.form.formField(&box, .email_field, .email, Field{ .label = "Email", .help = "Only for the receipt.", .required = true });
-        try email.textField(.input, .{ .change = .to(.email), .width = .fill });
-        try box.button(.send, .{ .label = if (try v.read(self.sent)) "Sent" else "Send", .activate = .send });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .name => |text| try self.form.set(.name, text),
-            .email => |text| try self.form.set(.email, text),
-            .send => if (try self.form.submit()) {
-                try self.form.finishSubmit(null);
-                try self.sent.set(true);
-            },
-        }
+    fn send(self: *App) void {
+        if (self.form.submit()) self.done = true;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Form", .width = 480, .height = 320 });
+const Order = struct {
+    name: z.TextBuffer(60) = .{},
+    email: z.TextBuffer(60) = .{},
+
+    pub fn problem(self: *const Order, field: std.meta.FieldEnum(Order)) []const u8 {
+        return switch (field) {
+            .name => if (self.name.len == 0) "A name is needed." else "",
+            .email => if (std.mem.findScalar(u8, self.email.text(), '@') == null)
+                "An address has an @."
+            else
+                "",
+        };
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Form", .width = 480, .height = 320 });
+    try app.run();
+}

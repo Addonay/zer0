@@ -386,6 +386,8 @@ pub const LabelOptions = struct {
     italic: bool = false,
     /// Extra space between letters, in ems: 0.05 is a twentieth of the font size. Negative tightens.
     letter_spacing: f32 = 0,
+    /// From one line to the next, in font sizes.
+    line_height: ?f32 = null,
     /// Also the width that wrapped text breaks at.
     max_width: ?props_mod.Length = null,
     /// A font by name. Null takes the app's first font.
@@ -866,6 +868,8 @@ pub fn TextFieldOptions(comptime Action: type) type {
         height: ?props_mod.Length = null,
         /// In logical pixels.
         font_size: ?f32 = null,
+        /// A font by name. Null takes the app's first font.
+        family: ?[]const u8 = null,
         /// What it holds the first time it is shown. After that the field
         /// keeps its own text.
         initial_text: []const u8 = "",
@@ -911,6 +915,8 @@ pub fn TextAreaOptions(comptime Action: type) type {
         /// Lines shown before the text scrolls; sets the height unless
         /// `height` is given.
         rows: u32 = 4,
+        /// From one line to the next, in font sizes.
+        line_height: ?f32 = null,
         /// Wrap long lines at the width. Off, they scroll sideways.
         wrap: bool = true,
         /// Tab types a tab character instead of moving focus (Ctrl+Tab and
@@ -923,6 +929,8 @@ pub fn TextAreaOptions(comptime Action: type) type {
         height: ?props_mod.Length = null,
         /// In logical pixels.
         font_size: ?f32 = null,
+        /// A font by name. Null takes the app's first font.
+        family: ?[]const u8 = null,
         /// What it holds the first time it is shown. After that the field
         /// keeps its own text.
         initial_text: []const u8 = "",
@@ -1613,6 +1621,7 @@ pub fn View(comptime Action: type) type {
             if (opts.weight != 400) try self.staged.addProp(idx, .{ .tag = .font_weight, .value = .{ .u32_val = opts.weight } });
             if (opts.italic) try self.staged.addProp(idx, .{ .tag = .font_italic, .value = .{ .bool_val = true } });
             if (opts.letter_spacing != 0) try self.staged.addProp(idx, .{ .tag = .letter_spacing, .value = .{ .f32_val = opts.letter_spacing } });
+            if (opts.line_height) |h| try self.staged.addProp(idx, .{ .tag = .line_height, .value = .{ .f32_val = h } });
             try self.applyLayout(idx, opts);
             if (opts.pointer_transparent) try self.staged.addProp(idx, .{ .tag = .pointer_transparent, .value = .{ .bool_val = true } });
             if (opts.color) |value| try self.setProp(idx, .foreground_color, value);
@@ -1769,6 +1778,11 @@ pub fn View(comptime Action: type) type {
         pub fn on(self: *Self, handlers: node_input.NodeHandlers(Action)) !void {
             try self.ensureEpoch();
             const idx = self.lastIndex() orelse return;
+            try self.stageHandlers(idx, handlers);
+        }
+
+        /// As `on`, for a node that is known by its index.
+        pub fn handlersOf(self: *Self, idx: u32, handlers: node_input.NodeHandlers(Action)) !void {
             try self.stageHandlers(idx, handlers);
         }
 
@@ -2168,6 +2182,7 @@ pub fn View(comptime Action: type) type {
             try self.applyStyle(idx, opts.style);
             try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.family) |name| self.staged.nodes.items[idx].font_family_slice = try self.staged.copyString(name);
             if (opts.read_only) try self.staged.addProp(idx, .{ .tag = .read_only, .value = .{ .bool_val = true } });
             if (opts.password) try self.staged.addProp(idx, .{ .tag = .password, .value = .{ .bool_val = true } });
             if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
@@ -2206,10 +2221,12 @@ pub fn View(comptime Action: type) type {
             if (opts.tab_inserts) bits |= props_mod.multiline_tab_inserts;
             if (opts.submit_on_enter) bits |= props_mod.multiline_enter_submits;
             try self.staged.addProp(idx, .{ .tag = .multiline, .value = .{ .u32_val = bits } });
+            if (opts.line_height) |h| try self.staged.addProp(idx, .{ .tag = .line_height, .value = .{ .f32_val = h } });
             try self.staged.addProp(idx, .{ .tag = .visible_lines, .value = .{ .u32_val = @max(1, opts.rows) } });
             try self.applyStyle(idx, opts.style);
             try self.applyLayout(idx, opts);
             if (opts.font_size) |fs| try self.staged.addProp(idx, .{ .tag = .font_size, .value = .{ .f32_val = fs } });
+            if (opts.family) |name| self.staged.nodes.items[idx].font_family_slice = try self.staged.copyString(name);
             if (opts.read_only) try self.staged.addProp(idx, .{ .tag = .read_only, .value = .{ .bool_val = true } });
             if (opts.max_bytes) |mb| try self.staged.addProp(idx, .{ .tag = .max_bytes, .value = .{ .u32_val = @intCast(mb) } });
             try self.bindFlag(idx, .enabled, opts.enabled);

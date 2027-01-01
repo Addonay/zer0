@@ -933,8 +933,7 @@ pub const Window = struct {
         self.createIc();
         self.applyCursor();
         self.pushResize();
-        // The window manager draws the frame; with Decorations.none there is none.
-        plat.core.push(.{ .window = win.id, .data = .{ .decorations = false } });
+        if (options.decorations != .none) plat.core.push(.{ .window = win.id, .data = .{ .decorations = false } });
         if (options.visible) self.setVisible(true);
         _ = x.XFlush(plat.dpy);
         return self;
@@ -1573,6 +1572,7 @@ pub const Window = struct {
     pub fn setDecorations(self: *Window, decorations: types.Decorations) void {
         const p = self.plat;
         p.setProp32(self.xwin, p.atoms._MOTIF_WM_HINTS, p.atoms._MOTIF_WM_HINTS, &.{ 2, 0, @intFromBool(decorations == .system), 0, 0 });
+        p.core.push(.{ .window = self.win.id, .data = .{ .decorations = decorations == .none } });
     }
 
     pub fn setMode(self: *Window, m: types.WindowMode) void {

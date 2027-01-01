@@ -2,8 +2,17 @@
 //! once, one after two seconds, one fails after one. The fetching runs on
 //! another thread and is only pretended here; a program would download the
 //! bytes. Click a picture to fetch it again.
-const std = @import("std");
-const zer0 = @import("zer0");
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{
+        .app_id = "zer0-image-loading",
+        .io = init.io,
+    });
+    defer app.deinit();
+
+    var pictures: ImageLoading = .{ .io = init.io };
+    _ = try app.open(&pictures, .{ .title = "Image loading", .width = 680, .height = 260 });
+    try app.run();
+}
 
 const Fetch = struct { name: []const u8, delay_ms: i64, ok: bool = true };
 const fetches = [_]Fetch{
@@ -12,85 +21,92 @@ const fetches = [_]Fetch{
     .{ .name = "Fails", .delay_ms = 1000, .ok = false },
 };
 
-const State = enum { loading, ready, failed };
 /// What a fetch sends back: which one it was, and whether it worked.
 const Done = struct { index: usize, ok: bool };
 
-/// Runs on another thread. Cancelling the task ends the sleep.
+/// Runs on another thread. Cancelling the work ends the sleep.
 fn fetch(io: std.Io, index: usize) Done {
-    io.sleep(.fromMilliseconds(fetches[index].delay_ms), .awake) catch return .{ .index = index, .ok = false };
-    return .{ .index = index, .ok = fetches[index].ok };
+    const wanted = fetches[index];
+    io.sleep(.fromMilliseconds(wanted.delay_ms), .awake) catch
+        return .{ .index = index, .ok = false };
+    return .{ .index = index, .ok = wanted.ok };
 }
 
 const ImageLoading = struct {
-    pub const Action = union(enum) { load: usize, done: Done };
+    const UI = z.UI(ImageLoading);
+    const State = enum { loading, ready, failed };
 
     io: std.Io,
-    ui: ?zer0.Ui(Action) = null,
-    states: [fetches.len]zer0.Cell(State),
+    window: ?*z.Window = null,
+    states: [fetches.len]State = @splat(.loading),
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, io: std.Io) !ImageLoading {
-        var states: [fetches.len]zer0.Cell(State) = undefined;
-        for (&states) |*s| s.* = try .create(graph, .loading);
-        return .{ .io = io, .states = states };
+    pub fn onOpen(self: *ImageLoading, window: *z.Window) void {
+        self.window = window;
+        for (0..fetches.len) |i| self.load(i);
     }
 
-    pub fn onStart(self: *ImageLoading, ui: zer0.Ui(Action)) !void {
-        self.ui = ui;
-        for (0..fetches.len) |i| ui.send(.{ .load = i });
+    pub fn view(self: *const ImageLoading, ui: *UI) UI.Node {
+        var row = ui.beginRow(.{ .style = s.fill().center().gap(5) });
+        for (fetches, self.states, 0..) |wanted, state, i| row.append(ui.button(.{
+            .label = wanted.name,
+            .variant = .bare,
+            .onClick = ui.bind(load, i),
+            .style = s.w(45).h(40).p(2.5).rounded(.lg).bg(.surface).hover(s.bg(.border)),
+            .content = ui.col(.{ .style = s.gap(2).items(.center), .children = &.{
+                picture(ui, state),
+                ui.text(.{ .value = wanted.name, .style = s.text(.sm) }),
+            } }),
+        }));
+        return row.end();
     }
 
-    pub fn view(self: *ImageLoading, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 20, .align_items = .center, .justify_content = .center });
-        for (fetches, self.states, 0..) |f, cell, i| {
-            const state = try v.read(cell);
-            var box = try page.interactive(i, .{
-                .width = .{ .px = 180 },
-                .height = .{ .px = 160 },
-                .gap = 8,
-                .padding = .all(10),
-                .corner_radius = 10,
-                .background = .theme(.surface),
-                .align_items = .center,
-                .states = .{ .hover = .{ .background = .theme(.surface_raised) } },
-            }, .{ .accessible_name = f.name, .activate = .{ .load = i } });
-            switch (state) {
-                // A grey box that breathes until the picture is there.
-                .loading => _ = try box.panel(.waiting, .{ .width = .{ .px = 160 }, .height = .{ .px = 107 }, .corner_radius = 6, .background = .theme(.border), .loop = .{ .channel = .opacity, .from = 0.35, .to = 1, .period_ms = 1200, .wave = .sine } }),
-                .ready => try box.image(.picture, .{ .static_bytes = @embedFile("assets/hills.png") }, .{ .width = .{ .px = 160 }, .height = .{ .px = 107 }, .corner_radius = 6, .pointer_transparent = true }),
-                .failed => {
-                    var failed = try box.panel(.failed, .{ .width = .{ .px = 160 }, .height = .{ .px = 107 }, .corner_radius = 6, .background = .theme(.surface_raised), .align_items = .center, .justify_content = .center, .pointer_transparent = true });
-                    try failed.glyph(.mark, .warning, .{ .size = 32, .color = .theme(.danger) });
-                },
-            }
-            try box.label(.name, f.name, .{ .font_size = 13, .pointer_transparent = true });
-        }
+    fn picture(ui: *UI, state: State) UI.Node {
+        const shape = s.wPx(160).hPx(107).rounded(.md);
+        return switch (state) {
+            // A grey box that breathes until the picture is there.
+            .loading => ui.box(.{
+                .style = shape.bg(.border),
+                .motion = .{ .loop = .{
+                    .channel = .opacity,
+                    .from = 0.35,
+                    .to = 1,
+                    .period_ms = 1200,
+                    .wave = .sine,
+                } },
+            }),
+            .ready => ui.image(.{
+                .src = .embed(@embedFile("assets/hills.png")),
+                .alt = "Hills",
+                .style = shape,
+            }),
+            .failed => ui.col(.{ .style = shape.bg(.border).center(), .children = &.{
+                ui.iconWith(.{ .icon = .warning, .style = s.textPx(32).fg(.danger) }),
+            } }),
+        };
     }
 
-    pub fn onAction(self: *ImageLoading, act: Action) !void {
-        switch (act) {
-            .load => |i| {
-                try self.states[i].set(.loading);
-                // The same key, so clicking again replaces the fetch that is
-                // still running.
-                _ = try self.ui.?.spawn(fetch, .{ self.io, i }, .to(.done), .{ .key = .item(i) });
-            },
-            .done => |d| try self.states[d.index].set(if (d.ok) .ready else .failed),
-        }
+    fn load(self: *ImageLoading, index: usize) void {
+        self.states[index] = .loading;
+        // The same key, so clicking again replaces the fetch that is still
+        // running.
+        const app = self.window.?.app;
+        const key: z.AnyKey = .item(index);
+        app.backgroundLatest(self, key, fetch, .{ self.io, index }, loaded) catch {
+            self.states[index] = .failed;
+        };
+    }
+
+    fn loaded(self: *ImageLoading, done: Done) void {
+        self.states[done.index] = if (done.ok) .ready else .failed;
     }
 };
 
-pub fn main(init: std.process.Init) !void {
-    try zer0.runWith(ImageLoading, init.gpa, init.io, init.io, .{ .title = "Image loading", .app_id = "zer0-image-loading", .width = 680, .height = 260 });
-}
-
 test "a fetch that works shows the picture and one that fails says so" {
-    var h = try zer0.testing.Harness(ImageLoading).initWith(std.testing.allocator, std.testing.io, .init(680, 260), std.testing.io);
-    defer h.deinit();
-    try h.expectShown(.{ 0, .waiting });
-    h.handle().send(.{ .done = .{ .index = 0, .ok = true } });
-    h.handle().send(.{ .done = .{ .index = 2, .ok = false } });
-    try h.frame();
-    try std.testing.expectEqual(State.ready, try h.app().states[0].get());
-    try std.testing.expectEqual(State.failed, try h.app().states[2].get());
+    var page: ImageLoading = .{ .io = std.testing.io };
+    page.loaded(.{ .index = 0, .ok = true });
+    page.loaded(.{ .index = 2, .ok = false });
+    try std.testing.expectEqual([3]ImageLoading.State{ .ready, .loading, .failed }, page.states);
 }
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;

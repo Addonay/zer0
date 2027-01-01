@@ -1,16 +1,11 @@
-//! Host-owned keyed state snapshots & automatic comptime schema migration for
-//! zer0 HMR. Captures `reactive.Cell(T)` values, POD struct/primitive fields,
-//! and optional custom `saveHmrState`/`loadHmrState` entries into a host-owned
-//! `StateBag` before guest teardown, then restores all name+type-matching fields
-//! into the newly loaded guest (even when fields were added, removed, or
-//! reordered across reloads).
+//! What an app keeps when it is hot-reloaded: its fields without pointers, by
+//! name and type, and what its own `saveState` adds.
 const std = @import("std");
 const reactive = @import("../reactive/root.zig");
 
 pub const EntryKind = enum(u8) {
     pod = 0,
-    cell_pod = 1,
-    custom = 2,
+    custom = 1,
 };
 
 pub const Entry = struct {
@@ -96,7 +91,7 @@ pub const StateBag = struct {
     }
 };
 
-/// Ergonomic writer passed to optional `App.saveHmrState(self, writer)`.
+/// What `pub fn saveState(self: *App, to: *zer0.StateWriter) !void` writes to.
 pub const StateWriter = struct {
     bag: *StateBag,
 
@@ -112,7 +107,8 @@ pub const StateWriter = struct {
     }
 };
 
-/// Ergonomic reader passed to optional `App.loadHmrState(self, reader)`.
+/// What `pub fn loadState(self: *App, from: *const zer0.StateReader) !void`
+/// reads from.
 pub const StateReader = struct {
     bag: *const StateBag,
 
@@ -142,10 +138,6 @@ pub fn isPodType(comptime T: type) bool {
         .array => |a| isPodType(a.child),
         .vector => |v| isPodType(v.child),
         .@"struct" => |s| blk: {
-            // Exclude reactive handle wrappers (`Cell`, `Memo`, `Read`, `Effect`, etc.)
-            // and host handles so they are handled via their dedicated reactive path.
-            if (@hasDecl(T, "ValueType") and (@hasField(T, "id") or @hasField(T, "node"))) break :blk false;
-            if (isReactiveHandleType(T)) break :blk false;
             inline for (s.field_types, s.field_attrs) |F, attrs| {
                 if (attrs.@"comptime") continue;
                 if (!isPodType(F)) break :blk false;
@@ -161,26 +153,6 @@ pub fn isPodType(comptime T: type) bool {
         },
         else => false,
     };
-}
-
-fn isReactiveHandleType(comptime T: type) bool {
-    return T == reactive.ids.NodeId or
-        T == reactive.ids.CellId or
-        T == reactive.ids.MemoId or
-        T == reactive.ids.EffectId or
-        T == reactive.ids.ScopeId or
-        T == reactive.ids.BindingId or
-        T == reactive.ids.ExternalId or
-        T == reactive.ids.ResourceId or
-        T == reactive.Effect;
-}
-
-/// Detects `zer0.reactive.Cell(V)` handles at comptime.
-pub fn isCellType(comptime T: type) bool {
-    if (@typeInfo(T) != .@"struct") return false;
-    if (!@hasDecl(T, "ValueType")) return false;
-    if (!@hasField(T, "id")) return false;
-    return @FieldType(T, "id") == reactive.ids.CellId;
 }
 
 fn hashSchemaStruct(comptime T: type, h: *u64) void {
@@ -239,99 +211,67 @@ fn hashSchemaStruct(comptime T: type, h: *u64) void {
     }
 }
 
-/// Comptime structural fingerprint of `App` and `App.Action` (independent of
-/// module/type name) used to report whether a reload preserved or changed the
-/// app's data schema.
-pub fn appSchemaHash(comptime App: type) u64 {
+/// Changes when the fields of `App` do.
+pub fn schemaOf(comptime App: type) u64 {
     return comptime blk: {
         var h: u64 = 0xcbf29ce484222325;
         hashSchemaStruct(App, &h);
-        if (@hasDecl(App, "Action")) {
-            hashSchemaStruct(App.Action, &h);
-        }
         break :blk h;
     };
 }
 
-/// Capture all `reactive.Cell(POD)` fields, POD struct fields, and optional
-/// `saveHmrState` entries from `app` into `bag`.
-pub fn captureAppState(
+/// A component keeps its state as the app does. What is in any other struct
+/// with pointers may not make sense without them.
+fn isComponent(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "view");
+}
+
+pub fn capture(
     comptime App: type,
-    app: *const App,
-    graph: *reactive.Graph,
+    comptime at: []const u8,
+    app: *App,
     bag: *StateBag,
 ) !void {
-    bag.clear();
     const info = @typeInfo(App).@"struct";
-    inline for (info.field_names, info.field_types, info.field_attrs) |fname, F, attrs| {
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
         if (attrs.@"comptime") continue;
-        if (comptime isCellType(F)) {
-            const V = F.ValueType;
-            if (comptime isPodType(V)) {
-                const cell = @field(app, fname);
-                if (cell.peek(graph)) |val| {
-                    var copy = val;
-                    try bag.put(fname, .cell_pod, reactive.ids.TypeId.of(V), std.mem.asBytes(&copy));
-                } else |_| {}
-            }
-        } else if (comptime isPodType(F)) {
-            var copy = @field(app, fname);
-            try bag.put(fname, .pod, reactive.ids.TypeId.of(F), std.mem.asBytes(&copy));
-        }
+        const field = &@field(app, name);
+        if (comptime isPodType(F)) {
+            const id = reactive.ids.TypeId.of(F);
+            try bag.put(at ++ name, .pod, id, std.mem.asBytes(field));
+        } else if (comptime isComponent(F)) try capture(F, at ++ name ++ ".", field, bag);
     }
-    if (@hasDecl(App, "saveHmrState")) {
+    if (@hasDecl(App, "saveState")) {
         var writer: StateWriter = .{ .bag = bag };
-        try app.saveHmrState(&writer);
+        try app.saveState(&writer);
     }
 }
 
-/// Restore all name+type-matching `reactive.Cell(POD)` fields (inside a single
-/// reactive `Tx`), POD struct fields, and optional `loadHmrState` entries into
-/// a freshly initialized `app`. Returns the number of automatically restored fields.
-pub fn restoreAppState(
+/// Returns how many fields got their value back.
+pub fn restore(
     comptime App: type,
+    comptime at: []const u8,
     app: *App,
-    graph: *reactive.Graph,
     bag: *const StateBag,
 ) !usize {
-    var restored: usize = 0;
+    var count: usize = 0;
     const info = @typeInfo(App).@"struct";
-
-    var tx = try reactive.Tx.begin(graph);
-    defer tx.deinit();
-
-    inline for (info.field_names, info.field_types, info.field_attrs) |fname, F, attrs| {
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
         if (attrs.@"comptime") continue;
-        if (comptime isCellType(F)) {
-            const V = F.ValueType;
-            if (comptime isPodType(V)) {
-                if (bag.find(fname, .cell_pod, reactive.ids.TypeId.of(V))) |raw| {
-                    if (raw.len == @sizeOf(V)) {
-                        var val: V = undefined;
-                        @memcpy(std.mem.asBytes(&val), raw);
-                        _ = try tx.set(@field(app, fname), val);
-                        restored += 1;
-                    }
-                }
-            }
-        } else if (comptime isPodType(F)) {
-            if (bag.find(fname, .pod, reactive.ids.TypeId.of(F))) |raw| {
-                if (raw.len == @sizeOf(F)) {
-                    var val: F = undefined;
-                    @memcpy(std.mem.asBytes(&val), raw);
-                    @field(app, fname) = val;
-                    restored += 1;
-                }
-            }
+        const field = &@field(app, name);
+        if (comptime isPodType(F)) {
+            const id = reactive.ids.TypeId.of(F);
+            if (bag.find(at ++ name, .pod, id)) |bytes| if (bytes.len == @sizeOf(F)) {
+                @memcpy(std.mem.asBytes(field), bytes);
+                count += 1;
+            };
+        } else if (comptime isComponent(F)) {
+            count += try restore(F, at ++ name ++ ".", field, bag);
         }
     }
-
-    _ = try tx.commit();
-
-    if (@hasDecl(App, "loadHmrState")) {
+    if (@hasDecl(App, "loadState")) {
         const reader: StateReader = .{ .bag = bag };
-        try app.loadHmrState(&reader);
+        try app.loadState(&reader);
     }
-
-    return restored;
+    return count;
 }

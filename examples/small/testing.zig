@@ -1,124 +1,162 @@
 //! An app and its tests in one file (`zig build run-testing`; the tests run
-//! with `zig build test-small`). `zer0.testing.Harness` runs the whole app
-//! with no window: it clicks, types, moves the clock and reads what is shown.
-const std = @import("std");
-const zer0 = @import("zer0");
-
-/// Stands for a slow answer from a server. Runs on another thread.
-fn load() i64 {
-    return 100;
-}
-
+//! with `zig build test-small`). `z.testing` opens windows without a screen: a
+//! user of one clicks, types, moves the clock and reads what is shown.
 const Counter = struct {
-    pub const Action = union(enum) { more, less, load, loaded: i64, tick };
+    pub const Key = enum { count, more, less, load };
+    const UI = z.UI(Counter);
 
-    ui: ?zer0.Ui(Action) = null,
-    count: zer0.Cell(i64),
-    loading: zer0.Cell(bool),
-    seconds: zer0.Cell(u32),
+    window: ?*z.Window = null,
+    count: i64 = 0,
+    loading: bool = false,
+    seconds: u32 = 0,
 
-    pub fn init(graph: *zer0.Graph) !Counter {
-        return .{ .count = try .create(graph, 0), .loading = try .create(graph, false), .seconds = try .create(graph, 0) };
+    pub fn onOpen(self: *Counter, window: *z.Window) void {
+        self.window = window;
+        window.app.every(self, .tick, 1000, tick);
     }
 
-    pub fn onStart(self: *Counter, ui: zer0.Ui(Action)) !void {
-        self.ui = ui;
-        _ = ui.every(1000, .tick);
-    }
-
-    pub fn view(self: *Counter, v: *zer0.View(Action)) !void {
-        const loading = try v.read(self.loading);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .align_items = .center, .justify_content = .center, .gap = 14 });
-        var buf: [48]u8 = undefined;
-        try page.label(.count, try std.fmt.bufPrint(&buf, "{d}", .{try v.read(self.count)}), .{ .font_size = 40, .weight = 600 });
-        var row = try page.row(.buttons, .{ .gap = 8 });
-        try row.button(.less, .{ .label = "Less", .variant = .secondary, .activate = .less });
-        try row.button(.more, .{ .label = "More", .activate = .more });
-        try row.button(.load, .{ .label = "Load", .variant = .secondary, .busy = loading, .activate = .load });
-        try page.label(.open_for, try std.fmt.bufPrint(&buf, "Open for {d} s. The up and down keys count too.", .{try v.read(self.seconds)}), .{ .color = .theme(.muted), .font_size = 13 });
-    }
-
-    pub fn onKeyEvent(self: *Counter, ev: zer0.KeyEvent) !bool {
-        if (!ev.down) return false;
-        try self.onAction(switch (ev.code) {
-            .arrow_up => .more,
-            .arrow_down => .less,
-            else => return false,
+    pub fn view(self: *const Counter, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3.5),
+            .shortcuts = &.{
+                .{ .key = .arrow_up, .repeats = true, .onPress = more },
+                .{ .key = .arrow_down, .repeats = true, .onPress = less },
+            },
+            .children = &.{
+                ui.number(.{
+                    .key = .count,
+                    .value = self.count,
+                    .style = s.textPx(40).font(.semibold),
+                }),
+                ui.row(.{ .style = s.gap(2), .children = &.{
+                    ui.button(.{
+                        .key = .less,
+                        .label = "Less",
+                        .variant = .secondary,
+                        .onClick = less,
+                    }),
+                    ui.button(.{ .key = .more, .label = "More", .onClick = more }),
+                    ui.button(.{
+                        .key = .load,
+                        .label = "Load",
+                        .variant = .secondary,
+                        .busy = self.loading,
+                        .onClick = UI.attempt(load),
+                    }),
+                } }),
+                ui.text(.{
+                    .value = ui.fmt(
+                        "Open for {d} s. The up and down keys count too.",
+                        .{self.seconds},
+                    ),
+                    .style = s.text(.sm).fg(.muted),
+                }),
+            },
         });
-        return true;
     }
 
-    pub fn onAction(self: *Counter, act: Action) !void {
-        switch (act) {
-            .more => try self.count.set(try self.count.get() + 1),
-            .less => try self.count.set(try self.count.get() - 1),
-            .load => {
-                try self.loading.set(true);
-                try self.ui.?.run(load, .{}, .to(.loaded));
-            },
-            .loaded => |n| {
-                try self.count.set(n);
-                try self.loading.set(false);
-            },
-            .tick => try self.seconds.set(try self.seconds.get() + 1),
-        }
+    fn more(self: *Counter) void {
+        self.count += 1;
+    }
+
+    fn less(self: *Counter) void {
+        self.count -= 1;
+    }
+
+    fn tick(self: *Counter) void {
+        self.seconds += 1;
+    }
+
+    fn load(self: *Counter) !void {
+        try self.window.?.app.background(self, answer, .{}, loaded);
+        self.loading = true;
+    }
+
+    /// Stands for a slow answer from a server. Runs on another thread.
+    fn answer() i64 {
+        return 100;
+    }
+
+    fn loaded(self: *Counter, count: i64) void {
+        self.count = count;
+        self.loading = false;
     }
 };
 
-pub const main = zer0.entry(Counter, .{ .title = "Testing", .app_id = "zer0-testing", .width = 420, .height = 240 });
+const t = std.testing;
 
-const Harness = zer0.testing.Harness(Counter);
+/// A window with a counter in it, and someone in front of it.
+const Setup = struct {
+    app: z.Application,
+    counter: Counter = .{},
+    user: z.testing.User(Counter) = undefined,
 
-fn start() !Harness {
-    return .init(std.testing.allocator, std.testing.io, .init(420, 240));
-}
+    fn start(self: *Setup) !void {
+        self.* = .{ .app = z.testing.application(t.allocator, t.io, .{}) };
+        const window = try self.app.open(&self.counter, .{ .width = 420, .height = 240 });
+        self.user = z.testing.user(Counter, window);
+    }
+};
 
 test "buttons and keys count" {
-    var h = try start();
-    defer h.deinit();
-    try h.click(.more);
-    try h.click(.more);
-    try h.click(.less);
-    try std.testing.expectEqualStrings("1", try h.textOf(.count));
-    try h.key(.arrow_up, .{});
-    try std.testing.expectEqualStrings("2", try h.textOf(.count));
+    var setup: Setup = undefined;
+    try setup.start();
+    defer setup.app.deinit();
+    const user = setup.user;
+    try user.click(.more);
+    try user.click(.more);
+    try user.click(.less);
+    try t.expectEqualStrings("1", try user.textOf(.count));
+    try user.press(.arrow_up, .{});
+    try t.expectEqualStrings("2", try user.textOf(.count));
 }
 
 test "the clock only moves when the test says so" {
-    var h = try start();
-    defer h.deinit();
-    try h.advance(3000);
-    try std.testing.expectEqual(3, try h.app().seconds.get());
+    var setup: Setup = undefined;
+    try setup.start();
+    defer setup.app.deinit();
+    try setup.user.wait(3000);
+    try t.expectEqual(3, setup.counter.seconds);
 }
 
-test "an answer from another thread arrives as an action" {
-    var h = try start();
-    defer h.deinit();
-    try h.click(.load);
+test "an answer from another thread arrives" {
+    var setup: Setup = undefined;
+    try setup.start();
+    defer setup.app.deinit();
+    try setup.user.click(.load);
     // How long the other thread takes is not up to the test; wait for it.
     for (0..2000) |_| {
-        if (!try h.app().loading.get()) break;
-        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-        try h.frame();
+        if (!setup.counter.loading) break;
+        t.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        try setup.user.wait(1);
     }
-    try std.testing.expectEqualStrings("100", try h.textOf(.count));
+    try t.expectEqualStrings("100", try setup.user.textOf(.count));
 }
 
 test "any run of presses ends at their sum" {
     for (0..10) |seed| {
-        var h = try start();
-        defer h.deinit();
+        var setup: Setup = undefined;
+        try setup.start();
+        defer setup.app.deinit();
         var prng: std.Random.DefaultPrng = .init(seed);
         var expected: i64 = 0;
         for (0..20) |_| {
-            if (prng.random().boolean()) {
-                try h.click(.more);
-                expected += 1;
-            } else {
-                try h.click(.less);
-                expected -= 1;
-            }
+            const up = prng.random().boolean();
+            try setup.user.click(if (up) .more else .less);
+            expected += if (up) 1 else -1;
         }
-        try std.testing.expectEqual(expected, try h.app().count.get());
+        try t.expectEqual(expected, setup.counter.count);
     }
+}
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-testing" });
+    defer app.deinit();
+
+    var counter: Counter = .{};
+    _ = try app.open(&counter, .{ .title = "Testing", .width = 420, .height = 240 });
+    try app.run();
 }

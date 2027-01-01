@@ -1,24 +1,36 @@
 //! A number kept between 0 and 10. The arrow keys and the buttons step it.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { amount: f64 };
+    const UI = z.UI(App);
 
-    amount: zer0.Cell(f64),
+    amount: f64 = 3,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .amount = try .create(graph, 3) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().center(), .children = &.{
+            ui.numberField(.{
+                .label = "Amount",
+                .value = self.amount,
+                .min = 0,
+                .max = 10,
+                .step = 0.5,
+                .onChange = setAmount,
+            }),
+        } });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const amount = try v.read(self.amount);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.numberField(.amount, .{ .value = amount, .min = 0, .max = 10, .step = 0.5, .accessible_name = "Amount", .change = .to(.amount) });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.amount.set(action.amount);
+    fn setAmount(self: *App, amount: f64) void {
+        self.amount = amount;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Number field", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Number field", .width = 480, .height = 300 });
+    try app.run();
+}

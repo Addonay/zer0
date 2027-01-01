@@ -1244,7 +1244,8 @@ pub const MotionHost = struct {
         _ = self;
         const App = @TypeOf(rt.app);
         if (!@hasDecl(App, "onDragEvent")) return;
-        const act = rt.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
+        const act = rt.actions.get(.{ .mount = mount, .event = .drag }) orelse
+            rt.actions.get(.{ .mount = mount, .event = .activate }) orelse return;
         try rt.runHook(void, @TypeOf(rt.app).onDragEvent, .{ &rt.app, act, ev });
         _ = try rt.graph.flushBindings();
         rt.needs_paint = true;

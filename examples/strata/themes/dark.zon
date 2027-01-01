@@ -1,0 +1,14 @@
+.{
+    .name = "Strata dark",
+    .appearance = .dark,
+
+    .colors = .{
+        .background = 0x1f2125,
+        .surface = 0x17181b,
+        .border = 0x33363b,
+        .primary = 0xf6f1e7,
+        .secondary = 0x70caff,
+        .text = 0xf7f4ee,
+        .muted = 0xb2b2ae,
+    },
+}

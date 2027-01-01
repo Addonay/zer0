@@ -1,38 +1,45 @@
 //! Linear, radial and conic, and a shadow with the same colour.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.row(.{
+            .style = s.fill().center().gap(5),
+            .children = &.{
+                tile(ui, .{ .angle = 45, .from = yellow, .via = pink, .to = blue }),
+                tile(ui, .{
+                    .kind = .radial,
+                    .center = .{ 0.3, 0.3 },
+                    .radius = 0.9,
+                    .from = yellow,
+                    .via = pink,
+                    .to = blue,
+                }),
+                tile(ui, .{ .kind = .conic, .from = yellow, .via = pink, .to = blue }),
+            },
+        });
     }
 
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 20, .align_items = .center, .justify_content = .center });
-        const stops = [_]zer0.GradientStop{
-            .{ .position = 0, .color = .val(.rgbHex(0xffb224, 1)) },
-            .{ .position = 0.5, .color = .val(.rgbHex(0xd6409f, 1)) },
-            .{ .position = 1, .color = .val(.rgbHex(0x3e63dd, 1)) },
-        };
-        const gradients = [_]zer0.Gradient{
-            .{ .kind = .linear, .axis = .{ 0, 0, 1, 1 }, .stops = &stops },
-            .{ .kind = .radial, .axis = .{ 0.3, 0.3, 0.9, 0 }, .stops = &stops },
-            .{ .kind = .conic, .axis = .{ 0.5, 0.5, 0, 0 }, .stops = &stops },
-        };
-        for (gradients, 0..) |gradient, i| {
-            _ = try page.panel(i, .{
-                .width = .{ .px = 116 },
-                .height = .{ .px = 116 },
-                .corner_radius = 32,
-                .continuous_corners = true,
-                .gradient = gradient,
-                .shadows = &.{.{ .color = .val(.rgbHex(0xd6409f, 0.35)), .offset_y = 12, .blur = 32 }},
-            });
-        }
-    }
+    const yellow: z.ThemeColor = .hex(0xffb224);
+    const pink: z.ThemeColor = .hex(0xd6409f);
+    const blue: z.ThemeColor = .hex(0x3e63dd);
 
-    pub fn onAction(_: *App, _: Action) !void {}
+    fn tile(ui: *UI, colors: z.Gradient) UI.Node {
+        return ui.box(.{ .style = s.size(29).roundedPx(32).smoothCorners()
+            .gradient(colors)
+            .shadowWith(.{ .y = 12, .blur = 32, .color = 0xd6409f59 }) });
+    }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Gradient", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Gradient", .width = 480, .height = 300 });
+    try app.run();
+}

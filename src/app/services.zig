@@ -223,9 +223,13 @@ fn failAtOnce(rt: anytype, call: *const Call) !void {
 /// Run the action in `done` with `value` as its payload.
 fn send(rt: anytype, done: []const u8, value: anytype) !void {
     const Rt = @TypeOf(rt.*);
-    const act = payload.withPayload(Rt.Action, Rt.decodeAction(done), value) orelse return;
+    const action = Rt.decodeAction(done);
     rt.needs_paint = true;
-    try rt.deliverAction(act);
+    if (comptime @hasDecl(@TypeOf(rt.app), "forwardPayload")) {
+        try rt.app.forwardPayload(action, value);
+    } else {
+        try rt.deliverAction(payload.withPayload(Rt.Action, action, value) orelse return);
+    }
     _ = try rt.graph.flushBindings();
 }
 

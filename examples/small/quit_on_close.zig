@@ -1,53 +1,57 @@
 //! Two windows, and a program that ends with the last of them
 //! (`zig build run-quit-on-close`). Ctrl+W closes one, Ctrl+Q both.
-const std = @import("std");
-const zer0 = @import("zer0");
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-quit-on-close" });
+    defer app.deinit();
+
+    var pages = [_]Page{ .{ .number = 1 }, .{ .number = 2 } };
+    for (&pages) |*page| {
+        _ = try app.open(page, .{ .title = "Quit on close", .width = 340, .height = 220 });
+    }
+    // Returns when no window is left.
+    try app.run();
+}
 
 const Page = struct {
-    pub const Action = enum { close, quit };
+    const UI = z.UI(Page);
 
     number: usize,
-    window: ?*zer0.AppWindow = null,
+    window: ?*z.Window = null,
 
-    pub fn initWith(_: std.mem.Allocator, _: *zer0.Graph, number: usize) !Page {
-        return .{ .number = number };
-    }
-
-    pub fn onWindowOpen(self: *Page, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Page, window: *z.Window) void {
         self.window = window;
     }
 
-    pub fn view(self: *Page, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .align_items = .center, .justify_content = .center, .gap = 12 });
-        var buf: [32]u8 = undefined;
-        try page.label(.name, try std.fmt.bufPrint(&buf, "Window {d}", .{self.number}), .{ .font_size = 20 });
-        try page.button(.close, .{ .label = "Close  (Ctrl+W)", .variant = .secondary, .activate = .close });
-        try page.button(.quit, .{ .label = "Quit  (Ctrl+Q)", .variant = .quiet, .activate = .quit });
-    }
-
-    pub fn onKeyEvent(self: *Page, ev: zer0.KeyEvent) !bool {
-        if (!ev.down or !ev.ctrl) return false;
-        try self.onAction(switch (ev.code) {
-            .key_w => .close,
-            .key_q => .quit,
-            else => return false,
+    pub fn view(self: *const Page, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .shortcuts = &.{
+                .{ .key = .key_w, .ctrl = true, .onPress = close },
+                .{ .key = .key_q, .ctrl = true, .onPress = quit },
+            },
+            .children = &.{
+                ui.text(.{
+                    .value = ui.fmt("Window {d}", .{self.number}),
+                    .style = s.text(.xl),
+                }),
+                ui.button(.{
+                    .label = "Close  (Ctrl+W)",
+                    .variant = .secondary,
+                    .onClick = close,
+                }),
+                ui.button(.{ .label = "Quit  (Ctrl+Q)", .variant = .ghost, .onClick = quit }),
+            },
         });
-        return true;
     }
 
-    pub fn onAction(self: *Page, act: Action) !void {
-        const window = self.window orelse return;
-        switch (act) {
-            .close => window.close(),
-            .quit => window.application.quit(),
-        }
+    fn close(self: *Page) void {
+        self.window.?.close();
+    }
+
+    fn quit(self: *Page) void {
+        self.window.?.app.quit();
     }
 };
-
-pub fn main(init: std.process.Init) !void {
-    const application = try zer0.Application.init(init.gpa, init.io, .{ .app_id = "zer0-quit-on-close" });
-    defer application.deinit();
-    for (1..3) |n| _ = try application.open(Page, n, .{ .title = "Quit on close", .app_id = "zer0-quit-on-close", .width = 340, .height = 220 });
-    // Returns when no window is left.
-    try application.run();
-}
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;

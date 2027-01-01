@@ -1,60 +1,51 @@
-//! HMR test fixture v5: the app hooks a hot-reloaded guest gets like any
-//! app. `onStart` receives a working `Ui` (it sends an action and starts a
-//! timer through the host's queue) and `onOsEvent` hears events the runtime
-//! had no use for. `count` carries over from the guest before.
+//! Hot reload fixture: what an app does when its window opens, timers, and the
+//! events of the desktop.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
-const HooksApp = struct {
-    pub const Action = union(enum) { started, ticked };
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+    var fixture: Fixture = .{ .app = &app };
+    _ = try app.open(&fixture, .{ .title = "Hot reload fixture", .width = 480, .height = 360 });
+    try app.run();
+}
 
-    count: zer0.Cell(i64),
-    starts: zer0.Cell(i64),
-    ticks: zer0.Cell(i64),
-    moved_x: zer0.Cell(i64),
-    ui: ?zer0.Ui(Action) = null,
-    timer: zer0.TimerId = .none,
+const Fixture = struct {
+    const UI = z.UI(Fixture);
+    pub const Key = enum { banner, count, opened, ticks, moved };
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, _: void) !HooksApp {
-        return .{
-            .count = try zer0.Cell(i64).create(graph, 0),
-            .starts = try zer0.Cell(i64).create(graph, 0),
-            .ticks = try zer0.Cell(i64).create(graph, 0),
-            .moved_x = try zer0.Cell(i64).create(graph, 0),
-        };
+    app: *z.Application,
+    count: i64 = 0,
+    opened: i64 = 0,
+    ticks: i64 = 0,
+    moved_x: f32 = 0,
+
+    pub fn onOpen(self: *Fixture, _: *z.Window) void {
+        self.opened += 1;
+        self.count += 1000;
+        self.app.after(self, .tick, 30, tick);
     }
 
-    pub fn onStart(self: *HooksApp, handle: zer0.Ui(Action)) !void {
-        self.ui = handle;
-        try self.starts.set(try self.starts.get() + 1);
-        handle.send(.started);
-        self.timer = handle.after(30, .ticked);
-    }
-
-    pub fn onOsEvent(self: *HooksApp, event: zer0.os.Event) !void {
+    pub fn onEvent(self: *Fixture, event: z.WindowEvent) void {
         switch (event.data) {
-            .moved => |p| try self.moved_x.set(@intFromFloat(p.x)),
+            .moved => |place| self.moved_x = @floatFromInt(@as(i32, @intFromFloat(place.x))),
             else => {},
         }
     }
 
-    pub fn view(self: *HooksApp, v: *zer0.View(Action)) !void {
-        var root = try v.column(.root, .{ .width = .fill, .height = .fill, .padding = zer0.Insets.all(12), .gap = 8 });
-        try root.label(.banner, "v5-hooks", .{});
-        try root.number(.count_readout, self.count, .{});
-        try root.number(.starts_readout, self.starts, .{});
-        try root.number(.ticks_readout, self.ticks, .{});
-        try root.number(.moved_readout, self.moved_x, .{});
+    fn tick(self: *Fixture) void {
+        self.ticks += 1;
     }
 
-    pub fn onAction(self: *HooksApp, action: Action) !void {
-        switch (action) {
-            .started => try self.count.set(try self.count.get() + 1000),
-            .ticked => try self.ticks.set(try self.ticks.get() + 1),
-        }
+    pub fn view(self: *const Fixture, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().p(3).gap(2), .children = &.{
+            ui.text(.{ .key = .banner, .value = "v5-hooks" }),
+            ui.text(.{ .key = .count, .value = ui.fmt("{d}", .{self.count}) }),
+            ui.text(.{ .key = .opened, .value = ui.fmt("{d}", .{self.opened}) }),
+            ui.text(.{ .key = .ticks, .value = ui.fmt("{d}", .{self.ticks}) }),
+            ui.text(.{ .key = .moved, .value = ui.fmt("{d}", .{self.moved_x}) }),
+        } });
     }
 };
-
-comptime {
-    zer0.hmr.exportApp(HooksApp, .{ .title = "HMR Fixture V5", .width = 480, .height = 360 });
-}

@@ -1,17 +1,16 @@
 title: Form
-summary: Fields with rules, and a button that waits for them.
+summary: Fields with rules, and a button that minds them.
 ---
 {{demo form 340}}
 
+`ui.field` puts a label over a control and help or the problem under it, and ties them together for screen readers.
 
-`zer0.Form` holds the values, copies the text, and knows which fields were touched. `form.formField` puts a label over a control and the problem under it, and ties them together for screen readers.
+{{options FieldOptions}}
 
-A problem shows once its field was changed, or after `submit`, not while a form is still empty. `submit` returns false until every rule passes. After the real sending, `finishSubmit(null)` says it went well, and `finishSubmit("Try again")` that it did not.
+## The values
+
+`z.Form` holds the values of a struct and knows which of them were changed. The struct has a default for each, and a function that says what is wrong with one.
+
+A problem shows once its field was changed, or after `submit`, not while a form is still empty. `submit` returns false until nothing is wrong.
 
 {{methods form.zig:Form}}
-
-## Without a form
-
-`v.formField` is only the label, the help and the problem:
-
-{{options FormFieldOptions}}

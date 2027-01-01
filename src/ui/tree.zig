@@ -224,9 +224,17 @@ pub const MountTree = struct {
         return self.texts.get(np.label_text);
     }
 
+    /// Whether the text kept as `id` is `text` already, which most of them are
+    /// from one build to the next.
+    fn keeps(self: *const MountTree, id: ids.TextId, text: ?[]const u8) bool {
+        const wanted = text orelse return !id.isValid();
+        return std.mem.eql(u8, self.texts.get(id) orelse return false, wanted);
+    }
+
     pub fn setLabel(self: *MountTree, id: ids.MountId, text: []const u8) !bool {
         const node = self.resolve(id) orelse return error.StaleMount;
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.label_text, text)) return false;
         const next_id = try self.texts.retain(text);
         if (np.label_text.eql(next_id)) {
             self.texts.release(next_id);
@@ -243,6 +251,7 @@ pub const MountTree = struct {
     pub fn setAccessibleName(self: *MountTree, id: ids.MountId, text: []const u8) !bool {
         const node = self.resolve(id) orelse return error.StaleMount;
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.accessible_name_text, text)) return false;
         const next_id = try self.texts.retain(text);
         if (np.accessible_name_text.eql(next_id)) {
             self.texts.release(next_id);
@@ -255,9 +264,17 @@ pub const MountTree = struct {
         return true;
     }
 
+    /// The font a mount asks for by name.
+    pub fn familyOf(self: *const MountTree, id: ids.MountId) ?[]const u8 {
+        const np = self.getPropsConst(id) orelse return null;
+        if (!np.font_family_text.isValid()) return null;
+        return self.texts.get(np.font_family_text);
+    }
+
     pub fn setFontFamily(self: *MountTree, id: ids.MountId, family: ?[]const u8) !bool {
         const node = self.resolve(id) orelse return error.StaleMount;
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.font_family_text, family)) return false;
         const mask = props_mod.PropTag.font_size.dirtyMask();
         if (family) |fam| {
             const next_id = try self.texts.retain(fam);
@@ -284,6 +301,7 @@ pub const MountTree = struct {
     pub fn setRich(self: *MountTree, id: ids.MountId, bytes: ?[]const u8) !bool {
         const node = self.resolve(id) orelse return error.StaleMount;
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.rich_text, bytes)) return false;
         const next = if (bytes) |b| try self.texts.retain(b) else ids.TextId.invalid();
         const old = np.rich_text;
         if (old.eql(next)) {
@@ -303,6 +321,7 @@ pub const MountTree = struct {
     pub fn setGrid(self: *MountTree, id: ids.MountId, bytes: ?[]const u8) !bool {
         const node = self.resolve(id) orelse return error.StaleMount;
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.grid_text, bytes)) return false;
         const next = if (bytes) |b| try self.texts.retain(b) else ids.TextId.invalid();
         const old = np.grid_text;
         if (old.eql(next)) {
@@ -326,6 +345,7 @@ pub const MountTree = struct {
     /// Set or clear the tooltip. Returns whether it changed.
     pub fn setTip(self: *MountTree, id: ids.MountId, tip: ?[]const u8) !bool {
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.tip_text, tip)) return false;
         const next = if (tip) |t| try self.texts.retain(t) else ids.TextId.invalid();
         const old = np.tip_text;
         np.tip_text = next;
@@ -335,6 +355,7 @@ pub const MountTree = struct {
 
     pub fn setPlaceholder(self: *MountTree, id: ids.MountId, text: ?[]const u8) !bool {
         const np = self.props_store.get(id) orelse return error.StaleMount;
+        if (self.keeps(np.placeholder_text, text)) return false;
         const next = if (text) |t| try self.texts.retain(t) else ids.TextId.invalid();
         const old = np.placeholder_text;
         np.placeholder_text = next;

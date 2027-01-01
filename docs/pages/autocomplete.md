@@ -3,8 +3,7 @@ summary: A field that offers what the text could become.
 ---
 {{demo autocomplete 320}}
 
-
-The app does the matching, so it can be on names, on codes, or on a server. It gets each edit through `change`, and passes `options` for it.
+The app does the matching, so it can be on names, on codes, or on a server. It gets each edit through `onChange`, and passes `options` for it.
 
 ## Keyboard
 

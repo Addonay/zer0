@@ -39,31 +39,44 @@ Save this as `src/main.zig`, and `zig build run` opens it in a window.
 
 {{demo counter 260}}
 
-An app is a struct with four parts:
+- **The fields** are what the app knows, with the values it starts with.
+- **`view`** returns what the window looks like for them. Parts are made with `ui`, and each takes one struct with everything about it: its label, its style, its children, what it does.
+- **The functions** change the fields. A control is given one by name, `.onClick = increment`, and calls it with the app. The window shows the result by itself.
+- **`main`** is an ordinary one. It makes the application and the app's struct, opens a window for it, and runs until the last window is closed.
 
-- **`Action`** lists what can happen. A control sends one: `.activate = .plus` sends `.plus`. Controls with a value put it in the action: `.change = .to(.volume)` on a slider sends `.{ .volume = 0.4 }`, and does not compile if `volume` is not an `f32`.
-- **`init`** makes the state, once. `count` is a [cell](state); `can_reset` is computed from it.
-- **`view`** describes the window. Each node has a key, such as `.plus`: it is how zer0 matches a node with the one it was before, and how tests find it.
-- **`onAction`** is where state changes. The parts of the window that show it follow.
+`z` is zer0 and `s` is an empty style to build others from, see [styling](styling). `UI` is zer0's `UI` for this app, so the compiler checks that a handler fits the control it is given to: a slider's `onChange` takes a function with an `f32`.
 
-`zer0.entry` makes the program's `main`. It also gives the program the flags `--smoke`, which draws three frames and exits, `--trace` and `--profile`.
+## A window, and memory
 
-## When it needs an allocator
-
-Declare `initWith` in the place of `init`, and `deinit` for what it made:
+The `App` belongs to `main`, so `main` can fill it in. What needs the window gets it in `onOpen`, and cleans up in `onClose`:
 
 ```zig
-pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !App {
-    return .{ .allocator = allocator, .count = try .create(graph, 0) };
+window: ?*z.Window = null,
+gpa: std.mem.Allocator = undefined,
+notes: std.ArrayList(Note) = .empty,
+
+pub fn onOpen(self: *App, window: *z.Window) void {
+    self.window = window;
+    self.gpa = window.app.gpa;
 }
 
-pub fn deinit(self: *App) void {
-    self.items.deinit(self.allocator);
+pub fn onClose(self: *App) void {
+    self.notes.deinit(self.gpa);
 }
 ```
 
-## The window
+There are more of these, see [windows](windows#hooks).
 
-The second argument of `zer0.entry` says how the window opens. Note that Escape closes it unless `escape_quits` is off.
+## When something can fail
 
-{{options WindowOptions}}
+A handler returns nothing. Wrap one that can fail in `UI.attempt`. The error goes to the app's `onError`, or to the log when it has none:
+
+```zig
+ui.button(.{ .label = "Save", .onClick = UI.attempt(save) })
+
+fn save(self: *App) !void { ... }
+
+pub fn onError(self: *App, err: anyerror) void {
+    self.window.?.toast(@errorName(err));
+}
+```

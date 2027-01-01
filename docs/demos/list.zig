@@ -1,38 +1,60 @@
 //! Choose with a click, Ctrl or Shift and a click, or the arrow keys.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
-const files = [_]struct { []const u8, []const u8 }{ .{ "README.md", "14 KB" }, .{ "build.zig", "22 KB" }, .{ "logo.png", "310 KB" }, .{ "notes.txt", "3 KB" }, .{ "main.zig", "18 KB" } };
+const File = struct { name: []const u8, size: []const u8 };
+const files = [_]File{
+    .{ .name = "README.md", .size = "14 KB" },
+    .{ .name = "build.zig", .size = "22 KB" },
+    .{ .name = "logo.png", .size = "310 KB" },
+    .{ .name = "notes.txt", .size = "3 KB" },
+    .{ .name = "main.zig", .size = "18 KB" },
+};
 
 pub const App = struct {
-    pub const Action = union(enum) { chose: zer0.ui.widgets.SelectEvent };
+    const UI = z.UI(App);
 
-    allocator: std.mem.Allocator,
-    chosen: zer0.ui.widgets.Selection = .{},
-    /// Goes up with every change, so that the view is built again.
-    changes: zer0.Cell(u32),
+    gpa: std.mem.Allocator = undefined,
+    chosen: z.Selection = .{},
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !App {
-        return .{ .allocator = allocator, .changes = try .create(graph, 0) };
+    pub fn onOpen(self: *App, window: *z.Window) void {
+        self.gpa = window.app.gpa;
     }
 
-    pub fn deinit(self: *App) void {
-        self.chosen.deinit(self.allocator);
+    pub fn onClose(self: *App) void {
+        self.chosen.deinit(self.gpa);
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        _ = try v.read(self.changes);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var list = try page.list(.files, .{ .accessible_name = "Files", .multi_select = true, .container = .{ .width = .{ .px = 300 }, .gap = 2 } });
-        for (files, 0..) |file, i| {
-            try list.listItem(i, .{ .label = file[0], .detail = file[1], .index = i, .selected = self.chosen.contains(i), .select = .to(.chose) });
-        }
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        var items = ui.nodes();
+        for (files, 0..) |file, i| items.append(ui.listItem(.{
+            .label = file.name,
+            .detail = file.size,
+            .index = i,
+            .selected = self.chosen.contains(i),
+            .onSelect = UI.attempt(choose),
+        }));
+        return ui.col(.{ .style = s.fill().center(), .children = &.{
+            ui.listBox(.{
+                .label = "Files",
+                .multi_select = true,
+                .children = items.all(),
+                .style = s.wPx(300).gap(0.5),
+            }),
+        } });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.chosen.apply(self.allocator, action.chose, files.len);
-        try self.changes.set(try self.changes.get() + 1);
+    fn choose(self: *App, event: z.SelectEvent) !void {
+        try self.chosen.apply(self.gpa, event, files.len);
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "List", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "List", .width = 480, .height = 300 });
+    try app.run();
+}

@@ -9,7 +9,7 @@
 //! Text is drawn with the font in `fonts/`, so the pictures do not depend on
 //! what the machine has installed; the tolerance absorbs antialiasing.
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const gpu = @import("gpu");
 
 const golden_dir = "src/tests/goldens/";

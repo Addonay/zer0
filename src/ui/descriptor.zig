@@ -61,6 +61,8 @@ pub const HandlerEvent = enum(u8) {
     key_up,
     /// A field's caret or selection moved.
     caret_change,
+    /// It is being dragged. Without one, `activate` is sent along.
+    drag,
 };
 
 /// Opaque scoped builder trampoline recorded on `StagedTree` when an app uses
@@ -382,11 +384,14 @@ pub const StagedTree = struct {
     }
 
     pub fn addProp(self: *StagedTree, node_index: u32, prop: props_mod.PropEntry) !void {
-        var node = &self.nodes.items[node_index];
+        const node = &self.nodes.items[node_index];
         if (node.props_count == 0) {
             node.props_start = @intCast(self.props.items.len);
         }
-        try self.props.append(self.allocator, prop);
+        if (self.props.items.len == self.props.capacity) {
+            try self.props.ensureUnusedCapacity(self.allocator, 1);
+        }
+        self.props.appendAssumeCapacity(prop);
         node.props_count += 1;
     }
 

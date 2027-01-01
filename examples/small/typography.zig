@@ -1,60 +1,81 @@
 //! A type specimen (`zig build run-typography`): the sizes of one family,
-//! every printable ASCII character, OpenType features, and scripts the font
-//! does not have itself. The button switches between the system's font and
-//! Lilex, which the app ships.
-const std = @import("std");
-const zer0 = @import("zer0");
-
+//! every printable ASCII character, figures of one width, and scripts the
+//! font does not have itself. The button switches between the system's font
+//! and Lilex, which the app ships.
 const pangram = "Sphinx of black quartz, judge my vow";
-const families = [_]?[]const u8{ null, "Lilex" };
+/// Loaded the first time it is used.
+const lilex: z.Font = .{ .source = .embed(@embedFile("assets/Lilex-Regular.ttf")) };
 
 const Typography = struct {
-    pub const Action = union(enum) { family: usize };
+    const UI = z.UI(Typography);
+    const fonts = [_]z.Font{ .sans, lilex };
 
-    /// Fonts the app ships. The first is also the one for text that names no
-    /// family, here the button's.
-    pub const ui_fonts: []const zer0.FontFace = &.{
-        .{ .family = "Lilex", .bytes = @embedFile("assets/Lilex-Regular.ttf") },
-    };
+    font: usize = 1,
 
-    family: zer0.Cell(usize),
-
-    pub fn init(graph: *zer0.Graph) !Typography {
-        return .{ .family = try .create(graph, 1) };
+    pub fn view(self: *const Typography, ui: *UI) UI.Node {
+        const face = s.face(fonts[self.font]);
+        var page = ui.beginScroll(.{ .style = s.fill().p(7).gap(4.5) });
+        page.append(ui.segmented(.{
+            .label = "Font",
+            .options = &.{ "System", "Lilex" },
+            .selected = self.font,
+            .onChange = setFont,
+        }));
+        for ([_]f32{ 30, 24, 18, 14, 11 }) |size| page.append(ui.row(.{
+            .style = s.gap(4).items(.baseline).rigid(),
+            .children = &.{
+                ui.text(.{
+                    .value = ui.fmt("{d:.0}", .{size}),
+                    .style = s.w(7).text(.xs).fg(.muted),
+                }),
+                ui.text(.{ .value = pangram, .style = face.textPx(size) }),
+            },
+        }));
+        page.append(ui.divider(.horizontal));
+        page.append(characters(ui, face));
+        page.append(ui.divider(.horizontal));
+        page.append(ui.row(.{ .style = s.gap(7), .children = &.{
+            ui.text(.{ .value = "1111 0000 != >=", .style = face }),
+            ui.text(.{ .value = "1111 0000 != >=", .style = face.tabular() }),
+        } }));
+        for ([_][]const u8{
+            "你好，世界",
+            "こんにちは、カタカナ",
+            "안녕하세요",
+            "Привет, мир",
+        }) |text| page.append(ui.text(.{ .value = text, .style = face.textPx(18) }));
+        return page.end();
     }
 
-    pub fn view(self: *Typography, v: *zer0.View(Action)) !void {
-        const chosen = try v.read(self.family);
-        const family = families[chosen] orelse "sans-serif";
-        var page = try v.scroll(.page, .{ .width = .fill, .height = .fill, .padding = .all(28), .gap = 18 });
-        try page.segmented(.family, .{ .options = &.{ "System", "Lilex" }, .selected = chosen, .accessible_name = "Font", .change = .to(.family) });
-
-        for ([_]f32{ 30, 24, 18, 14, 11 }) |size| {
-            var line = try page.row(@as(u64, @trunc(size)), .{ .gap = 16, .align_items = .baseline, .flex_shrink = 0 });
-            var buf: [8]u8 = undefined;
-            try line.label(.size, try std.fmt.bufPrint(&buf, "{d:.0}", .{size}), .{ .width = .{ .px = 28 }, .color = .theme(.muted), .font_size = 12 });
-            try line.label(.text, pangram, .{ .font_size = size, .family = family });
-        }
-        try page.divider(.line_1, .{});
-
-        var chars = try page.grid(.chars, .{ .columns = .autoFill(&.{.px(34)}), .gap = 4 });
-        for (0x21..0x7f) |c| {
-            var cell = try chars.panel(c, .{ .height = .{ .px = 34 }, .corner_radius = 4, .background = .theme(.surface), .align_items = .center, .justify_content = .center });
-            try cell.label(.char, &.{@intCast(c)}, .{ .font_size = 17, .family = family });
-        }
-        try page.divider(.line_2, .{});
-
-        var figures = try page.row(.figures, .{ .gap = 28 });
-        try figures.label(.plain, "1111 0000 != >=", .{ .family = family });
-        try figures.label(.tabular, "1111 0000 != >=", .{ .family = family, .features = &.{ .{ .tag = "tnum".* }, .{ .tag = "calt".*, .value = 0 } } });
-        for ([_][]const u8{ "你好，世界", "こんにちは、カタカナ", "안녕하세요", "Привет, мир" }, 0..) |text, i| {
-            try page.label(i, text, .{ .font_size = 18, .family = family });
-        }
+    fn characters(ui: *UI, face: z.Style) UI.Node {
+        var cells = ui.nodes();
+        for (0x21..0x7f) |c| cells.append(ui.col(.{
+            .style = s.hPx(34).center().rounded(.sm).bg(.surface),
+            .children = &.{
+                ui.text(.{ .value = ui.fmt("{c}", .{@as(u8, @intCast(c))}), .style = face
+                    .textPx(17) }),
+            },
+        }));
+        return ui.grid(.{
+            .columns = .autoFill(&.{.px(34)}),
+            .style = s.gap(1),
+            .children = cells.all(),
+        });
     }
 
-    pub fn onAction(self: *Typography, act: Action) !void {
-        try self.family.set(act.family);
+    fn setFont(self: *Typography, font: usize) void {
+        self.font = font;
     }
 };
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
-pub const main = zer0.entry(Typography, .{ .title = "Typography", .app_id = "zer0-typography", .width = 760, .height = 820 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-typography" });
+    defer app.deinit();
+
+    var typography: Typography = .{};
+    _ = try app.open(&typography, .{ .title = "Typography", .width = 760, .height = 820 });
+    try app.run();
+}

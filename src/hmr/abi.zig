@@ -1,76 +1,33 @@
-//! Stable C-ABI contract and comptime layout fingerprint shared between the
-//! `zer0` HMR host executable and every dynamically loaded guest `.so`.
+//! What the program that hot-reloads (`hmr/host.zig`) and the library it loads
+//! again and again (`hmr/guest.zig`) say to each other.
 //!
-//! Safety invariants:
-//! - Every exported vtable function uses `callconv(.c)` and integer `StatusCode`
-//!   returns (never returning Zig error unions across `.so` boundaries where
-//!   error integer IDs differ per compilation unit).
-//! - `abi_hash` hashes `@sizeOf` and `@offsetOf` of every boundary struct so
-//!   any host/guest compiler or struct-layout drift is rejected cleanly before
-//!   executing a single guest instruction.
+//! Both are compiled from the same zer0 by the same compiler, so Zig types go
+//! across as they are, and `abi_hash` refuses a library where one of them is
+//! laid out otherwise. Two things do not go across: error codes, which have
+//! other numbers in each, and addresses that stand for a type.
 const std = @import("std");
+const core = @import("../core/root.zig");
 const reactive = @import("../reactive/root.zig");
 const ui_descriptor = @import("../ui/descriptor.zig");
 const ui_errors = @import("../ui/errors.zig");
 const ui_input = @import("../ui/input_router.zig");
 const ui_node_input = @import("../ui/node_input.zig");
 const ui_virtual_list = @import("../ui/virtual_list.zig");
+const ui_widgets = @import("../ui/widgets.zig");
+const screen = @import("../design/screen.zig");
+const services = @import("../app/services.zig");
 const state = @import("state.zig");
+const types = @import("../app/types.zig");
 const ui_handle = @import("../app/ui_handle.zig");
-const os_types = @import("../os/types.zig");
+const os = @import("../os/types.zig");
 
-pub const HmrDragEvent = extern struct {
-    phase: u8 = 0,
-    gesture_id: u64 = 0,
-    total_dx: f32 = 0,
-    total_dy: f32 = 0,
-    dx: f32 = 0,
-    dy: f32 = 0,
-    velocity_x: f32 = 0,
-    velocity_y: f32 = 0,
-    /// The stop a released `drag` container heads for, -1 for none.
-    stop: i16 = -1,
-};
-
-pub const HmrPenEvent = extern struct {
-    pen_id: u32 = 0,
-    tool: u8 = 0,
-    kind: u8 = 4,
-    x: f32 = 0,
-    y: f32 = 0,
-    pressure: f32 = 0,
-    tilt_x: f32 = 0,
-    tilt_y: f32 = 0,
-    rotation: f32 = 0,
-    distance: f32 = 0,
-    button: u8 = 0,
-    in_proximity: bool = false,
-    tip_down: bool = false,
-    eraser: bool = false,
-};
-
-pub const HmrAppearance = extern struct {
-    theme: u8 = 0,
-    has_accent: bool = false,
-    high_contrast: bool = false,
-    reduce_motion: bool = false,
-    accent: [3]f32 = @splat(0),
-    reduce_transparency: bool = false,
-    text_scale: f32 = 1,
-};
-
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
-
-pub const StatusCode = enum(i32) {
-    ok = 0,
-    err = 1,
-};
 
 /// Value-copied opaque action stored inside `UiRuntime(HmrHostApp)` so the host
 /// stays monomorphized once while hosting arbitrary guest `App.Action` types.
 pub const OpaqueAction = struct {
-    pub const max_bytes: usize = 64;
+    pub const max_bytes: usize = 160;
 
     bytes: [max_bytes]u8 = @splat(0),
     len: u8 = 0,
@@ -96,236 +53,106 @@ pub const OpaqueAction = struct {
     }
 };
 
-pub const GuestWindowHints = extern struct {
-    title_ptr: [*]const u8,
-    title_len: usize,
+/// The window the app asks for.
+pub const WindowHints = struct {
+    title: []const u8,
     width: u16,
     height: u16,
-    transparent: bool,
     custom_chrome: bool,
     escape_quits: bool,
-    clear_r: f32,
-    clear_g: f32,
-    clear_b: f32,
-    clear_a: f32,
-
-    pub fn title(self: GuestWindowHints) []const u8 {
-        return self.title_ptr[0..self.title_len];
-    }
+    clear_color: @FieldType(types.WindowOptions, "clear_color"),
 };
 
-pub const ActionRecordFn = *const fn (?*anyopaque, u32, ui_descriptor.HandlerEvent, []const u8) anyerror!void;
+pub const ActionRecordFn = *const fn (
+    ?*anyopaque,
+    u32,
+    ui_descriptor.HandlerEvent,
+    []const u8,
+) anyerror!void;
 
-/// Tells the payload structs `on_struct_change` carries apart. Host and guest
-/// are built from the same source, so the names agree.
+/// Everything a control can send.
+pub const payloads = [_]type{
+    f32,
+    f64,
+    u32,
+    []const u8,
+    core.color.Rgba,
+    ui_node_input.PointerInfo,
+    ui_node_input.KeyInfo,
+    ui_virtual_list.ListRange,
+    types.DragEvent,
+    os.FileDialogResult,
+    services.OpenResult,
+    services.NotificationResult,
+} ++ ui_widgets.struct_payloads;
+
+/// Names a type on both sides.
 pub fn payloadKind(comptime T: type) u64 {
     return comptime std.hash.Wyhash.hash(0, @typeName(T));
 }
 
+/// Why something failed, in words.
+pub const Failure = struct {
+    buffer: [256]u8 = undefined,
+    len: usize = 0,
+
+    pub fn say(self: *Failure, words: []const u8) void {
+        self.len = @min(words.len, self.buffer.len);
+        @memcpy(self.buffer[0..self.len], words[0..self.len]);
+    }
+
+    pub fn text(self: *const Failure) []const u8 {
+        return self.buffer[0..self.len];
+    }
+};
+
+/// What a build of the tree goes into.
+pub const Build = struct {
+    staged: *ui_descriptor.StagedTree,
+    graph: *reactive.Graph,
+    diagnostic: *ui_errors.Diagnostic,
+    record_ctx: ?*anyopaque,
+    record: ?ActionRecordFn,
+};
+
+/// The app in the library. Functions that can fail return false.
 pub const GuestVTable = extern struct {
     abi_version: u32,
     abi_hash: u64,
-    app_schema_hash: u64,
-    action_size: u32,
-    window_hints: GuestWindowHints,
 
-    create: *const fn (
-        allocator: *const std.mem.Allocator,
-        graph: *reactive.Graph,
-        out_app: *?*anyopaque,
-        err_buf: [*]u8,
-        err_cap: usize,
-        err_len: *usize,
-    ) callconv(.c) i32,
+    /// Run the app's `main` up to its `run`.
+    create: *const fn (*const std.process.Init, *Failure) callconv(.c) ?*anyopaque,
+    destroy: *const fn (*anyopaque) callconv(.c) void,
+    window_hints: *const fn (*anyopaque, *WindowHints) callconv(.c) void,
+    /// Changes when the fields of the app do.
+    schema: *const fn (*anyopaque) callconv(.c) u64,
+    capture_state: *const fn (*anyopaque, *state.StateBag) callconv(.c) bool,
+    /// How many fields got their value back.
+    restore_state: *const fn (*anyopaque, *const state.StateBag) callconv(.c) usize,
 
-    destroy: *const fn (
-        allocator: *const std.mem.Allocator,
-        app: *anyopaque,
-    ) callconv(.c) void,
+    start: *const fn (*anyopaque, *ui_handle.Core) callconv(.c) void,
+    /// The window on the desktop, when there is one.
+    set_frame: *const fn (*anyopaque, *const screen.Frame) callconv(.c) void,
+    /// Before each `view`.
+    prepare: *const fn (*anyopaque, *const screen.Screen) callconv(.c) bool,
+    view: *const fn (*anyopaque, *const Build, *Failure) callconv(.c) bool,
+    needs_rebuild: *const fn (*anyopaque) callconv(.c) bool,
 
-    capture_state: *const fn (
-        app: *const anyopaque,
-        graph: *reactive.Graph,
-        bag: *state.StateBag,
-    ) callconv(.c) i32,
-
-    restore_state: *const fn (
-        app: *anyopaque,
-        graph: *reactive.Graph,
-        bag: *const state.StateBag,
-        out_restored: *usize,
-    ) callconv(.c) i32,
-
-    view: *const fn (
-        app: *anyopaque,
-        staged: *ui_descriptor.StagedTree,
-        graph: *reactive.Graph,
-        diag: *ui_errors.Diagnostic,
-        rec_ctx: ?*anyopaque,
-        rec_fn: ?ActionRecordFn,
-        err_buf: [*]u8,
-        err_cap: usize,
-        err_len: *usize,
-    ) callconv(.c) i32,
-
-    on_action: *const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-    ) callconv(.c) i32,
-
-    on_text_change: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        text_ptr: [*]const u8,
-        text_len: usize,
-    ) callconv(.c) i32,
-
-    on_value_change: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: f32,
-    ) callconv(.c) i32,
-
-    /// Number fields.
-    on_number_change: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: f64,
-    ) callconv(.c) i32,
-
-    /// Colour pickers: red, green, blue, alpha.
-    on_color_change: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: *const [4]f32,
-    ) callconv(.c) i32,
-
-    /// Choices by index, such as the stop a `drag` container rests at.
-    on_index_change: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: u32,
-    ) callconv(.c) i32,
-
-    /// A node's own pointer handlers.
-    on_pointer_info: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: *const ui_node_input.PointerInfo,
-    ) callconv(.c) i32,
-
-    /// A node's own key handlers.
-    on_key_info: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: *const ui_node_input.KeyInfo,
-    ) callconv(.c) i32,
-
-    /// The rows in sight of a virtual list.
-    on_list_range: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        value: *const ui_virtual_list.ListRange,
-    ) callconv(.c) i32,
-
-    on_drag_event: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
-        ev: *const HmrDragEvent,
-    ) callconv(.c) i32,
-
-    /// The small value structs of the built-in widgets (`widgets.struct_payloads`),
-    /// such as both ends of a range slider: their bytes, and `payloadKind` of
-    /// their type so the guest knows which it is.
-    on_struct_change: ?*const fn (
-        app: *anyopaque,
-        action_ptr: [*]const u8,
-        action_len: usize,
+    on_action: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) bool,
+    /// An action with what the control sends, one of `payloads`.
+    on_payload: *const fn (
+        *anyopaque,
+        [*]const u8,
+        usize,
         kind: u64,
-        bytes: [*]const u8,
-        bytes_len: usize,
-    ) callconv(.c) i32,
-
-    on_key_event: ?*const fn (
-        app: *anyopaque,
-        ev: *const ui_input.KeyEvent,
-        out_handled: *bool,
-    ) callconv(.c) i32,
-
-    on_aux_button: ?*const fn (
-        app: *anyopaque,
-        button: u8,
-        down: bool,
-    ) callconv(.c) i32,
-
-    on_middle_click: ?*const fn (
-        app: *anyopaque,
-        mount_slot: u32,
-        mount_gen: u32,
-    ) callconv(.c) i32,
-
-    on_system_theme_changed: ?*const fn (
-        app: *anyopaque,
-        theme: u8,
-    ) callconv(.c) i32,
-
-    on_appearance_changed: ?*const fn (
-        app: *anyopaque,
-        appearance: *const HmrAppearance,
-    ) callconv(.c) i32,
-
-    on_pen_event: ?*const fn (
-        app: *anyopaque,
-        ev: *const HmrPenEvent,
-    ) callconv(.c) i32,
-
-    on_drop_event: ?*const fn (
-        app: *anyopaque,
-        kind: u8,
-        x: f32,
-        y: f32,
-        payload_ptr: [*]const u8,
-        payload_len: usize,
-    ) callconv(.c) i32,
-
-    on_touch_event: ?*const fn (
-        app: *anyopaque,
-        id: u8,
-        kind: u8,
-        x: f32,
-        y: f32,
-    ) callconv(.c) i32,
-
-    on_gesture_event: ?*const fn (
-        app: *anyopaque,
-        kind: u8,
-        value: f32,
-    ) callconv(.c) i32,
-
-    /// `App.onStart`: `core` is the host runtime's `ui_handle.Core`, the queue
-    /// behind every `Ui(Action)`. Called after `create` and after each
-    /// reload's state restore, since every guest instance is new.
-    on_start: ?*const fn (
-        app: *anyopaque,
-        core: *ui_handle.Core,
-    ) callconv(.c) i32,
-
-    /// `App.onOsEvent` with an event the runtime had no use for. Its slices
-    /// live until the host's next `pump`.
-    on_os_event: ?*const fn (
-        app: *anyopaque,
-        event: *const os_types.Event,
-    ) callconv(.c) i32,
+        value: *const anyopaque,
+    ) callconv(.c) bool,
+    /// Whether the app used the key.
+    on_key: *const fn (*anyopaque, *const ui_input.KeyEvent) callconv(.c) bool,
+    on_drop: *const fn (*anyopaque, *const types.OsDropEvent) callconv(.c) void,
+    on_appearance: *const fn (*anyopaque, *const os.Appearance) callconv(.c) void,
+    on_os_event: *const fn (*anyopaque, *const os.Event) callconv(.c) bool,
+    may_close: *const fn (*anyopaque) callconv(.c) bool,
 };
 
 pub const EntryFn = *const fn () callconv(.c) *const GuestVTable;
@@ -374,18 +201,23 @@ pub const abi_hash: u64 = blk: {
     hashStructLayout(reactive.value_store.Box, &h);
     hashStructLayout(ui_errors.Diagnostic, &h);
     hashStructLayout(ui_input.KeyEvent, &h);
-    hashStructLayout(HmrDragEvent, &h);
+    hashStructLayout(types.DragEvent, &h);
     hashStructLayout(ui_node_input.PointerInfo, &h);
     hashStructLayout(ui_node_input.KeyInfo, &h);
     hashStructLayout(ui_virtual_list.ListRange, &h);
-    hashStructLayout(HmrPenEvent, &h);
-    hashStructLayout(HmrAppearance, &h);
+    hashUnionLayout(types.OsDropEvent, &h);
+    hashStructLayout(os.Appearance, &h);
+    hashStructLayout(screen.Screen.Calls, &h);
+    hashStructLayout(screen.Frame.Calls, &h);
+    hashStructLayout(std.process.Init, &h);
+    hashStructLayout(WindowHints, &h);
+    hashStructLayout(Build, &h);
     hashStructLayout(state.StateBag, &h);
     hashStructLayout(GuestVTable, &h);
     // The guest pushes `Command`s onto the host's `Core` and reads its events.
     hashStructLayout(ui_handle.Core, &h);
     hashUnionLayout(ui_handle.Command, &h);
-    hashStructLayout(os_types.Event, &h);
-    hashUnionLayout(os_types.Event.Data, &h);
+    hashStructLayout(os.Event, &h);
+    hashUnionLayout(os.Event.Data, &h);
     break :blk h;
 };

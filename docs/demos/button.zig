@@ -1,38 +1,50 @@
 //! Every look a button has, one that is off and one that is busy.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { press };
+    const UI = z.UI(App);
 
-    presses: zer0.Cell(u32),
+    presses: u32 = 0,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .presses = try .create(graph, 0) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                looks(ui),
+                ui.row(.{ .style = s.gap(2), .children = &.{
+                    ui.button(.{ .label = "Disabled", .enabled = false }),
+                    ui.button(.{ .label = "Saving", .busy = true }),
+                } }),
+                ui.text(.{
+                    .value = ui.fmt("Pressed {d} times", .{self.presses}),
+                    .style = s.fg(.muted),
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const presses = try v.read(self.presses);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var row = try page.row(.looks, .{ .gap = 8, .flex_wrap = .wrap, .justify_content = .center });
-        try row.button(.primary, .{ .label = "Primary", .activate = .press });
-        try row.button(.secondary, .{ .label = "Secondary", .variant = .secondary, .activate = .press });
-        try row.button(.quiet, .{ .label = "Quiet", .variant = .quiet, .activate = .press });
-        try row.button(.bare, .{ .label = "Bare", .variant = .bare, .activate = .press });
-        try row.button(.destructive, .{ .label = "Delete", .variant = .destructive, .activate = .press });
-        var states = try page.row(.states, .{ .gap = 8 });
-        try states.button(.off, .{ .label = "Disabled", .enabled = .val(false) });
-        try states.button(.busy, .{ .label = "Saving", .busy = true });
-
-        var buf: [32]u8 = undefined;
-        try page.label(.count, try std.fmt.bufPrint(&buf, "Pressed {d} times", .{presses}), .{ .color = .theme(.muted) });
+    fn looks(ui: *UI) UI.Node {
+        return ui.row(.{ .style = s.gap(2).wrap().justify(.center), .children = &.{
+            ui.button(.{ .label = "Primary", .onClick = press }),
+            ui.button(.{ .label = "Secondary", .variant = .secondary, .onClick = press }),
+            ui.button(.{ .label = "Ghost", .variant = .ghost, .onClick = press }),
+            ui.button(.{ .label = "Outline", .variant = .outline, .onClick = press }),
+            ui.button(.{ .label = "Delete", .variant = .destructive, .onClick = press }),
+        } });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .press => try self.presses.set(try self.presses.get() + 1),
-        }
+    fn press(self: *App) void {
+        self.presses += 1;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Button", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Button", .width = 480, .height = 300 });
+    try app.run();
+}

@@ -1979,7 +1979,10 @@ pub fn runCommands(rt: anytype) !void {
 }
 
 fn find(rt: anytype, key: ui.Key) ?MountId {
-    return rt.resolveMountByKey(key) catch null;
+    return rt.resolveMountByKey(key) catch |err| {
+        std.log.scoped(.zer0).warn("nothing was done to a widget by its key: {t}", .{err});
+        return null;
+    };
 }
 
 fn runCommand(rt: anytype, c: ui_handle.Command) !void {

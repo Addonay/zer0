@@ -128,13 +128,19 @@ pub const Source = struct {
 
     fn oneLine(self: Source, text: []const u8) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        var words = std.mem.tokenizeAny(u8, text, " \n\t");
-        while (words.next()) |word| {
-            if (out.items.len > 0) try out.append(self.arena, ' ');
-            try out.appendSlice(self.arena, word);
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            // Comments inside an `enum { … }` would run into the names.
+            if (std.mem.startsWith(u8, std.mem.trim(u8, line, " "), "//")) continue;
+            var words = std.mem.tokenizeAny(u8, line, " \t");
+            while (words.next()) |word| {
+                if (out.items.len > 0) try out.append(self.arena, ' ');
+                try out.appendSlice(self.arena, word);
+            }
         }
         // A list that was split over lines ends in a comma.
         const joined = try std.mem.replaceOwned(u8, self.arena, out.items, "( ", "(");
-        return std.mem.replaceOwned(u8, self.arena, joined, ", )", ")");
+        const closed = try std.mem.replaceOwned(u8, self.arena, joined, ", )", ")");
+        return std.mem.replaceOwned(u8, self.arena, closed, ", }", " }");
     }
 };

@@ -40,6 +40,8 @@ pub fn CommandOptions(comptime Action: type) type {
         in_palette: bool = true,
         /// Fires while a text field has focus even without Ctrl, Alt or Super.
         in_text_fields: bool = false,
+        /// Fires again while the keys are held down.
+        repeats: bool = false,
     };
 }
 
@@ -52,6 +54,7 @@ const Decl = struct {
     enabled: bool,
     in_palette: bool,
     in_text_fields: bool,
+    repeats: bool = false,
     /// The action's bytes and its type's name, for `commandItem`.
     action: []const u8,
     action_type: []const u8,
@@ -68,6 +71,7 @@ pub const Entry = struct {
     enabled: bool,
     in_palette: bool,
     in_text_fields: bool,
+    repeats: bool = false,
 
     fn deinit(self: *Entry, a: std.mem.Allocator) void {
         a.free(self.name);
@@ -150,6 +154,7 @@ pub const Registry = struct {
                 e.enabled = d.enabled;
                 e.in_palette = d.in_palette;
                 e.in_text_fields = d.in_text_fields;
+                e.repeats = d.repeats;
                 continue;
             }
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
@@ -168,6 +173,7 @@ pub const Registry = struct {
                 .enabled = d.enabled,
                 .in_palette = d.in_palette,
                 .in_text_fields = d.in_text_fields,
+                .repeats = d.repeats,
             });
         }
         self.decls.clearRetainingCapacity();
@@ -191,6 +197,7 @@ pub const Registry = struct {
                 .chord = chord,
                 .priority = @intCast(@min(i, std.math.maxInt(i16))),
                 .allow_in_text_input = e.in_text_fields,
+                .allow_repeat = e.repeats,
             });
             if (conflict) |c| {
                 self.conflicts += 1;
@@ -331,6 +338,7 @@ pub fn Methods(comptime Self: type, comptime Action: type) type {
                 .enabled = opts.enabled,
                 .in_palette = opts.in_palette,
                 .in_text_fields = opts.in_text_fields,
+                .repeats = opts.repeats,
                 .action = try self.staged.copyString(if (@sizeOf(Action) > 0) std.mem.asBytes(&opts.action) else ""),
                 .action_type = @typeName(Action),
             });

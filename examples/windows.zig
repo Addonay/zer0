@@ -1,109 +1,136 @@
-//! Several windows in one app (`zig build run-windows`).
-//!
-//! The main window opens document windows that belong to it. Each window has
-//! its own app value and state; what they share is `Shared`, passed as the
-//! init context. A document with changes refuses to close until saved.
+//! Several windows in one app (`zig build run-windows`). The main window opens
+//! documents that belong to it. Each has its own state, and one with changes
+//! does not close until it is saved.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
-const Shared = struct {
-    application: *zer0.Application,
-    opened: usize = 0,
-};
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-windows" });
+    defer app.deinit();
 
-const MainWindow = struct {
-    pub const Action = enum { open, quit };
+    var desk: Desk = .{};
+    defer desk.deinit(init.gpa);
+    _ = try app.open(&desk, .{ .title = "Windows", .width = 420, .height = 260 });
+    try app.run();
+}
 
-    shared: *Shared,
-    window: ?*zer0.AppWindow = null,
-    count: zer0.Cell(i64),
+const Desk = struct {
+    const UI = z.UI(Desk);
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, shared: *Shared) !MainWindow {
-        return .{ .shared = shared, .count = try .create(graph, 0) };
+    window: ?*z.Window = null,
+    documents: std.ArrayList(*Document) = .empty,
+
+    fn deinit(self: *Desk, gpa: std.mem.Allocator) void {
+        for (self.documents.items) |document| gpa.destroy(document);
+        self.documents.deinit(gpa);
     }
 
-    pub fn onWindowOpen(self: *MainWindow, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Desk, window: *z.Window) void {
         self.window = window;
     }
 
-    pub fn view(self: *MainWindow, v: *zer0.View(Action)) !void {
-        var root = try v.column(.app, .{ .width = .fill, .height = .fill, .padding = .all(24), .gap = 14 });
-        try root.label(.title, "Documents", .{ .role = .heading1, .heading_level = 1, .font_size = 22 });
-        var row = try root.row(.opened, .{ .gap = 8, .align_items = .center });
-        try row.label(.caption, "Opened so far:", .{});
-        try row.number(.count, self.count, .{});
-        try root.button(.open, .{ .label = "New document", .variant = .primary, .activate = .open });
-        try root.button(.quit, .{ .label = "Quit", .variant = .quiet, .activate = .quit });
+    pub fn view(self: *const Desk, ui: *UI) UI.Node {
+        const opened = self.documents.items.len;
+        return ui.col(.{
+            .style = s.fill().p(6).gap(3.5).items(.start),
+            .children = &.{
+                ui.text(.{
+                    .value = "Documents",
+                    .heading = 1,
+                    .style = s.text(.xl2).font(.semibold),
+                }),
+                ui.text(.{
+                    .value = ui.fmt("Opened so far: {d}", .{opened}),
+                    .style = s.fg(.muted),
+                }),
+                ui.button(.{ .label = "New document", .onClick = UI.attempt(open) }),
+                ui.button(.{ .label = "Quit", .variant = .ghost, .onClick = quit }),
+            },
+        });
     }
 
-    pub fn onAction(self: *MainWindow, action: Action) !void {
-        switch (action) {
-            .open => {
-                self.shared.opened += 1;
-                try self.count.set(@intCast(self.shared.opened));
-                var title: [64]u8 = undefined;
-                _ = try self.shared.application.open(DocumentWindow, self.shared.opened, .{
-                    .title = try std.fmt.bufPrint(&title, "Document {d}", .{self.shared.opened}),
-                    .app_id = "zer0-windows",
-                    .width = 360,
-                    .height = 220,
-                    .parent = if (self.window) |w| w.window.id else .none,
-                });
-            },
-            .quit => self.shared.application.quit(),
-        }
+    fn open(self: *Desk) !void {
+        const app = self.window.?.app;
+        const document = try app.gpa.create(Document);
+        errdefer app.gpa.destroy(document);
+        document.* = .{ .number = self.documents.items.len + 1 };
+
+        try self.documents.ensureUnusedCapacity(app.gpa, 1);
+        var buffer: [32]u8 = undefined;
+        _ = try app.open(document, .{
+            .title = try std.fmt.bufPrint(&buffer, "Document {d}", .{document.number}),
+            .width = 360,
+            .height = 220,
+            .parent = self.window,
+        });
+        self.documents.appendAssumeCapacity(document);
+    }
+
+    fn quit(self: *Desk) void {
+        self.window.?.app.quit();
     }
 };
 
-const DocumentWindow = struct {
-    pub const Action = enum { change, save };
+const Document = struct {
+    const UI = z.UI(Document);
 
     number: usize,
-    window: ?*zer0.AppWindow = null,
-    changes: zer0.Cell(i64),
+    window: ?*z.Window = null,
+    changes: u32 = 0,
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, number: usize) !DocumentWindow {
-        return .{ .number = number, .changes = try .create(graph, 0) };
-    }
-
-    pub fn onWindowOpen(self: *DocumentWindow, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Document, window: *z.Window) void {
         self.window = window;
     }
 
-    pub fn view(self: *DocumentWindow, v: *zer0.View(Action)) !void {
-        var root = try v.column(.app, .{ .width = .fill, .height = .fill, .padding = .all(24), .gap = 14 });
-        var row = try root.row(.state, .{ .gap = 8, .align_items = .center });
-        try row.label(.caption, "Unsaved changes:", .{});
-        try row.number(.changes, self.changes, .{});
-        try root.button(.change, .{ .label = "Change", .activate = .change });
-        try root.button(.save, .{ .label = "Save", .variant = .primary, .activate = .save });
-    }
-
-    pub fn onAction(self: *DocumentWindow, action: Action) !void {
-        try self.changes.set(switch (action) {
-            .change => try self.changes.get() + 1,
-            .save => 0,
+    pub fn view(self: *const Document, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(6).gap(3.5).items(.start),
+            .children = &.{
+                ui.text(.{
+                    .value = ui.fmt("Unsaved changes: {d}", .{self.changes}),
+                }),
+                ui.button(.{
+                    .label = "Change",
+                    .variant = .secondary,
+                    .onClick = change,
+                }),
+                ui.button(.{
+                    .label = "Save",
+                    .enabled = self.changes > 0,
+                    .onClick = save,
+                }),
+            },
         });
-        try self.retitle("");
     }
 
-    pub fn onCloseRequested(self: *DocumentWindow) !bool {
-        if (try self.changes.get() == 0) return true;
-        try self.retitle(" - save first");
+    /// False keeps the window open.
+    pub fn onCloseRequested(self: *Document) bool {
+        if (self.changes == 0) return true;
+        self.window.?.toastWith(self, .{
+            .title = "This document has changes",
+            .text = "Save it before you close it.",
+            .tone = .warning,
+            .action = "Save",
+            .onAction = save,
+        });
         return false;
     }
 
-    fn retitle(self: *DocumentWindow, note: []const u8) !void {
-        var buf: [96]u8 = undefined;
-        const mark = if (try self.changes.get() > 0) "*" else "";
-        self.window.?.window.setTitle(try std.fmt.bufPrint(&buf, "{s}Document {d}{s}", .{ mark, self.number, note }));
+    fn change(self: *Document) void {
+        self.changes += 1;
+        self.retitle();
+    }
+
+    fn save(self: *Document) void {
+        self.changes = 0;
+        self.retitle();
+    }
+
+    fn retitle(self: *Document) void {
+        const mark = if (self.changes > 0) "*" else "";
+        var buffer: [32]u8 = undefined;
+        const title = std.fmt.bufPrint(&buffer, "{s}Document {d}", .{ mark, self.number });
+        self.window.?.setTitle(title catch return);
     }
 };
-
-pub fn main(init: std.process.Init) !void {
-    const application = try zer0.Application.init(init.gpa, init.io, .{ .app_id = "zer0-windows" });
-    defer application.deinit();
-    var shared: Shared = .{ .application = application };
-    _ = try application.open(MainWindow, &shared, .{ .title = "zer0 windows", .app_id = "zer0-windows", .width = 420, .height = 260 });
-    try application.run();
-}

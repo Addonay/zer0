@@ -1,51 +1,79 @@
 //! A menu with a check, a menu in a menu, and an item in red.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { wrap, zoom: i32, quit };
+    const UI = z.UI(App);
 
-    wrap: zer0.Cell(bool),
-    zoom: zer0.Cell(i32),
+    wrap: bool = true,
+    zoom: u32 = 100,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .wrap = try .create(graph, true), .zoom = try .create(graph, 100) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill(),
+            .children = &.{
+                ui.menuBar(.{
+                    .label = "Main menu",
+                    .style = s.p(1).bg(.surface),
+                    .menus = &.{
+                        .{ .label = "File", .items = &.{
+                            .{ .label = "New", .icon = .plus, .shortcut = "Ctrl+N" },
+                            .{ .label = "Save", .shortcut = "Ctrl+S", .enabled = false },
+                            .divider,
+                            .{ .label = "Quit", .danger = true },
+                        } },
+                        .{ .label = "View", .items = &.{
+                            .{
+                                .label = "Word wrap",
+                                .checked = self.wrap,
+                                .keep_open = true,
+                                .onClick = flipWrap,
+                            },
+                            .{ .label = "Zoom", .items = &.{
+                                self.level(ui, 50),
+                                self.level(ui, 100),
+                                self.level(ui, 150),
+                                self.level(ui, 200),
+                            } },
+                        } },
+                    },
+                }),
+                ui.col(.{ .style = s.grow().center(), .children = &.{
+                    ui.text(.{
+                        .value = ui.fmt("Wrap {s}, zoom {d}%", .{
+                            if (self.wrap) "on" else "off",
+                            self.zoom,
+                        }),
+                        .style = s.fg(.muted),
+                    }),
+                } }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const wrap = try v.read(self.wrap);
-        const zoom = try v.read(self.zoom);
-        var buf: [32]u8 = undefined;
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill });
-        var bar = try page.menuBar(.menus, .{ .accessible_name = "Main menu", .container = .{ .padding = .all(4), .background = .theme(.surface) } });
-        if (try bar.menu(.file, .{ .label = "File", .chevron = false })) |m| {
-            var menu = m;
-            try menu.menuItem(.new, .{ .label = "New", .shortcut = "Ctrl+N", .glyph = .plus });
-            try menu.menuItem(.save, .{ .label = "Save", .shortcut = "Ctrl+S", .enabled = false });
-            try menu.menuDivider(.line);
-            try menu.menuItem(.quit, .{ .label = "Quit", .danger = true, .activate = .quit });
-        }
-        if (try bar.menu(.view, .{ .label = "View", .chevron = false })) |m| {
-            var menu = m;
-            try menu.menuItem(.wrap, .{ .label = "Word wrap", .checked = wrap, .keep_open = true, .activate = .wrap });
-            if (try menu.submenu(.zoom, .{ .label = "Zoom" })) |s| {
-                var sub = s;
-                for ([_]i32{ 50, 100, 150, 200 }) |percent| {
-                    try sub.menuItem(@as(u64, @intCast(percent)), .{ .label = try std.fmt.bufPrint(&buf, "{d}%", .{percent}), .checked = zoom == percent, .activate = .{ .zoom = percent } });
-                }
-            }
-        }
-        var body = try page.column(.body, .{ .flex_grow = 1, .align_items = .center, .justify_content = .center });
-        try body.label(.state, try std.fmt.bufPrint(&buf, "Wrap {s}, zoom {d}%", .{ if (wrap) "on" else "off", zoom }), .{ .color = .theme(.muted) });
+    fn level(self: *const App, ui: *UI, percent: u32) UI.MenuItem {
+        return .{
+            .label = ui.fmt("{d}%", .{percent}),
+            .checked = self.zoom == percent,
+            .onClick = ui.bind(setZoom, percent),
+        };
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .wrap => try self.wrap.set(!try self.wrap.get()),
-            .zoom => |percent| try self.zoom.set(percent),
-            .quit => {},
-        }
+    fn flipWrap(self: *App) void {
+        self.wrap = !self.wrap;
+    }
+
+    fn setZoom(self: *App, percent: u32) void {
+        self.zoom = percent;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Menu", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Menu", .width = 480, .height = 300 });
+    try app.run();
+}

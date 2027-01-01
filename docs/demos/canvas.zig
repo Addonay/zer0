@@ -1,45 +1,68 @@
-//! A chart drawn by hand. It is painted again only when its numbers change.
+//! A chart drawn by hand, from the numbers it is given.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { shuffle };
+    const UI = z.UI(App);
 
-    seed: zer0.Cell(u32),
+    seed: u32 = 7,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .seed = try .create(graph, 7) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(5).gap(3),
+            .children = &.{
+                ui.canvas(.{
+                    .alt = "Visits this month",
+                    .style = s.grow(),
+                    .data = Visits{ .seed = self.seed },
+                    .paint = paint,
+                }),
+                ui.button(.{
+                    .label = "Other numbers",
+                    .variant = .secondary,
+                    .onClick = shuffle,
+                    .style = s.place(.start),
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(20), .gap = 12 });
-        try page.canvasWith(.chart, .{ .width = .fill, .flex_grow = 1, .ctx = self, .paint_fn = paint, .revision = try v.read(self.seed), .role = .image, .accessible_name = "Visits this month" });
-        try page.button(.shuffle, .{ .label = "Other numbers", .variant = .secondary, .align_self = .start, .activate = .shuffle });
-    }
-
-    pub fn onAction(self: *App, _: Action) !void {
-        try self.seed.set(try self.seed.get() + 1);
-    }
-
-    fn paint(raw: ?*anyopaque, list: *zer0.PaintList) anyerror!void {
-        const self: *App = @ptrCast(@alignCast(raw.?));
-        const size = list.clip_bounds.size;
-        var random = std.Random.DefaultPrng.init(try self.seed.get());
-        var y: f32 = size.height * 0.6;
-
-        var line = list.path();
-        try line.moveTo(0, y);
-        for (1..13) |i| {
-            const x = size.width * @as(f32, @floatFromInt(i)) / 12;
-            const next = std.math.clamp(y + (random.random().float(f32) - 0.55) * size.height * 0.5, 8, size.height - 8);
-            const half = size.width / 24;
-            try line.cubicTo(x - half, y, x - half, next, x, next);
-            y = next;
-        }
-        const curve = line.end();
-        try list.stroke(curve, .color(.rgbHex(0xf76b15, 1)), .{ .width = 3, .cap = .round, .join = .round });
-        try list.fillRect(.init(0, size.height - 1, size.width, 1), .rgbHex(0x888888, 0.4), 0);
+    fn shuffle(self: *App) void {
+        self.seed += 1;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Canvas", .width = 480, .height = 300 });
+const Visits = struct { seed: u32 };
+
+fn paint(canvas: *z.Canvas, visits: Visits) void {
+    const size = canvas.size;
+    const step = size.width / 12;
+    var random = std.Random.DefaultPrng.init(visits.seed);
+
+    var y = size.height * 0.6;
+    var line = canvas.path();
+    line.moveTo(0, y);
+    for (1..13) |i| {
+        const x = step * @as(f32, @floatFromInt(i));
+        const change = (random.random().float(f32) - 0.55) * size.height * 0.5;
+        const next = std.math.clamp(y + change, 8, size.height - 8);
+        line.cubicTo(x - step / 2, y, x - step / 2, next, x, next);
+        y = next;
+    }
+    line.stroke(.{ .color = .hex(0xf76b15), .width = 3, .cap = .round, .join = .round });
+
+    canvas.rect(.{
+        .bounds = .init(0, size.height - 1, size.width, 1),
+        .fill = .solid(canvas.themed(.border)),
+    });
+}
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Canvas", .width = 480, .height = 300 });
+    try app.run();
+}

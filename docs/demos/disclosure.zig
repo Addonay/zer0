@@ -1,26 +1,39 @@
 //! Titles that open. Several under each other make an accordion.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(5),
+            .children = &.{
+                ui.disclosure(.{
+                    .title = "What is kept?",
+                    .initially_open = true,
+                    .content = answer(ui, "Whether each one is open. zer0 remembers it, " ++
+                        "so this app has no state at all."),
+                }),
+                ui.disclosure(.{
+                    .title = "What if the app wants to know?",
+                    .content = answer(ui, "Then it uses an accordion, and keeps `open` itself."),
+                }),
+            },
+        });
     }
 
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(20) });
-        if (try page.disclosure(.what, .{ .title = "What is kept?", .initially_open = true })) |b| {
-            var body = b;
-            try body.label(.text, "Whether each one is open. The library remembers it, so this app has no state at all.", .{ .wrap = .word, .color = .theme(.muted) });
-        }
-        if (try page.disclosure(.built, .{ .title = "Is what is closed built?" })) |b| {
-            var body = b;
-            try body.label(.text, "No. A closed one returns null, and its content costs nothing.", .{ .wrap = .word, .color = .theme(.muted) });
-        }
+    fn answer(ui: *UI, words: []const u8) UI.Node {
+        return ui.text(.{ .value = words, .style = s.wrap().fg(.muted) });
     }
-
-    pub fn onAction(_: *App, _: Action) !void {}
 };
 
-pub const main = zer0.entry(App, .{ .title = "Disclosure", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Disclosure", .width = 480, .height = 300 });
+    try app.run();
+}

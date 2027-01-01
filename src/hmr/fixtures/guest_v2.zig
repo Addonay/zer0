@@ -1,109 +1,75 @@
-//! HMR test fixture v2: SAME App schema, updated banner copy, updated inc
-//! behavior (+10), and updated Memo formula (count * 3).
+//! Hot reload fixture: the same fields, with another view and other sums.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
-const FixtureAppV2 = struct {
-    pub const Action = union(enum) {
-        inc,
-        dec,
-        note_changed: []const u8,
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+    var fixture: Fixture = .{ .gpa = init.gpa, .note = try init.gpa.dupe(u8, "init-v2") };
+    defer init.gpa.free(fixture.note);
+    _ = try app.open(&fixture, .{ .title = "Hot reload fixture", .width = 480, .height = 360 });
+    try app.run();
+}
+
+const Fixture = struct {
+    const UI = z.UI(Fixture);
+    pub const Key = enum {
+        banner,
+        count,
+        derived,
+        note,
+        increment,
+        editor,
+        scroller,
     };
 
-    allocator: std.mem.Allocator,
-    graph: *zer0.Graph,
-    count: zer0.Cell(i64),
-    doubled: zer0.Memo(i64),
-    unused_flag: bool = true,
-    step_size: i64 = 1,
-    custom_note: []u8,
+    gpa: std.mem.Allocator,
+    /// On the heap, so that it is only kept because `saveState` says so.
+    note: []u8,
+    count: i64 = 5,
+    unused: bool = true,
+    text: z.TextBuffer(64) = .init("seed"),
 
-    fn computeDerived(r: *zer0.Reads, c: zer0.Cell(i64)) anyerror!i64 {
-        return (try r.get(c)) * 3;
-    }
-
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !FixtureAppV2 {
-        const count = try zer0.Cell(i64).create(graph, 5);
-        const doubled = try zer0.Memo(i64).create(graph, count, computeDerived);
-        const note = try allocator.dupe(u8, "init-v2");
-        return .{
-            .allocator = allocator,
-            .graph = graph,
-            .count = count,
-            .doubled = doubled,
-            .custom_note = note,
-        };
-    }
-
-    pub fn deinit(self: *FixtureAppV2) void {
-        self.allocator.free(self.custom_note);
-    }
-
-    pub fn saveHmrState(self: *const FixtureAppV2, w: *zer0.hmr.StateWriter) !void {
-        try w.putBytes("custom_note", self.custom_note);
-    }
-
-    pub fn loadHmrState(self: *FixtureAppV2, r: *const zer0.hmr.StateReader) !void {
-        if (r.getBytes("custom_note")) |bytes| {
-            const dup = try self.allocator.dupe(u8, bytes);
-            self.allocator.free(self.custom_note);
-            self.custom_note = dup;
-        }
-    }
-
-    pub fn view(self: *FixtureAppV2, v: *zer0.View(Action)) !void {
-        var root = try v.column(.root, .{
-            .width = .fill,
-            .height = .fill,
-            .padding = zer0.Insets.all(12),
-            .gap = 8,
-        });
-        try root.label(.banner, "v2-hot-reloaded", .{});
-        try root.number(.count_readout, self.count, .{});
-        try root.number(.derived_readout, self.doubled, .{});
-        try root.label(.note_label, self.custom_note, .{});
-        try root.button(.inc_btn, .{
-            .label = "Inc +10",
-            .width = .{ .px = 120 },
-            .height = .{ .px = 36 },
-            .activate = .inc,
-        });
-        try root.textField(.editor, .{
-            .initial_text = "seed",
-            .width = .{ .px = 240 },
-            .height = .{ .px = 34 },
-            .change = .to(.note_changed),
-        });
-        var sc = try root.scroll(.scroller, .{
-            .width = .{ .px = 240 },
-            .height = .{ .px = 80 },
-            .gap = 4,
-        });
+    pub fn view(self: *const Fixture, ui: *UI) UI.Node {
+        var rows = ui.beginScroll(.{ .key = .scroller, .style = s.w(60).h(20).gap(1) });
         for (0..12) |i| {
-            var buf: [24]u8 = undefined;
-            const txt = std.fmt.bufPrint(&buf, "Row {d}", .{i}) catch "Row";
-            try sc.label(zer0.Key.item(@intCast(i + 1)), txt, .{});
+            rows.append(ui.text(.{ .value = ui.fmt("Row {d}", .{i}), .style = s.rigid() }));
         }
+        return ui.col(.{ .style = s.fill().p(3).gap(2), .children = &.{
+            ui.text(.{ .key = .banner, .value = "v2-hot-reloaded" }),
+            ui.text(.{ .key = .count, .value = ui.fmt("{d}", .{self.count}) }),
+            ui.text(.{ .key = .derived, .value = ui.fmt("{d}", .{self.count * 3}) }),
+            ui.text(.{ .key = .note, .value = self.note }),
+            ui.button(.{ .key = .increment, .label = "Increment", .onClick = increment }),
+            ui.input(.{
+                .key = .editor,
+                .label = "Note",
+                .value = self.text.text(),
+                .onChange = write,
+            }),
+            rows.end(),
+        } });
     }
 
-    pub fn onAction(self: *FixtureAppV2, action: Action) !void {
-        const cur = try self.count.get();
-        switch (action) {
-            .inc => try self.count.set(cur + 10),
-            .dec => try self.count.set(cur - 1),
-            .note_changed => |text| {
-                const dup = try self.allocator.dupe(u8, text);
-                self.allocator.free(self.custom_note);
-                self.custom_note = dup;
-            },
-        }
+    fn increment(self: *Fixture) void {
+        self.count += 10;
+    }
+
+    fn write(self: *Fixture, text: []const u8) void {
+        self.text.set(text);
+        const copy = self.gpa.dupe(u8, text) catch return;
+        self.gpa.free(self.note);
+        self.note = copy;
+    }
+
+    pub fn saveState(self: *Fixture, to: *z.StateWriter) !void {
+        try to.putBytes("note", self.note);
+    }
+
+    pub fn loadState(self: *Fixture, from: *const z.StateReader) !void {
+        const copy = try self.gpa.dupe(u8, from.getBytes("note") orelse return);
+        self.gpa.free(self.note);
+        self.note = copy;
     }
 };
-
-comptime {
-    zer0.hmr.exportApp(FixtureAppV2, .{
-        .title = "HMR Fixture V2",
-        .width = 480,
-        .height = 360,
-    });
-}

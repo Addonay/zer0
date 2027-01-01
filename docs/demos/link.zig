@@ -1,24 +1,37 @@
 //! A link in the text's own size, and keys as they look on a keyboard.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { follow };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.link(.{
+                    .label = "Read the guide",
+                    .url = "https://zer0-ui.vercel.app/guide",
+                }),
+                ui.row(.{ .style = s.gap(1).items(.center), .children = &.{
+                    ui.keyHint("Ctrl"),
+                    ui.keyHint("K"),
+                    ui.text(.{
+                        .value = "opens the search",
+                        .style = s.ml(1.5).fg(.muted),
+                    }),
+                } }),
+            },
+        });
     }
-
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var line = try page.row(.line, .{});
-        try line.link(.guide, "Read the guide", .{ .activate = .follow });
-        var keys = try page.row(.keys, .{ .gap = 4, .align_items = .center });
-        try keys.keyHint(.ctrl, "Ctrl");
-        try keys.keyHint(.k, "K");
-        try keys.label(.what, "opens the search", .{ .color = .theme(.muted), .margin = .{ .left = 6 } });
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
 };
 
-pub const main = zer0.entry(App, .{ .title = "Link", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Link", .width = 480, .height = 300 });
+    try app.run();
+}

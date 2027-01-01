@@ -2,7 +2,7 @@
 //! locales, window controls and getters, IME hints and read-only clipboard
 //! inspection, with a leak check on exit.
 const std = @import("std");
-const z = @import("zer0");
+const z = @import("zer0").engine;
 const os = z.os;
 
 pub fn main(_: std.process.Init) !void {

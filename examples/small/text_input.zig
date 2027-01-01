@@ -2,81 +2,114 @@
 //! Selection, the clipboard, undo and input methods for other scripts come
 //! with the field; the list below only listens. The names are where keys sit
 //! on the layout in use.
-const std = @import("std");
-const zer0 = @import("zer0");
-
 const TextInput = struct {
-    pub const Action = union(enum) { changed: []const u8, key: zer0.ui.view.KeyInfo, reset };
+    pub const Key = union(enum) { field, reset, pressed: usize };
+    const UI = z.UI(TextInput);
 
-    ui: ?zer0.Ui(Action) = null,
+    window: ?*z.Window = null,
+    text: z.TextBuffer(256) = .{},
     /// The latest keys, newest first.
-    keys: [10]zer0.ui.view.KeyInfo = undefined,
+    keys: [10]z.KeyInfo = undefined,
     key_count: usize = 0,
-    /// Letters in the field, counted as people see them, not bytes.
-    letters: usize = 0,
-    dirty: bool = false,
 
-    pub fn init(_: *zer0.Graph) !TextInput {
-        return .{};
+    pub fn onOpen(self: *TextInput, window: *z.Window) void {
+        self.window = window;
+        window.focus(.field);
     }
 
-    pub fn onStart(self: *TextInput, ui: zer0.Ui(Action)) !void {
-        self.ui = ui;
-        ui.focus(.field);
-    }
-
-    pub fn consumeNeedsRebuild(self: *TextInput) bool {
-        defer self.dirty = false;
-        return self.dirty;
-    }
-
-    pub fn view(self: *TextInput, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(24), .gap = 14 });
-        var row = try page.row(.row, .{ .gap = 10 });
-        // The field handles the keys; this container hears them on the way.
-        var listener = try row.column(.listener, .{ .flex_grow = 1 });
-        try listener.textField(.field, .{ .placeholder = "Type here…", .accessible_name = "Text", .width = .fill, .change = .to(.changed) });
-        try listener.on(.{ .key_down = .to(.key), .stop_propagation = false });
-        try row.button(.reset, .{ .label = "Reset", .variant = .secondary, .activate = .reset });
-        var buf: [48]u8 = undefined;
-        try page.label(.letters, try std.fmt.bufPrint(&buf, "{d} letters", .{self.letters}), .{ .color = .theme(.muted) });
-        try page.divider(.line, .{});
-        for (self.keys[0..self.key_count], 0..) |k, i| {
-            const text = try std.fmt.bufPrint(&buf, "{s}{s}{s}{t}", .{ if (k.mods.ctrl) "Ctrl+" else "", if (k.mods.alt) "Alt+" else "", if (k.mods.shift) "Shift+" else "", k.code });
-            try page.label(i, text, .{ .role = .mono, .font_size = 13, .color = if (i == 0) .theme(.foreground) else .theme(.muted) });
-        }
-    }
-
-    pub fn onAction(self: *TextInput, act: Action) !void {
-        switch (act) {
-            .changed => |t| self.letters = std.unicode.utf8CountCodepoints(t) catch 0,
-            .key => |k| {
-                self.key_count = @min(self.key_count + 1, self.keys.len);
-                std.mem.copyBackwards(zer0.ui.view.KeyInfo, self.keys[1..self.key_count], self.keys[0 .. self.key_count - 1]);
-                self.keys[0] = k;
+    pub fn view(self: *const TextInput, ui: *UI) UI.Node {
+        var page = ui.beginCol(.{ .style = s.fill().p(6).gap(3.5) });
+        page.append(ui.row(.{
+            .style = s.gap(2.5),
+            .children = &.{
+                // The field handles the keys; the box around it hears them too.
+                ui.col(.{
+                    .style = s.grow(),
+                    .keyboard = .{ .onDown = listen },
+                    .children = &.{ui.input(.{
+                        .key = .field,
+                        .label = "Text",
+                        .placeholder = "Type here…",
+                        .value = self.text.text(),
+                        .onChange = change,
+                        .style = s.wFull(),
+                    })},
+                }),
+                ui.button(.{
+                    .key = .reset,
+                    .label = "Reset",
+                    .variant = .secondary,
+                    .onClick = reset,
+                }),
             },
-            .reset => {
-                self.key_count = 0;
-                self.letters = 0;
-                self.ui.?.setText(.field, "");
-                self.ui.?.focus(.field);
-            },
-        }
-        self.dirty = true;
+        }));
+        page.append(ui.text(.{
+            .value = ui.fmt("{d} letters", .{self.letters()}),
+            .style = s.fg(.muted),
+        }));
+        page.append(ui.divider(.horizontal));
+        for (self.keys[0..self.key_count], 0..) |key, i| page.append(ui.text(.{
+            .key = .{ .pressed = i },
+            .value = ui.fmt("{s}{s}{s}{t}", .{
+                if (key.mods.ctrl) "Ctrl+" else "",
+                if (key.mods.alt) "Alt+" else "",
+                if (key.mods.shift) "Shift+" else "",
+                key.code,
+            }),
+            .style = s.face(.mono).text(.sm).fg(if (i == 0) .text else .muted),
+        }));
+        return page.end();
+    }
+
+    /// Counted as people see them, not bytes.
+    fn letters(self: *const TextInput) usize {
+        return std.unicode.utf8CountCodepoints(self.text.text()) catch 0;
+    }
+
+    fn change(self: *TextInput, text: []const u8) void {
+        self.text.set(text);
+    }
+
+    fn listen(self: *TextInput, key: z.KeyInfo) void {
+        self.key_count = @min(self.key_count + 1, self.keys.len);
+        const older = self.keys[0 .. self.key_count - 1];
+        std.mem.copyBackwards(z.KeyInfo, self.keys[1..self.key_count], older);
+        self.keys[0] = key;
+    }
+
+    fn reset(self: *TextInput) void {
+        self.key_count = 0;
+        self.text.clear();
+        self.window.?.focus(.field);
     }
 };
 
-pub const main = zer0.entry(TextInput, .{ .title = "Text input", .app_id = "zer0-text-input", .width = 480, .height = 420 });
-
 test "typing is counted, keys are listed, and Reset empties both" {
-    var h = try zer0.testing.Harness(TextInput).init(std.testing.allocator, std.testing.io, .init(480, 420));
-    defer h.deinit();
-    try h.click(.field);
-    try h.typeText("né");
-    try h.key(.arrow_left, .{ .shift = true });
-    try std.testing.expectEqual(2, h.app().letters);
-    try std.testing.expectEqualStrings("Shift+arrow_left", try h.textOf(0));
-    try h.click(.reset);
-    try std.testing.expectEqualStrings("", try h.textOf(.field));
-    try std.testing.expectEqual(0, h.app().key_count);
+    const t = std.testing;
+    var input: TextInput = .{};
+    var app = z.testing.application(t.allocator, t.io, .{});
+    defer app.deinit();
+    const window = try app.open(&input, .{ .width = 480, .height = 420 });
+    const user = z.testing.user(TextInput, window);
+
+    try user.click(.field);
+    try user.write("né");
+    try user.press(.arrow_left, .{ .shift = true });
+    try t.expectEqual(2, input.letters());
+    try t.expectEqualStrings("Shift+arrow_left", try user.textOf(.{ .pressed = 0 }));
+    try user.click(.reset);
+    try t.expectEqualStrings("", try user.textOf(.field));
+    try t.expectEqual(0, input.key_count);
+}
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-text-input" });
+    defer app.deinit();
+
+    var textInput: TextInput = .{};
+    _ = try app.open(&textInput, .{ .title = "Text input", .width = 480, .height = 420 });
+    try app.run();
 }

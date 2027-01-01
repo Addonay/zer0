@@ -1,31 +1,70 @@
 //! A dialog with a field. Escape closes it, and the button has the focus again.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { open, close };
+    const UI = z.UI(App);
 
-    open: zer0.Cell(bool),
+    name: z.TextBuffer(40) = .init("notes.txt"),
+    /// What is being typed while the dialog is open.
+    draft: ?z.TextBuffer(40) = null,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .open = try .create(graph, false) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.text(.{ .value = self.name.text() }),
+                ui.button(.{ .label = "Rename", .onClick = open }),
+                if (self.draft) |*draft| dialog(ui, draft.text()) else .empty,
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const open = try v.read(self.open);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.button(.rename, .{ .label = "Rename", .activate = .open });
-        if (open) {
-            var dialog = try page.dialog(.dialog, .{ .title = "Rename file", .width = 320, .dismiss = .close });
-            try dialog.textField(.name, .{ .initial_text = "notes.txt", .accessible_name = "File name", .width = .fill, .submit = .close });
-            var buttons = try dialog.row(.buttons, .{ .gap = 8, .justify_content = .end });
-            try buttons.button(.cancel, .{ .label = "Cancel", .variant = .quiet, .activate = .close });
-            try buttons.button(.save, .{ .label = "Rename", .activate = .close });
-        }
+    fn dialog(ui: *UI, draft: []const u8) UI.Node {
+        return ui.dialog(.{
+            .title = "Rename file",
+            .onDismiss = close,
+            .style = s.wPx(320),
+            .children = &.{
+                ui.input(.{
+                    .label = "File name",
+                    .value = draft,
+                    .onChange = write,
+                    .onSubmit = rename,
+                    .style = s.wFull(),
+                }),
+                ui.row(.{ .style = s.gap(2).justify(.end), .children = &.{
+                    ui.button(.{ .label = "Cancel", .variant = .ghost, .onClick = close }),
+                    ui.button(.{ .label = "Rename", .onClick = rename }),
+                } }),
+            },
+        });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.open.set(action == .open);
+    fn open(self: *App) void {
+        self.draft = self.name;
+    }
+
+    fn close(self: *App) void {
+        self.draft = null;
+    }
+
+    fn write(self: *App, text: []const u8) void {
+        if (self.draft) |*draft| draft.set(text);
+    }
+
+    fn rename(self: *App) void {
+        if (self.draft) |draft| self.name = draft;
+        self.draft = null;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Dialog", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Dialog", .width = 480, .height = 300 });
+    try app.run();
+}

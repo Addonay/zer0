@@ -1,33 +1,54 @@
-//! Toasts come from the app's handle, not from the view.
-const zer0 = @import("zer0");
+//! Toasts come from the window, not from the view.
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { saved, delete, undo };
+    const UI = z.UI(App);
 
-    ui: ?zer0.Ui(Action) = null,
+    window: ?*z.Window = null,
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn onOpen(self: *App, window: *z.Window) void {
+        self.window = window;
     }
 
-    pub fn onStart(self: *App, handle: zer0.Ui(Action)) !void {
-        self.ui = handle;
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.row(.{
+            .style = s.fill().p(7).gap(2).justify(.center).items(.start),
+            .children = &.{
+                ui.button(.{ .label = "Save", .onClick = save }),
+                ui.button(.{ .label = "Delete", .variant = .secondary, .onClick = delete }),
+            },
+        });
     }
 
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 8, .justify_content = .center, .padding = .all(28) });
-        try page.button(.save, .{ .label = "Save", .activate = .saved });
-        try page.button(.delete, .{ .label = "Delete", .variant = .secondary, .activate = .delete });
+    fn save(self: *App) void {
+        self.window.?.toastWith(self, .{
+            .title = "Saved",
+            .text = "Your changes are safe.",
+            .tone = .success,
+            .duration_ms = 3000,
+        });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        const ui = self.ui orelse return;
-        switch (action) {
-            .saved => ui.toast(.{ .title = "Saved", .body = "Your changes are safe.", .kind = .success, .duration_ms = 3000 }),
-            .delete => ui.toast(.{ .title = "File deleted", .button = .{ .label = "Undo", .action = .undo } }),
-            .undo => ui.toast(.{ .title = "It is back", .duration_ms = 2000 }),
-        }
+    fn delete(self: *App) void {
+        self.window.?.toastWith(self, .{
+            .title = "File deleted",
+            .action = "Undo",
+            .onAction = undo,
+        });
+    }
+
+    fn undo(self: *App) void {
+        self.window.?.toast("It is back");
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Toast", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Toast", .width = 480, .height = 300 });
+    try app.run();
+}

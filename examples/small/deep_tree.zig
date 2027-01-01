@@ -1,27 +1,29 @@
 //! Boxes inside boxes, fifty deep, to see that nesting is cheap and nothing
 //! overflows (`zig build run-deep-tree`).
-const zer0 = @import("zer0");
-
-const depth = 50;
-const colors = [_]u24{ 0x3e63dd, 0x46a758, 0xf5a524, 0xe5484d, 0x8e4ec6 };
-
 const DeepTree = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(DeepTree);
+    const depth = 50;
+    const colors = [_]u24{ 0x3e63dd, 0x46a758, 0xf5a524, 0xe5484d, 0x8e4ec6 };
 
-    pub fn init(_: *zer0.Graph) !DeepTree {
-        return .{};
+    pub fn view(_: *const DeepTree, ui: *UI) UI.Node {
+        // From the inside out.
+        var node = ui.number(.{ .value = depth, .style = s.fg(.white).text(.sm) });
+        for (0..depth) |i| node = ui.col(.{
+            .style = s.grow().p(1).rounded(.sm).bg(.hex(colors[i % colors.len])),
+            .children = &.{node},
+        });
+        return ui.col(.{ .style = s.fill().p(3), .children = &.{node} });
     }
-
-    pub fn view(_: *DeepTree, v: *zer0.View(Action)) !void {
-        const page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(12) });
-        var box = page;
-        for (0..depth) |i| {
-            box = try box.panel(i, .{ .flex_grow = 1, .padding = .all(4), .corner_radius = 4, .background = .val(.rgbHex(colors[i % colors.len], 1)) });
-        }
-        try box.label(.middle, "50", .{ .color = .val(.white), .font_size = 13 });
-    }
-
-    pub fn onAction(_: *DeepTree, _: Action) !void {}
 };
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
-pub const main = zer0.entry(DeepTree, .{ .title = "Deep tree", .app_id = "zer0-deep-tree", .width = 640, .height = 560 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-deep-tree" });
+    defer app.deinit();
+
+    var deepTree: DeepTree = .{};
+    _ = try app.open(&deepTree, .{ .title = "Deep tree", .width = 640, .height = 560 });
+    try app.run();
+}

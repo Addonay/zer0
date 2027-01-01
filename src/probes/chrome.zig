@@ -1,7 +1,7 @@
 //! Smoke test for a transparent, undecorated window. Run on a private Xvfb
 //! display or a headless Wayland compositor.
 const std = @import("std");
-const z = @import("zer0");
+const z = @import("zer0").engine;
 const gpu = @import("gpu");
 const os = z.os;
 const vk = gpu.vulkan;

@@ -1,7 +1,7 @@
 //! Pixel goldens for drawing: turned and tilted shapes, gradients, shadows,
 //! images, canvas paths and custom materials. Run by `zig build test-goldens`.
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const goldens = @import("goldens.zig");
 
 const Rotated = struct {
