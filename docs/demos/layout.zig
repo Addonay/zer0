@@ -1,30 +1,32 @@
 //! A row that shares out its width, and a column inside it.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
-    }
-
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .padding = .all(16), .gap = 12 });
-        try box(&page, .side, 0x3e63dd, .{ .width = .{ .px = 90 } });
-        var middle = try page.column(.middle, .{ .flex_grow = 2, .gap = 12 });
-        try box(&middle, .top, 0x8e4ec6, .{ .height = .{ .px = 48 } });
-        try box(&middle, .rest, 0xd6409f, .{ .flex_grow = 1 });
-        try box(&page, .end, 0xf76b15, .{ .flex_grow = 1 });
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
-
-    fn box(parent: *zer0.View(Action), key: anytype, color: u24, options: zer0.ui.view.ContainerOptions) !void {
-        var o = options;
-        o.background = .val(.rgbHex(color, 1));
-        o.corner_radius = 10;
-        _ = try parent.panel(key, o);
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        const block = s.rounded(.lg);
+        return ui.row(.{
+            .style = s.fill().p(4).gap(3),
+            .children = &.{
+                ui.box(.{ .style = block.wPx(90).bg(.hex(0x3e63dd)) }),
+                ui.col(.{ .style = s.grow().gap(3), .children = &.{
+                    ui.box(.{ .style = block.h(12).bg(.hex(0x8e4ec6)) }),
+                    ui.box(.{ .style = block.grow().bg(.hex(0xd6409f)) }),
+                } }),
+                ui.box(.{ .style = block.wPx(120).bg(.hex(0xf76b15)) }),
+            },
+        });
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Layout", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Layout", .width = 480, .height = 300 });
+    try app.run();
+}

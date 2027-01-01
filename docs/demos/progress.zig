@@ -1,29 +1,48 @@
 //! How far, as a bar and as a ring, and a ring for when nobody knows.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { done: f32 };
+    const UI = z.UI(App);
 
-    done: zer0.Cell(f32),
+    done: f32 = 0.6,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .done = try .create(graph, 0.6) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(6),
+            .children = &.{
+                ui.row(.{ .style = s.gap(5).items(.center), .children = &.{
+                    ui.progressRing(.{ .value = self.done, .size = 56 }),
+                    ui.progressRing(.{ .size = 32 }),
+                    ui.spinner(.{}),
+                } }),
+                ui.progress(.{
+                    .label = "Copied",
+                    .value = self.done,
+                    .style = s.wPx(260),
+                }),
+                ui.slider(.{
+                    .label = "Done",
+                    .value = self.done,
+                    .step = 0.01,
+                    .onChange = setDone,
+                    .style = s.wPx(260),
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const done = try v.read(self.done);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 24, .align_items = .center, .justify_content = .center });
-        var rings = try page.row(.rings, .{ .gap = 20, .align_items = .center });
-        try rings.progressRing(.ring, .{ .value = done, .size = 56 });
-        try rings.progressRing(.busy, .{ .size = 32 });
-        try rings.spinner(.spinner, .{});
-        try page.progress(.bar, .{ .value = .bind(self.done), .width = .{ .px = 260 } });
-        try page.slider(.drag, .{ .accessible_name = "Done", .value = .bind(self.done), .step = 0.01, .width = .{ .px = 260 }, .change = .to(.done) });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.done.set(action.done);
+    fn setDone(self: *App, done: f32) void {
+        self.done = done;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Progress", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Progress", .width = 480, .height = 300 });
+    try app.run();
+}

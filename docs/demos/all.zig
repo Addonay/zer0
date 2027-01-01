@@ -1,6 +1,7 @@
 //! Every demo on the documentation site, by the name its pages use. Each file
 //! is a program of its own: the site shows it as it is and runs it as it is.
 pub const all = .{
+    .{ .name = "accordion", .file = @import("accordion.zig") },
     .{ .name = "adaptive", .file = @import("adaptive.zig") },
     .{ .name = "autocomplete", .file = @import("autocomplete.zig") },
     .{ .name = "avatar", .file = @import("avatar.zig") },
@@ -12,8 +13,10 @@ pub const all = .{
     .{ .name = "calendar", .file = @import("calendar.zig") },
     .{ .name = "canvas", .file = @import("canvas.zig") },
     .{ .name = "card", .file = @import("card.zig") },
+    .{ .name = "chart", .file = @import("chart.zig") },
     .{ .name = "checkbox", .file = @import("checkbox.zig") },
     .{ .name = "color_picker", .file = @import("color_picker.zig") },
+    .{ .name = "commands", .file = @import("commands.zig") },
     .{ .name = "component", .file = @import("component.zig") },
     .{ .name = "confirm", .file = @import("confirm.zig") },
     .{ .name = "context_menu", .file = @import("context_menu.zig") },
@@ -28,6 +31,7 @@ pub const all = .{
     .{ .name = "enter_exit", .file = @import("enter_exit.zig") },
     .{ .name = "form", .file = @import("form.zig") },
     .{ .name = "gradient", .file = @import("gradient.zig") },
+    .{ .name = "graph", .file = @import("graph.zig") },
     .{ .name = "grid", .file = @import("grid.zig") },
     .{ .name = "icon_button", .file = @import("icon_button.zig") },
     .{ .name = "layout", .file = @import("layout.zig") },
@@ -70,24 +74,37 @@ pub const all = .{
     .{ .name = "zero", .file = @import("zero.zig") },
 };
 
+const std = @import("std");
+const z = @import("zer0");
+
 test "every demo draws, and answers the pointer and the keyboard" {
-    const std = @import("std");
-    const zer0 = @import("zer0");
     inline for (all) |demo| {
         errdefer std.debug.print("demo: {s}\n", .{demo.name});
-        var h = try zer0.testing.Harness(demo.file.App).init(std.testing.allocator, std.testing.io, .init(480, 300));
-        defer h.deinit();
-        try h.advance(400);
-        for (0..8) |_| {
-            try h.key(.tab, .{});
-            try h.key(.space, .{});
-            try h.key(.arrow_down, .{});
-            try h.advance(100);
-        }
-        try h.moveTo(.init(240, 150));
-        try h.press(0, .{});
-        try h.moveTo(.init(300, 120));
-        try h.release(0, .{});
-        try h.advance(400);
+        try tryOut(demo.file.App);
     }
+}
+
+fn tryOut(comptime App: type) !void {
+    const t = std.testing;
+    const demo = try t.allocator.create(App);
+    defer t.allocator.destroy(demo);
+    demo.* = .{};
+    var app = z.testing.application(t.allocator, t.io, .{});
+    defer app.deinit();
+    const window = try app.open(demo, .{ .width = 480, .height = 300 });
+
+    const user = z.testing.user(App, window);
+    const pointer = user.harness();
+    try user.wait(400);
+    for (0..8) |_| {
+        try user.press(.tab, .{});
+        try user.press(.space, .{});
+        try user.press(.arrow_down, .{});
+        try user.wait(100);
+    }
+    try pointer.moveTo(.init(240, 150));
+    try pointer.press(0, .{});
+    try pointer.moveTo(.init(300, 120));
+    try pointer.release(0, .{});
+    try user.wait(400);
 }

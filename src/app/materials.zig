@@ -1,4 +1,4 @@
-//! Custom shader materials for `View.material`: the app hands over a fragment
+//! Custom shader materials: the app hands over a fragment
 //! shader written for the UI quad (see `ui_material_foil_frag` in
 //! `renderer/shaders/ui.zig` for the contract), the runtime compiles it for
 //! its device, and nodes that show it draw their box through it with their
@@ -16,18 +16,7 @@ pub const max_uniform_bytes = 16 * 1024;
 /// Ids `UiRuntime.registerMaterial` hands out; `Application` uses the ones below.
 pub const window_ids_start: u16 = 0x4000;
 
-pub const MaterialDesc = struct {
-    /// SPIR-V of the fragment stage, entry point `main`. Uniform block 2
-    /// (set 0, binding 2) is the material's own; texture `i` is at set 1,
-    /// image binding `2i`, sampler binding `2i + 1`. Must stay valid while
-    /// windows may still compile it, so `@embedFile` it.
-    fragment: []align(4) const u8,
-    /// Size of uniform block 2, 0 for none. Nodes pass exactly this many bytes.
-    uniform_size: u32 = 0,
-    /// Textures it samples, at most `max_textures`.
-    texture_count: u8 = 0,
-    label: [:0]const u8 = "zer0_material",
-};
+pub const MaterialDesc = @import("types.zig").MaterialDesc;
 
 pub const Entry = struct {
     shader: gpu.Shader,

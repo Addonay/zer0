@@ -1,50 +1,83 @@
 //! Drag to draw. The canvas hears the pointer in its own coordinates.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { down: zer0.ui.view.PointerInfo, move: zer0.ui.view.PointerInfo, clear };
-    const Dot = struct { at: zer0.Point, starts: bool };
+    const UI = z.UI(App);
+    const Dot = struct { at: z.Point, starts: bool };
 
-    allocator: std.mem.Allocator,
+    gpa: std.mem.Allocator = undefined,
     dots: std.ArrayList(Dot) = .empty,
-    /// Goes up with every change, so that the canvas is painted again.
-    revision: zer0.Cell(u32),
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !App {
-        return .{ .allocator = allocator, .revision = try .create(graph, 0) };
+    pub fn onOpen(self: *App, window: *z.Window) void {
+        self.gpa = window.app.gpa;
     }
 
-    pub fn deinit(self: *App) void {
-        self.dots.deinit(self.allocator);
+    pub fn onClose(self: *App) void {
+        self.dots.deinit(self.gpa);
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(16), .gap = 10 });
-        try page.canvasWith(.paper, .{ .width = .fill, .flex_grow = 1, .corner_radius = 12, .background = .val(.rgbHex(0xfbfaf6, 1)), .ctx = self, .paint_fn = paint, .revision = try v.read(self.revision), .accessible_name = "Paper" });
-        try page.on(.{ .pointer_down = .to(.down), .pointer_move = .to(.move) });
-        try page.button(.clear, .{ .label = "Clear", .variant = .quiet, .align_self = .start, .activate = .clear });
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(4).gap(2.5),
+            .children = &.{
+                ui.canvas(.{
+                    .alt = "Paper",
+                    .style = s.grow().rounded(.xl).bg(.hex(0xfbfaf6)),
+                    .data = self,
+                    .paint = paint,
+                    .pointer = UI.Pointer{
+                        .onDown = UI.attempt(down),
+                        .onMove = UI.attempt(move),
+                    },
+                }),
+                ui.button(.{
+                    .label = "Clear",
+                    .variant = .ghost,
+                    .onClick = clear,
+                    .style = s.place(.start),
+                }),
+            },
+        });
     }
 
-    fn paint(raw: ?*anyopaque, list: *zer0.PaintList) anyerror!void {
-        const self: *App = @ptrCast(@alignCast(raw.?));
-        var line = list.path();
+    fn paint(canvas: *z.Canvas, self: *const App) void {
+        var line = canvas.path();
         for (self.dots.items) |dot| {
-            if (dot.starts) try line.moveTo(dot.at.x, dot.at.y) else try line.lineTo(dot.at.x, dot.at.y);
+            if (dot.starts)
+                line.moveTo(dot.at.x, dot.at.y)
+            else
+                line.lineTo(dot.at.x, dot.at.y);
         }
-        try list.stroke(line.end(), .color(.rgbHex(0x23283a, 1)), .{ .width = 3, .cap = .round, .join = .round });
+        line.stroke(.{ .color = .hex(0x23283a), .width = 3, .cap = .round, .join = .round });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .down => |p| try self.dots.append(self.allocator, .{ .at = .init(p.x, p.y), .starts = true }),
-            .move => |p| if (p.held(0) and self.dots.items.len > 0) {
-                try self.dots.append(self.allocator, .{ .at = .init(p.x, p.y), .starts = false });
-            } else return,
-            .clear => self.dots.clearRetainingCapacity(),
-        }
-        try self.revision.set(try self.revision.get() + 1);
+    fn down(self: *App, pointer: z.PointerInfo) !void {
+        try self.dots.append(self.gpa, .{
+            .at = .init(pointer.x, pointer.y),
+            .starts = true,
+        });
+    }
+
+    fn move(self: *App, pointer: z.PointerInfo) !void {
+        if (!pointer.held(0) or self.dots.items.len == 0) return;
+        try self.dots.append(self.gpa, .{
+            .at = .init(pointer.x, pointer.y),
+            .starts = false,
+        });
+    }
+
+    fn clear(self: *App) void {
+        self.dots.clearRetainingCapacity();
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Drawing", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Drawing", .width = 480, .height = 300 });
+    try app.run();
+}

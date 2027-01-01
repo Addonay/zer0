@@ -1,29 +1,27 @@
 # zer0
 
-zer0 is a native retained UI library for desktop apps, written in Zig 0.17.1.
-You describe the window in a `View` each time the state changes, and zer0
-keeps the parts that did not change. Apps get reactive state (`Cell`, `Memo`),
-a set of built-in widgets (buttons, fields, menus, dialogs, lists, a virtual
-list, and more), animation, forms, settings, undo, background work and a test
-harness that runs an app without a window.
+zer0 is a UI library for desktop apps, written in Zig 0.17.1. An app is a
+struct. Its fields are the state, `view` returns what the window shows, and
+handlers are plain functions.
+
+It comes with themes in `.zon` files, widgets (buttons, fields,
+menus, dialogs, tables, charts and more), animation, forms, settings, undo, work
+in the background, hot reload, and tests that use an app without a window.
+
+The documentation is at [zer0-ui.vercel.app](https://zer0-ui.vercel.app), with
+every widget running beside its code.
 
 ![Afterglow at rest, tilted and resized](docs/afterglow.png)
 
 ## Status
 
-zer0 is pre-release. It has not been through its full desktop test pass (the
-Part E checks in [docs/PLAN.md](docs/PLAN.md) have not run on the combined
-code), and nothing has been released or optimised yet. The API may still change.
-
-What works today:
+zer0 is not at 1.0 yet, and the API may still change.
 
 - **Platform:** Linux only. Wayland and X11, through `zer0.os`. Windows and
   macOS are planned.
 - **Rendering:** Vulkan 1.3. Shaders are written in Zig and compiled to SPIR-V
   by the Zig compiler, with no external shader tools.
-- **Tests:** the library tests, the hot reload suite, the golden image
-  comparisons and the contract checks run from `zig build`. See
-  [Build steps](#build-steps).
+- **Accessibility:** widgets speak to screen readers through AT-SPI.
 
 ## Requirements
 
@@ -34,11 +32,8 @@ What works today:
 
 ## Add zer0 to a project
 
-Add the dependency to your `build.zig.zon`. The URL is the address of this
-repository; `zig fetch` fills in the hash:
-
 ```sh
-zig fetch --save <url-of-this-repository>
+zig fetch --save git+https://github.com/Addonay/zer0.git#v0.12.0
 ```
 
 Then import the `zer0` module in `build.zig`:
@@ -68,84 +63,127 @@ pub fn build(b: *std.Build) void {
 }
 ```
 
-For hot reload, build the app with zer0's `addApp` helper instead. See
-[docs/guide.md](docs/guide.md#hot-reload).
+`main` is your own. For hot reload, add one step, see
+[the page about it](https://zer0-ui.vercel.app/hot-reload).
 
 ## A small app
 
-This is a complete app: a counter with a reset button that is enabled only when
-the count is not zero. Save it as `src/main.zig`.
-
-```zig
-const zer0 = @import("zer0");
-
-const Counter = struct {
-    pub const Action = enum { minus, plus, reset };
-
-    count: zer0.Cell(i64),
-    can_reset: zer0.Memo(bool),
-
-    fn canReset(reads: *zer0.Reads, count: zer0.Cell(i64)) anyerror!bool {
-        return (try reads.get(count)) != 0;
-    }
-
-    pub fn init(graph: *zer0.Graph) !Counter {
-        const count = try zer0.Cell(i64).create(graph, 0);
-        return .{ .count = count, .can_reset = try zer0.Memo(bool).create(graph, count, canReset) };
-    }
-
-    pub fn view(self: *Counter, v: *zer0.View(Action)) !void {
-        var root = try v.column(.root, .{ .gap = 12, .padding = .all(20), .align_items = .center });
-        try root.number(.value, self.count, .{ .font_size = 48 });
-        var row = try root.row(.buttons, .{ .gap = 8 });
-        try row.button(.minus, .{ .label = "-", .activate = .minus });
-        try row.button(.plus, .{ .label = "+", .activate = .plus });
-        try row.button(.reset, .{ .label = "Reset", .variant = .quiet, .enabled = .bind(self.can_reset), .activate = .reset });
-    }
-
-    pub fn onAction(self: *Counter, action: Action) !void {
-        const n = try self.count.get();
-        try self.count.set(switch (action) {
-            .minus => n - 1,
-            .plus => n + 1,
-            .reset => 0,
-        });
-    }
-};
-
-pub const main = zer0.entry(Counter, .{ .title = "Counter", .width = 320, .height = 200 });
-```
-
-- `init` runs once and builds the state. `Cell` holds a value you change with
-  `set`; `Memo` is computed from other cells and updates when they change.
-- `view` runs when the state changes. Each control has a key (`.plus`) that
-  the app and the test harness use to find it.
-- `activate = .plus` sends that action to `onAction` when the button is pressed.
-- `zer0.entry` gives the program's `main`. It accepts `--smoke` (three frames,
-  then exit) and `--trace`.
-
-The documentation is at [zer0-ui.vercel.app](https://zer0-ui.vercel.app): every widget
-running beside its code. `zig build docs` builds the same site and serves it here. `zig build docs-inline` shows the comments in the source as Zig's own
-docs do. See [docs/guide.md](docs/guide.md) for state, layout, styling, animation,
-menus, forms, background work, several windows and hot reload.
-
-## Test an app
-
-`zer0.testing.Harness` runs the app with no window, on a dummy GPU, and with a
-clock that the test moves. Add this to the same file:
+This is a complete app. Save it as `src/main.zig`.
 
 ```zig
 const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
-test "the counter counts and resets" {
-    var h = try zer0.testing.Harness(Counter).init(std.testing.allocator, std.testing.io, .init(320, 200));
-    defer h.deinit();
-    try h.click(.plus);
-    try h.click(.plus);
-    try h.click(.minus);
-    try std.testing.expectEqual(@as(i64, 1), try h.app().count.get());
-    try h.click(.reset);
-    try std.testing.expectEqual(@as(i64, 0), try h.app().count.get());
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .theme = &z.dark });
+    defer app.deinit();
+
+    var counter: Counter = .{};
+    _ = try app.open(&counter, .{ .title = "Counter", .width = 320, .height = 200 });
+    try app.run();
+}
+
+const Counter = struct {
+    const UI = z.UI(Counter);
+
+    count: i32 = 0,
+
+    pub fn view(self: *const Counter, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(4),
+            .children = &.{
+                ui.number(.{ .value = self.count, .style = s.text(.xl5) }),
+                ui.row(.{ .style = s.gap(2), .children = &.{
+                    ui.button(.{ .label = "Add one", .onClick = increment }),
+                    ui.button(.{
+                        .label = "Reset",
+                        .variant = .ghost,
+                        .enabled = self.count != 0,
+                        .onClick = reset,
+                    }),
+                } }),
+            },
+        });
+    }
+
+    fn increment(self: *Counter) void {
+        self.count += 1;
+    }
+
+    fn reset(self: *Counter) void {
+        self.count = 0;
+    }
+};
+```
+
+- State is fields. `view` reads them and returns the window as a tree of nodes.
+- A handler is a function that gets the app. The view runs again after it.
+- Every element takes one struct of options. `.style` chains what differs from
+  the theme: `s.p(4).rounded(.lg).fg(.primary)`.
+- A component is a function that returns a `UI.Node`, in any file you like.
+
+[examples/strata](examples/strata) is a whole app in this style, with a title
+bar of its own, a canvas, and light and dark themes: `zig build run-strata`.
+
+### Themes
+
+A theme is a `.zon` file. It holds the colors, scales and defaults, how each
+widget looks, and how your own components look:
+
+```zig
+// themes/base.zon
+.{
+    .name = "Studio",
+    .spacing = 4,
+    .radius = .{ .sm = 4, .md = 8, .lg = 12, .xl = 16 },
+    .typography = .{ .sm = 13, .base = 15, .lg = 18, .xl = 22 },
+    .defaults = .{ .font = .sans, .font_size = .sm, .foreground = .text },
+    .components = .{
+        .button = .{
+            .radius = .md,
+            .active = .{ .scale = 0.97 },
+            .focus = .{ .ring = .{ .width = 2, .color = .primary, .offset = 2 } },
+            .variants = .{ .destructive = .{ .background = .danger } },
+            .sizes = .{ .sm = .{ .height = 28, .padding = .{ .x = 10 } } },
+        },
+        .input = .{ .caret = .{ .color = .primary, .width = 2 } },
+    },
+    .custom = .{
+        .track_card = .{
+            .background = .surface,
+            .padding = .{ .all = 12 },
+            .playing = .{ .background = .primary },
+        },
+    },
+}
+```
+
+```zig
+const base = z.Theme.of(Custom, @import("themes/base.zon"));
+const dark = base.with(@import("themes/dark.zon")); // only what differs
+```
+
+See [docs/pages/themes.md](docs/pages/themes.md).
+
+## Test an app
+
+`z.testing` opens windows on no screen, with a clock that the test moves. Give
+what the test needs a key in the view (`.key = .more`), and use it as a person
+would:
+
+```zig
+test "the counter counts" {
+    const t = std.testing;
+    var app = z.testing.application(t.allocator, t.io, .{});
+    defer app.deinit();
+
+    var counter: Counter = .{};
+    const window = try app.open(&counter, .{ .width = 320, .height = 200 });
+    const user = z.testing.user(Counter, window);
+
+    try user.click(.more);
+    try t.expectEqual(1, counter.count);
 }
 ```
 
@@ -163,42 +201,17 @@ const tests = b.addTest(.{
 b.step("test", "Run the app tests").dependOn(&b.addRunArtifact(tests).step);
 ```
 
-The harness finds targets by the keys the view uses, so `.plus` is the button
-built with `.plus`.
-
 ## What is in the library
 
-| Area | Where | What it is for |
-|---|---|---|
-| Running an app | `zer0.entry`, `zer0.run`, `zer0.runWith`, `zer0.Application` | The program's entry point, one window, or several windows |
-| Describing the UI | `zer0.View(Action)` | Containers, controls, text, images, canvases, virtual lists, scopes |
-| Widgets | `View` methods such as `menu`, `select`, `dialog`, `table`, `tree` | Composed widgets with keyboard and accessibility behaviour built in |
-| State | `zer0.Cell`, `zer0.Memo`, `zer0.Tx`, `zer0.Graph` | Reactive values; several changes applied as one update |
-| Background work | `zer0.Ui(Action)`: `run`, `spawn`, `after`, `every`, `toast`, `showFileDialog` | Work on other threads that reports back as an action |
-| Forms | `zer0.Form` | Fields with rules, touched and dirty flags, and a submit gate |
-| Settings | `zer0.Settings` | Preferences saved in the XDG config directory |
-| Undo | `zer0.History` | Undo and redo for app state, with Ctrl+Z and Ctrl+Shift+Z |
-| Testing | `zer0.testing.Harness` | Clicks, keys, typing, time and rendered captures without a window |
-| Window system | `zer0.os` | Windows, input, clipboard, displays, file dialogs and notifications |
-
-`zer0.os` is the window-system layer. It is what the runtime uses on Linux, and
-an app can use it directly (for a custom render loop, for example):
-
-```zig
-const os = zer0.os;
-
-// gpa is a std.mem.Allocator.
-const plat = try os.Platform.init(.{ .allocator = gpa, .app_id = "my-app" });
-defer plat.deinit();
-const win = try plat.createWindow(.{ .title = "Probe", .size = .{ .width = 640, .height = 480 } });
-defer win.destroy();
-plat.pump(0);
-while (plat.next()) |event| switch (event.data) {
-    else => {},
-};
-```
-
-Backends and their contract are in [src/os/BACKENDS.md](src/os/BACKENDS.md).
+| Name | What it is for |
+|---|---|
+| `z.Application`, `z.Window` | Windows, timers, work in the background, the clipboard, file dialogs, notifications |
+| `z.UI(App)` | The widgets. Each takes one struct of options and returns a `UI.Node` |
+| `z.style` | How something looks and how big it is, chained |
+| `z.Theme`, `z.light`, `z.dark` | Colours, scales, and the looks of widgets and of your own components |
+| `z.TextBuffer`, `z.Form`, `z.History`, `z.Settings` | Text for a field, a form with its problems, undo, preferences in a file |
+| `z.Canvas` | Drawing by hand |
+| `z.testing` | Using an app in a test |
 
 `zer0` exports one module, from [src/root.zig](src/root.zig). Its text, layout,
 image, GPU and windowing dependencies are implementation details and are not
@@ -211,40 +224,33 @@ so that both share one copy and their types match.
 
 ## Examples
 
-Each example is one file in [examples/](examples/). Most are listed in the
-examples table in [build.zig](build.zig) and run with `zig build run-<name>`.
-Add `-- --smoke` to draw a few frames and exit, or `-- --trace` to print runtime
-statistics.
+They are in [examples/](examples/) and run with `zig build run-<name>`.
+`zig build dev-<name>` runs one with hot reload.
 
 | Example | Run | What it shows |
 |---|---|---|
-| afterglow | `zig build run` | The first demo: a card with parallax layers and a zoom toggle |
-| counter | `zig build run-counter` | The retained basics: state, buttons, a memo, an HMR-ready build |
-| controls | `zig build run-controls` | The controls kit, theme switching, layout options, canvas and scrolling |
-| interact | `zig build run-interact` | Scroll and drag gestures with rollback on Escape |
-| quick-open | `zig build run-quick-open` | A searchable list: an editable field, a virtual list of 5,000 rows, scoped rebuilds, a foreground overlay |
+| afterglow | `zig build run` | A card with layers that follow the pointer, drawn by shaders |
+| strata | `zig build run-strata` | A whole app: a title bar of its own, a canvas, themes |
+| counter | `zig build run-counter` | State, buttons and keys |
+| controls | `zig build run-controls` | Controls, colours and a long list in tabs, light or dark |
+| interact | `zig build run-interact` | Lists in lists, and dragging that Escape takes back |
+| quick-open | `zig build run-quick-open` | A box that finds files as you type, and a command palette |
 | widgets | `zig build run-widgets` | Every built-in widget on one page |
 | gallery | `zig build run-gallery` | A searchable gallery of 7,300 pictures, with a virtual list and a side sheet |
 | windows | `zig build run-windows` | Several windows that belong to one application |
 | desktop | `zig build run-desktop` | File dialogs, opening files and links, notifications, keeping the session awake |
-| editor | `zig build run-editor` | A small monospaced scratchpad |
+| editor | `zig build run-editor` | A notebook of one file, with line numbers and undo |
 | node-editor | `zig build run-node-editor` | A node-graph editor |
 | titlebar | `zig build run-titlebar` | A window that draws its own title bar |
-| document | `zig build run-document` | A text editor: 10,000 generated lines, find, outline, open and save (`--lines=`, `--file=`) |
-| drawing | `zig build run-drawing` | Vector drawing and image decoding (pass an image path as the first argument) |
-| motion-lab | `zig build run-motion-lab` | Every motion option of `View` and every animation call of `Ui` |
+| document | `zig build run-document` | A text editor: 10,000 generated lines, find, outline, open and save |
+| drawing | `zig build run-drawing` | Paths, text and pictures on a canvas |
+| motion-lab | `zig build run-motion-lab` | Everything that can move: entrances, springs, drags, timelines |
 | animations | `zig build run-animations` | Animations with a custom fragment shader (SPIR-V) |
 | transitions | `zig build run-transitions` | Transitions with a custom fragment shader (SPIR-V) |
 | liquid-glass | `zig build run-liquid-glass` | A glass-style showcase with two custom shader passes |
 
 Build all of them without running: `zig build examples`. The binaries go to
 `zig-out/bin/`.
-
-Five examples (afterglow, counter, controls, interact and quick-open) have
-their own steps in `build.zig`, not the table, but the commands are the same.
-`zig build dev-counter` and `zig build dev-controls` run counter and controls
-with live hot reload. `zig build run-motion-probe`, `zig build os-probe`,
-`zig build dbus-probe` and `zig build a11y-probe` run window-system probes.
 
 ### Small examples
 
@@ -273,24 +279,23 @@ after `zig build examples`.
 |---|---|
 | `zig build check` | Compiles the library, its tests and the examples, without running them |
 | `zig build test-lib` | Runs the library tests |
-| `zig build test` | Runs the library tests and the image (Wuffs) tests |
+| `zig build test` | Runs the library and hot reload tests |
 | `zig build test-hmr` | Runs the live `.so` hot reload suite |
 | `zig build test-goldens` | Compares rendered frames with the PNG goldens (needs a Vulkan driver, for example lavapipe) |
 | `zig build test-contracts` | Runs the specification's reference-model checks |
+| `zig build docs-site` | Builds the documentation site into `zig-out/docs` |
 | `zig build examples` | Builds and installs every example |
 
 Other steps are listed by `zig build --help`, among them `test-platform`,
 `test-vulkan` and `bench`.
 
-For a Mesa software driver with `Xvfb`, see the software-driver notes in
-[docs/PLAN.md](docs/PLAN.md) (Part G, how to work in this repo).
+The scripts in [scripts/](scripts/) use the examples on a screen of their own,
+with Mesa's software driver. CI runs them.
 
 ## Documentation
 
-- [docs/guide.md](docs/guide.md): the guide, from a first app to hot reload.
-- [src/os/BACKENDS.md](src/os/BACKENDS.md): the contract every window-system backend follows.
-- [docs/PLAN.md](docs/PLAN.md): the working plan, what is done, what is open, and how to merge the work in progress.
-- [docs/spec-audit.md](docs/spec-audit.md): the specification audit.
+- [zer0-ui.vercel.app](https://zer0-ui.vercel.app), written in [docs/pages](docs/pages). `zig build docs` serves it here.
+- [src/os/BACKENDS.md](src/os/BACKENDS.md): what a window-system backend has to do.
 
 ## Licence and credits
 

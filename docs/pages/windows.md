@@ -1,114 +1,109 @@
-title: Windows and hooks
-summary: More than one window, and what the desktop tells an app.
+title: Windows
+summary: Opening them, drawing your own title bar, and what the desktop tells an app.
 ---
-`zer0.Application` runs more than one window in one process. Each window is an
-app of its own, with its own state. What they share goes in the init context.
+`app.open` shows a struct in a window. Call it once for each: every window has a struct of its own, and they share what you let them point to.
 
 ```zig
-const std = @import("std");
-const zer0 = @import("zer0");
-
-const Shared = struct {
-    application: *zer0.Application,
-    opened: usize = 0,
-};
-
 const Main = struct {
-    pub const Action = enum { open, quit };
+    const UI = z.UI(Main);
 
-    shared: *Shared,
-    window: ?*zer0.AppWindow = null,
+    window: ?*z.Window = null,
+    letter: Letter = .{},
 
-    pub fn initWith(_: std.mem.Allocator, _: *zer0.Graph, shared: *Shared) !Main {
-        return .{ .shared = shared };
-    }
-    pub fn onWindowOpen(self: *Main, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Main, window: *z.Window) void {
         self.window = window;
     }
-    pub fn view(_: *Main, v: *zer0.View(Action)) !void {
-        var root = try v.column(.root, .{ .padding = .all(24), .gap = 14 });
-        try root.button(.open, .{ .label = "New document", .activate = .open });
-        try root.button(.quit, .{ .label = "Quit", .variant = .quiet, .activate = .quit });
+
+    pub fn view(_: *const Main, ui: *UI) UI.Node {
+        return ui.button(.{ .label = "Write", .onClick = UI.attempt(write) });
     }
-    pub fn onAction(self: *Main, action: Action) !void {
-        switch (action) {
-            .open => {
-                self.shared.opened += 1;
-                _ = try self.shared.application.open(Document, self.shared.opened, .{
-                    .title = "Document",
-                    .width = 360,
-                    .height = 220,
-                    .parent = if (self.window) |w| w.window.id else .none,
-                });
-            },
-            .quit => self.shared.application.quit(),
-        }
+
+    fn write(self: *Main) !void {
+        _ = try self.window.?.app.open(&self.letter, .{ .title = "Letter", .width = 480 });
     }
 };
+```
 
-const Document = struct {
-    pub const Action = enum { change, save };
+The struct has to stay where it is until its window is closed. `app.run()` returns when the last one is, or after `app.quit()`.
 
-    number: usize,
-    changes: zer0.Cell(i64),
-    window: ?*zer0.AppWindow = null,
+{{options application.zig:WindowOptions}}
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, number: usize) !Document {
-        return .{ .number = number, .changes = try .create(graph, 0) };
-    }
-    pub fn onWindowOpen(self: *Document, window: *zer0.AppWindow) !void {
-        self.window = window;
-    }
-    pub fn view(_: *Document, v: *zer0.View(Action)) !void {
-        var root = try v.column(.root, .{ .padding = .all(24), .gap = 14 });
-        try root.button(.change, .{ .label = "Change", .activate = .change });
-        try root.button(.save, .{ .label = "Save", .variant = .primary, .activate = .save });
-    }
-    pub fn onAction(self: *Document, action: Action) !void {
-        try self.changes.set(switch (action) {
-            .change => try self.changes.get() + 1,
-            .save => 0,
-        });
-    }
-    /// Return false to keep the window open.
-    pub fn onCloseRequested(self: *Document) !bool {
-        return try self.changes.get() == 0;
-    }
-};
+## Hooks
 
-pub fn main(init: std.process.Init) !void {
-    const application = try zer0.Application.init(init.gpa, init.io, .{ .app_id = "my-app" });
-    defer application.deinit();
-    var shared: Shared = .{ .application = application };
-    _ = try application.open(Main, &shared, .{ .title = "Documents", .width = 420, .height = 260 });
-    try application.run();
+A struct can have these functions. All of them are optional.
+
+| Function | Called |
+|---|---|
+| `onOpen(self, window: *z.Window) void` | once, before the first view |
+| `onClose(self) void` | when the window is gone |
+| `onCloseRequested(self) bool` | when someone wants to close it; `false` keeps it open |
+| `onKey(self, key: z.KeyEvent) bool` | for every key, before the control with the focus; `true` keeps it from that |
+| `onDrop(self, drop: z.DropEvent) void` | when files or text are dropped on the window |
+| `onAppearance(self, appearance: z.Appearance) void` | when the desktop changes to dark, or asks for less motion |
+| `onEvent(self, event: z.WindowEvent) void` | for everything else the window system says |
+| `onError(self, err: anyerror) void` | when something wrapped in `UI.attempt`, or one of these, failed |
+
+Each of them can also return an error, such as `!void` or `!bool`, which then goes to `onError`.
+
+## A title bar of your own
+
+With `.titlebar = .custom` the whole window is yours. `ui.titleBar` is a row to move the window by, and `ui.windowControls` are the buttons to minimise, maximise and close it, where and how the desktop has them.
+
+```zig
+ui.titleBar(.{
+    .style = s.h(11).px(3).gap(2).items(.center).bg(.surface),
+    .children = &.{
+        ui.text(.{ .value = "Studio", .style = s.font(.semibold) }),
+        ui.spacer(),
+        ui.search(.{ .value = self.query.text(), .onChange = find }),
+        ui.windowControls(.{}),
+    },
+})
+```
+
+A double click on the bar maximises the window and a right click opens its menu, as on any other. Any other box can be a place to hold the window by, with `.moves_window = true`. When the desktop insists on a bar of its own, `windowControls` shows nothing.
+
+{{options WindowControlsOptions}}
+
+## The window
+
+What is not in the tree is asked of the window: messages, the focus, scrolling to somewhere, dialogs for files. Things are named by their [key](state#keys).
+
+{{methods services.zig:Services}}
+{{methods application.zig:Window}}
+
+## Files
+
+`askForFile` shows the dialog of the desktop, to open or to save:
+
+```zig
+fn chooseFile(self: *App) void {
+    self.window.?.askForFile(self, .{
+        .title = "Open a note",
+        .filters = &.{.{ .name = "Notes", .globs = &.{ "*.txt", "*.md" } }},
+    }, chosen);
+}
+
+fn chosen(self: *App, result: z.FileResult) void {
+    if (result.status != .accepted) return;
+    for (result.paths) |path| self.load(path);
 }
 ```
 
-- `Application.open(App, init_ctx, options)` returns the new `*AppWindow`. The
-  app's `initWith(allocator, graph, init_ctx)` is called for it.
-- `parent` makes a window belong to another one (for dialogs and tool windows).
-- `onWindowOpen` gets the window, so the app can set its title or close it.
-- `onCloseRequested` returns `false` to refuse the close. `examples/windows.zig`
-  uses this for a document with unsaved changes.
-- `application.quit()` ends the run. `AppWindow.close()` closes one window.
+{{options FileDialogOptions}}
 
-## App hooks
+## Dark and light
 
-These optional declarations on the app struct receive events from the window
-system. Declare only the ones you use.
+The desktop says what the user prefers, and `onAppearance` tells when that changes:
 
-| Declaration | Called with |
-|---|---|
-| `onStart(self, handle: zer0.Ui(Action))` | once, with the handle |
-| `onOsEvent(self, event: zer0.os.Event) !void` | window-system events the runtime does not use (desktop answers, for example) |
-| `onKeyEvent(self, ev: zer0.KeyEvent) !bool` | a key press; return `true` if it was handled |
-| `onWindowOpen(self, window: *zer0.AppWindow) !void` | the window exists |
-| `onCloseRequested(self) !bool` | a close was asked for; `false` refuses it |
-| `onDragEvent`, `onDropEvent`, `onGestureEvent`, `onTouchEvent`, `onPenEvent`, `onMiddleClick`, `onAuxButton` | pointer, touch, pen and drop input (signatures in `src/app/application.zig`) |
-| `onSystemThemeChanged`, `onAppearanceChanged`, `onViewportChanged` | the desktop's theme, appearance or the window's size changed |
-| `onBeforeView`, `onBeforeDestroy`, `onDeviceReset`, `onClipboardChanged` | before a view build, before the window goes, after a GPU reset, clipboard changes |
-| `pub const smooth_wheel = true` | smooth wheel scrolling for the app's scroll areas (`src/app/input_host.zig`) |
+```zig
+pub fn onAppearance(self: *App, appearance: z.Appearance) void {
+    self.window.?.app.setTheme(if (appearance.theme == .dark) &z.dark else &z.light);
+}
+```
 
-Examples: `examples/controls.zig` (`onKeyEvent`), `examples/desktop.zig`
-(`onOsEvent`).
+Before the first window, ask `app.appearance()`.
+
+## The application
+
+{{methods application.zig:Application}}

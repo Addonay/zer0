@@ -1097,12 +1097,12 @@ pub const ShapedLabel = struct {
                 if (g.glyph_id == 0) continue;
                 var seen = false;
                 for (out.items) |id| {
-                    if (id == g.font_id) {
+                    if (id == g.style.font_id) {
                         seen = true;
                         break;
                     }
                 }
-                if (!seen) try out.append(allocator, g.font_id);
+                if (!seen) try out.append(allocator, g.style.font_id);
             }
         }
     }

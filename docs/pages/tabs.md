@@ -3,8 +3,7 @@ summary: One of several panels at a time.
 ---
 {{demo tabs 240}}
 
-
-Fill the view that `tabBar` returns with the panel of the chosen tab.
+`content` is what the chosen tab shows. Only that one is made.
 
 ## Keyboard
 
@@ -12,4 +11,4 @@ It is one tab stop. Left and Right move between tabs and show them, unless `foll
 
 ## Options
 
-{{options TabBarOptions}}
+{{options TabsOptions}}

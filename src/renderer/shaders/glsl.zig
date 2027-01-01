@@ -5,7 +5,7 @@
 //! OpenGL keeps a picture's first row at the bottom. Passes that draw into a
 //! texture are flipped (`frame.w` is 1), so a texture's first row is the top
 //! one, as everywhere else in the renderer; the page's canvas is not.
-//! Custom materials (`View.material`) have no GLSL version.
+//! Custom materials have no GLSL version.
 const std = @import("std");
 const gpu = @import("gpu");
 const shaders = @import("../shaders.zig");

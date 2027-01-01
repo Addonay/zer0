@@ -1,39 +1,52 @@
 //! A burst of dots when the button is pressed.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { celebrate };
+    const UI = z.UI(App);
+    pub const Key = enum { confetti };
 
-    ui: ?zer0.Ui(Action) = null,
+    window: ?*z.Window = null,
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn onOpen(self: *App, window: *z.Window) void {
+        self.window = window;
     }
 
-    pub fn onStart(self: *App, handle: zer0.Ui(Action)) !void {
-        self.ui = handle;
-    }
-
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.overlay(.page, .{ .width = .fill, .height = .fill });
-        try page.particles(.confetti, .{
-            .rate = 0,
-            .max = 256,
-            .lifetime_ms = .{ 700, 1600 },
-            .speed = .{ 120, 420 },
-            .angle_deg = .{ 200, 340 },
-            .gravity = 520,
-            .size = .{ 8, 2 },
-            .color_start = .rgbHex(0xffb224, 1),
-            .color_end = .rgbHex(0xe5484d, 0),
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.stack(.{
+            .style = s.fill(),
+            .children = &.{
+                ui.particles(.{
+                    .key = .confetti,
+                    .style = s.fill(),
+                    .rate = 0,
+                    .max = 256,
+                    .lifetime_ms = .{ 700, 1600 },
+                    .speed = .{ 120, 420 },
+                    .angle = .{ 200, 340 },
+                    .gravity = 520,
+                    .size = .{ 8, 2 },
+                    .from = .hex(0xffb224),
+                    .to = z.ThemeColor.hex(0xe5484d).alpha(0),
+                }),
+                ui.col(.{ .style = s.fill().center(), .children = &.{
+                    ui.button(.{ .label = "Celebrate", .onClick = celebrate }),
+                } }),
+            },
         });
-        var middle = try page.column(.middle, .{ .width = .fill, .height = .fill, .align_items = .center, .justify_content = .center });
-        try middle.button(.celebrate, .{ .label = "Celebrate", .activate = .celebrate });
     }
 
-    pub fn onAction(self: *App, _: Action) !void {
-        if (self.ui) |ui| ui.burst(.confetti, 90);
+    fn celebrate(self: *App) void {
+        self.window.?.burst(.confetti, 90);
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Particles", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Particles", .width = 480, .height = 300 });
+    try app.run();
+}

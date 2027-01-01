@@ -4,7 +4,7 @@
 //! `gpu.Device.readImage`, zero validation panics, and real `vk.WindowSwapchain`
 //! compatibility (`depth_format = .depth`).
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const gpu = @import("gpu");
 const scene = zer0.scene;
 const renderer_mod = zer0.renderer;
@@ -1412,8 +1412,7 @@ fn runMilestoneH(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
     renderer.materials = .{ .ctx = &fctx, .resolve_fn = FoilCtx.resolve };
     defer renderer.materials = null;
 
-    // 1. Compare MotionEngine critically damped spring against legacy src/surface/spring.zig control.
-    var ctrl = zer0.surface.Spring{ .target = 1.0 };
+    // 1. A critically damped spring follows the exact solution.
     var me = motion.engine.MotionEngine.init(allocator);
     defer me.deinit();
     const tid = try me.startSpring(
@@ -1424,18 +1423,18 @@ fn runMilestoneH(allocator: std.mem.Allocator, dev: *gpu.Device, renderer: *rend
         .transition,
     );
     var max_err: f64 = 0;
-    for (0..90) |_| {
-        _ = ctrl.advance(1.0 / 60.0);
+    for (1..91) |i| {
         _ = try me.tick(1.0 / 60.0);
-        const mv = me.valueOf(tid) orelse ctrl.value;
-        max_err = @max(max_err, @abs(ctrl.value - mv));
+        const at = 15.0 * @as(f64, @floatFromInt(i)) / 60.0;
+        const exact = 1.0 - (1.0 + at) * @exp(-at);
+        max_err = @max(max_err, @abs(exact - (me.valueOf(tid) orelse exact)));
     }
     if (max_err > 0.02) {
-        std.debug.print("FAIL [H_spring_parity]: max_err={d:.5}\n", .{max_err});
+        std.debug.print("FAIL [H_spring]: max_err={d:.5}\n", .{max_err});
         return error.TestUnexpectedResult;
     }
 
-    // 2. Render Afterglow card twice with pointer at top-left (0.2,0.2) vs bottom-right (0.8,0.8).
+    // 2. Render a foil card twice with pointer at top-left (0.2,0.2) vs bottom-right (0.8,0.8).
     const sig_d: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
     var target = try renderer_mod.gpu_renderer.OffscreenTarget.init(dev, 320, 360, sig_d);
     defer target.deinit();

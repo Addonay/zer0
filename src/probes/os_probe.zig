@@ -35,7 +35,7 @@
 //!   --press-actions                  left press: startMove, right: startResize,
 //!                                    middle: showWindowMenu, requestAttention, activate
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const gpu = @import("gpu");
 const os = zer0.os;
 

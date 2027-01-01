@@ -1,0 +1,14 @@
+.{
+    .name = "Liquid glass",
+    .appearance = .dark,
+    .colors = .{
+        .background = 0x060709,
+        .surface = 0x24262b,
+        .border = 0x4a4d55,
+        .primary = 0xf3fd2a,
+        .secondary = 0xfdf1c5,
+        .text = 0xf6f7fa,
+        .muted = 0xaeb3bd,
+    },
+    .typography = .{ .xs = 11, .sm = 12 },
+}

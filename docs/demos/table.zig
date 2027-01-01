@@ -1,55 +1,64 @@
 //! Only the rows in sight are built. Click a heading to sort, drag its edge to
 //! resize.
 const std = @import("std");
-const zer0 = @import("zer0");
-
-const Column = zer0.ui.widgets.Column;
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { sort: usize, row: usize };
-
-    const columns = [_]Column{
-        .{ .title = "Order", .sortable = true },
-        .{ .title = "Status", .width = .{ .px = 110 } },
-        .{ .title = "Total", .width = .{ .px = 90 }, .alignment = .end },
-    };
+    const UI = z.UI(App);
     const count = 10_000;
 
-    descending: zer0.Cell(bool),
-    row: zer0.Cell(?usize),
+    descending: bool = false,
+    row: ?usize = null,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .descending = try .create(graph, false), .row = try .create(graph, null) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const descending = try v.read(self.descending);
-        _ = try v.read(self.row);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill });
-        try page.table(.orders, .{
-            .columns = &columns,
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.table(.{
+            .label = "Orders",
+            .columns = &.{
+                .{ .title = "Order", .sortable = true },
+                .{ .title = "Status", .width = .{ .px = 110 } },
+                .{ .title = "Total", .width = .{ .px = 90 }, .alignment = .end },
+            },
             .count = count,
-            .sort = .{ .column = 0, .descending = descending },
-            .sort_change = .to(.sort),
-            .accessible_name = "Orders",
-        }, self, buildRow);
+            .cell = cell,
+            .row = tableRow,
+            .sort = .{ .column = 0, .descending = self.descending },
+            .onSort = sort,
+            .style = s.fill(),
+        });
     }
 
-    fn buildRow(self: *App, v: *zer0.View(Action), i: usize) anyerror!void {
-        const n = if (try self.descending.get()) count - i else i + 1;
-        var row = try v.tableRow(i, .{ .columns = &columns, .striped = true, .index = i, .selected = try self.row.get() == i, .activate = .{ .row = i } });
-        var buf: [24]u8 = undefined;
-        try row.text(try std.fmt.bufPrint(&buf, "#{d}", .{n}));
-        try row.text(if (n % 3 == 0) "Shipped" else if (n % 3 == 1) "Paid" else "New");
-        try row.text(try std.fmt.bufPrint(&buf, "${d}.00", .{n * 37 % 400 + 5}));
+    fn cell(self: *const App, ui: *UI, row: usize, column: usize) UI.Node {
+        const n = if (self.descending) count - row else row + 1;
+        return ui.text(.{ .value = switch (column) {
+            0 => ui.fmt("#{d}", .{n}),
+            1 => ([_][]const u8{ "Shipped", "Paid", "New" })[n % 3],
+            else => ui.fmt("${d}.00", .{n * 37 % 400 + 5}),
+        } });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .sort => try self.descending.set(!try self.descending.get()),
-            .row => |i| try self.row.set(i),
-        }
+    fn tableRow(self: *const App, ui: *UI, row: usize) UI.Node {
+        return ui.tableRow(.{
+            .striped = true,
+            .selected = self.row == row,
+            .onClick = ui.bind(choose, row),
+        });
+    }
+
+    fn sort(self: *App, _: usize) void {
+        self.descending = !self.descending;
+    }
+
+    fn choose(self: *App, row: usize) void {
+        self.row = row;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Table", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Table", .width = 480, .height = 300 });
+    try app.run();
+}

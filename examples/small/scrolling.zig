@@ -1,32 +1,45 @@
 //! Scrolling both ways (`zig build run-scrolling`): a tall page with a wide
 //! strip inside it. The wheel scrolls the page, Shift and the wheel (or a
 //! touchpad) the strip.
-const std = @import("std");
-const zer0 = @import("zer0");
-
 const Scrolling = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(Scrolling);
 
-    pub fn init(_: *zer0.Graph) !Scrolling {
-        return .{};
+    pub fn view(_: *const Scrolling, ui: *UI) UI.Node {
+        var page = ui.beginScroll(.{ .style = s.fill().p(5).gap(3) });
+        page.append(ui.text(.{
+            .value = "Scroll down, and the strip sideways",
+            .heading = 1,
+            .style = s.text(.lg).font(.semibold),
+        }));
+        var strip = ui.beginScroll(.{
+            .style = s.h(35).gap(2.5).rigid(),
+            .scrolling = .{ .direction = .horizontal },
+        });
+        for (0..24) |i| strip.append(block(ui, i, s.wPx(120).hPx(110)));
+        page.append(strip.end());
+        for (24..60) |i| page.append(block(ui, i, s.wFull().h(18)));
+        return page.end();
     }
 
-    pub fn view(_: *Scrolling, v: *zer0.View(Action)) !void {
-        var page = try v.scroll(.page, .{ .width = .fill, .height = .fill, .padding = .all(20), .gap = 12 });
-        try page.heading(.title, "Scroll down, and the strip sideways", .{ .font_size = 18, .weight = 600 });
-        var strip = try page.scrollWith(.strip, .{ .height = .{ .px = 140 }, .gap = 10, .flex_shrink = 0 }, .horizontal);
-        for (0..24) |i| try block(&strip, i, .{ .px = 120 }, .{ .px = 110 });
-        for (24..60) |i| try block(&page, i, .fill, .{ .px = 72 });
+    fn block(ui: *UI, index: usize, size: z.Style) UI.Node {
+        const hue = @as(f32, @floatFromInt(index % 24)) / 24;
+        return ui.col(.{
+            .style = size.rigid().center().rounded(.md).bg(.hsv(hue, 0.5, 0.75)),
+            .children = &.{
+                ui.number(.{ .value = index + 1, .style = s.fg(.black).font(.semibold) }),
+            },
+        });
     }
-
-    fn block(parent: *zer0.View(Action), i: usize, width: zer0.ui.props.Length, height: zer0.ui.props.Length) !void {
-        const hue = @as(f32, @floatFromInt(i % 24)) / 24;
-        var box = try parent.panel(i, .{ .width = width, .height = height, .flex_shrink = 0, .corner_radius = 8, .align_items = .center, .justify_content = .center, .background = .val(zer0.core.color.fromHsv(.{ .h = hue, .s = 0.5, .v = 0.75 }, 1)) });
-        var buf: [16]u8 = undefined;
-        try box.label(.number, try std.fmt.bufPrint(&buf, "{d}", .{i + 1}), .{ .color = .val(.black), .weight = 600 });
-    }
-
-    pub fn onAction(_: *Scrolling, _: Action) !void {}
 };
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
-pub const main = zer0.entry(Scrolling, .{ .title = "Scrolling", .app_id = "zer0-scrolling", .width = 560, .height = 560 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-scrolling" });
+    defer app.deinit();
+
+    var scrolling: Scrolling = .{};
+    _ = try app.open(&scrolling, .{ .title = "Scrolling", .width = 560, .height = 560 });
+    try app.run();
+}

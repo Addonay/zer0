@@ -1,0 +1,150 @@
+//! What a `Window` needs of the two things around it, behind tables of
+//! functions: the `Screen` its tree is on, and the `Frame` the desktop draws
+//! around that. A window in a test, in a web page or in a library that is
+//! loaded again while it runs then needs no engine of its own.
+//!
+//! Errors have other numbers in such a library, so none go through here.
+const std = @import("std");
+const core = @import("../core/root.zig");
+const ui = @import("../ui/root.zig");
+const os = @import("../os/types.zig");
+
+const ThemeId = ui.ids.ThemeId;
+const TokenDef = ui.style_tokens.TokenDef;
+
+pub const Screen = struct {
+    ctx: *anyopaque,
+    calls: *const Calls,
+
+    pub const Calls = struct {
+        define_tokens: *const fn (*anyopaque, []const TokenDef) bool,
+        publish_theme: *const fn (*anyopaque, dark: bool, []const TokenDef) ?ThemeId,
+        replace_theme: *const fn (*anyopaque, ThemeId, dark: bool, []const TokenDef) bool,
+        load_font: *const fn (*anyopaque, []const u8, family: []const u8, mono: bool) bool,
+        now: *const fn (*anyopaque) i64,
+        each_used: *const fn (*anyopaque, *anyopaque, Visit) void,
+    };
+
+    pub const Visit = *const fn (*anyopaque, *anyopaque) void;
+
+    /// That of a `UiRuntime`, whatever app is in it.
+    pub fn of(runtime: anytype) Screen {
+        const Runtime = @typeInfo(@TypeOf(runtime)).pointer.child;
+        return .{ .ctx = runtime, .calls = &OfRuntime(Runtime).calls };
+    }
+
+    /// The colours and sizes of the window's theme.
+    pub fn defineTokens(self: Screen, tokens: []const TokenDef) !void {
+        if (!self.calls.define_tokens(self.ctx, tokens)) return error.ThemeFailed;
+    }
+
+    /// Another theme, for a part of the window.
+    pub fn publishTheme(self: Screen, dark: bool, tokens: []const TokenDef) !ThemeId {
+        return self.calls.publish_theme(self.ctx, dark, tokens) orelse error.ThemeFailed;
+    }
+
+    pub fn replaceTheme(self: Screen, id: ThemeId, dark: bool, tokens: []const TokenDef) !void {
+        if (!self.calls.replace_theme(self.ctx, id, dark, tokens)) return error.ThemeFailed;
+    }
+
+    /// `bytes` must stay.
+    pub fn loadFont(self: Screen, bytes: []const u8, family: []const u8, mono: bool) !void {
+        if (!self.calls.load_font(self.ctx, bytes, family, mono)) return error.NotAFont;
+    }
+
+    /// Nanoseconds on the clock its motion goes by.
+    pub fn now(self: Screen) i64 {
+        return self.calls.now(self.ctx);
+    }
+
+    /// Tell `visit` of everything of the view that is still in use.
+    pub fn eachUsed(self: Screen, visitor: *anyopaque, visit: Visit) void {
+        self.calls.each_used(self.ctx, visitor, visit);
+    }
+};
+
+fn OfRuntime(comptime Runtime: type) type {
+    return struct {
+        const calls: Screen.Calls = .{
+            .define_tokens = defineTokens,
+            .publish_theme = publishTheme,
+            .replace_theme = replaceTheme,
+            .load_font = loadFont,
+            .now = now,
+            .each_used = eachUsed,
+        };
+
+        fn of(raw: *anyopaque) *Runtime {
+            return @ptrCast(@alignCast(raw));
+        }
+
+        fn defineTokens(raw: *anyopaque, tokens: []const TokenDef) bool {
+            of(raw).defineTokens(tokens, tokens) catch return false;
+            return true;
+        }
+
+        fn base(rt: *Runtime, dark: bool) ThemeId {
+            return if (dark) rt.darkTheme() else rt.lightTheme();
+        }
+
+        fn publishTheme(raw: *anyopaque, dark: bool, tokens: []const TokenDef) ?ThemeId {
+            const rt = of(raw);
+            return rt.publishTheme(base(rt, dark), tokens) catch null;
+        }
+
+        fn replaceTheme(
+            raw: *anyopaque,
+            id: ThemeId,
+            dark: bool,
+            tokens: []const TokenDef,
+        ) bool {
+            const rt = of(raw);
+            rt.themes.replace(id, base(rt, dark), tokens) catch return false;
+            return true;
+        }
+
+        fn loadFont(raw: *anyopaque, bytes: []const u8, family: []const u8, mono: bool) bool {
+            _ = of(raw).text.loadFontMemory(bytes, .{
+                .family = family,
+                .mono = mono,
+            }) catch return false;
+            return true;
+        }
+
+        fn now(raw: *anyopaque) i64 {
+            return of(raw).now.ns;
+        }
+
+        fn eachUsed(raw: *anyopaque, visitor: *anyopaque, visit: Screen.Visit) void {
+            const rt = of(raw);
+            var canvases = rt.canvases.valueIterator();
+            while (canvases.next()) |c| if (c.ctx) |ctx| visit(visitor, ctx);
+            for (rt.virtual_host.lists.items) |list| if (list.ctx) |ctx| visit(visitor, ctx);
+            for (rt.virtual_host.grids.items) |grid| if (grid.ctx) |ctx| visit(visitor, ctx);
+            for (rt.scheduler.scopes.items) |scope| if (scope.ctx) |ctx| visit(visitor, ctx);
+        }
+    };
+}
+
+/// The window of the desktop. A test has none.
+pub const Frame = struct {
+    ctx: *anyopaque,
+    calls: *const Calls,
+
+    pub const Calls = struct {
+        close: *const fn (*anyopaque) void,
+        set_title: *const fn (*anyopaque, []const u8) void,
+        resize: *const fn (*anyopaque, width: u16, height: u16) void,
+        size: *const fn (*anyopaque) core.geometry.Size,
+        move_to: *const fn (*anyopaque, x: f32, y: f32) void,
+        set_visible: *const fn (*anyopaque, bool) void,
+        start_resize: *const fn (*anyopaque, os.ResizeEdge) void,
+        mode: *const fn (*anyopaque) os.WindowMode,
+        set_mode: *const fn (*anyopaque, os.WindowMode) void,
+        draws_frame: *const fn (*anyopaque) bool,
+        activate: *const fn (*anyopaque) void,
+        request_attention: *const fn (*anyopaque) void,
+        read_clipboard: *const fn (*anyopaque) u32,
+        write_clipboard: *const fn (*anyopaque, []const u8) bool,
+    };
+};

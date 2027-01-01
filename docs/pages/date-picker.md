@@ -3,8 +3,7 @@ summary: A field that opens a calendar.
 ---
 {{demo date_picker 400}}
 
-
-The picker takes a `calendar`, with the same options as one on its own. It has no idea what day it is: pass `today`.
+It has no idea what day it is: pass `today`.
 
 {{options DatePickerOptions}}
 

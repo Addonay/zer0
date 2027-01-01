@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.12.0
+
+zer0 has a new API, and the old one is gone. An app written for 0.11.0 has to be rewritten; the
+[documentation](https://zer0-ui.vercel.app) is all about the new one.
+
+### Changed
+- An app is a struct whose fields are its state. Its `view` returns a tree of `UI.Node`, handlers are
+  plain functions, and looks are chained styles over a theme. `Cell`, `Memo`, `View`, `Action` and
+  `onAction` are no longer needed, and no longer there.
+- Every widget takes one struct of options with its label in it. A component is a function that returns
+  a `UI.Node`, in any file.
+- `main` and `build.zig` are ordinary: `z.Application.init`, `app.open`, `app.run`, and `addExecutable`.
+  `zer0.entry`, `zer0.run` and `addApp` are gone. Hot reload is one step, `zer0.addHotReload`.
+- Windows do not close on Escape unless `.close_on_escape` is set.
+- The flags `--smoke`, `--trace` and `--profile` are the environment variables `ZER0_SMOKE`,
+  `ZER0_TRACE` and `ZER0_PROFILE`, which work in every app.
+- All examples and the documentation use the new API.
+
+### Added
+- Themes in `.zon` files: ten colours, scales, defaults, a look for every widget with variants, sizes and
+  states, and looks for an app's own components. They are laid over each other, go for the app, a window
+  or a part of one, and can be read again while the app runs.
+- Charts and node graphs, `ui.chart` and `ui.graph`.
+- Title bars of your own, with `ui.titleBar` and `ui.windowControls`.
+- Shaders as a background, with `ui.material`, and an extern struct for their numbers.
+- `z.testing`: a user that clicks, types, drags and waits.
+- `examples/strata`, a whole app: `zig build run-strata`.
+- Line height, fonts in fields, rings with an offset, easing for state changes, and sliders whose shape
+  and thumb can be set.
+
+### Fixed
+- On X11, a window with its own title bar was told that the window manager drew its frame.
+- A label that changed kept the width of the text before it.
+- Text in something selected, hovered or disabled follows the colour of that state.
+- A text aligned to the centre or right fills the width its column gives it, as wrapped text did.
+
 ## 0.11.0
 
 ### Added

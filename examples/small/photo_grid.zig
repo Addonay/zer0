@@ -1,86 +1,112 @@
 //! A page of pictures replaced by another at a press
 //! (`zig build run-photo-grid`). Each picture is made and encoded on the fly.
-//! The window's cache decodes them off the UI thread and lets go of the ones
-//! no longer shown.
-const std = @import("std");
-const zer0 = @import("zer0");
-
-const per_page = 30;
-
+//! The window decodes them on other threads and lets go of the ones no longer
+//! shown.
 const PhotoGrid = struct {
-    pub const Action = enum { next };
+    const UI = z.UI(PhotoGrid);
+    const per_page = 30;
 
-    allocator: std.mem.Allocator,
+    gpa: std.mem.Allocator = undefined,
     /// Encoded pictures of the page in view.
-    photos: [per_page][]u8,
-    page: zer0.Cell(usize),
+    photos: std.ArrayList([]u8) = .empty,
+    page: usize = 0,
 
-    pub fn initWith(allocator: std.mem.Allocator, graph: *zer0.Graph, _: void) !PhotoGrid {
-        return .{ .allocator = allocator, .photos = try make(allocator, 0), .page = try .create(graph, 0) };
+    pub fn onOpen(self: *PhotoGrid, window: *z.Window) void {
+        self.gpa = window.app.gpa;
+        self.fill() catch |err| std.log.err("no photos: {t}", .{err});
     }
 
-    pub fn deinit(self: *PhotoGrid) void {
-        for (self.photos) |p| self.allocator.free(p);
+    pub fn onClose(self: *PhotoGrid) void {
+        self.empty();
+        self.photos.deinit(self.gpa);
     }
 
-    fn make(allocator: std.mem.Allocator, page: usize) ![per_page][]u8 {
-        var out: [per_page][]u8 = undefined;
-        var made: usize = 0;
-        errdefer for (out[0..made]) |p| allocator.free(p);
-        for (&out, 0..) |*p, i| {
-            p.* = try drawing(allocator, page * per_page + i);
-            made += 1;
-        }
-        return out;
-    }
-
-    /// An uncompressed 24-bit BMP: rings around a point, in a colour of its own.
-    fn drawing(allocator: std.mem.Allocator, seed: usize) ![]u8 {
-        const side = 96;
-        const head = 54;
-        const bytes = try allocator.alloc(u8, head + side * side * 3);
-        @memset(bytes[0..head], 0);
-        bytes[0..2].* = "BM".*;
-        std.mem.writeInt(u32, bytes[2..6], @intCast(bytes.len), .little);
-        std.mem.writeInt(u32, bytes[10..14], head, .little);
-        std.mem.writeInt(u32, bytes[14..18], 40, .little);
-        std.mem.writeInt(i32, bytes[18..22], side, .little);
-        std.mem.writeInt(i32, bytes[22..26], side, .little);
-        std.mem.writeInt(u16, bytes[26..28], 1, .little);
-        std.mem.writeInt(u16, bytes[28..30], 24, .little);
-        const s: f32 = @floatFromInt(seed);
-        const cx = side * (0.5 + 0.4 * @sin(s * 2.4));
-        const cy = side * (0.5 + 0.4 * @cos(s * 1.7));
-        for (0..side * side) |i| {
-            const x: f32 = @floatFromInt(i % side);
-            const y: f32 = @floatFromInt(i / side);
-            const wave = 0.5 + 0.5 * @sin(std.math.hypot(x - cx, y - cy) * 0.22);
-            const rgb = zer0.core.color.fromHsv(.{ .h = @mod(s * 0.13, 1), .s = 0.55, .v = 0.45 + 0.5 * wave }, 1).toBytes();
-            bytes[head + i * 3 ..][0..3].* = .{ rgb[2], rgb[1], rgb[0] };
-        }
-        return bytes;
-    }
-
-    pub fn view(self: *PhotoGrid, v: *zer0.View(Action)) !void {
-        const page_number = try v.read(self.page);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(16), .gap = 12 });
-        var top = try page.row(.top, .{ .gap = 12, .align_items = .center });
-        try top.button(.next, .{ .label = "Next photos", .activate = .next });
-        var buf: [32]u8 = undefined;
-        try top.label(.number, try std.fmt.bufPrint(&buf, "Page {d}", .{page_number + 1}), .{ .color = .theme(.muted) });
-        var area = try page.scroll(.area, .{ .flex_grow = 1, .flex_basis = .{ .px = 0 } });
-        var g = try area.grid(.photos, .{ .columns = .autoFill(&.{.minmax(.{ .px = 90 }, .{ .fr = 1 })}), .gap = 8 });
+    pub fn view(self: *const PhotoGrid, ui: *UI) UI.Node {
+        var photos = ui.nodes();
         // `.bytes` are copied for the decoder, so the app may free its own.
-        for (self.photos, 0..) |p, i| try g.image(i, .{ .bytes = p }, .{ .width = .fill, .height = .{ .px = 96 }, .fit = .cover, .corner_radius = 6 });
+        for (self.photos.items) |photo| photos.append(ui.image(.{
+            .src = .bytes(photo),
+            .decorative = true,
+            .fit = .cover,
+            .style = s.wFull().h(24).rounded(.md),
+        }));
+        return ui.col(.{ .style = s.fill().p(4).gap(3), .children = &.{
+            ui.row(.{ .style = s.gap(3).items(.center), .children = &.{
+                ui.button(.{ .label = "Next photos", .onClick = UI.attempt(next) }),
+                ui.text(.{
+                    .value = ui.fmt("Page {d}", .{self.page + 1}),
+                    .style = s.fg(.muted),
+                }),
+            } }),
+            ui.scroll(.{ .style = s.grow(), .children = &.{ui.grid(.{
+                .columns = .autoFill(&.{.minmax(.{ .px = 90 }, .{ .fr = 1 })}),
+                .style = s.gap(2),
+                .children = photos.all(),
+            })} }),
+        } });
     }
 
-    pub fn onAction(self: *PhotoGrid, _: Action) !void {
-        const next = try self.page.get() + 1;
-        const photos = try make(self.allocator, next);
-        for (self.photos) |p| self.allocator.free(p);
-        self.photos = photos;
-        try self.page.set(next);
+    fn next(self: *PhotoGrid) !void {
+        self.page += 1;
+        self.empty();
+        try self.fill();
+    }
+
+    fn fill(self: *PhotoGrid) !void {
+        try self.photos.ensureTotalCapacity(self.gpa, per_page);
+        for (0..per_page) |i| {
+            self.photos.appendAssumeCapacity(try drawing(self.gpa, self.page * per_page + i));
+        }
+    }
+
+    fn empty(self: *PhotoGrid) void {
+        for (self.photos.items) |photo| self.gpa.free(photo);
+        self.photos.clearRetainingCapacity();
     }
 };
 
-pub const main = zer0.entry(PhotoGrid, .{ .title = "Photo grid", .app_id = "zer0-photo-grid", .width = 640, .height = 600 });
+const side = 96;
+const colors = [_]u24{ 0xe5484d, 0xf5a524, 0xffd60a, 0x46a758, 0x3e63dd, 0x8e4ec6, 0xd6409f };
+const head = 54;
+
+/// An uncompressed 24-bit BMP: rings around a point, in a colour of its own.
+fn drawing(gpa: std.mem.Allocator, seed: usize) ![]u8 {
+    const bytes = try gpa.alloc(u8, head + side * side * 3);
+    writeHead(bytes);
+    const n: f32 = @floatFromInt(seed);
+    const cx = side * (0.5 + 0.4 * @sin(n * 2.4));
+    const cy = side * (0.5 + 0.4 * @cos(n * 1.7));
+    for (0..side * side) |i| {
+        const x: f32 = @floatFromInt(i % side);
+        const y: f32 = @floatFromInt(i / side);
+        const wave = 0.5 + 0.5 * @sin(std.math.hypot(x - cx, y - cy) * 0.22);
+        const color = colors[seed % colors.len];
+        const rgb = z.Color.hex(color).lerp(.hex(0x1b2136), wave * 0.7).toBytes();
+        bytes[head + i * 3 ..][0..3].* = .{ rgb[2], rgb[1], rgb[0] };
+    }
+    return bytes;
+}
+
+fn writeHead(bytes: []u8) void {
+    @memset(bytes[0..head], 0);
+    bytes[0..2].* = "BM".*;
+    std.mem.writeInt(u32, bytes[2..6], @intCast(bytes.len), .little);
+    std.mem.writeInt(u32, bytes[10..14], head, .little);
+    std.mem.writeInt(u32, bytes[14..18], 40, .little);
+    std.mem.writeInt(i32, bytes[18..22], side, .little);
+    std.mem.writeInt(i32, bytes[22..26], side, .little);
+    std.mem.writeInt(u16, bytes[26..28], 1, .little);
+    std.mem.writeInt(u16, bytes[28..30], 24, .little);
+}
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-photo-grid" });
+    defer app.deinit();
+
+    var photoGrid: PhotoGrid = .{};
+    _ = try app.open(&photoGrid, .{ .title = "Photo grid", .width = 640, .height = 600 });
+    try app.run();
+}

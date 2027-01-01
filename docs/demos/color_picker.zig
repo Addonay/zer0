@@ -1,30 +1,47 @@
 //! The swatch takes the colour as it is picked.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { color: zer0.Color };
+    const UI = z.UI(App);
+    const swatches = [_]z.Color{
+        .hex(0xe5484d),
+        .hex(0xf76b15),
+        .hex(0x46a758),
+        .hex(0x0090ff),
+        .hex(0x8e4ec6),
+    };
 
-    color: zer0.Cell(zer0.Color),
+    color: z.Color = .hex(0xf76b15),
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .color = try .create(graph, .rgbHex(0xf76b15, 1)) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const color = try v.read(self.color);
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 24, .align_items = .center, .justify_content = .center });
-        _ = try page.panel(.swatch, .{ .width = .{ .px = 96 }, .height = .{ .px = 96 }, .corner_radius = 24, .continuous_corners = true, .background = .val(color) });
-        try page.colorPicker(.color, .{
-            .value = color,
-            .alpha = true,
-            .swatches = &.{ .rgbHex(0xe5484d, 1), .rgbHex(0xf76b15, 1), .rgbHex(0x46a758, 1), .rgbHex(0x0090ff, 1), .rgbHex(0x8e4ec6, 1) },
-            .change = .to(.color),
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.row(.{
+            .style = s.fill().center().gap(6),
+            .children = &.{
+                ui.box(.{
+                    .style = s.size(24).roundedPx(24).smoothCorners().bg(.of(self.color)),
+                }),
+                ui.colorPicker(.{
+                    .value = self.color,
+                    .alpha = true,
+                    .swatches = &swatches,
+                    .onChange = pick,
+                }),
+            },
         });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.color.set(action.color);
+    fn pick(self: *App, color: z.Color) void {
+        self.color = color;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Color picker", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Color picker", .width = 480, .height = 300 });
+    try app.run();
+}

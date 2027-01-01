@@ -1,54 +1,53 @@
 //! A list whose rows are all the same height (`zig build run-uniform-list`).
 //! Only the rows in sight are built, so a hundred thousand cost no more than
 //! fifty.
-const std = @import("std");
-const zer0 = @import("zer0");
-
-const count = 100_000;
-
 const UniformList = struct {
-    pub const Action = union(enum) { pick: u32 };
-    const View = zer0.View(Action);
+    const UI = z.UI(UniformList);
 
-    picked: ?u32 = null,
-    dirty: bool = false,
+    picked: ?usize = null,
 
-    pub fn init(_: *zer0.Graph) !UniformList {
-        return .{};
+    pub fn view(self: *const UniformList, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill(), .children = &.{
+            ui.text(.{
+                .value = if (self.picked) |i|
+                    ui.fmt("Item {d}", .{i + 1})
+                else
+                    "Pick an item",
+                .style = s.m(3.5).font(.semibold),
+            }),
+            ui.list(.{
+                .label = "Items",
+                .count = 100_000,
+                .row_height = 30,
+                .row = row,
+                .style = s.grow(),
+            }),
+        } });
     }
 
-    pub fn view(self: *UniformList, v: *View) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill });
-        var buf: [40]u8 = undefined;
-        const text = if (self.picked) |p| try std.fmt.bufPrint(&buf, "Item {d}", .{p + 1}) else "Pick an item";
-        try page.label(.picked, text, .{ .margin = .all(14), .weight = 600 });
-        try page.virtualList(.items, .{
-            .rows = .{ .uniform = .{ .count = count, .height = 30 } },
-            .container = .{ .flex_grow = 1, .flex_basis = .{ .px = 0 }, .width = .fill },
-        }, self, row);
+    fn row(self: *const UniformList, ui: *UI, index: usize) UI.Node {
+        return ui.button(.{
+            .label = ui.fmt("Item {d}", .{index + 1}),
+            .variant = .bare,
+            .selected = self.picked == index,
+            .onClick = ui.bind(pick, index),
+            .style = s.fill().px(3.5).textLeft().hover(s.bg(.surface)).selected(s.bg(.border)),
+        });
     }
 
-    fn row(self: *UniformList, v: *View, i: usize) anyerror!void {
-        var line = try v.interactive(i, .{
-            .height = .{ .percent = 1 },
-            .width = .fill,
-            .padding = .symmetric(14, 6),
-            .background = if (self.picked == @as(u32, @intCast(i))) .theme(.surface_raised) else null,
-            .states = .{ .hover = .{ .background = .theme(.surface) } },
-        }, .{ .activate = .{ .pick = @intCast(i) } });
-        var buf: [24]u8 = undefined;
-        try line.label(.name, try std.fmt.bufPrint(&buf, "Item {d}", .{i + 1}), .{ .pointer_transparent = true });
-    }
-
-    pub fn onAction(self: *UniformList, act: Action) !void {
-        self.picked = act.pick;
-        self.dirty = true;
-    }
-
-    pub fn consumeNeedsRebuild(self: *UniformList) bool {
-        defer self.dirty = false;
-        return self.dirty;
+    fn pick(self: *UniformList, index: usize) void {
+        self.picked = index;
     }
 };
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
-pub const main = zer0.entry(UniformList, .{ .title = "Uniform list", .app_id = "zer0-uniform-list", .width = 360, .height = 480 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-uniform-list" });
+    defer app.deinit();
+
+    var uniformList: UniformList = .{};
+    _ = try app.open(&uniformList, .{ .title = "Uniform list", .width = 360, .height = 480 });
+    try app.run();
+}

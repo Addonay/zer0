@@ -17,9 +17,9 @@ const Page = struct {
     body: []const u8,
 };
 
-/// Options most widgets share. A table says "and the usual ones" in their
-/// place, unless they mean something special there.
-const usual = [_][]const u8{ "width", "height", "min_width", "max_width", "min_height", "max_height", "margin", "align_self", "flex_grow" };
+/// Options every part has. A table leaves them out, unless they mean something
+/// special there.
+const usual = [_][]const u8{ "key", "style" };
 
 const Site = struct {
     arena: std.mem.Allocator,
@@ -129,7 +129,7 @@ const Site = struct {
             } else false;
             if (field.doc.len == 0) {
                 if (is_usual) {
-                    try left_out.print(self.arena, "{s}<code>{s}</code>", .{ if (left_out.items.len > 0) ", " else "", field.name });
+                    try left_out.print(self.arena, "{s}<code>{s}</code>", .{ "", field.name });
                     continue;
                 }
                 try self.problem("{s}.{s} has no comment in {s}", .{ name, field.name, found.file });
@@ -154,45 +154,46 @@ const Site = struct {
             try w.writeAll("</dd></div>\n");
         }
         if (left_out.items.len > 0) {
-            try w.print("<div><dt>Size and place</dt><dd><p>{s}, as on <a href=\"{s}docs/layout/\">every widget</a>.</p></dd></div>\n", .{ left_out.items, self.up });
+            const row = "<div><dt>{s}</dt><dd><p>As on <a href=\"{s}docs/layout/#every-part\">every part</a>.</p></dd></div>\n";
+            try w.print(row, .{ left_out.items, self.up });
         }
         try w.writeAll("</dl></div>\n");
     }
 
     /// Types as an app writes them, without the file they come from.
     fn plainType(self: *Site, text: []const u8) ![]const u8 {
-        var out = text;
-        for ([_][2][]const u8{
-            .{ "core.color.Rgba", "Color" },
-            .{ "core.geometry.", "" },
-            .{ "graph_mod.", "" },
-            .{ "reads_mod.", "" },
-            .{ "equality.", "" },
-            .{ "std.mem.", "" },
-            .{ "props_mod.", "" },
-            .{ "props.", "" },
-            .{ "motion_spec.", "" },
-            .{ "semantics_mod.", "" },
-            .{ "payload.", "" },
-            .{ "rich_text.", "" },
-            .{ "text_field.", "" },
-            .{ "node_input.", "" },
-            .{ "grid_mod.", "" },
-            .{ "descriptor.", "" },
-            .{ "widget.", "" },
-            .{ "view.", "" },
-            .{ "Rgba", "Color" },
-            .{ "@import(\"floating.zig\").", "" },
-            .{ "@import(\"drag_drop.zig\").", "" },
-            .{ "@import(\"virtual_list.zig\").", "" },
-        }) |r| out = try std.mem.replaceOwned(u8, self.arena, out, r[0], r[1]);
-        return out;
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < text.len) {
+            const start = i;
+            while (i < text.len and isNameByte(text[i])) i += 1;
+            const word = text[start..i];
+            const is_file = word.len > 0 and std.ascii.isLower(word[0]) and
+                !std.mem.eql(u8, word, "std") and
+                i + 1 < text.len and text[i] == '.' and std.ascii.isUpper(text[i + 1]);
+            if (is_file) {
+                i += 1;
+                continue;
+            }
+            try out.appendSlice(self.arena, if (std.mem.eql(u8, word, "Rgba")) "Color" else word);
+            if (i < text.len) {
+                try out.append(self.arena, text[i]);
+                i += 1;
+            }
+        }
+        return out.items;
+    }
+
+    fn isNameByte(c: u8) bool {
+        return std.ascii.isAlphanumeric(c) or c == '_';
     }
 
     fn methods(self: *Site, w: *Writer, name: []const u8) !void {
         const found = try self.source.find(name) orelse return self.problem("there is no type {s}", .{name});
         try w.writeAll("<div class=\"api\"><dl>\n");
         for (found.methods) |m| {
+            // Public for other files of zer0.
+            if (std.mem.startsWith(u8, m.doc, "For zer0 itself")) continue;
             if (m.doc.len == 0) try self.problem("{s}.{s} has no comment in {s}", .{ name, m.name, found.file });
             try self.methodItem(w, m);
         }
@@ -372,9 +373,9 @@ const Site = struct {
         try w.writeAll(
             \\# zer0
             \\
-            \\> A retained UI library for native Linux desktop apps, written in Zig 0.17.1. An app is a struct with an `Action` type, a `view` and an `onAction`.
+            \\> A retained UI library for native Linux desktop apps, written in Zig 0.17.1. An app is a struct with a `view` that returns a tree of nodes, and functions that change its fields.
             \\
-            \\Every page has a Markdown copy, listed here. Demos in it are complete programs. The same descriptions are `///` comments in the source: `src/ui/view.zig` and `src/ui/widgets.zig` hold the widgets.
+            \\Every page has a Markdown copy, listed here. Demos in it are complete programs. The same descriptions are `///` comments in the source: `src/design` holds the API, `src/design/ui.zig` the parts a view is made of.
             \\
         );
         var group: []const u8 = "";
@@ -445,9 +446,14 @@ pub fn main(init: std.process.Init) !void {
     while (try walker.next(io)) |entry| {
         if (entry.kind == .file and std.mem.startsWith(u8, entry.path, "src/") and std.mem.endsWith(u8, entry.path, ".zig")) try files.append(arena, try arena.dupe(u8, entry.path));
     }
-    // The same order everywhere: a name found twice is always the same one.
+    try files.append(arena, "build.zig");
+    // The same order everywhere, and the API before the engine under it: a name
+    // that both have means the one apps use.
     std.mem.sort([]const u8, files.items, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
+            const a_api = std.mem.startsWith(u8, a, "src/design/");
+            const b_api = std.mem.startsWith(u8, b, "src/design/");
+            if (a_api != b_api) return a_api;
             return std.mem.lessThan(u8, a, b);
         }
     }.less);

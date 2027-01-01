@@ -1,106 +1,161 @@
 //! The kinds of window an app can open (`zig build run-window-kinds`): plain,
 //! belonging to another, on top of all others, of a fixed size, without a
 //! frame, see-through, and opened hidden to be shown later.
-const std = @import("std");
-const zer0 = @import("zer0");
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-window-kinds" });
+    defer app.deinit();
 
-const Kind = enum { normal, dialog, on_top, fixed, no_frame, see_through, hidden };
-const names = [_][]const u8{ "Normal", "Belongs to this one", "Always on top", "Fixed size", "Own title bar", "See-through", "Shown after 2 seconds" };
+    var start: Start = .{};
+    defer start.deinit(init.gpa);
+    _ = try app.open(&start, .{ .title = "Window kinds", .width = 560, .height = 340 });
+    try app.run();
+}
 
-const Main = struct {
-    pub const Action = union(enum) { open: Kind, turn, ask, answered: bool };
+const Kind = enum {
+    normal,
+    dialog,
+    on_top,
+    fixed,
+    no_frame,
+    see_through,
+    hidden,
 
-    application: *zer0.Application,
-    window: ?*zer0.AppWindow = null,
-    asking: zer0.Cell(bool),
+    fn name(kind: Kind) []const u8 {
+        return switch (kind) {
+            .normal => "Normal",
+            .dialog => "Belongs to this one",
+            .on_top => "Always on top",
+            .fixed => "Fixed size",
+            .no_frame => "Own title bar",
+            .see_through => "See-through",
+            .hidden => "Shown after 2 seconds",
+        };
+    }
+};
 
-    pub fn initWith(_: std.mem.Allocator, graph: *zer0.Graph, application: *zer0.Application) !Main {
-        return .{ .application = application, .asking = try .create(graph, false) };
+const Start = struct {
+    const UI = z.UI(Start);
+
+    window: ?*z.Window = null,
+    asking: bool = false,
+    opened: std.ArrayList(*Child) = .empty,
+
+    fn deinit(self: *Start, gpa: std.mem.Allocator) void {
+        for (self.opened.items) |child| gpa.destroy(child);
+        self.opened.deinit(gpa);
     }
 
-    pub fn onWindowOpen(self: *Main, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Start, window: *z.Window) void {
         self.window = window;
     }
 
-    pub fn view(self: *Main, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(24), .gap = 16 });
-        try page.heading(.title, "Open a window", .{ .font_size = 18, .weight = 600 });
-        var kinds = try page.row(.kinds, .{ .gap = 10, .flex_wrap = .wrap });
-        inline for (comptime std.enums.values(Kind)) |k| {
-            try kinds.button(k, .{ .label = names[@backingInt(k)], .variant = .secondary, .activate = .{ .open = k } });
-        }
-        try page.heading(.this, "This window", .{ .font_size = 18, .weight = 600 });
-        var here = try page.row(.here, .{ .gap = 10 });
-        try here.button(.turn, .{ .label = "Swap width and height", .variant = .secondary, .activate = .turn });
-        try here.button(.ask, .{ .label = "Ask something", .variant = .secondary, .activate = .ask });
-        if (try v.read(self.asking)) {
-            try page.confirm(.question, .{ .title = "Are you sure?", .message = "Nothing happens either way.", .confirm = .{ .answered = true }, .cancel = .{ .answered = false } });
-        }
+    pub fn view(self: *const Start, ui: *UI) UI.Node {
+        var kinds = ui.beginRow(.{ .style = s.gap(2.5).wrap() });
+        for (std.enums.values(Kind)) |kind| kinds.append(ui.button(.{
+            .label = kind.name(),
+            .variant = .secondary,
+            .onClick = ui.bind(open, kind),
+        }));
+        const title = s.text(.lg).font(.semibold);
+        return ui.col(.{ .style = s.fill().p(6).gap(4), .children = &.{
+            ui.text(.{ .value = "Open a window", .heading = 1, .style = title }),
+            kinds.end(),
+            ui.text(.{ .value = "This window", .heading = 1, .style = title }),
+            ui.row(.{ .style = s.gap(2.5), .children = &.{
+                ui.button(.{
+                    .label = "Swap width and height",
+                    .variant = .secondary,
+                    .onClick = turn,
+                }),
+                ui.button(.{
+                    .label = "Ask something",
+                    .variant = .secondary,
+                    .onClick = ask,
+                }),
+            } }),
+            if (self.asking) ui.confirm(.{
+                .title = "Are you sure?",
+                .text = "Nothing happens either way.",
+                .onConfirm = answer,
+                .onCancel = answer,
+            }) else .empty,
+        } });
     }
 
-    pub fn onAction(self: *Main, act: Action) !void {
-        const window = self.window orelse return;
-        switch (act) {
-            .open => |k| _ = try self.application.open(Child, k, .{
-                .title = names[@backingInt(k)],
-                .app_id = "zer0-window-kinds",
-                .width = 300,
-                .height = 220,
-                .parent = if (k == .dialog) window.window.id else .none,
-                .always_on_top = k == .on_top,
-                .resizable = k != .fixed,
-                .custom_chrome = k == .no_frame,
-                .transparent = k == .see_through,
-                .visible = k != .hidden,
-            }),
-            .turn => {
-                const size = window.window.logicalSize();
-                window.window.setSize(.{ .width = size.height, .height = size.width });
-            },
-            .ask => try self.asking.set(true),
-            .answered => try self.asking.set(false),
-        }
+    fn open(self: *Start, kind: Kind) !void {
+        const window = self.window.?;
+        const gpa = window.app.gpa;
+        const child = try gpa.create(Child);
+        child.* = .{ .kind = kind };
+        self.opened.append(gpa, child) catch |err| {
+            gpa.destroy(child);
+            return err;
+        };
+        _ = try window.app.open(child, .{
+            .title = kind.name(),
+            .width = 300,
+            .height = 220,
+            .parent = if (kind == .dialog) window else null,
+            .always_on_top = kind == .on_top,
+            .resizable = kind != .fixed,
+            .titlebar = if (kind == .no_frame) .custom else .system,
+            .transparent = kind == .see_through,
+            .visible = kind != .hidden,
+        });
+    }
+
+    fn turn(self: *Start) void {
+        const size = self.window.?.size();
+        self.window.?.resize(@trunc(size.height), @trunc(size.width));
+    }
+
+    fn ask(self: *Start) void {
+        self.asking = true;
+    }
+
+    fn answer(self: *Start) void {
+        self.asking = false;
     }
 };
 
 const Child = struct {
-    pub const Action = enum { close, show };
+    const UI = z.UI(Child);
 
     kind: Kind,
-    window: ?*zer0.AppWindow = null,
+    window: ?*z.Window = null,
 
-    pub fn initWith(_: std.mem.Allocator, _: *zer0.Graph, kind: Kind) !Child {
-        return .{ .kind = kind };
-    }
-
-    pub fn onWindowOpen(self: *Child, window: *zer0.AppWindow) !void {
+    pub fn onOpen(self: *Child, window: *z.Window) void {
         self.window = window;
+        if (self.kind == .hidden) window.app.after(self, .show, 2000, show);
     }
 
-    pub fn onStart(self: *Child, ui: zer0.Ui(Action)) !void {
-        if (self.kind == .hidden) _ = ui.after(2000, .show);
+    pub fn view(self: *const Child, ui: *UI) UI.Node {
+        const glass = z.ThemeColor.hex(0x3e63dd).alpha(0.45);
+        const back = s.fill().bg(if (self.kind == .see_through) glass else .background);
+        return ui.col(.{ .style = back, .children = &.{
+            if (self.kind == .no_frame) bar(ui) else .empty,
+            ui.col(.{ .style = s.grow().p(5).gap(3).items(.start), .children = &.{
+                ui.text(.{ .value = self.kind.name(), .style = s.font(.semibold) }),
+                ui.button(.{ .label = "Close", .onClick = close }),
+            } }),
+        } });
     }
 
-    pub fn view(self: *Child, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .background = if (self.kind == .see_through) .val(.rgbHex(0x3e63dd, 0.45)) else .theme(.background) });
-        if (self.kind == .no_frame) _ = try page.titleBar(.bar, .{ .title = "Own title bar" });
-        var body = try page.column(.body, .{ .flex_grow = 1, .padding = .all(20), .gap = 12, .align_items = .start });
-        try body.label(.kind, names[@backingInt(self.kind)], .{ .weight = 600 });
-        try body.button(.close, .{ .label = "Close", .activate = .close });
+    fn bar(ui: *UI) UI.Node {
+        return ui.titleBar(.{ .style = s.h(9).pl(3).bg(.surface), .children = &.{
+            ui.text(.{ .value = "Own title bar", .style = s.grow() }),
+            ui.windowControls(.{}),
+        } });
     }
 
-    pub fn onAction(self: *Child, act: Action) !void {
-        const window = self.window orelse return;
-        switch (act) {
-            .close => window.close(),
-            .show => window.window.setVisible(true),
-        }
+    fn show(self: *Child) void {
+        self.window.?.setVisible(true);
+    }
+
+    fn close(self: *Child) void {
+        self.window.?.close();
     }
 };
-
-pub fn main(init: std.process.Init) !void {
-    const application = try zer0.Application.init(init.gpa, init.io, .{ .app_id = "zer0-window-kinds" });
-    defer application.deinit();
-    _ = try application.open(Main, application, .{ .title = "Window kinds", .app_id = "zer0-window-kinds", .width = 560, .height = 340 });
-    try application.run();
-}
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;

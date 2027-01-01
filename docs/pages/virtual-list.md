@@ -3,17 +3,16 @@ summary: Any number of rows. Only the ones in sight are built.
 ---
 {{demo virtual_list 340}}
 
+Rows are one height for all, a height for each (`heights`), or as high as what is in them (`measured`). Give a row a key when rows can move.
 
-Rows are one height for all (`uniform`), a height for each (`heights`), or measured as they are built (`estimated`). Key each row with `zer0.Key.item`.
-
-`Ui.scrollToIndex` goes to a row, wherever it is. With `follow_end`, a list that is at its end stays there as rows are added, as in a chat.
+`window.scrollToRow` goes to a row, wherever it is. With `follow_end`, a list that is at its end stays there as rows are added, as in a chat.
 
 ## Options
 
-{{options VirtualListOptions}}
+{{options ListOptions}}
 
 ## In two directions
 
-`virtualGrid` does the same for rows and columns, for a spreadsheet.
+`cells` does the same for rows and columns, for a spreadsheet.
 
-{{options VirtualGridOptions}}
+{{options CellsOptions}}

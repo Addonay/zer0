@@ -1,39 +1,55 @@
 //! A counter: two buttons, and a third that works once there is something to
 //! reset.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { minus, plus, reset };
+    const UI = z.UI(App);
 
-    count: zer0.Cell(i64),
-    can_reset: zer0.Memo(bool),
+    count: i64 = 0,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        const count = try zer0.Cell(i64).create(graph, 0);
-        return .{ .count = count, .can_reset = try zer0.Memo(bool).create(graph, count, notZero) };
-    }
-
-    fn notZero(reads: *zer0.Reads, count: zer0.Cell(i64)) anyerror!bool {
-        return try reads.get(count) != 0;
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 16, .align_items = .center, .justify_content = .center });
-        try page.number(.value, self.count, .{ .font_size = 48 });
-        var row = try page.row(.buttons, .{ .gap = 8 });
-        try row.button(.minus, .{ .label = "−", .variant = .secondary, .activate = .minus });
-        try row.button(.plus, .{ .label = "+", .activate = .plus });
-        try row.button(.reset, .{ .label = "Reset", .variant = .quiet, .enabled = .bind(self.can_reset), .activate = .reset });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        const n = try self.count.get();
-        try self.count.set(switch (action) {
-            .minus => n - 1,
-            .plus => n + 1,
-            .reset => 0,
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(4),
+            .children = &.{
+                ui.number(.{ .value = self.count, .style = s.textPx(48) }),
+                ui.row(.{ .style = s.gap(2), .children = &.{
+                    ui.button(.{
+                        .label = "−",
+                        .variant = .secondary,
+                        .onClick = decrement,
+                    }),
+                    ui.button(.{ .label = "+", .onClick = increment }),
+                    ui.button(.{
+                        .label = "Reset",
+                        .variant = .ghost,
+                        .enabled = self.count != 0,
+                        .onClick = reset,
+                    }),
+                } }),
+            },
         });
+    }
+
+    fn decrement(self: *App) void {
+        self.count -= 1;
+    }
+
+    fn increment(self: *App) void {
+        self.count += 1;
+    }
+
+    fn reset(self: *App) void {
+        self.count = 0;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Counter", .width = 360, .height = 240 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Counter", .width = 360, .height = 240 });
+    try app.run();
+}

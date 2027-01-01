@@ -23,6 +23,8 @@ const abi = @import("abi.zig");
 const state = @import("state.zig");
 const loader = @import("loader.zig");
 const ui_handle = @import("../app/ui_handle.zig");
+const desktop = @import("../design/desktop.zig");
+const screen = @import("../design/screen.zig");
 const watcher_mod = @import("watcher.zig");
 pub const diagnostics = @import("diagnostics.zig");
 pub const error_overlay = @import("error_overlay.zig");
@@ -213,8 +215,17 @@ pub const WatchDaemon = struct {
 };
 
 pub const InitCtx = struct {
-    io: std.Io,
+    /// What the app's `main` gets.
+    process: *const std.process.Init,
     config: HostConfig,
+    /// Already running, to know what window it wants.
+    guest: ?Guest = null,
+};
+
+/// A library and the app that runs in it.
+pub const Guest = struct {
+    module: loader.GuestModule,
+    app: *anyopaque,
 };
 
 /// Drop-in `App` adapter hosting any hot-reloadable guest `.so` inside
@@ -230,6 +241,8 @@ pub const HmrHostApp = struct {
 
     guest: loader.GuestModule,
     guest_app: *anyopaque,
+    process: *const std.process.Init,
+    frame: ?screen.Frame = null,
     guest_destroyed: bool = false,
     /// The runtime's `Ui` queue, from `onStart`; every guest instance gets it.
     handle_core: ?*ui_handle.Core = null,
@@ -252,31 +265,21 @@ pub const HmrHostApp = struct {
         const lib_dup = try allocator.dupe(u8, ctx.config.lib_path);
         errdefer allocator.free(lib_dup);
 
-        var diag_buf: [512]u8 = undefined;
-        var diag_len: usize = 0;
-        var mod = loader.GuestModule.load(allocator, lib_dup, 1, &diag_buf, &diag_len) catch |err| {
-            if (diag_len > 0) std.debug.print("HMR initial load error: {s}\n", .{diag_buf[0..diag_len]});
-            return err;
-        };
+        const guest = ctx.guest orelse try startFirst(allocator, ctx);
+        var mod = guest.module;
+        const app = guest.app;
         errdefer mod.unload();
-
-        var raw_app: ?*anyopaque = null;
-        var err_buf: [256]u8 = undefined;
-        var err_len: usize = 0;
-        if (mod.vtable.create(&allocator, graph, &raw_app, &err_buf, err_buf.len, &err_len) != @backingInt(abi.StatusCode.ok) or raw_app == null) {
-            std.debug.print("HMR initial guest create failed: {s}\n", .{err_buf[0..err_len]});
-            return error.GuestCreateFailed;
-        }
-        errdefer mod.vtable.destroy(&allocator, raw_app.?);
+        errdefer mod.vtable.destroy(app);
 
         var self: HmrHostApp = .{
             .allocator = allocator,
-            .io = ctx.io,
+            .io = ctx.process.io,
+            .process = ctx.process,
             .graph = graph,
             .config = ctx.config,
             .lib_path = lib_dup,
             .guest = mod,
-            .guest_app = raw_app.?,
+            .guest_app = app,
             .state_bag = state.StateBag.init(allocator),
             .overlay = error_overlay.ErrorOverlayState.init(allocator),
         };
@@ -293,7 +296,7 @@ pub const HmrHostApp = struct {
         if (ctx.config.zig_exe != null and ctx.config.build_step != null) {
             self.daemon = try WatchDaemon.create(
                 allocator,
-                ctx.io,
+                ctx.process.io,
                 ctx.config.zig_exe.?,
                 ctx.config.build_step.?,
                 ctx.config.incremental,
@@ -316,10 +319,28 @@ pub const HmrHostApp = struct {
     /// still alive, ensuring every guest-owned reactive node (`Memo.destroy_ctx`,
     /// `Box.destroy_fn`), scope, canvas, and virtual-list callback is disposed
     /// BEFORE `dlclose(guest.handle)`!
+    /// Load the library and run its `main` up to `run`.
+    pub fn startFirst(allocator: std.mem.Allocator, ctx: InitCtx) !Guest {
+        var buffer: [512]u8 = undefined;
+        var len: usize = 0;
+        const path = ctx.config.lib_path;
+        var mod = loader.GuestModule.load(allocator, path, 1, &buffer, &len) catch |err| {
+            std.debug.print("hot reload: {s}\n", .{buffer[0..len]});
+            return err;
+        };
+        errdefer mod.unload();
+        var why: abi.Failure = .{};
+        const app = mod.vtable.create(ctx.process, &why) orelse {
+            std.debug.print("hot reload: {s}\n", .{why.text()});
+            return error.GuestCreateFailed;
+        };
+        return .{ .module = mod, .app = app };
+    }
+
     pub fn onBeforeDestroy(self: *HmrHostApp, runtime: *runtime_mod.UiRuntime(HmrHostApp)) void {
         self.stopGuestWork();
         if (!self.guest_destroyed) {
-            self.guest.vtable.destroy(&self.allocator, self.guest_app);
+            self.guest.vtable.destroy(self.guest_app);
             self.guest_destroyed = true;
         }
         runtime.prepareForGuestSwap();
@@ -339,7 +360,7 @@ pub const HmrHostApp = struct {
         self.overlay.deinit();
         // Destroy guest app BEFORE unloading guest `.so` (fallback if called outside UiRuntime.destroy).
         if (!self.guest_destroyed) {
-            self.guest.vtable.destroy(&self.allocator, self.guest_app);
+            self.guest.vtable.destroy(self.guest_app);
             self.guest_destroyed = true;
         }
         self.state_bag.deinit();
@@ -347,8 +368,10 @@ pub const HmrHostApp = struct {
         self.allocator.free(self.lib_path);
     }
 
-    pub fn windowHints(self: *const HmrHostApp) abi.GuestWindowHints {
-        return self.guest.vtable.window_hints;
+    pub fn windowHints(self: *const HmrHostApp) abi.WindowHints {
+        var out: abi.WindowHints = undefined;
+        self.guest.vtable.window_hints(self.guest_app, &out);
+        return out;
     }
 
     pub fn hasErrors(self: *const HmrHostApp) bool {
@@ -360,9 +383,11 @@ pub const HmrHostApp = struct {
     }
 
     pub fn consumeNeedsRebuild(self: *HmrHostApp) bool {
-        if (!self.overlay_dirty) return false;
-        self.overlay_dirty = false;
-        return true;
+        if (self.overlay_dirty) {
+            self.overlay_dirty = false;
+            return true;
+        }
+        return self.guest.vtable.needs_rebuild(self.guest_app);
     }
 
     pub fn onViewportChanged(self: *HmrHostApp, size: core.geometry.Size) void {
@@ -370,6 +395,8 @@ pub const HmrHostApp = struct {
     }
 
     pub fn onBeforeView(self: *HmrHostApp, runtime: *runtime_mod.UiRuntime(HmrHostApp)) !void {
+        const on: screen.Screen = .of(runtime);
+        if (!self.guest.vtable.prepare(self.guest_app, &on)) return error.GuestViewFailed;
         self.overlay.setViewport(runtime.host.viewport.width, runtime.host.viewport.height);
         if (self.config.show_overlay and self.overlay.hasErrors()) {
             try self.overlay.ensureIconTextures(runtime);
@@ -404,52 +431,39 @@ pub const HmrHostApp = struct {
         };
 
         // 1. Capture live state from the old guest into host-owned `state_bag`.
-        _ = self.guest.vtable.capture_state(self.guest_app, self.graph, &self.state_bag);
+        _ = self.guest.vtable.capture_state(self.guest_app, &self.state_bag);
 
         // 2. Tear down old guest app and flush all guest code pointers in `runtime`
         //    WHILE `old_mod` is still mapped!
         var old_mod = self.guest;
-        const old_schema = old_mod.vtable.app_schema_hash;
+        const old_schema = old_mod.vtable.schema(self.guest_app);
         self.stopGuestWork();
-        old_mod.vtable.destroy(&self.allocator, self.guest_app);
+        old_mod.vtable.destroy(self.guest_app);
         runtime.prepareForGuestSwap();
 
         // 3. Create new guest app & restore matching state.
-        var next_app: ?*anyopaque = null;
-        var err_buf: [256]u8 = undefined;
-        var err_len: usize = 0;
-        const created_ok = next_mod.vtable.create(&self.allocator, self.graph, &next_app, &err_buf, err_buf.len, &err_len) == @backingInt(abi.StatusCode.ok) and next_app != null;
-        if (!created_ok) {
-            const msg = if (err_len > 0) err_buf[0..err_len] else "guest create() failed";
-            try self.rollbackToOld(runtime, old_mod, msg);
-            next_mod.unload();
-            return false;
-        }
-
-        var fields_restored: usize = 0;
-        _ = next_mod.vtable.restore_state(next_app.?, self.graph, &self.state_bag, &fields_restored);
-        const queued = self.queuedCount();
-        self.startGuest(next_mod, next_app.?) catch {
-            self.dropQueuedSince(queued);
-            next_mod.vtable.destroy(&self.allocator, next_app.?);
-            runtime.prepareForGuestSwap();
-            try self.rollbackToOld(runtime, old_mod, "guest onStart() failed during reload");
+        var why: abi.Failure = .{};
+        const next_app = next_mod.vtable.create(self.process, &why) orelse {
+            try self.rollbackToOld(runtime, old_mod, why.text());
             next_mod.unload();
             return false;
         };
+        const fields_restored = next_mod.vtable.restore_state(next_app, &self.state_bag);
+        const queued = self.queuedCount();
+        self.startGuest(next_mod, next_app);
 
         // 4. Install new guest and commit its `view()` against the preserved `MountTree`.
         self.guest = next_mod;
-        self.guest_app = next_app.?;
+        self.guest_app = next_app;
         self.overlay.clear();
 
         runtime.finishGuestSwap() catch |view_err| {
-            const msg = std.fmt.bufPrint(&err_buf, "guest view() failed during reload: {s}", .{@errorName(view_err)}) catch "guest view() failed";
+            const msg = std.fmt.bufPrint(&why.buffer, "guest view() failed during reload: {s}", .{@errorName(view_err)}) catch "guest view() failed";
             // Tear down partial new guest BEFORE rolling back to old_mod.
             // What its onStart queued was meant for it, not the old guest.
             self.stopGuestWork();
             self.dropQueuedSince(queued);
-            next_mod.vtable.destroy(&self.allocator, next_app.?);
+            next_mod.vtable.destroy(next_app);
             runtime.prepareForGuestSwap();
             try self.rollbackToOld(runtime, old_mod, msg);
             next_mod.unload();
@@ -457,7 +471,7 @@ pub const HmrHostApp = struct {
         };
 
         // 5. Success! Now ZERO pointers anywhere reference `old_mod` — unload safely!
-        const new_schema = next_mod.vtable.app_schema_hash;
+        const new_schema = next_mod.vtable.schema(next_app);
         old_mod.unload();
 
         const t1 = std.Io.Clock.awake.now(self.io).nanoseconds;
@@ -500,17 +514,12 @@ pub const HmrHostApp = struct {
         self.overlay.setReloadError(reason);
         self.overlay_dirty = true;
 
-        var restored_app: ?*anyopaque = null;
-        var eb: [128]u8 = undefined;
-        var el: usize = 0;
-        if (old_mod.vtable.create(&self.allocator, self.graph, &restored_app, &eb, eb.len, &el) != @backingInt(abi.StatusCode.ok) or restored_app == null) {
-            return error.RollbackFailed;
-        }
-        var dummy: usize = 0;
-        _ = old_mod.vtable.restore_state(restored_app.?, self.graph, &self.state_bag, &dummy);
-        try self.startGuest(old_mod, restored_app.?);
+        var why: abi.Failure = .{};
+        const app = old_mod.vtable.create(self.process, &why) orelse return error.RollbackFailed;
+        _ = old_mod.vtable.restore_state(app, &self.state_bag);
+        self.startGuest(old_mod, app);
         self.guest = old_mod;
-        self.guest_app = restored_app.?;
+        self.guest_app = app;
         try runtime.finishGuestSwap();
         if (self.config.verbose) {
             std.debug.print("[zer0-hmr] rolled back to gen #{d}: {s}\n", .{ self.stats.generation, reason });
@@ -654,22 +663,15 @@ pub const HmrHostApp = struct {
     // ---- UiRuntime App contract forwarding cleanly to the active GuestVTable ----
 
     pub fn view(self: *HmrHostApp, v: *ui.View(Action)) !void {
-        var err_buf: [256]u8 = undefined;
-        var err_len: usize = 0;
-        const rc = self.guest.vtable.view(
-            self.guest_app,
-            v.staged,
-            v.graph,
-            v.diagnostic,
-            v.recorder.ctx,
-            v.recorder.record_fn,
-            &err_buf,
-            err_buf.len,
-            &err_len,
-        );
-        if (rc != @backingInt(abi.StatusCode.ok)) {
-            return error.GuestViewFailed;
-        }
+        var why: abi.Failure = .{};
+        const build: abi.Build = .{
+            .staged = v.staged,
+            .graph = v.graph,
+            .diagnostic = v.diagnostic,
+            .record_ctx = v.recorder.ctx,
+            .record = v.recorder.record_fn,
+        };
+        if (!self.guest.vtable.view(self.guest_app, &build, &why)) return error.GuestViewFailed;
 
         if (!self.config.show_overlay) return;
 
@@ -708,75 +710,52 @@ pub const HmrHostApp = struct {
             return;
         }
         const s = act.slice();
-        if (self.guest.vtable.on_action(self.guest_app, s.ptr, s.len) != @backingInt(abi.StatusCode.ok)) {
+        if (!self.guest.vtable.on_action(self.guest_app, s.ptr, s.len)) {
             self.overlay.setRuntimeError("Guest onAction() returned an error during event dispatch");
             self.overlay_dirty = true;
         }
     }
 
     /// Called by `UiRuntime` in place of filling the payload itself.
-    fn isStructPayload(comptime T: type) bool {
-        inline for (ui.widgets.struct_payloads) |P| if (P == T) return true;
-        return false;
-    }
-
+    /// A control's action with what it sends.
     pub fn forwardPayload(self: *HmrHostApp, act: Action, value: anytype) !void {
         if (act.len == error_overlay.host_action_sentinel) return;
+        const T = @TypeOf(value);
+        comptime for (abi.payloads) |P| {
+            if (P == T) break;
+        } else @compileError("not in abi.payloads: " ++ @typeName(T));
         const s = act.slice();
-        const status = switch (@TypeOf(value)) {
-            f32 => (self.guest.vtable.on_value_change orelse return)(self.guest_app, s.ptr, s.len, value),
-            f64 => (self.guest.vtable.on_number_change orelse return)(self.guest_app, s.ptr, s.len, value),
-            u32 => (self.guest.vtable.on_index_change orelse return)(self.guest_app, s.ptr, s.len, value),
-            ui.node_input.PointerInfo => (self.guest.vtable.on_pointer_info orelse return)(self.guest_app, s.ptr, s.len, &value),
-            ui.node_input.KeyInfo => (self.guest.vtable.on_key_info orelse return)(self.guest_app, s.ptr, s.len, &value),
-            ui.virtual_list.ListRange => (self.guest.vtable.on_list_range orelse return)(self.guest_app, s.ptr, s.len, &value),
-            core.color.Rgba => (self.guest.vtable.on_color_change orelse return)(self.guest_app, s.ptr, s.len, &.{ value.r, value.g, value.b, value.a }),
-            []const u8 => (self.guest.vtable.on_text_change orelse return)(self.guest_app, s.ptr, s.len, value.ptr, value.len),
-            else => if (comptime isStructPayload(@TypeOf(value)))
-                (self.guest.vtable.on_struct_change orelse return)(self.guest_app, s.ptr, s.len, abi.payloadKind(@TypeOf(value)), std.mem.asBytes(&value), @sizeOf(@TypeOf(value)))
-            else
-                @compileError("no HMR transport for payload " ++ @typeName(@TypeOf(value))),
-        };
-        if (status != @backingInt(abi.StatusCode.ok)) return error.GuestActionFailed;
-    }
-
-    pub fn onDragEvent(self: *HmrHostApp, act: Action, ev: input_mod.DragEvent) !void {
-        if (act.len == error_overlay.host_action_sentinel) return;
-        const cb = self.guest.vtable.on_drag_event orelse return;
-        const s = act.slice();
-        const wire: abi.HmrDragEvent = .{
-            .phase = @backingInt(ev.phase),
-            .gesture_id = ev.gesture_id,
-            .total_dx = ev.total_dx,
-            .total_dy = ev.total_dy,
-            .dx = ev.dx,
-            .dy = ev.dy,
-            .velocity_x = ev.velocity_x,
-            .velocity_y = ev.velocity_y,
-            .stop = if (ev.stop) |st| st else -1,
-        };
-        if (cb(self.guest_app, s.ptr, s.len, &wire) != @backingInt(abi.StatusCode.ok)) {
+        const kind = abi.payloadKind(T);
+        if (!self.guest.vtable.on_payload(self.guest_app, s.ptr, s.len, kind, @ptrCast(&value))) {
             return error.GuestActionFailed;
         }
     }
 
-    /// Keep the runtime's handle and give it to the guest's `onStart`.
+    pub fn onDragEvent(self: *HmrHostApp, act: Action, ev: input_mod.DragEvent) !void {
+        try self.forwardPayload(act, ev);
+    }
+
     pub fn onStart(self: *HmrHostApp, handle: ui_handle.Ui(Action)) !void {
         self.handle_core = handle.core;
-        try self.startGuest(self.guest, self.guest_app);
+        self.startGuest(self.guest, self.guest_app);
     }
 
-    /// Run a new guest instance's `onStart`, as the runtime does for an app.
-    fn startGuest(self: *HmrHostApp, mod: loader.GuestModule, app: *anyopaque) !void {
-        const core_ptr = self.handle_core orelse return;
-        const cb = mod.vtable.on_start orelse return;
-        if (cb(app, core_ptr) != @backingInt(abi.StatusCode.ok)) return error.GuestStartFailed;
+    pub fn onWindowOpen(self: *HmrHostApp, window: anytype) !void {
+        self.frame = desktop.frameOf(window);
+        self.guest.vtable.set_frame(self.guest_app, &self.frame.?);
     }
 
-    /// An event the runtime had no use for (`App.onOsEvent`).
+    fn startGuest(self: *HmrHostApp, mod: loader.GuestModule, app: *anyopaque) void {
+        if (self.frame) |*frame| mod.vtable.set_frame(app, frame);
+        mod.vtable.start(app, self.handle_core orelse return);
+    }
+
     pub fn onOsEvent(self: *HmrHostApp, event: os.Event) !void {
-        const cb = self.guest.vtable.on_os_event orelse return;
-        if (cb(self.guest_app, &event) != @backingInt(abi.StatusCode.ok)) return error.GuestActionFailed;
+        if (!self.guest.vtable.on_os_event(self.guest_app, &event)) return error.GuestActionFailed;
+    }
+
+    pub fn onCloseRequested(self: *HmrHostApp) !bool {
+        return self.guest.vtable.may_close(self.guest_app);
     }
 
     fn queuedCount(self: *HmrHostApp) usize {
@@ -807,22 +786,7 @@ pub const HmrHostApp = struct {
             self.overlay_dirty = true;
             return true;
         }
-        const cb = self.guest.vtable.on_key_event orelse return false;
-        var handled = false;
-        if (cb(self.guest_app, &ev, &handled) != @backingInt(abi.StatusCode.ok)) {
-            return error.GuestActionFailed;
-        }
-        return handled;
-    }
-
-    pub fn onAuxButton(self: *HmrHostApp, button: u8, down: bool) !void {
-        const cb = self.guest.vtable.on_aux_button orelse return;
-        _ = cb(self.guest_app, button, down);
-    }
-
-    pub fn onMiddleClick(self: *HmrHostApp, mount: ui.ids.MountId) !void {
-        const cb = self.guest.vtable.on_middle_click orelse return;
-        _ = cb(self.guest_app, mount.slot, mount.generation);
+        return self.guest.vtable.on_key(self.guest_app, &ev);
     }
 
     pub fn onSystemThemeChanged(self: *HmrHostApp, theme: os.Theme) !void {
@@ -832,69 +796,14 @@ pub const HmrHostApp = struct {
             else => {},
         }
         if (self.overlay.hasErrors()) self.overlay_dirty = true;
-        const cb = self.guest.vtable.on_system_theme_changed orelse return;
-        _ = cb(self.guest_app, @backingInt(theme));
     }
 
-    pub fn onAppearanceChanged(self: *HmrHostApp, a: os.Appearance) !void {
-        const cb = self.guest.vtable.on_appearance_changed orelse return;
-        const wire: abi.HmrAppearance = .{
-            .theme = @backingInt(a.theme),
-            .has_accent = a.accent != null,
-            .high_contrast = a.high_contrast,
-            .reduce_motion = a.reduce_motion,
-            .accent = a.accent orelse @splat(0),
-            .reduce_transparency = a.reduce_transparency,
-            .text_scale = a.text_scale,
-        };
-        _ = cb(self.guest_app, &wire);
+    pub fn onAppearanceChanged(self: *HmrHostApp, appearance: os.Appearance) !void {
+        self.guest.vtable.on_appearance(self.guest_app, &appearance);
     }
 
-    pub fn onPenEvent(self: *HmrHostApp, ev: os.PenEvent) !void {
-        const cb = self.guest.vtable.on_pen_event orelse return;
-        const wire: abi.HmrPenEvent = .{
-            .pen_id = ev.pen,
-            .tool = @backingInt(ev.tool),
-            .kind = @backingInt(ev.phase),
-            .x = ev.x,
-            .y = ev.y,
-            .pressure = ev.pressure,
-            .tilt_x = ev.tilt_x,
-            .tilt_y = ev.tilt_y,
-            .rotation = ev.rotation,
-            .distance = ev.distance,
-            .button = ev.button,
-            .in_proximity = ev.phase != .proximity_out,
-            .tip_down = ev.pressure > 0,
-            .eraser = ev.tool == .eraser,
-        };
-        _ = cb(self.guest_app, &wire);
-    }
-
-    pub fn onDropEvent(self: *HmrHostApp, ev: runtime_mod.OsDropEvent) !void {
-        const cb = self.guest.vtable.on_drop_event orelse return;
-        switch (ev) {
-            .begin => _ = cb(self.guest_app, 0, 0, 0, &.{}, 0),
-            .position => |p| _ = cb(self.guest_app, 1, p.x, p.y, &.{}, 0),
-            .file => |f| _ = cb(self.guest_app, 2, 0, 0, f.ptr, f.len),
-            .text => |t| _ = cb(self.guest_app, 3, 0, 0, t.ptr, t.len),
-            .end => _ = cb(self.guest_app, 4, 0, 0, &.{}, 0),
-        }
-    }
-
-    pub fn onTouchEvent(self: *HmrHostApp, ev: runtime_mod.TouchEvent) !void {
-        const cb = self.guest.vtable.on_touch_event orelse return;
-        _ = cb(self.guest_app, ev.id, @backingInt(ev.kind), ev.position.x, ev.position.y);
-    }
-
-    pub fn onGestureEvent(self: *HmrHostApp, ev: runtime_mod.GestureEvent) !void {
-        const cb = self.guest.vtable.on_gesture_event orelse return;
-        switch (ev) {
-            .zoom => |z| _ = cb(self.guest_app, 0, z),
-            .rotate => |r| _ = cb(self.guest_app, 1, r),
-            .commit => _ = cb(self.guest_app, 2, 0),
-            .cancel => _ = cb(self.guest_app, 3, 0),
-        }
+    pub fn onDropEvent(self: *HmrHostApp, drop: runtime_mod.OsDropEvent) !void {
+        self.guest.vtable.on_drop(self.guest_app, &drop);
     }
 };
 

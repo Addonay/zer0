@@ -1,280 +1,138 @@
-//! Composed public-API Scroll & Drag example (`zig build run-interact`).
-//! Demonstrates:
-//! - Outer clipped `.scroll` containing `Item 1..8`, an inner draggable control
-//!   (`Scroll Drag`), and a nested `.scroll` (`Sub 1..4`) with residual scroll
-//!   chaining at bounds and high-resolution fractional wheel deltas.
-//! - Focus-follow scrolling on `Tab`/`Shift+Tab` (never fighting intentional
-//!   wheel scrolling) and explicit reveal-before-activate when `Enter`/`Space`
-//!   targets a scrolled-away item.
-//! - Application-owned drag baseline + exact `begin`/`update`/`commit`/`cancel`
-//!   lifecycle with `gesture_id` validation so `Escape`/focus-loss rolls back
-//!   only the current gesture and preserves prior drags and keyboard nudges.
+//! Scrolling and dragging (`zig build run-interact`). One list holds another,
+//! and the wheel goes on in the outer one where the inner one ends. Tab
+//! scrolls to what gets the focus. The handles can be dragged, and Escape puts
+//! one back where it was.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
-const InteractApp = struct {
-    pub const Action = union(enum) {
-        pick_item: i64,
-        handle_click,
-        inner_drag_click,
-    };
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-interact" });
+    defer app.deinit();
 
-    graph: *zer0.Graph,
-    selected_item: zer0.Cell(i64),
-    handle_clicks: zer0.Cell(i64),
-    drag_x: zer0.Cell(f32),
-    drag_x_int: zer0.Memo(i64),
-    inner_drag_x: zer0.Cell(f32),
-    drag_y: zer0.Cell(f32),
+    var interact: Interact = .{};
+    _ = try app.open(&interact, .{
+        .title = "Scroll and drag",
+        .width = 520,
+        .height = 480,
+    });
+    try app.run();
+}
 
-    // Application-owned pre-gesture baselines and owner gesture IDs.
-    handle_baseline_x: f32 = 0,
-    handle_gesture_id: u64 = 0,
-    inner_baseline_x: f32 = 0,
-    inner_gesture_id: u64 = 0,
+const Interact = struct {
+    const UI = z.UI(Interact);
 
-    const card_bg = zer0.Color.fromBytes(0x16, 0x1b, 0x26, 0xff);
-    const card_border = zer0.Color.fromBytes(0x2a, 0x33, 0x45, 0xff);
-    const well_bg = zer0.Color.fromBytes(0x0f, 0x14, 0x1d, 0xff);
-    const nested_bg = zer0.Color.fromBytes(0x0b, 0x10, 0x18, 0xff);
-    const text_primary = zer0.Color.fromBytes(0xf1, 0xf5, 0xf9, 0xff);
-    const text_muted = zer0.Color.fromBytes(0x94, 0xa3, 0xb8, 0xff);
+    picked: []const u8 = "Nothing",
+    clicks: u32 = 0,
+    outside: Handle = .{ .reach = 120 },
+    inside: Handle = .{ .reach = 100 },
 
-    fn computeDragInt(reads: *zer0.Reads, cell: zer0.Cell(f32)) anyerror!i64 {
-        return @intFromFloat(@round(try reads.get(cell)));
+    pub fn view(self: *const Interact, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(5).gap(3.5),
+            .children = &.{
+                ui.row(.{ .style = s.gap(6).justify(.center), .children = &.{
+                    fact(ui, "Picked", self.picked),
+                    fact(ui, "Clicks", ui.fmt("{d}", .{self.clicks})),
+                    fact(ui, "Dragged", ui.fmt("{d:.0}", .{self.outside.x})),
+                } }),
+                self.outerList(ui),
+                track(ui, "Drag or click", self.outside.x, dragOutside),
+            },
+        });
     }
 
-    pub fn init(graph: *zer0.Graph) !InteractApp {
-        const selected_item = try zer0.Cell(i64).create(graph, 0);
-        const handle_clicks = try zer0.Cell(i64).create(graph, 0);
-        const drag_x = try zer0.Cell(f32).create(graph, 0);
-        const drag_y = try zer0.Cell(f32).create(graph, 0);
-        const inner_drag_x = try zer0.Cell(f32).create(graph, 0);
-        const drag_x_int = try zer0.Memo(i64).create(graph, drag_x, computeDragInt);
-        return .{
-            .graph = graph,
-            .selected_item = selected_item,
-            .handle_clicks = handle_clicks,
-            .drag_x = drag_x,
-            .drag_x_int = drag_x_int,
-            .inner_drag_x = inner_drag_x,
-            .drag_y = drag_y,
-        };
+    fn fact(ui: *UI, name: []const u8, value: []const u8) UI.Node {
+        return ui.col(.{ .style = s.w(28).items(.center), .children = &.{
+            ui.text(.{ .value = name, .style = s.text(.xs).fg(.muted) }),
+            ui.text(.{ .value = value, .style = s.text(.xl2).tabular() }),
+        } });
     }
 
-    pub fn view(self: *InteractApp, v: *zer0.View(Action)) !void {
-        var root = try v.column(.app, .{
-            .width = .fill,
-            .height = .fill,
-            .padding = zer0.Insets.all(20),
-            .gap = 12,
-            .align_items = .center,
-            .justify_content = .center,
-        });
-        var card = try root.panel(.card, .{
-            .width = .{ .px = 460 },
-            .padding = zer0.Insets.all(20),
-            .gap = 14,
-            .corner_radius = 16,
-            .border_width = 1,
-            .border_color = .val(card_border),
-            .background = .val(card_bg),
-            .shadow_radius = 10,
-            .align_items = .center,
-        });
-        try card.label(.title, "Scroll & Drag", .{
-            .role = .heading1,
-            .heading_level = 1,
-            .color = .val(text_primary),
-            .font_size = 22,
-        });
-
-        var stats_row = try card.row(.stats_row, .{
-            .gap = 24,
-            .align_items = .center,
-            .justify_content = .center,
-        });
-        var picked_col = try stats_row.column(.picked_col, .{ .align_items = .center, .gap = 2 });
-        try picked_col.label(.picked_lbl, "Picked Item", .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
-        try picked_col.number(.picked_val, self.selected_item, .{ .role = .number, .font_size = 28, .color = .val(text_primary) });
-
-        var clicks_col = try stats_row.column(.clicks_col, .{ .align_items = .center, .gap = 2 });
-        try clicks_col.label(.clicks_lbl, "Handle Clicks", .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
-        try clicks_col.number(.clicks_val, self.handle_clicks, .{ .role = .number, .font_size = 28, .color = .val(text_primary) });
-
-        var drag_col = try stats_row.column(.drag_col, .{ .align_items = .center, .gap = 2 });
-        try drag_col.label(.drag_lbl, "Drag X", .{ .role = .caption, .color = .val(text_muted), .font_size = 12 });
-        try drag_col.number(.drag_val, self.drag_x_int, .{ .role = .number, .font_size = 28, .color = .val(text_primary) });
-
-        var list = try card.scroll(.item_scroll, .{
-            .width = .{ .px = 412 },
-            .height = .{ .px = 148 },
-            .padding = zer0.Insets.all(8),
-            .gap = 8,
-            .corner_radius = 10,
-            .border_width = 1,
-            .border_color = .val(card_border),
-            .background = .val(well_bg),
-            .clip = .bounds,
-        });
-
-        const labels = [_][]const u8{
+    fn outerList(self: *const Interact, ui: *UI) UI.Node {
+        const names = [_][]const u8{
             "Item 1", "Item 2", "Item 3", "Item 4",
             "Item 5", "Item 6", "Item 7", "Item 8",
         };
-        for (labels, 1..) |lbl, idx| {
-            try list.button(zer0.Key.item(@intCast(idx)), .{
-                .label = lbl,
-                .accessible_name = lbl,
-                .variant = .secondary,
-                .width = .{ .px = 384 },
-                .height = .{ .px = 40 },
-                .font_size = 15,
-                .activate = .{ .pick_item = @intCast(idx) },
-            });
+        var list = ui.beginScroll(.{
+            .style = s.grow().p(2).gap(2).rounded(.lg).bg(.surface).border(.border),
+        });
+        for (names) |name| list.append(item(ui, name, .secondary));
+        list.append(track(ui, "Drag in a list", self.inside.x, dragInside));
+        list.append(innerList(ui));
+        return list.end();
+    }
+
+    fn innerList(ui: *UI) UI.Node {
+        var list = ui.beginScroll(.{
+            .style = s.h(24).p(1.5).gap(1.5).rounded(.lg).bg(.background).border(.border),
+        });
+        for ([_][]const u8{ "Inner 1", "Inner 2", "Inner 3", "Inner 4" }) |name| {
+            list.append(item(ui, name, .ghost));
         }
+        return list.end();
+    }
 
-        // Draggable control nested inside scrollable content.
-        var inner_track = try list.row(.inner_drag_track, .{
-            .width = .{ .px = 384 },
-            .height = .{ .px = 48 },
-            .corner_radius = 8,
-            .border_width = 1,
-            .border_color = .val(card_border),
-            .background = .val(nested_bg),
-            .align_items = .center,
-            .justify_content = .center,
-        });
-        try inner_track.button(.inner_drag, .{
-            .label = "Scroll Drag",
-            .accessible_name = "Draggable inside scroll",
-            .variant = .primary,
-            .draggable = true,
-            .offset_x = .bind(self.inner_drag_x),
-            .width = .{ .px = 128 },
-            .height = .{ .px = 36 },
-            .font_size = 14,
-            .activate = .inner_drag_click,
-        });
-
-        // Nested scrollable region demonstrating residual scroll chaining & nested focus reveal.
-        var nested = try list.scroll(.inner_scroll, .{
-            .width = .{ .px = 384 },
-            .height = .{ .px = 96 },
-            .padding = zer0.Insets.all(6),
-            .gap = 6,
-            .corner_radius = 8,
-            .border_width = 1,
-            .border_color = .val(card_border),
-            .background = .val(nested_bg),
-            .clip = .bounds,
-        });
-        const sub_labels = [_][]const u8{ "Sub 1", "Sub 2", "Sub 3", "Sub 4" };
-        for (sub_labels, 101..) |lbl, id| {
-            try nested.button(zer0.Key.item(@intCast(id)), .{
-                .label = lbl,
-                .accessible_name = lbl,
-                .variant = .quiet,
-                .width = .{ .px = 360 },
-                .height = .{ .px = 34 },
-                .font_size = 14,
-                .activate = .{ .pick_item = @intCast(id) },
-            });
-        }
-
-        try card.label(.hint, "Tab reveals · Drag >=6px moves · Esc restores pre-drag baseline", .{
-            .role = .caption,
-            .color = .val(text_muted),
-            .font_size = 11,
-        });
-
-        var track = try card.row(.drag_track, .{
-            .width = .{ .px = 412 },
-            .height = .{ .px = 60 },
-            .corner_radius = 10,
-            .border_width = 1,
-            .border_color = .val(card_border),
-            .background = .val(well_bg),
-            .align_items = .center,
-            .justify_content = .center,
-        });
-        try track.button(.drag_handle, .{
-            .label = "Drag / Click",
-            .accessible_name = "Draggable handle",
-            .variant = .primary,
-            .draggable = true,
-            .offset_x = .bind(self.drag_x),
-            .offset_y = .bind(self.drag_y),
-            .width = .{ .px = 140 },
-            .height = .{ .px = 40 },
-            .font_size = 15,
-            .activate = .handle_click,
+    fn item(ui: *UI, name: []const u8, variant: z.Variant) UI.Node {
+        return ui.button(.{
+            .label = name,
+            .variant = variant,
+            .onClick = ui.bind(pick, name),
+            .style = s.wFull().rigid(),
         });
     }
 
-    pub fn onAction(self: *InteractApp, action: Action) !void {
-        switch (action) {
-            .pick_item => |id| try self.selected_item.set(id),
-            .handle_click, .inner_drag_click => {
-                const cur = try self.handle_clicks.get();
-                try self.handle_clicks.set(cur + 1);
-            },
-        }
+    fn track(
+        ui: *UI,
+        label: []const u8,
+        x: f32,
+        onDrag: *const fn (*Interact, z.DragEvent) void,
+    ) UI.Node {
+        return ui.row(.{
+            .style = s.h(14).center().rigid().rounded(.lg).bg(.background).border(.border),
+            .children = &.{ui.button(.{
+                .label = label,
+                .onClick = click,
+                .onDrag = onDrag,
+                .style = s.offsetPx(x, 0).cursor(.grab),
+            })},
+        });
     }
 
-    pub fn onDragEvent(self: *InteractApp, action: Action, ev: zer0.DragEvent) !void {
-        const is_main = action == .handle_click;
-        const is_inner = action == .inner_drag_click;
-        if (!is_main and !is_inner) return;
+    fn pick(self: *Interact, name: []const u8) void {
+        self.picked = name;
+    }
 
-        const cell = if (is_main) self.drag_x else self.inner_drag_x;
-        const baseline = if (is_main) &self.handle_baseline_x else &self.inner_baseline_x;
-        const owner = if (is_main) &self.handle_gesture_id else &self.inner_gesture_id;
-        const limit: f32 = if (is_main) 120.0 else 100.0;
+    fn click(self: *Interact) void {
+        self.clicks += 1;
+    }
 
-        switch (ev.phase) {
-            .begin => {
-                owner.* = ev.gesture_id;
-                baseline.* = try cell.peek(self.graph);
-            },
-            .update => {
-                if (owner.* != ev.gesture_id) return;
-                const next = std.math.clamp(baseline.* + ev.total_dx, -limit, limit);
-                try cell.set(next);
-            },
-            .commit => {
-                if (owner.* != ev.gesture_id) return;
-                owner.* = 0;
-            },
-            .cancel => {
-                if (owner.* != ev.gesture_id) return;
-                owner.* = 0;
-                try cell.set(baseline.*);
-            },
-        }
+    fn dragOutside(self: *Interact, drag: z.DragEvent) void {
+        self.outside.apply(drag);
+    }
+
+    fn dragInside(self: *Interact, drag: z.DragEvent) void {
+        self.inside.apply(drag);
     }
 };
 
-pub fn main(init: std.process.Init) !void {
-    var args = init.minimal.args.iterate();
-    _ = args.next();
-    var smoke = false;
-    var trace = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--smoke")) {
-            smoke = true;
-        } else if (std.mem.eql(u8, arg, "--trace")) {
-            trace = true;
-        } else {
-            return error.UnknownOption;
+/// Something that moves to the side. A click that hardly moves is no drag.
+const Handle = struct {
+    reach: f32,
+    x: f32 = 0,
+    /// Where it was before the drag.
+    start: f32 = 0,
+
+    fn apply(self: *Handle, drag: z.DragEvent) void {
+        switch (drag.phase) {
+            .begin => self.start = self.x,
+            .update => self.x = std.math.clamp(
+                self.start + drag.total_dx,
+                -self.reach,
+                self.reach,
+            ),
+            .commit => {},
+            .cancel => self.x = self.start,
         }
     }
-    try zer0.run(InteractApp, init.gpa, init.io, .{
-        .title = "zer0  /  Scroll & Drag",
-        .app_id = "zer0-interact",
-        .width = 520,
-        .height = 420,
-        .frame_limit = if (smoke) 3 else null,
-        .trace = trace,
-    });
-}
+};

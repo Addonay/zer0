@@ -1,5 +1,6 @@
 //! Option and event types shared by the window host and the lightweight HMR
 //! guest root. Pure Zig: importing this never pulls in Vulkan, the window system or cozmic.
+const std = @import("std");
 const core = @import("../core/root.zig");
 const motion = @import("../motion/root.zig");
 const scene = @import("../scene/root.zig");
@@ -118,12 +119,12 @@ pub const WindowOptions = struct {
     icon: []const os.Image = &.{},
     /// Close after this many frames, for tests.
     frame_limit: ?usize = null,
-    /// Print what each frame did (`--trace`).
+    /// Print what each frame did (`ZER0_TRACE`).
     trace: bool = false,
     /// Testing aid: report the GPU device lost once this many frames have
-    /// been presented, to exercise recovery (`--lose-device` in examples).
+    /// been presented, to exercise recovery (`ZER0_LOSE_DEVICE`).
     lose_device_after: ?usize = null,
-    /// Print where each presented frame's time went (`--profile`).
+    /// Print where each presented frame's time went (`ZER0_PROFILE`).
     profile: bool = false,
     /// Reduce motion even when the desktop does not ask for it. When it does,
     /// zer0 follows.
@@ -151,4 +152,53 @@ pub const FontFace = struct {
     bytes: []const u8,
     weight: u16 = 400,
     italic: bool = false,
+};
+
+/// A shader of the app. See `materials.zig`.
+pub const MaterialDesc = struct {
+    /// SPIR-V of the fragment stage, entry point `main`. Uniform block 2
+    /// (set 0, binding 2) is the material's own; texture `i` is at set 1,
+    /// image binding `2i`, sampler binding `2i + 1`. Must stay valid while
+    /// windows may still compile it, so `@embedFile` it.
+    fragment: []align(4) const u8,
+    /// Size of uniform block 2, 0 for none. Nodes pass exactly this many bytes.
+    uniform_size: u32 = 0,
+    /// Textures it samples, at most `max_textures`.
+    texture_count: u8 = 0,
+    label: [:0]const u8 = "zer0_material",
+};
+
+/// Which mount every staged node became. Staged nodes are numbered from 0, so
+/// this is a list.
+pub const MountOfStaged = struct {
+    mounts: std.ArrayList(ids.MountId) = .empty,
+
+    pub const empty: MountOfStaged = .{};
+
+    pub fn deinit(self: *MountOfStaged, allocator: std.mem.Allocator) void {
+        self.mounts.deinit(allocator);
+    }
+
+    pub fn clearRetainingCapacity(self: *MountOfStaged) void {
+        self.mounts.clearRetainingCapacity();
+    }
+
+    pub fn ensureTotalCapacity(
+        self: *MountOfStaged,
+        allocator: std.mem.Allocator,
+        nodes: u32,
+    ) !void {
+        try self.mounts.ensureTotalCapacity(allocator, nodes);
+    }
+
+    pub fn putAssumeCapacity(self: *MountOfStaged, node: u32, mount: ids.MountId) void {
+        while (self.mounts.items.len <= node) self.mounts.appendAssumeCapacity(.invalid());
+        self.mounts.items[node] = mount;
+    }
+
+    pub fn get(self: *const MountOfStaged, node: u32) ?ids.MountId {
+        if (node >= self.mounts.items.len) return null;
+        const mount = self.mounts.items[node];
+        return if (mount.isValid()) mount else null;
+    }
 };

@@ -56,8 +56,8 @@ server, ENV["DISPLAY"] = xvfb.start("1280x800x24")
 app = None
 try:
     app = sp.Popen([ROOT / "zig-out/bin/zer0-windows"], env=ENV)
-    until("the main window opens", lambda: find("^zer0 windows$"))
-    main = find("^zer0 windows$")[0]
+    until("the main window opens", lambda: find("^Windows$"))
+    main = find("^Windows$")[0]
     time.sleep(.5)
     press(main, "Tab", "Return")
     until("a window opens from inside the app", lambda: find("^Document 1$"))
@@ -70,11 +70,12 @@ try:
     press(two, "Tab", "Return")
     until("input reaches only its own window", lambda: find("^.Document 2$") and find("^Document 1$"))
     ask_close(two)
-    until("onCloseRequested keeps a window open", lambda: find("save first"))
+    time.sleep(1)
+    until("onCloseRequested keeps a window open", lambda: find("^.Document 2$"))
     press(two, "Tab", "Return")
     until("saving clears the mark", lambda: find("^Document 2$"))
     ask_close(two)
-    until("then it closes, the others stay", lambda: not find("Document 2") and find("^Document 1$") and find("^zer0 windows$"))
+    until("then it closes, the others stay", lambda: not find("Document 2") and find("^Document 1$") and find("^Windows$"))
     press(main, "Tab", "Return")
     until("quit closes every window and ends the app", lambda: app.poll() == 0)
 finally:

@@ -1,34 +1,59 @@
 //! A panel that slides in from an edge of the window.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { open, close, sound };
+    const UI = z.UI(App);
 
-    open: zer0.Cell(bool),
-    sound: zer0.Cell(bool),
+    open: bool = false,
+    sound: bool = true,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .open = try .create(graph, false), .sound = try .create(graph, true) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center(),
+            .children = &.{
+                ui.button(.{ .label = "Settings", .variant = .secondary, .onClick = show }),
+                if (self.open) self.settings(ui) else .empty,
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.button(.settings, .{ .label = "Settings", .variant = .secondary, .activate = .open });
-        if (try v.read(self.open)) {
-            var sheet = try page.sheet(.sheet, .{ .accessible_name = "Settings", .size = 240, .dismiss = .close });
-            try sheet.heading(.title, "Settings", .{ .font_size = 18, .weight = 600 });
-            try sheet.toggleSwitch(.sound, .{ .label = "Sounds", .checked = .bind(self.sound), .activate = .sound });
-            try sheet.button(.done, .{ .label = "Done", .activate = .close });
-        }
+    fn settings(self: *const App, ui: *UI) UI.Node {
+        return ui.sheet(.{
+            .label = "Settings",
+            .size = 240,
+            .onDismiss = close,
+            .children = &.{
+                ui.text(.{
+                    .value = "Settings",
+                    .heading = 2,
+                    .style = s.text(.lg).font(.semibold),
+                }),
+                ui.toggle(.{ .label = "Sounds", .on = self.sound, .onClick = flipSound }),
+                ui.button(.{ .label = "Done", .onClick = close }),
+            },
+        });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        switch (action) {
-            .open => try self.open.set(true),
-            .close => try self.open.set(false),
-            .sound => try self.sound.set(!try self.sound.get()),
-        }
+    fn show(self: *App) void {
+        self.open = true;
+    }
+
+    fn close(self: *App) void {
+        self.open = false;
+    }
+
+    fn flipSound(self: *App) void {
+        self.sound = !self.sound;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Sheet", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Sheet", .width = 480, .height = 300 });
+    try app.run();
+}

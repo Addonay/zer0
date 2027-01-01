@@ -1,37 +1,50 @@
-//! Nodes say how they come and go. The wave is each one's delay.
-const zer0 = @import("zer0");
+//! Boxes say how they come and go. The wave is each one's delay.
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { toggle };
+    const UI = z.UI(App);
 
-    shown: zer0.Cell(bool),
+    shown: bool = true,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .shown = try .create(graph, true) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        var row = ui.beginRow(.{ .style = s.hPx(90).gap(2.5).items(.center) });
+        if (self.shown) for (0..6) |i| row.append(square(ui, i));
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                row.end(),
+                ui.button(.{
+                    .label = if (self.shown) "Leave" else "Enter",
+                    .onClick = flip,
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const shown = try v.read(self.shown);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        var row = try page.row(.row, .{ .gap = 10, .height = .{ .px = 90 }, .align_items = .center });
-        if (shown) for (0..6) |i| {
-            const hue = 0.55 + @as(f32, @floatFromInt(i)) * 0.07;
-            const enter: zer0.ui.view.Enter = .{ .y = 40, .scale = 0.6, .duration_ms = 420 };
-            _ = try row.panel(i, .{
-                .width = .{ .px = 48 },
-                .height = .{ .px = 48 },
-                .corner_radius = 14,
-                .background = .val(zer0.core.color.fromHsv(.{ .h = hue, .s = 0.6, .v = 0.95 }, 1)),
+    fn square(ui: *UI, i: usize) UI.Node {
+        const hue = 0.55 + @as(f32, @floatFromInt(i)) * 0.07;
+        const enter: z.Enter = .{ .y = 40, .scale = 0.6, .duration_ms = 420 };
+        return ui.box(.{
+            .style = s.size(12).rounded(.xl).bg(.hsv(hue, 0.6, 0.95)),
+            .motion = .{
                 .enter = enter.staggered(i, 6, .{ .step_ms = 60 }),
-                .exit = .{ .opacity = 0, .y = -30, .duration_ms = 200 },
-            });
-        };
-        try page.button(.toggle, .{ .label = if (shown) "Leave" else "Enter", .activate = .toggle });
+                .exit = .{ .y = -30, .duration_ms = 200 },
+            },
+        });
     }
 
-    pub fn onAction(self: *App, _: Action) !void {
-        try self.shown.set(!try self.shown.get());
+    fn flip(self: *App) void {
+        self.shown = !self.shown;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Enter exit", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Enter and exit", .width = 480, .height = 300 });
+    try app.run();
+}

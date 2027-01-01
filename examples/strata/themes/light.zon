@@ -1,0 +1,14 @@
+.{
+    .name = "Strata light",
+    .appearance = .light,
+
+    .colors = .{
+        .background = 0xfffdf9,
+        .surface = 0xf5f3ee,
+        .border = 0xe5e2db,
+        .primary = 0x252622,
+        .secondary = 0x006db0,
+        .text = 0x252622,
+        .muted = 0x666862,
+    },
+}

@@ -1,31 +1,48 @@
 //! What to show when there is nothing to show.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { add, clear };
+    const UI = z.UI(App);
 
-    files: zer0.Cell(u32),
+    files: u32 = 0,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .files = try .create(graph, 0) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = if (self.files == 0) &.{
+                ui.emptyState(.{
+                    .title = "No files yet",
+                    .text = "Files you add show up here.",
+                    .icon = .plus,
+                    .action = "Add a file",
+                    .onAction = add,
+                }),
+            } else &.{
+                ui.text(.{
+                    .value = ui.fmt("{d} files", .{self.files}),
+                    .style = s.text(.xl),
+                }),
+                ui.button(.{ .label = "Remove all", .variant = .ghost, .onClick = clear }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const files = try v.read(self.files);
-        var buf: [32]u8 = undefined;
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        if (files == 0) {
-            try page.emptyState(.empty, .{ .title = "No files yet", .body = "Files you add show up here.", .glyph = .plus, .action_label = "Add a file", .action = .add });
-        } else {
-            try page.label(.count, try std.fmt.bufPrint(&buf, "{d} files", .{files}), .{ .font_size = 22 });
-            try page.button(.clear, .{ .label = "Remove all", .variant = .quiet, .activate = .clear });
-        }
+    fn add(self: *App) void {
+        self.files = 3;
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.files.set(if (action == .add) 3 else 0);
+    fn clear(self: *App) void {
+        self.files = 0;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Empty state", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Empty state", .width = 480, .height = 300 });
+    try app.run();
+}

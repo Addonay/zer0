@@ -3,8 +3,7 @@ summary: Things that hold other things.
 ---
 {{demo tree 280}}
 
-
-`treeItem` returns a view for what is under it while it is open, and null otherwise. The library remembers what is open.
+zer0 remembers what is open. `expandable` is for an item whose children are not known yet.
 
 ## Keyboard
 

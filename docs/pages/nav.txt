@@ -6,8 +6,9 @@ state
 components
 layout
 styling
+themes
 motion
-actions
+handlers
 drawing
 testing
 hot-reload
@@ -36,6 +37,7 @@ color-picker
 form
 # Menus and popups
 menu
+commands
 context-menu
 popover
 tooltip
@@ -64,4 +66,5 @@ avatar
 banner
 progress
 empty-state
+chart
 image

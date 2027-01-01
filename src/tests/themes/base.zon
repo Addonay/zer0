@@ -1,0 +1,17 @@
+.{
+    .name = "base",
+    .spacing = 5,
+    .components = .{
+        .button = .{
+            .radius = .sm,
+            .variants = .{ .primary = .{ .background = .secondary } },
+        },
+    },
+    .custom = .{
+        .card = .{
+            .background = .surface,
+            .padding = .{ .all = 12 },
+            .playing = .{ .background = .primary },
+        },
+    },
+}

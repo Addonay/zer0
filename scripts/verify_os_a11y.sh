@@ -53,7 +53,7 @@ wait_for() { # file, pattern, seconds
 start_app() { # name, log, args...: start a zer0 example and wait for it on the registry
     local name=$1 log=$2
     shift 2
-    "./zig-out/bin/$name" "$@" >"$log" 2>&1 &
+    ZER0_TRACE=1 "./zig-out/bin/$name" "$@" >"$log" 2>&1 &
     PIDS+=($!)
     APP_PID=$!
     local i
@@ -95,13 +95,13 @@ PIDS+=($!)
 export DISPLAY=":$DISPLAY_NUM" VK_ICD_FILENAMES=$LVP_ICD XDG_RUNTIME_DIR=$DIR/run
 for _ in $(seq 100); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; sleep 0.1; done
 T0=$(date +%s%N)
-if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none timeout 20 ./zig-out/bin/zer0-counter --smoke >"$DIR/nobus.log" 2>&1; then
+if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none ZER0_SMOKE=1 timeout 20 ./zig-out/bin/zer0-counter >"$DIR/nobus.log" 2>&1; then
     pass "counter runs without a bus ($(( ($(date +%s%N) - T0) / 1000000 )) ms for 3 frames)"
 else
     fail "counter runs without a bus" "see $DIR/nobus.log"
 fi
 
-if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none timeout 30 ./zig-out/bin/zer0-counter --smoke --trace --lose-device >"$DIR/lose.log" 2>&1 && grep -q '^DEVICE recovered resets=1' "$DIR/lose.log" && grep -q '^presented 6 frames' "$DIR/lose.log"; then
+if DBUS_SESSION_BUS_ADDRESS=unix:path=$DIR/none ZER0_SMOKE=1 ZER0_TRACE=1 ZER0_LOSE_DEVICE=1 timeout 30 ./zig-out/bin/zer0-counter >"$DIR/lose.log" 2>&1 && grep -q '^DEVICE recovered resets=1' "$DIR/lose.log" && grep -q '^presented 6 frames' "$DIR/lose.log"; then
     pass "a lost GPU device is rebuilt and the counter keeps presenting"
 else
     fail "a lost GPU device is rebuilt and the counter keeps presenting" "see $DIR/lose.log"
@@ -133,31 +133,31 @@ for ((i = 0; i < 50; i++)); do
 done
 
 echo "== counter: tree through the registry"
-if start_app zer0-counter "$DIR/counter.log" --trace; then pass "counter registered with the registry"; else fail "counter registered" "see $DIR/counter.log $DIR/wait.log"; exit 1; fi
+if start_app zer0-counter "$DIR/counter.log"; then pass "counter registered with the registry"; else fail "counter registered" "see $DIR/counter.log $DIR/wait.log"; exit 1; fi
 T0=$(date +%s%N)
 "$PROBE" tree >"$DIR/tree.log" 2>&1
 pass "full tree walk of $(grep -c '^obj' "$DIR/tree.log") objects while the UI idles took $(( ($(date +%s%N) - T0) / 1000000 )) ms"
 check "application object" "$DIR/tree.log" '^obj 0 /org/a11y/atspi/accessible/root application "zer0-counter" .*ifaces=Accessible,Application'
-check "window is a frame named by its title" "$DIR/tree.log" '^obj 1 .* frame "zer0  /  Counter"'
+check "window is a frame named by its title" "$DIR/tree.log" '^obj 1 .* frame "Counter"'
 check "heading" "$DIR/tree.log" ' heading "Counter" .*text="Counter"'
 check "count label" "$DIR/tree.log" ' label "0" .*text="0"'
-check "increment button is focusable and enabled" "$DIR/tree.log" ' push button "Increment" states=0x43000900 ifaces=Accessible,Component,Action'
-check "reset button starts disabled" "$DIR/tree.log" ' push button "Reset counter" states=0x42000000 '
+check "increment button is focusable and enabled" "$DIR/tree.log" ' push button "More" states=0x43000900 ifaces=Accessible,Component,Action'
+check "reset button starts disabled" "$DIR/tree.log" ' push button "Reset" states=0x42000000 '
 check "parents, indices and child counts agree" "$DIR/tree.log" '^check parents and indices consistent'
-check "extents are window-relative" "$DIR/tree.log" '"Increment" .*extents=[0-9]+,[0-9]+,68,48'
+check "extents are window-relative" "$DIR/tree.log" '"More" .*extents=[0-9]+,[0-9]+,44,44'
 
 echo "== counter: actions and events"
 "$PROBE" watch --ms 4000 >"$DIR/watch.log" 2>&1 &
 PIDS+=($!)
 wait_for "$DIR/watch.log" '^watching' 5
-"$PROBE" do "Reset counter" >"$DIR/do-reset.log" 2>&1
-check "DoAction on a disabled button is refused" "$DIR/do-reset.log" 'ok do "Reset counter" -> false'
-"$PROBE" do Increment >"$DIR/do.log" 2>&1
-check "DoAction on Increment" "$DIR/do.log" 'ok do "Increment" -> true'
+"$PROBE" do "Reset" >"$DIR/do-reset.log" 2>&1
+check "DoAction on a disabled button is refused" "$DIR/do-reset.log" 'ok do "Reset" -> false'
+"$PROBE" do More >"$DIR/do.log" 2>&1
+check "DoAction on More" "$DIR/do.log" 'ok do "More" -> true'
 sleep 0.5
 "$PROBE" tree >"$DIR/tree2.log" 2>&1
 check "count label reads 1 after DoAction" "$DIR/tree2.log" ' label "1" .*text="1"'
-check "reset button became enabled" "$DIR/tree2.log" ' push button "Reset counter" states=0x43000900 '
+check "reset button became enabled" "$DIR/tree2.log" ' push button "Reset" states=0x43000900 '
 check "action reached the runtime" "$DIR/counter.log" 'A11Y activate node=[0-9a-f]+ accepted'
 WIN=$(window_of Counter)
 xdotool windowfocus "$WIN" 2>/dev/null
@@ -166,10 +166,10 @@ xdotool key Tab
 wait_for "$DIR/watch.log" '^ok watch' 6
 check "name change event for the count" "$DIR/watch.log" '^event PropertyChange accessible-name 0 label "1"'
 check "text change events for the count" "$DIR/watch.log" '^event TextChanged insert 0 label "1"'
-check "state change events for reset" "$DIR/watch.log" '^event StateChanged sensitive 1 push button "Reset counter"'
+check "state change events for reset" "$DIR/watch.log" '^event StateChanged sensitive 1 push button "Reset"'
 check "window activation on focus" "$DIR/watch.log" '^event Activate - 0 frame'
-check "Tab moves focus: state-changed:focused" "$DIR/watch.log" '^event StateChanged focused 1 push button "Decrement"'
-check "Tab moves focus: focus event" "$DIR/watch.log" '^event Focus - 0 push button "Decrement"'
+check "Tab moves focus: state-changed:focused" "$DIR/watch.log" '^event StateChanged focused 1 push button "Less"'
+check "Tab moves focus: focus event" "$DIR/watch.log" '^event Focus - 0 push button "Less"'
 check_not "no caret events for labels" "$DIR/watch.log" 'TextCaretMoved .* label'
 
 echo "== counter: screen coordinates on X11"
@@ -177,7 +177,7 @@ xdotool windowmove "$WIN" 120 90 2>/dev/null
 sleep 0.4
 "$PROBE" tree >"$DIR/tree-moved.log" 2>&1
 check "the frame's screen position is where X11 put the window" "$DIR/tree-moved.log" '^obj 1 .* frame .*extents=0,0,[0-9]+,[0-9]+ screen=120,90'
-if awk '/"Increment"/ { split($0, a, "extents="); split(a[2], e, ","); split($0, b, "screen="); split(b[2], s, ","); ok = (s[1] == e[1] + 120 && s[2] + 0 == e[2] + 90) } END { exit !ok }' "$DIR/tree-moved.log"; then
+if awk '/"More"/ { split($0, a, "extents="); split(a[2], e, ","); split($0, b, "screen="); split(b[2], s, ","); ok = (s[1] == e[1] + 120 && s[2] + 0 == e[2] + 90) } END { exit !ok }' "$DIR/tree-moved.log"; then
     pass "a node's screen extents add the window's origin"
 else
     fail "a node's screen extents add the window's origin" "see $DIR/tree-moved.log"
@@ -185,38 +185,38 @@ fi
 
 echo "== counter: libatspi (the library Orca uses)"
 if [ -n "$CLIENT" ]; then
-    timeout 20 "$CLIENT" do Decrement 1000 >"$DIR/libatspi.log" 2>&1
+    timeout 20 "$CLIENT" do Less 1000 >"$DIR/libatspi.log" 2>&1
     # Plain layout rows and columns are not published, so controls sit right under the frame.
-    check "libatspi walks the tree" "$DIR/libatspi.log" '^ok tree 8'
-    check "libatspi sees roles and names" "$DIR/libatspi.log" '^node 2 (push )?button "Increment" enabled focusable action=click'
+    check "libatspi walks the tree" "$DIR/libatspi.log" '^ok tree 9'
+    check "libatspi sees roles and names" "$DIR/libatspi.log" '^node 2 (push )?button "More" enabled focusable action=click'
     check "libatspi finds parents and indices consistent" "$DIR/libatspi.log" '^node 2 label "1"'
     check_not "libatspi: no consistency failures" "$DIR/libatspi.log" 'check-fail|^fail|WARNING'
-    check "libatspi DoAction" "$DIR/libatspi.log" '^ok do "Decrement" -> 1'
+    check "libatspi DoAction" "$DIR/libatspi.log" '^ok do "Less" -> 1'
     check "libatspi gets the name-change event" "$DIR/libatspi.log" '^event object:property-change:accessible-name 0 label "0"'
     check "libatspi cache follows events: label reads 0" "$DIR/libatspi.log" '^node 2 label "0" enabled text="0"'
-    check "libatspi cache follows events: reset disabled again" "$DIR/libatspi.log" '^node 2 (push )?button "Reset counter" action=click'
+    check "libatspi cache follows events: reset disabled again" "$DIR/libatspi.log" '^node 2 (push )?button "Reset" action=click'
     timeout 20 "$CLIENT" listen 2500 >"$DIR/libatspi-listen.log" 2>&1 &
     PIDS+=($!)
     wait_for "$DIR/libatspi-listen.log" '^listening' 5
     xdotool key Tab
     wait_for "$DIR/libatspi-listen.log" '^ok listen' 6
-    check "libatspi gets focus after Tab" "$DIR/libatspi-listen.log" '^event object:state-changed:focused 1 (push )?button "Increment"'
+    check "libatspi gets focus after Tab" "$DIR/libatspi-listen.log" '^event object:state-changed:focused 1 (push )?button "More"'
 fi
 stop_app
 
 echo "== quick-open: text input"
-if start_app zer0-quick-open "$DIR/quick.log" --trace; then pass "quick-open registered"; else fail "quick-open registered" "see $DIR/quick.log"; fi
+if start_app zer0-quick-open "$DIR/quick.log"; then pass "quick-open registered"; else fail "quick-open registered" "see $DIR/quick.log"; fi
 "$PROBE" tree >"$DIR/qtree.log" 2>&1
-check "search field is an editable single-line entry" "$DIR/qtree.log" ' entry "Search project files\.\.\." states=0x4047000980 .*Text text=""'
+check "search field is an editable single-line entry" "$DIR/qtree.log" ' entry "Search files" states=0x4047001980 .*Text text=""'
 "$PROBE" watch --ms 3500 >"$DIR/qwatch.log" 2>&1 &
 PIDS+=($!)
 wait_for "$DIR/qwatch.log" '^watching' 5
-"$PROBE" focus "Search project files..." >"$DIR/qfocus.log" 2>&1
+"$PROBE" focus "Search files" >"$DIR/qfocus.log" 2>&1
 check "GrabFocus on the search field" "$DIR/qfocus.log" '-> true'
-WIN=$(window_of "Quick Open")
+WIN=$(window_of "Quick open")
 xdotool windowfocus "$WIN" 2>/dev/null
 sleep 0.3
-xdotool type --delay 60 "mod"
+xdotool type --delay 60 "par"
 xdotool key BackSpace Left
 wait_for "$DIR/qwatch.log" '^ok watch' 6
 "$PROBE" tree >"$DIR/qtree2.log" 2>&1
@@ -225,14 +225,14 @@ check "typing emits text-changed:insert" "$DIR/qwatch.log" '^event TextChanged i
 check "typing moves the caret" "$DIR/qwatch.log" '^event TextCaretMoved - 3 entry'
 check "backspace emits text-changed:delete" "$DIR/qwatch.log" '^event TextChanged delete 2 entry'
 check "arrow keys move the caret" "$DIR/qwatch.log" '^event TextCaretMoved - 1 entry'
-check "field text is exposed" "$DIR/qtree2.log" ' entry .*text="mo"'
+check "field text is exposed" "$DIR/qtree2.log" ' entry .*text="pa"'
 if [ -n "$CLIENT" ]; then
     # Filtering replaces the result rows; libatspi's cached tree, kept only by
     # our events, must end up identical to a fresh walk.
     timeout 30 "$CLIENT" retree 3000 >"$DIR/qretree.log" 2>&1 &
     PIDS+=($!)
     wait_for "$DIR/qretree.log" '^listening' 10
-    xdotool type --delay 60 "json"
+    xdotool type --delay 60 "gpu"
     sleep 0.3
     xdotool key ctrl+a BackSpace
     xdotool type --delay 60 "_1"
@@ -254,27 +254,27 @@ fi
 stop_app
 
 echo "== controls: values, toggles"
-if start_app zer0-controls "$DIR/controls.log" --trace; then pass "controls registered"; else fail "controls registered" "see $DIR/controls.log"; fi
+if start_app zer0-controls "$DIR/controls.log"; then pass "controls registered"; else fail "controls registered" "see $DIR/controls.log"; fi
 "$PROBE" tree >"$DIR/ctree.log" 2>&1
-check "slider exposes its value" "$DIR/ctree.log" ' slider "Master Output Level" .*ifaces=Accessible,Component,Action,Value value=65'
-check "progress bar exposes its value" "$DIR/ctree.log" ' progress bar "Master Output Progress" .*Value value='
-check "checked checkbox" "$DIR/ctree.log" ' check box "Enable automatic snapshots" states=0x20043000910'
-check "mixed checkbox is indeterminate" "$DIR/ctree.log" ' check box "Mixed permissions \(indeterminate\)" states=0x201'
-check "selected tab" "$DIR/ctree.log" ' page tab "Controls & Typography" states=0x43c00900'
+check "slider exposes its value" "$DIR/ctree.log" ' slider "Volume" .*ifaces=Accessible,Component,Action,Value value=65'
+check "progress bar exposes its value" "$DIR/ctree.log" ' progress bar "Volume" .*Value value='
+check "checked checkbox" "$DIR/ctree.log" ' check box "Automatic snapshots" states=0x20043000910'
+check "mixed checkbox is indeterminate" "$DIR/ctree.log" ' check box "Some permissions" states=0x201'
+check "selected tab" "$DIR/ctree.log" ' page tab "Controls and text" states=0x43c00900'
 "$PROBE" watch --ms 3000 >"$DIR/cwatch.log" 2>&1 &
 PIDS+=($!)
 wait_for "$DIR/cwatch.log" '^watching' 5
-"$PROBE" set "Master Output Level" 30 >"$DIR/cset.log" 2>&1
-"$PROBE" do "Enable automatic snapshots" >"$DIR/cdo.log" 2>&1
+"$PROBE" set "Volume" 30 >"$DIR/cset.log" 2>&1
+"$PROBE" do "Automatic snapshots" >"$DIR/cdo.log" 2>&1
 wait_for "$DIR/cwatch.log" '^ok watch' 6
 "$PROBE" tree >"$DIR/ctree2.log" 2>&1
-check "setting CurrentValue moves the slider" "$DIR/ctree2.log" ' slider "Master Output Level" .* value=30'
+check "setting CurrentValue moves the slider" "$DIR/ctree2.log" ' slider "Volume" .* value=30'
 check "value change event" "$DIR/cwatch.log" '^event PropertyChange accessible-value 0 slider'
-check "DoAction toggles the checkbox" "$DIR/cwatch.log" '^event StateChanged checked 0 check box "Enable automatic snapshots"'
+check "DoAction toggles the checkbox" "$DIR/cwatch.log" '^event StateChanged checked 0 check box "Automatic snapshots"'
 stop_app
 
 echo "== windows: every window published, title changes"
-if start_app zer0-windows "$DIR/windows.log" --trace; then pass "windows registered"; else fail "windows registered" "see $DIR/windows.log"; fi
+if start_app zer0-windows "$DIR/windows.log"; then pass "windows registered"; else fail "windows registered" "see $DIR/windows.log"; fi
 "$PROBE" watch --ms 4000 >"$DIR/wwatch.log" 2>&1 &
 PIDS+=($!)
 wait_for "$DIR/wwatch.log" '^watching' 5
@@ -284,7 +284,7 @@ for ((i = 0; i < 40; i++)); do "$PROBE" tree 2>/dev/null | grep -q 'frame "Docum
 "$PROBE" do Change >"$DIR/wdo2.log" 2>&1
 wait_for "$DIR/wwatch.log" '^ok watch' 6
 "$PROBE" tree >"$DIR/wtree.log" 2>&1
-check "the main window is published" "$DIR/wtree.log" '^obj 1 .* frame "zer0 windows"'
+check "the main window is published" "$DIR/wtree.log" '^obj 1 .* frame "Windows"'
 check "the document window is published" "$DIR/wtree.log" '^obj 1 .* frame "\*Document 1"'
 check "the document's controls hang under its frame" "$DIR/wtree.log" '^obj 2 .* push button "Change"'
 check "a new window is announced" "$DIR/wwatch.log" '^event Create - 0 frame'
@@ -293,7 +293,7 @@ check "parents and indices agree across windows" "$DIR/wtree.log" '^check parent
 stop_app
 
 echo "== widgets gallery: relations, editing, tables, selection, collection"
-if start_app zer0-widgets "$DIR/gallery.log" --trace --size=1400x1000; then pass "widgets registered"; else fail "widgets registered" "see $DIR/gallery.log"; fi
+if start_app zer0-widgets "$DIR/gallery.log"; then pass "widgets registered"; else fail "widgets registered" "see $DIR/gallery.log"; fi
 "$PROBE" tree >"$DIR/gtree.log" 2>&1
 check "the form field's entry is named by its caption" "$DIR/gtree.log" ' entry "Display name" .*ifaces=Accessible,Component,Action,Text,EditableText'
 check "the table exposes Table and Selection" "$DIR/gtree.log" ' table "Files" .*ifaces=Accessible,Component,Selection,Table,Collection'
@@ -330,18 +330,18 @@ if command -v sway >/dev/null; then
         sleep 0.1
     done
     if [ -n "$SOCK" ]; then
-        if WAYLAND_DISPLAY=$(basename "$SOCK") DISPLAY= start_app zer0-counter "$DIR/wl-counter.log" --trace; then pass "counter on Wayland registered"; else fail "counter on Wayland registered" "see $DIR/wl-counter.log"; fi
+        if WAYLAND_DISPLAY=$(basename "$SOCK") DISPLAY= start_app zer0-counter "$DIR/wl-counter.log"; then pass "counter on Wayland registered"; else fail "counter on Wayland registered" "see $DIR/wl-counter.log"; fi
         check "Wayland backend in use" "$DIR/wl-counter.log" '^zer0 wayland'
         "$PROBE" watch --ms 3500 >"$DIR/wl-watch.log" 2>&1 &
         PIDS+=($!)
         wait_for "$DIR/wl-watch.log" '^watching' 5
-        "$PROBE" do Increment >/dev/null 2>&1
+        "$PROBE" do More >/dev/null 2>&1
         "$PROBE" focus Decrement >/dev/null 2>&1
         wait_for "$DIR/wl-watch.log" '^ok watch' 6
         "$PROBE" tree >"$DIR/wl-tree.log" 2>&1
         check "Wayland: DoAction updates the count" "$DIR/wl-tree.log" ' label "1" .*text="1"'
-        check "Wayland: extents are window-relative" "$DIR/wl-tree.log" '"Increment" .*extents=[0-9]+,[0-9]+,68,48'
-        check "Wayland: focus event after GrabFocus" "$DIR/wl-watch.log" '^event Focus - 0 push button "Decrement"'
+        check "Wayland: extents are window-relative" "$DIR/wl-tree.log" '"More" .*extents=[0-9]+,[0-9]+,44,44'
+        check "Wayland: focus event after GrabFocus" "$DIR/wl-watch.log" '^event Focus - 0 push button "Less"'
         stop_app
     else
         fail "sway started" "see $DIR/sway.log"

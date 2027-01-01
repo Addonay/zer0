@@ -87,12 +87,13 @@ def exercise(name, folder):
             wired = snap(wid, folder / "node-wired.png")
             assert ImageChops.difference(before, wired).crop((310, 337, 630, 400)).getbbox()
             drag(447, 219, 12, 107)
-            xdo("key", "space")
+            xdo("key", "n")
             added = snap(wid, folder / "node-added.png")
             xdo("key", "Delete")
             assert ImageChops.difference(added, snap(wid, folder / "node-removed.png")).getbbox()
         else:
-            move(304, 223)
+            x, y = (140, 304) if name == "liquid-glass" else (304, 223)
+            move(x, y)
             time.sleep(1.2)
             before = snap(wid, folder / f"{name}-pointer.png")
             xdo("click", 1)
@@ -100,10 +101,10 @@ def exercise(name, folder):
         after = snap(wid, folder / f"{name}-after.png")
         assert ImageChops.difference(before, after).getbbox(), f"No response from {name}"
         if name == "titlebar":
-            move(719, 25)
+            move(715, 20)
             xdo("click", 1)
         else:
-            xdo("key", "Escape")
+            xdo("windowquit", wid)
         assert proc.wait(timeout=5) == 0
         print(f"PASS {name}", flush=True)
     finally:

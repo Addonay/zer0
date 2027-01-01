@@ -1,30 +1,50 @@
 //! A message that stays until it is dealt with.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { retry, close };
+    const UI = z.UI(App);
 
-    shown: zer0.Cell(bool),
+    offline: bool = true,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .shown = try .create(graph, true) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().p(5).gap(3),
+            .children = &.{if (self.offline) message(ui) else ui.button(.{
+                .label = "Go offline",
+                .variant = .secondary,
+                .onClick = disconnect,
+                .style = s.place(.start),
+            })},
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(20), .gap = 12, .align_items = .stretch });
-        if (try v.read(self.shown)) try page.banner(.offline, .{
+    fn message(ui: *UI) UI.Node {
+        return ui.banner(.{
             .tone = .warning,
             .title = "You are offline",
-            .body = "Changes are kept here until you reconnect.",
-            .action_label = "Retry",
-            .action = .retry,
-            .dismiss = .close,
-        }) else try page.button(.again, .{ .label = "Go offline", .variant = .secondary, .align_self = .start, .activate = .retry });
+            .text = "Changes are kept here until you reconnect.",
+            .action = "Retry",
+            .onAction = reconnect,
+            .onDismiss = reconnect,
+        });
     }
 
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.shown.set(action == .retry);
+    fn disconnect(self: *App) void {
+        self.offline = true;
+    }
+
+    fn reconnect(self: *App) void {
+        self.offline = false;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Banner", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Banner", .width = 480, .height = 300 });
+    try app.run();
+}

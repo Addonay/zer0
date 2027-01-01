@@ -1,27 +1,45 @@
 //! Two thumbs that keep ten apart.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { price: zer0.ui.widgets.Range };
+    const UI = z.UI(App);
 
-    price: zer0.Cell(zer0.ui.widgets.Range),
+    price: z.Range = .{ .low = 20, .high = 80 },
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .price = try .create(graph, .{ .low = 20, .high = 80 }) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.text(.{
+                    .value = ui.fmt("${d:.0} to ${d:.0}", .{ self.price.low, self.price.high }),
+                    .style = s.text(.xl2),
+                }),
+                ui.rangeSlider(.{
+                    .label = "Price",
+                    .low = self.price.low,
+                    .high = self.price.high,
+                    .max = 100,
+                    .step = 1,
+                    .min_gap = 10,
+                    .onChange = setPrice,
+                    .style = s.wPx(280),
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const price = try v.read(self.price);
-        var buf: [32]u8 = undefined;
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.label(.value, try std.fmt.bufPrint(&buf, "${d:.0} to ${d:.0}", .{ price.low, price.high }), .{ .font_size = 24 });
-        try page.rangeSlider(.price, .{ .low = price.low, .high = price.high, .max = 100, .step = 1, .min_gap = 10, .accessible_name = "Price", .width = .{ .px = 280 }, .change = .to(.price) });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.price.set(action.price);
+    fn setPrice(self: *App, price: z.Range) void {
+        self.price = price;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Range slider", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Range slider", .width = 480, .height = 300 });
+    try app.run();
+}

@@ -351,13 +351,18 @@ pub const ScrollRange = enum(u8) {
 /// parallax, reveals and headers that shrink. It adds to (or multiplies, for
 /// opacity and scale) the node's own value.
 pub const ScrollLink = struct {
+    /// What changes.
     channel: LoopChannel = .translate_y,
+    /// The value at the start of the range.
     from: f32 = 0,
+    /// The value at the end of the range.
     to: f32 = 0,
+    /// The part of the scrolling it goes along with.
     range: ScrollRange = .cover,
     /// For `range = .offset`, in points scrolled.
     start: f32 = 0,
     end: f32 = 100,
+    /// How the value runs between the two.
     ease: Ease = .linear,
     /// Follow sideways scrolling.
     horizontal: bool = false,

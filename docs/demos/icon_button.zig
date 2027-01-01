@@ -1,25 +1,30 @@
 //! Buttons with a mark instead of words, each with a tooltip.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { press };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        return ui.row(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.iconButton(.{ .icon = .plus, .label = "Add" }),
+                ui.iconButton(.{ .icon = .search, .label = "Search" }),
+                ui.iconButton(.{ .icon = .copy, .label = "Copy" }),
+                ui.iconButton(.{ .icon = .refresh, .label = "Refresh" }),
+                ui.iconButton(.{ .icon = .close, .label = "Close" }),
+            },
+        });
     }
-
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.row(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        const marks = [_]struct { zer0.ui.widget.Glyph, []const u8 }{
-            .{ .plus, "Add" }, .{ .search, "Search" }, .{ .copy, "Copy" }, .{ .refresh, "Refresh" }, .{ .close, "Close" },
-        };
-        for (marks, 0..) |mark, i| {
-            try page.iconButton(i, .{ .glyph = mark[0], .accessible_name = mark[1], .variant = .quiet, .size = 40, .activate = .press });
-            try page.tip(mark[1]);
-        }
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
 };
 
-pub const main = zer0.entry(App, .{ .title = "Icon button", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Icon button", .width = 480, .height = 300 });
+    try app.run();
+}

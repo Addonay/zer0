@@ -30,7 +30,6 @@ pub const profile = @import("app/profile.zig");
 pub const inspector_host = @import("app/inspector_host.zig");
 pub const ui_handle = @import("app/ui_handle.zig");
 pub const services = @import("app/services.zig");
-pub const settings = @import("app/settings.zig");
 pub const image_cache = @import("app/image_cache.zig");
 pub const exif = @import("app/exif.zig");
 pub const canvas_host = @import("app/canvas_host.zig");

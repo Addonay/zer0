@@ -452,16 +452,20 @@ pub const FileChoice = struct {
 
 /// See `Platform.showFileDialog`.
 pub const FileDialogOptions = struct {
+    /// Open files, choose a folder, or ask where to save.
     kind: FileDialogKind = .open,
     /// The window the dialog belongs to; it stays above it and, when
     /// `modal`, blocks it.
     parent: WindowId = .none,
+    /// What the dialog is called.
     title: []const u8 = "",
     /// Text of the confirm button; null leaves the dialog's own ("Open").
     accept_label: ?[]const u8 = null,
     /// Let the user pick more than one file (open and folder).
     multiple: bool = false,
+    /// Nothing else in the parent window can be used meanwhile.
     modal: bool = true,
+    /// Kinds of files the user can choose between.
     filters: []const FileFilter = &.{},
     /// Index into `filters` selected at first.
     current_filter: ?usize = null,
@@ -472,6 +476,7 @@ pub const FileDialogOptions = struct {
     /// Save: an existing file to save over, an absolute path. Dialogs start
     /// in its folder with its name.
     file: ?[]const u8 = null,
+    /// More questions in the dialog, such as the encoding.
     choices: []const FileChoice = &.{},
 };
 

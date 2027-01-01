@@ -337,6 +337,8 @@ test "dynamic handler swap, stale press cancel, and OOM rollback keep previous U
 
     // Verify OOM during `rebuildAndCommit` keeps previous live UI and subscriptions intact.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    // What is kept from build to build would be enough for this one.
+    rt.host.staged.nodes.clearAndFree(std.testing.allocator);
     const saved_alloc = rt.allocator;
     const saved_staged_alloc = rt.host.staged.allocator;
     rt.allocator = failing.allocator();

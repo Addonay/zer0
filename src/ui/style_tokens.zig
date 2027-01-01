@@ -92,6 +92,31 @@ pub const builtin_tokens = struct {
     /// How much larger text is drawn than asked for, apart from icons: 1 to
     /// 2 or more for people who need bigger text.
     pub const text_scale: ids.StyleTokenId = 21;
+    /// Text and marks on `accent`.
+    pub const on_accent: ids.StyleTokenId = 22;
+    // Parts of widgets. Without these they use the colours above.
+    /// The text of an empty field.
+    pub const placeholder: ids.StyleTokenId = 23;
+    pub const caret: ids.StyleTokenId = 24;
+    /// Behind selected text.
+    pub const selection: ids.StyleTokenId = 25;
+    pub const slider_track: ids.StyleTokenId = 26;
+    pub const slider_fill: ids.StyleTokenId = 27;
+    pub const slider_thumb: ids.StyleTokenId = 28;
+    pub const slider_thumb_border: ids.StyleTokenId = 29;
+    pub const switch_track: ids.StyleTokenId = 30;
+    pub const switch_on: ids.StyleTokenId = 31;
+    pub const switch_thumb: ids.StyleTokenId = 32;
+    /// Checkboxes and radio buttons.
+    pub const check_border: ids.StyleTokenId = 33;
+    pub const check_on: ids.StyleTokenId = 34;
+    pub const check_mark: ids.StyleTokenId = 35;
+    pub const progress_track: ids.StyleTokenId = 36;
+    pub const progress_fill: ids.StyleTokenId = 37;
+    pub const scrollbar_track: ids.StyleTokenId = 38;
+    pub const scrollbar_thumb: ids.StyleTokenId = 39;
+    /// A length.
+    pub const caret_width: ids.StyleTokenId = 40;
 };
 
 /// Token ids from here up are an app's own, named with `tokenId`.

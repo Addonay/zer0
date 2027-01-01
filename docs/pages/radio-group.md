@@ -3,6 +3,7 @@ summary: One of a few options, with room for longer names.
 ---
 {{demo radio_group 240}}
 
+`ui.radio` is a single one, for when the options need more around them than a name.
 
 ## Keyboard
 

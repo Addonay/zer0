@@ -1,0 +1,4 @@
+.{
+    .name = "dark",
+    .colors = .{ .background = 0x101012 },
+}

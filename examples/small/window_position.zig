@@ -2,65 +2,91 @@
 //! every corner and one in the middle, each naming its display. X11 lets an
 //! app place its windows; Wayland does not, and the compositor puts them
 //! where it likes.
-const std = @import("std");
-const zer0 = @import("zer0");
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-window-position" });
+    defer app.deinit();
+
+    const displays = app.displays();
+    const windows = try init.gpa.alloc(Placed, displays.len * corners.len);
+    defer init.gpa.free(windows);
+    for (displays, 0..) |display, i| {
+        for (corners, windows[i * corners.len ..][0..corners.len]) |corner, *window| {
+            window.* = .at(display, corner);
+        }
+    }
+    for (windows) |*window| _ = try app.open(window, .{
+        .title = window.corner.name,
+        .width = width,
+        .height = height,
+    });
+    try app.run();
+}
 
 const width = 260;
 const height = 150;
 const margin = 24;
 
-const Place = struct { corner: []const u8, display: []const u8, bounds: zer0.os.LogicalRect, x: f32, y: f32 };
-
-const Placed = struct {
-    pub const Action = enum { quit };
-
-    place: Place,
-    window: ?*zer0.AppWindow = null,
-
-    pub fn initWith(_: std.mem.Allocator, _: *zer0.Graph, place: Place) !Placed {
-        return .{ .place = place };
-    }
-
-    pub fn onWindowOpen(self: *Placed, window: *zer0.AppWindow) !void {
-        self.window = window;
-        window.window.setPosition(.{ .x = self.place.x, .y = self.place.y });
-    }
-
-    pub fn view(self: *Placed, v: *zer0.View(Action)) !void {
-        const p = self.place;
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(16), .gap = 6, .align_items = .start });
-        try page.label(.corner, p.corner, .{ .font_size = 17, .weight = 600 });
-        var buf: [96]u8 = undefined;
-        try page.label(.display, try std.fmt.bufPrint(&buf, "{s}, {d:.0} x {d:.0}", .{ if (p.display.len > 0) p.display else "Display", p.bounds.width, p.bounds.height }), .{ .color = .theme(.muted) });
-        try page.label(.at, try std.fmt.bufPrint(&buf, "Asked for {d:.0}, {d:.0}", .{ p.x, p.y }), .{ .color = .theme(.muted) });
-        try page.button(.quit, .{ .label = "Close all", .variant = .quiet, .activate = .quit });
-    }
-
-    pub fn onAction(self: *Placed, _: Action) !void {
-        if (self.window) |w| w.application.quit();
-    }
+/// Where in the room there is, from 0 to 1.
+const Corner = struct { name: []const u8, x: f32, y: f32 };
+const corners = [_]Corner{
+    .{ .name = "Top left", .x = 0, .y = 0 },
+    .{ .name = "Top right", .x = 1, .y = 0 },
+    .{ .name = "Middle", .x = 0.5, .y = 0.5 },
+    .{ .name = "Bottom left", .x = 0, .y = 1 },
+    .{ .name = "Bottom right", .x = 1, .y = 1 },
 };
 
-pub fn main(init: std.process.Init) !void {
-    const application = try zer0.Application.init(init.gpa, init.io, .{ .app_id = "zer0-window-position" });
-    defer application.deinit();
-    for (application.platform.displays()) |d| {
+const Placed = struct {
+    const UI = z.UI(Placed);
+
+    corner: Corner,
+    display: z.Display,
+    x: f32,
+    y: f32,
+    window: ?*z.Window = null,
+
+    fn at(display: z.Display, corner: Corner) Placed {
         // Without panels and docks, when the desktop says where they are.
-        const area = if (d.work_area.width > 0) d.work_area else d.bounds;
-        const left = area.x + margin;
-        const top = area.y + margin;
-        const right = area.x + area.width - width - margin;
-        const bottom = area.y + area.height - height - margin;
-        const places = [_]struct { []const u8, f32, f32 }{
-            .{ "Top left", left, top },
-            .{ "Top right", right, top },
-            .{ "Middle", (left + right) / 2, (top + bottom) / 2 },
-            .{ "Bottom left", left, bottom },
-            .{ "Bottom right", right, bottom },
+        const area = if (display.work_area.width > 0) display.work_area else display.bounds;
+        return .{
+            .corner = corner,
+            .display = display,
+            .x = area.x + margin + corner.x * (area.width - width - 2 * margin),
+            .y = area.y + margin + corner.y * (area.height - height - 2 * margin),
         };
-        for (places) |p| {
-            _ = try application.open(Placed, Place{ .corner = p[0], .display = d.name, .bounds = d.bounds, .x = p[1], .y = p[2] }, .{ .title = p[0], .app_id = "zer0-window-position", .width = width, .height = height });
-        }
     }
-    try application.run();
-}
+
+    pub fn onOpen(self: *Placed, window: *z.Window) void {
+        self.window = window;
+        window.moveTo(self.x, self.y);
+    }
+
+    pub fn view(self: *const Placed, ui: *UI) UI.Node {
+        const named = self.display.name.len > 0;
+        const bounds = self.display.bounds;
+        const plain = s.fg(.muted);
+        return ui.col(.{ .style = s.fill().p(4).gap(1.5).items(.start), .children = &.{
+            ui.text(.{ .value = self.corner.name, .style = s.text(.lg).font(.semibold) }),
+            ui.text(.{
+                .value = ui.fmt("{s}, {d:.0} x {d:.0}", .{
+                    if (named) self.display.name else "Display",
+                    bounds.width,
+                    bounds.height,
+                }),
+                .style = plain,
+            }),
+            ui.text(.{
+                .value = ui.fmt("Asked for {d:.0}, {d:.0}", .{ self.x, self.y }),
+                .style = plain,
+            }),
+            ui.button(.{ .label = "Close all", .variant = .ghost, .onClick = quit }),
+        } });
+    }
+
+    fn quit(self: *Placed) void {
+        self.window.?.app.quit();
+    }
+};
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;

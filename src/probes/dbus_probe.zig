@@ -22,7 +22,7 @@
 //!                            drive zer0.os's desktop services against it and
 //!                            print what comes back (see `client`)
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const os = zer0.os;
 const dbus = os.dbus;
 

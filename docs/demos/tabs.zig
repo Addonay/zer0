@@ -1,29 +1,42 @@
-//! `tabBar` returns the panel of the chosen tab, to fill.
-const zer0 = @import("zer0");
+//! The names of the tabs, and what the chosen one shows.
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { tab: usize };
+    const UI = z.UI(App);
 
-    tab: zer0.Cell(usize),
+    tab: usize = 0,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .tab = try .create(graph, 0) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().p(5), .children = &.{
+            ui.tabs(.{
+                .label = "Settings",
+                .tabs = &.{ "Account", "Billing", "Members" },
+                .selected = self.tab,
+                .onChange = show,
+                .content = ui.text(.{
+                    .value = switch (self.tab) {
+                        0 => "Your name, picture and password.",
+                        1 => "The plan you are on, and past invoices.",
+                        else => "Who can see and change this project.",
+                    },
+                    .style = s.mt(4).fg(.muted),
+                }),
+            }),
+        } });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const tab = try v.read(self.tab);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .padding = .all(20) });
-        var panel = try page.tabBar(.tabs, .{ .tabs = &.{ "Account", "Billing", "Members" }, .selected = tab, .accessible_name = "Settings", .change = .to(.tab) });
-        try panel.label(.text, switch (tab) {
-            0 => "Your name, picture and password.",
-            1 => "The plan you are on, and past invoices.",
-            else => "Who can see and change this project.",
-        }, .{ .color = .theme(.muted), .margin = .{ .top = 16 } });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.tab.set(action.tab);
+    fn show(self: *App, tab: usize) void {
+        self.tab = tab;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Tabs", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Tabs", .width = 480, .height = 300 });
+    try app.run();
+}

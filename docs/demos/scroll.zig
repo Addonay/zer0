@@ -1,26 +1,36 @@
 //! A tall page with a wide strip in it, each with its own scrolling.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = enum { none };
+    const UI = z.UI(App);
 
-    pub fn init(_: *zer0.Graph) !App {
-        return .{};
+    pub fn view(_: *const App, ui: *UI) UI.Node {
+        var strip = ui.nodes();
+        for (0..16) |i| strip.append(block(ui, i, s.wPx(110).h(19)));
+
+        var page = ui.beginScroll(.{ .style = s.fill().p(4).gap(2.5) });
+        page.append(ui.scroll(.{
+            .scrolling = .{ .direction = .horizontal },
+            .style = s.h(24).gap(2.5).rigid(),
+            .children = strip.all(),
+        }));
+        for (16..34) |i| page.append(block(ui, i, s.wFull().h(12)));
+        return page.end();
     }
 
-    pub fn view(_: *App, v: *zer0.View(Action)) !void {
-        var page = try v.scroll(.page, .{ .width = .fill, .height = .fill, .padding = .all(16), .gap = 10 });
-        var strip = try page.scrollWith(.strip, .{ .height = .{ .px = 96 }, .gap = 10, .flex_shrink = 0 }, .horizontal);
-        for (0..16) |i| try block(&strip, i, .{ .px = 110 }, .{ .px = 76 });
-        for (16..34) |i| try block(&page, i, .fill, .{ .px = 48 });
-    }
-
-    pub fn onAction(_: *App, _: Action) !void {}
-
-    fn block(parent: *zer0.View(Action), i: usize, width: zer0.ui.props.Length, height: zer0.ui.props.Length) !void {
+    fn block(ui: *UI, i: usize, size: z.Style) UI.Node {
         const hue = @as(f32, @floatFromInt(i)) / 34;
-        _ = try parent.panel(i, .{ .width = width, .height = height, .flex_shrink = 0, .corner_radius = 10, .background = .val(zer0.core.color.fromHsv(.{ .h = hue, .s = 0.55, .v = 0.8 }, 1)) });
+        return ui.box(.{ .style = size.rigid().rounded(.lg).bg(.hsv(hue, 0.55, 0.8)) });
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Scroll", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Scroll", .width = 480, .height = 300 });
+    try app.run();
+}

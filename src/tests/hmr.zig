@@ -23,83 +23,59 @@ test "hmr TypeId fingerprints distinguish types, layouts, and phantom handles wi
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(reactive.ids.TypeId));
 }
 
-test "hmr StateBag automatically migrates matching Cells, POD fields, and custom hooks across schema changes" {
-    const AppV1 = struct {
-        graph: *reactive.Graph,
-        count: reactive.Cell(i64),
-        ratio: reactive.Cell(f32),
-        removed_cell: reactive.Cell(bool),
-        step: i32 = 1,
-        type_changed: i32 = 42,
-        custom_val: u64 = 0,
+test "an app's fields go to its next version by name and type" {
+    const Panel = struct {
+        open: bool = false,
+        pub fn view(_: *const @This()) void {}
+    };
+    const Before = struct {
+        count: i64,
+        gone: bool = true,
+        other_type: i32 = 42,
+        panel: Panel = .{ .open = true },
+        pointer: *const u8,
+        secret: u64 = 0,
 
-        pub fn saveHmrState(self: *const @This(), w: *hmr.StateWriter) !void {
-            try w.putValue("custom_val", u64, self.custom_val);
-            try w.putBytes("tag", "alpha");
+        pub fn saveState(self: *@This(), to: *hmr.StateWriter) !void {
+            try to.putValue("secret", u64, self.secret);
+            try to.putBytes("tag", "alpha");
+        }
+    };
+    const After = struct {
+        added: i64 = 500,
+        other_type: f64 = 3.14,
+        panel: Panel = .{},
+        pointer: *const u8,
+        count: i64 = 0,
+        secret: u64 = 0,
+        tag: [5]u8 = @splat(0),
+
+        pub fn loadState(self: *@This(), from: *const hmr.StateReader) !void {
+            self.secret = from.getValue("secret", u64).?;
+            @memcpy(&self.tag, from.getBytes("tag").?);
         }
     };
 
-    const AppV2 = struct {
-        // Reordered fields, removed `removed_cell`, changed `type_changed` from i32 -> f64,
-        // and added brand-new `bonus` Cell!
-        step: i32 = 99,
-        type_changed: f64 = 3.14,
-        bonus: reactive.Cell(i64),
-        ratio: reactive.Cell(f32),
-        count: reactive.Cell(i64),
-        graph: *reactive.Graph,
-        custom_val: u64 = 0,
-        restored_tag: [16]u8 = @splat(0),
-        restored_tag_len: usize = 0,
-
-        pub fn loadHmrState(self: *@This(), r: *const hmr.StateReader) !void {
-            if (r.getValue("custom_val", u64)) |v| self.custom_val = v;
-            if (r.getBytes("tag")) |b| {
-                const n = @min(b.len, self.restored_tag.len);
-                @memcpy(self.restored_tag[0..n], b[0..n]);
-                self.restored_tag_len = n;
-            }
-        }
-    };
-
-    var g = reactive.Graph.init(std.testing.allocator);
-    defer g.deinit();
-
-    var bag = hmr.StateBag.init(std.testing.allocator);
+    const t = std.testing;
+    var bag: hmr.StateBag = .init(t.allocator);
     defer bag.deinit();
+    const old: u8 = 1;
+    const new: u8 = 2;
+    var before: Before = .{ .count = 77, .pointer = &old, .secret = 0xdeadbeef };
+    try hmr.state.capture(Before, "", &before, &bag);
 
-    const v1: AppV1 = .{
-        .graph = &g,
-        .count = try reactive.Cell(i64).create(&g, 77),
-        .ratio = try reactive.Cell(f32).create(&g, 0.75),
-        .removed_cell = try reactive.Cell(bool).create(&g, true),
-        .step = 7,
-        .type_changed = 999,
-        .custom_val = 0xdeadbeef,
-    };
-
-    try hmr.state.captureAppState(AppV1, &v1, &g, &bag);
-    g.resetForHmr();
-    g.verifyInvariants();
-
-    var v2: AppV2 = .{
-        .graph = &g,
-        .count = try reactive.Cell(i64).create(&g, 0),
-        .ratio = try reactive.Cell(f32).create(&g, 0.0),
-        .bonus = try reactive.Cell(i64).create(&g, 500),
-    };
-
-    const restored = try hmr.state.restoreAppState(AppV2, &v2, &g, &bag);
-    // `count`, `ratio`, `step`, and `custom_val` matched by name + type -> 4 auto-restored fields.
-    try std.testing.expectEqual(@as(usize, 4), restored);
-    try std.testing.expectEqual(@as(i64, 77), try v2.count.peek(&g));
-    try std.testing.expectApproxEqAbs(@as(f32, 0.75), try v2.ratio.peek(&g), 1e-6);
-    try std.testing.expectEqual(@as(i64, 500), try v2.bonus.peek(&g)); // new field keeps default
-    try std.testing.expectEqual(@as(i32, 7), v2.step);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.14), v2.type_changed, 1e-6); // type mismatch safely skipped
-    try std.testing.expectEqual(@as(u64, 0xdeadbeef), v2.custom_val);
-    try std.testing.expectEqualStrings("alpha", v2.restored_tag[0..v2.restored_tag_len]);
-    try std.testing.expect(hmr.state.appSchemaHash(AppV1) != hmr.state.appSchemaHash(AppV2));
+    var after: After = .{ .pointer = &new };
+    _ = try hmr.state.restore(After, "", &after, &bag);
+    try t.expectEqual(77, after.count);
+    try t.expect(after.panel.open);
+    try t.expectEqual(0xdeadbeef, after.secret);
+    try t.expectEqualStrings("alpha", &after.tag);
+    // What is new or of another type keeps its default, and pointers would
+    // lead into the library that is gone.
+    try t.expectEqual(500, after.added);
+    try t.expectEqual(3.14, after.other_type);
+    try t.expectEqual(&new, after.pointer);
+    try t.expect(hmr.state.schemaOf(Before) != hmr.state.schemaOf(After));
 }
 
 test "hmr SPIR-V shader hot reload validates bytecode, evicts stale pipelines, and rejects corrupt SPIR-V cleanly" {

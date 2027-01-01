@@ -56,11 +56,14 @@ pub fn main(init: std.process.Init) !void {
         inline for (names.all, mains) |name, example| {
             if (std.mem.eql(u8, name, wanted)) return example.main(init);
         }
-        if (!std.mem.eql(u8, wanted, "--list")) std.debug.print("There is no example called \"{s}\". There are:\n", .{wanted});
+        if (!std.mem.eql(u8, wanted, "--list")) {
+            std.debug.print("There is no example called \"{s}\". There are:\n", .{wanted});
+        }
     } else std.debug.print("Name an example to run:\n", .{});
     for (names.all) |name| std.debug.print("{s}\n", .{name});
 }
 
 test {
-    inline for (mains) |example| _ = example;
+    // Their `main` too, so that every example is compiled.
+    inline for (mains) |example| _ = &example.main;
 }

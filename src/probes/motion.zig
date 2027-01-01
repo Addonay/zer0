@@ -2,7 +2,7 @@
 //! through the public `zer0.View` + `zer0.MotionRequest` API — zero
 //! access to private action maps, mount slots, or manual paint records.
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 
 const ProbeApp = struct {
     pub const Action = union(enum) { increment, decrement, reset };

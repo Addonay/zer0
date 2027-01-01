@@ -3,11 +3,8 @@ summary: A menu for the thing under the pointer.
 ---
 {{demo context_menu 280}}
 
-
-Call `contextMenu` on the view of the node it belongs to. It returns null while closed, and takes the same items as a [menu](menu).
+Every box and button takes a `.menu`, with the same items as a [menu](menu#options). `onRightClick` of a button is for when something else should happen.
 
 ## Keyboard
 
 The Menu key and Shift+F10 open it for what has the focus.
-
-{{method contextMenu}}

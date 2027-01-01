@@ -16,7 +16,7 @@
 //!
 //! The bus address comes from AT_SPI_BUS_ADDRESS or org.a11y.Bus.GetAddress.
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const dbus = zer0.os.dbus;
 
 const second = std.time.ns_per_s;

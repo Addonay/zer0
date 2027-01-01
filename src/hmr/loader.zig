@@ -95,7 +95,7 @@ pub const GuestModule = struct {
         errdefer _ = std.c.dlclose(handle);
 
         const raw_sym = std.c.dlsym(handle, abi.ENTRY_SYMBOL.ptr) orelse {
-            writeDiag(diag_buf, diag_len, "missing symbol `{s}` — did you call `zer0.hmr.exportApp(...)`?", .{abi.ENTRY_SYMBOL});
+            writeDiag(diag_buf, diag_len, "missing symbol `{s}` — was it built with `addHotReload`?", .{abi.ENTRY_SYMBOL});
             return error.MissingEntrySymbol;
         };
         const entry_fn: abi.EntryFn = @ptrCast(@alignCast(raw_sym));

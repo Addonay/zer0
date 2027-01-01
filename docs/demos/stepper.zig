@@ -1,28 +1,42 @@
 //! The steps of something, and which are behind you.
-const zer0 = @import("zer0");
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { step: usize, next };
+    const UI = z.UI(App);
+    const steps = [_][]const u8{ "Cart", "Address", "Payment" };
 
-    step: zer0.Cell(usize),
+    step: usize = 1,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .step = try .create(graph, 1) };
-    }
-
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const step = try v.read(self.step);
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 24, .align_items = .center, .justify_content = .center });
-        try page.stepper(.steps, .{ .steps = &.{ "Cart", "Address", "Payment" }, .current = step, .change = .to(.step) });
-        try page.button(.next, .{ .label = if (step < 2) "Continue" else "Start again", .activate = .next });
-    }
-
-    pub fn onAction(self: *App, action: Action) !void {
-        try self.step.set(switch (action) {
-            .step => |i| i,
-            .next => (try self.step.get() + 1) % 3,
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        const last = self.step == steps.len - 1;
+        return ui.col(.{
+            .style = s.fill().center().gap(6),
+            .children = &.{
+                ui.steps(.{ .steps = &steps, .current = self.step, .onChange = goTo }),
+                ui.button(.{
+                    .label = if (last) "Start again" else "Continue",
+                    .onClick = next,
+                }),
+            },
         });
+    }
+
+    fn goTo(self: *App, step: usize) void {
+        self.step = step;
+    }
+
+    fn next(self: *App) void {
+        self.step = (self.step + 1) % steps.len;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Stepper", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Stepper", .width = 480, .height = 300 });
+    try app.run();
+}

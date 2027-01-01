@@ -36,7 +36,7 @@ pub const MountedPair = struct {
 
 fn samePropList(a: []const props_mod.PropEntry, b: []const props_mod.PropEntry) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (x.tag != y.tag or !x.value.eql(y.value)) return false;
+    for (a, b) |*x, *y| if (x.tag != y.tag or !x.value.eql(y.value)) return false;
     return true;
 }
 
@@ -154,14 +154,13 @@ pub const Reconciler = struct {
     pub fn commit(self: *Reconciler, staged: *const descriptor.StagedTree) errors.Error!void {
         std.debug.assert(self.has_attached_tree);
         self.patches.clear();
-        var next_pairs: std.ArrayList(MountedPair) = .empty;
-        errdefer next_pairs.deinit(self.allocator);
+        self.scratch_pairs.clearRetainingCapacity();
 
         var journal = staging.CommitJournal.init(self.tree);
         defer journal.deinit();
         errdefer self.stats.rollbacks += 1;
 
-        try self.reconcileChildrenWithPairs(self.tree.root_id, staged, 0, &journal, &next_pairs);
+        try self.reconcileChildrenWithPairs(self.tree.root_id, staged, 0, &journal, &self.scratch_pairs);
 
         // Validate staged reads swap cleanly before committing.
         var next_reads: std.ArrayList(reactive.ids.ReadEntry) = .empty;
@@ -174,8 +173,7 @@ pub const Reconciler = struct {
 
         self.committed_reads.deinit(self.allocator);
         self.committed_reads = next_reads;
-        self.mounted_pairs.deinit(self.allocator);
-        self.mounted_pairs = next_pairs;
+        std.mem.swap(std.ArrayList(MountedPair), &self.mounted_pairs, &self.scratch_pairs);
         _ = self.tree.bumpVersion();
         self.stats.commits += 1;
     }
@@ -226,6 +224,10 @@ pub const Reconciler = struct {
                 if (pn.kindId() == .virtual_list) return;
             }
             for (staged.virtual_grids.items) |g| if (g.node_index == staged_parent) return;
+        }
+
+        if (self.sameChildren(parent_id, staged, staged_parent)) {
+            return self.updateChildren(parent_id, staged, staged_parent, journal, pairs);
         }
 
         const use_scratch = staged_parent == 0;
@@ -332,6 +334,54 @@ pub const Reconciler = struct {
         }
     }
 
+    /// Whether the mounted children are the staged ones, in the same order.
+    /// Most rebuilds change what nodes say and not which there are. Siblings
+    /// that are mounted have different keys, so these have too.
+    fn sameChildren(
+        self: *const Reconciler,
+        parent_id: ids.MountId,
+        staged: *const descriptor.StagedTree,
+        staged_parent: u32,
+    ) bool {
+        const parent = self.tree.resolveConst(parent_id) orelse return false;
+        var slot = parent.first_child;
+        var index = staged.nodes.items[staged_parent].first_child;
+        while (slot != hot_node.none_slot and index != descriptor.none_index) {
+            const old = &self.tree.hot.items[slot];
+            const new = &staged.nodes.items[index];
+            if (old.kindId() != new.kind) return false;
+            const cold = self.tree.getCold(.init(slot, old.generation)) orelse return false;
+            if (!cold.key.eql(staged.resolveKey(index))) return false;
+            slot = old.next_sibling;
+            index = new.next_sibling;
+        }
+        return slot == hot_node.none_slot and index == descriptor.none_index;
+    }
+
+    fn updateChildren(
+        self: *Reconciler,
+        parent_id: ids.MountId,
+        staged: *const descriptor.StagedTree,
+        staged_parent: u32,
+        journal: *staging.CommitJournal,
+        pairs: *std.ArrayList(MountedPair),
+    ) errors.Error!void {
+        var slot = self.tree.resolveConst(parent_id).?.first_child;
+        var index = staged.nodes.items[staged_parent].first_child;
+        while (index != descriptor.none_index) {
+            const mount: ids.MountId = .init(slot, self.tree.hot.items[slot].generation);
+            self.stats.mounts_reused += 1;
+            try self.applyNodeState(mount, staged, index);
+            try pairs.append(self.allocator, .{ .staged_index = index, .mount = mount });
+            const had = self.tree.hot.items[slot].first_child != hot_node.none_slot;
+            if (had or staged.nodes.items[index].first_child != descriptor.none_index) {
+                try self.reconcileChildrenWithPairs(mount, staged, index, journal, pairs);
+            }
+            slot = self.tree.hot.items[slot].next_sibling;
+            index = staged.nodes.items[index].next_sibling;
+        }
+    }
+
     fn createSubtreeWithPairs(
         self: *Reconciler,
         staged: *const descriptor.StagedTree,
@@ -350,6 +400,7 @@ pub const Reconciler = struct {
         try self.applyNodeState(mount, staged, staged_idx);
         try pairs.append(self.allocator, .{ .staged_index = staged_idx, .mount = mount });
 
+        try self.refuseDuplicates(mount, staged, staged_idx);
         var cidx = staged.nodes.items[staged_idx].first_child;
         while (cidx != descriptor.none_index) {
             const child_mount = try self.createSubtreeWithPairs(staged, cidx, journal, pairs);
@@ -359,13 +410,41 @@ pub const Reconciler = struct {
         return mount;
     }
 
+    /// Two children with one key are a mistake that shows at once.
+    fn refuseDuplicates(
+        self: *Reconciler,
+        parent: ids.MountId,
+        staged: *const descriptor.StagedTree,
+        staged_parent: u32,
+    ) errors.Error!void {
+        const first = staged.nodes.items[staged_parent].first_child;
+        if (staged.nodes.items[staged_parent].child_count < 2) return;
+        var seen: keyed.KeyMap = .init(self.allocator);
+        defer seen.deinit();
+        var index = first;
+        while (index != descriptor.none_index) {
+            const sibling = &staged.nodes.items[index];
+            const key = staged.resolveKey(index);
+            if (key != .none) {
+                const found = try seen.getOrPut(key);
+                if (found.found_existing) {
+                    const other = found.value_ptr.loc;
+                    self.diagnostic.recordDuplicateKey(parent, key, other, sibling.loc);
+                    return error.DuplicateKey;
+                }
+                found.value_ptr.* = .{ .index = index, .loc = sibling.loc };
+            }
+            index = sibling.next_sibling;
+        }
+    }
+
     fn applyNodeState(
         self: *Reconciler,
         mount: ids.MountId,
         staged: *const descriptor.StagedTree,
         staged_idx: u32,
     ) errors.Error!void {
-        const sn = staged.nodes.items[staged_idx];
+        const sn = &staged.nodes.items[staged_idx];
         if (self.strict_a11y_lint and sn.actionable and sn.visible) {
             const has_label = sn.label_slice != null and sn.label_slice.?.len > 0;
             const has_name = sn.accessible_name_slice != null and sn.accessible_name_slice.?.len > 0;
@@ -414,6 +493,8 @@ pub const Reconciler = struct {
         // Copy text strings into immutable TextStore.
         if (sn.label_slice) |lbl| {
             if (try self.tree.setLabel(mount, lbl)) {
+                // Its parents may have to be laid out for it.
+                invalidation.markDirty(self.tree, mount, props_mod.PropTag.text.dirtyMask());
                 try self.patches.record(.{ .kind = .update_text, .mount = mount, .dirty = props_mod.PropTag.text.dirtyMask() });
             }
         }
@@ -445,18 +526,17 @@ pub const Reconciler = struct {
                 self.tree.has_nonzero_z = true;
             }
         }
-        const dirty = props_mod.diffPropsDirty(np.items.items, new_props);
-        if (dirty.count() > 0) {
+        if (!samePropList(np.items.items, new_props)) {
+            const dirty = props_mod.diffPropsDirty(np.items.items, new_props);
             np.items.clearRetainingCapacity();
             try np.items.appendSlice(self.tree.allocator, new_props);
-            invalidation.markDirty(self.tree, mount, dirty);
-            self.stats.props_updated += 1;
-            try self.patches.record(.{ .kind = .update_props, .mount = mount, .dirty = dirty });
-        } else if (!samePropList(np.items.items, new_props)) {
             // Reactions and arrow-key settings change nothing on screen, so they
-            // mark nothing dirty, but they must still be kept.
-            np.items.clearRetainingCapacity();
-            try np.items.appendSlice(self.tree.allocator, new_props);
+            // mark nothing dirty.
+            if (dirty.count() > 0) {
+                invalidation.markDirty(self.tree, mount, dirty);
+                self.stats.props_updated += 1;
+                try self.patches.record(.{ .kind = .update_props, .mount = mount, .dirty = dirty });
+            }
         }
 
         // Refresh reactive property bindings if any changed on this staged node.

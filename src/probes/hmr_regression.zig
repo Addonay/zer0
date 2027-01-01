@@ -1,16 +1,13 @@
-//! End-to-end live dynamic `.so` Hot Module Reload regression suite (`zig build test-hmr`).
-//!
-//! Loads four real compiled shared libraries (`v1` -> `v2` same-schema -> `v3`
-//! schema-migrated with new Cell/Action/Memo -> `v4` failing view rollback)
-//! inside a live `UiRuntime(HmrHostApp)` and verifies:
-//! - UI copy, action logic, and reactive `Memo` formulas hot-swap cleanly.
-//! - Matching `Cell`s, POD fields, and custom `saveHmrState`/`loadHmrState` survive.
-//! - Host UI state (`MountId`s, `TextField` text, `ScrollController` offset) survives.
-//! - Transactional rollback restores the previous live guest + shows error overlay.
-//! - Zero memory leaks under `DebugAllocator`.
+//! Loads compiled libraries of an app one after the other into the host of hot
+//! reload, as happens when its source changes (`zig build test-hmr`), and looks
+//! at what stays: fields, text in a field, scroll offsets and the nodes
+//! themselves. One of them fails, after which the one before has to go on.
+//! Nothing may leak.
 const std = @import("std");
-const zer0 = @import("zer0");
+const zer0 = @import("zer0").engine;
 const gpu = @import("gpu");
+
+const Runtime = zer0.app.UiRuntime(zer0.hmr.HmrHostApp);
 
 const dummy_sig: zer0.renderer.gpu_renderer.TargetSignature = .{
     .color_format = .rgba8,
@@ -18,7 +15,7 @@ const dummy_sig: zer0.renderer.gpu_renderer.TargetSignature = .{
     .sample_count = 1,
 };
 
-fn renderFrame(rt: *zer0.app.UiRuntime(zer0.hmr.HmrHostApp), t_ns: i64) !void {
+fn renderFrame(rt: *Runtime, t_ns: i64) !void {
     _ = try rt.prepareFrame(
         zer0.core.time.Instant.fromNs(t_ns),
         0.016,
@@ -31,22 +28,17 @@ fn renderFrame(rt: *zer0.app.UiRuntime(zer0.hmr.HmrHostApp), t_ns: i64) !void {
     rt.promoteCandidate();
 }
 
-fn readLabel(rt: *const zer0.app.UiRuntime(zer0.hmr.HmrHostApp), key: anytype) ![]const u8 {
+fn readLabel(rt: *const Runtime, key: anytype) ![]const u8 {
     const m = (try rt.resolveMountByKey(key)) orelse return error.MissingMount;
     const np = rt.host.tree.getPropsConst(m) orelse return error.MissingProps;
     return rt.host.tree.texts.get(np.label_text) orelse return error.MissingLabel;
 }
 
-fn readNumber(rt: *const zer0.app.UiRuntime(zer0.hmr.HmrHostApp), key: anytype) !i64 {
-    const m = (try rt.resolveMountByKey(key)) orelse return error.MissingMount;
-    const np = rt.host.tree.getPropsConst(m) orelse return error.MissingProps;
-    for (np.items.items) |prop| {
-        if (prop.tag == .number_value and prop.value == .int_val) return prop.value.int_val;
-    }
-    return error.MissingNumber;
+fn readNumber(rt: *const Runtime, key: anytype) !i64 {
+    return std.fmt.parseInt(i64, try readLabel(rt, key), 10);
 }
 
-fn clickButton(rt: *zer0.app.UiRuntime(zer0.hmr.HmrHostApp), key: anytype) !void {
+fn clickButton(rt: *Runtime, key: anytype) !void {
     const m = (try rt.resolveMountByKey(key)) orelse return error.MissingMount;
     const rect = rt.host.layout.worldRectOf(&rt.host.tree, m) orelse return error.StaleMount;
     const cx = rect.origin.x + rect.size.width * 0.5;
@@ -86,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, first_arg, "--dump-vulkan")) {
         const so_path = args.next() orelse return error.MissingSoPath;
         const out_dir = args.next() orelse return error.MissingOutDir;
-        try dumpVulkanOverlayPreviews(alloc, init.io, so_path, out_dir);
+        try dumpVulkanOverlayPreviews(alloc, &init, so_path, out_dir);
         return;
     }
     const v1_path = first_arg;
@@ -95,20 +87,24 @@ pub fn main(init: std.process.Init) !void {
     const v4_path = args.next() orelse return error.MissingV4Path;
     const v5_path = args.next() orelse return error.MissingV5Path;
 
+    // The apps use this allocator too, so that what they leak shows.
+    var process = init;
+    process.gpa = alloc;
+
     var dev = try gpu.Device.init(alloc, .{
         .backend = .dummy,
         .defaults = .{ .color_format = .rgba8, .depth_format = .depth },
     });
     defer dev.deinit();
 
-    const rt = try zer0.app.UiRuntime(zer0.hmr.HmrHostApp).createWith(
+    const rt = try Runtime.createWith(
         alloc,
         init.io,
         &dev,
         1,
         zer0.Size.init(480, 360),
         zer0.hmr.host.InitCtx{
-            .io = init.io,
+            .process = &process,
             .config = zer0.hmr.HostConfig{
                 .lib_path = v1_path,
                 .show_overlay = true,
@@ -120,28 +116,28 @@ pub fn main(init: std.process.Init) !void {
 
     // ---- Phase 1: v1 initial state, interaction, TextField editing, and scrolling ----
     try renderFrame(rt, 0);
-    try expectStr("v1-banner", try readLabel(rt, .banner));
-    try expectEq(i64, 5, try readNumber(rt, .count_readout));
-    try expectEq(i64, 10, try readNumber(rt, .derived_readout));
-    try expectStr("init-v1", try readLabel(rt, .note_label));
+    try expectStr("v1-banner", try readLabel(rt, ".banner"));
+    try expectEq(i64, 5, try readNumber(rt, ".count"));
+    try expectEq(i64, 10, try readNumber(rt, ".derived"));
+    try expectStr("init-v1", try readLabel(rt, ".note"));
 
     // Click Inc (+1) -> count = 6, derived = 12
-    try clickButton(rt, .inc_btn);
+    try clickButton(rt, ".increment");
     try renderFrame(rt, 16_000_000);
-    try expectEq(i64, 6, try readNumber(rt, .count_readout));
-    try expectEq(i64, 12, try readNumber(rt, .derived_readout));
+    try expectEq(i64, 6, try readNumber(rt, ".count"));
+    try expectEq(i64, 12, try readNumber(rt, ".derived"));
 
     // Focus TextField & type live edits (updates host FieldRegistry + custom_note!)
-    try clickButton(rt, .editor);
+    try clickButton(rt, ".editor");
     for (" + live") |ch| try rt.handleChar(ch);
     try renderFrame(rt, 32_000_000);
-    try expectStr("seed + live", (try rt.fieldTextOf(.editor)).?);
+    try expectStr("seed + live", (try rt.fieldTextOf(".editor")).?);
 
     // Scroll `.scroller` down to y = 64.0
-    const scroller_m1 = (try rt.resolveMountByKey(.scroller)).?;
-    const editor_m1 = (try rt.resolveMountByKey(.editor)).?;
-    const banner_m1 = (try rt.resolveMountByKey(.banner)).?;
-    const inc_m1 = (try rt.resolveMountByKey(.inc_btn)).?;
+    const scroller_m1 = (try rt.resolveMountByKey(".scroller")).?;
+    const editor_m1 = (try rt.resolveMountByKey(".editor")).?;
+    const banner_m1 = (try rt.resolveMountByKey(".banner")).?;
+    const inc_m1 = (try rt.resolveMountByKey(".increment")).?;
     try rt.scroll.offsets.put(alloc, scroller_m1, 64.0);
 
     std.debug.print("PASS [1/5 v1_initial]: banner=v1-banner count=6 derived=12 field=\"seed + live\" scroll_y=64.0\n", .{});
@@ -154,25 +150,25 @@ pub fn main(init: std.process.Init) !void {
     try expectEq(u64, 1, rt.app.stats.reloads_succeeded);
     try expectEq(bool, false, rt.app.stats.schema_changed);
     // Keyed MountIds survived 100% identically!
-    try expectEq(bool, true, banner_m1.eql((try rt.resolveMountByKey(.banner)).?));
-    try expectEq(bool, true, editor_m1.eql((try rt.resolveMountByKey(.editor)).?));
-    try expectEq(bool, true, scroller_m1.eql((try rt.resolveMountByKey(.scroller)).?));
-    try expectEq(bool, true, inc_m1.eql((try rt.resolveMountByKey(.inc_btn)).?));
+    try expectEq(bool, true, banner_m1.eql((try rt.resolveMountByKey(".banner")).?));
+    try expectEq(bool, true, editor_m1.eql((try rt.resolveMountByKey(".editor")).?));
+    try expectEq(bool, true, scroller_m1.eql((try rt.resolveMountByKey(".scroller")).?));
+    try expectEq(bool, true, inc_m1.eql((try rt.resolveMountByKey(".increment")).?));
 
     // Updated UI + preserved Cell + NEW Memo formula (6 * 3 = 18) + preserved TextField & scroll!
-    try expectStr("v2-hot-reloaded", try readLabel(rt, .banner));
-    try expectEq(i64, 6, try readNumber(rt, .count_readout));
-    try expectEq(i64, 18, try readNumber(rt, .derived_readout));
-    try expectStr("seed + live", try readLabel(rt, .note_label));
-    try expectStr("seed + live", (try rt.fieldTextOf(.editor)).?);
+    try expectStr("v2-hot-reloaded", try readLabel(rt, ".banner"));
+    try expectEq(i64, 6, try readNumber(rt, ".count"));
+    try expectEq(i64, 18, try readNumber(rt, ".derived"));
+    try expectStr("seed + live", try readLabel(rt, ".note"));
+    try expectStr("seed + live", (try rt.fieldTextOf(".editor")).?);
     const scroll_after_v2 = rt.scroll.offsets.get(scroller_m1).?;
     if (@abs(scroll_after_v2 - 64.0) > 0.01) return error.ScrollLostOnV2;
 
     // Click Inc -> runs v2's NEW `+10` handler (6 -> 16, derived 16 * 3 = 48)!
-    try clickButton(rt, .inc_btn);
+    try clickButton(rt, ".increment");
     try renderFrame(rt, 64_000_000);
-    try expectEq(i64, 16, try readNumber(rt, .count_readout));
-    try expectEq(i64, 48, try readNumber(rt, .derived_readout));
+    try expectEq(i64, 16, try readNumber(rt, ".count"));
+    try expectEq(i64, 48, try readNumber(rt, ".derived"));
 
     std.debug.print("PASS [2/5 v2_same_schema_swap]: swap={d}us fields={d} count=16 derived=48 scroll_y={d:.1}\n", .{
         rt.app.stats.last_swap_us,
@@ -187,21 +183,21 @@ pub fn main(init: std.process.Init) !void {
 
     try expectEq(u64, 2, rt.app.stats.reloads_succeeded);
     try expectEq(bool, true, rt.app.stats.schema_changed);
-    try expectStr("v3-schema-migrated", try readLabel(rt, .banner));
-    try expectEq(i64, 16, try readNumber(rt, .count_readout));
-    try expectEq(i64, 100, try readNumber(rt, .bonus_readout));
+    try expectStr("v3-schema-migrated", try readLabel(rt, ".banner"));
+    try expectEq(i64, 16, try readNumber(rt, ".count"));
+    try expectEq(i64, 100, try readNumber(rt, ".bonus"));
     // NEW v3 Memo formula: count * 10 + bonus = 16 * 10 + 100 = 260!
-    try expectEq(i64, 260, try readNumber(rt, .derived_readout));
-    try expectStr("seed + live", try readLabel(rt, .note_label));
-    try expectStr("seed + live", (try rt.fieldTextOf(.editor)).?);
+    try expectEq(i64, 260, try readNumber(rt, ".derived"));
+    try expectStr("seed + live", try readLabel(rt, ".note"));
+    try expectStr("seed + live", (try rt.fieldTextOf(".editor")).?);
     const scroll_after_v3 = rt.scroll.offsets.get(scroller_m1).?;
     if (@abs(scroll_after_v3 - 64.0) > 0.01) return error.ScrollLostOnV3;
 
-    // Click brand-new `.bonus_btn` (v3 Action.add_bonus = 25 -> bonus = 125, derived = 285)!
-    try clickButton(rt, .bonus_btn);
+    // Click brand-new `.add_bonus` (v3 Action.add_bonus = 25 -> bonus = 125, derived = 285)!
+    try clickButton(rt, ".add_bonus");
     try renderFrame(rt, 96_000_000);
-    try expectEq(i64, 125, try readNumber(rt, .bonus_readout));
-    try expectEq(i64, 285, try readNumber(rt, .derived_readout));
+    try expectEq(i64, 125, try readNumber(rt, ".bonus"));
+    try expectEq(i64, 285, try readNumber(rt, ".derived"));
 
     std.debug.print("PASS [3/5 v3_schema_migration]: swap={d}us fields={d} count=16 bonus=125 derived=285\n", .{
         rt.app.stats.last_swap_us,
@@ -220,11 +216,11 @@ pub fn main(init: std.process.Init) !void {
     if ((try rt.resolveMountByKey(.hmr_error_overlay)) == null) return error.MissingErrorOverlayMount;
     if ((try rt.resolveMountByKey(.hmr_issue_pill)) == null) return error.MissingIssuePillMount;
     // All v3 state survived rollback untouched!
-    try expectStr("v3-schema-migrated", try readLabel(rt, .banner));
-    try expectEq(i64, 16, try readNumber(rt, .count_readout));
-    try expectEq(i64, 125, try readNumber(rt, .bonus_readout));
-    try expectEq(i64, 285, try readNumber(rt, .derived_readout));
-    try expectStr("seed + live", (try rt.fieldTextOf(.editor)).?);
+    try expectStr("v3-schema-migrated", try readLabel(rt, ".banner"));
+    try expectEq(i64, 16, try readNumber(rt, ".count"));
+    try expectEq(i64, 125, try readNumber(rt, ".bonus"));
+    try expectEq(i64, 285, try readNumber(rt, ".derived"));
+    try expectStr("seed + live", (try rt.fieldTextOf(".editor")).?);
 
     // Pressing Escape collapses the dialog down to the bottom-left Issue Pill (Next.js behavior)!
     try rt.handleKey(.{ .code = .escape, .down = true });
@@ -244,7 +240,7 @@ pub fn main(init: std.process.Init) !void {
     const ok_missing = try rt.app.reloadFromPath(rt, "/tmp/nonexistent_zer0_guest.so");
     try expectEq(bool, false, ok_missing);
     try expectEq(u64, 2, rt.app.stats.reloads_failed);
-    try expectStr("v3-schema-migrated", try readLabel(rt, .banner));
+    try expectStr("v3-schema-migrated", try readLabel(rt, ".banner"));
 
     std.debug.print("PASS [4/5 v4_rollback_and_overlay]: rollbacks={d} failed={d} sculpted_overlay_toggle=ok\n", .{
         rt.app.stats.rollbacks,
@@ -255,17 +251,17 @@ pub fn main(init: std.process.Init) !void {
     try expectEq(bool, true, ok5);
     try renderFrame(rt, 160_000_000);
     try renderFrame(rt, 176_000_000);
-    try expectStr("v5-hooks", try readLabel(rt, .banner));
-    try expectEq(i64, 1, try readNumber(rt, .starts_readout));
+    try expectStr("v5-hooks", try readLabel(rt, ".banner"));
+    try expectEq(i64, 1, try readNumber(rt, ".opened"));
     // onStart's `send(.started)` went through the host's queue to the new guest (16 + 1000).
-    try expectEq(i64, 1016, try readNumber(rt, .count_readout));
+    try expectEq(i64, 1016, try readNumber(rt, ".count"));
     // Its `after(30, .ticked)` timer fires once the clock passes it.
     try renderFrame(rt, 240_000_000);
     try renderFrame(rt, 256_000_000);
-    try expectEq(i64, 1, try readNumber(rt, .ticks_readout));
+    try expectEq(i64, 1, try readNumber(rt, ".ticks"));
     try rt.app.onOsEvent(.{ .data = .{ .moved = .{ .x = 42, .y = 7 } } });
     try renderFrame(rt, 272_000_000);
-    try expectEq(i64, 42, try readNumber(rt, .moved_readout));
+    try expectEq(i64, 42, try readNumber(rt, ".moved"));
     std.debug.print("PASS [5/5 v5_app_hooks]: starts=1 count=1016 ticks=1 moved_x=42\n", .{});
 
     std.debug.print("ALL HMR REGRESSION CHECKS PASSED (0 leaks)\n", .{});
@@ -300,7 +296,7 @@ fn writePpm(allocator: std.mem.Allocator, path: []const u8, w: u32, h: u32, rgba
 
 fn dumpVulkanOverlayPreviews(
     alloc: std.mem.Allocator,
-    io: std.Io,
+    init: *const std.process.Init,
     so_path: []const u8,
     out_dir: []const u8,
 ) !void {
@@ -325,14 +321,14 @@ fn dumpVulkanOverlayPreviews(
     var target = try zer0.renderer.gpu_renderer.OffscreenTarget.init(&dev, W, H, sig);
     defer target.deinit();
 
-    const rt = try zer0.app.UiRuntime(zer0.hmr.HmrHostApp).createWith(
+    const rt = try Runtime.createWith(
         alloc,
-        io,
+        init.io,
         &dev,
         1,
         zer0.Size.init(@floatFromInt(W), @floatFromInt(H)),
         zer0.hmr.host.InitCtx{
-            .io = io,
+            .process = init,
             .config = zer0.hmr.HostConfig{
                 .lib_path = so_path,
                 .show_overlay = true,

@@ -1,58 +1,87 @@
 title: State
-summary: Cells hold it, memos follow it, and reading one is what makes a view run again.
+summary: An app is a struct, and its view is a function of it.
 ---
-## Cells
-
-A `zer0.Cell(T)` is a value that knows who reads it.
+Keep state in the fields of the app. There is nothing to wrap it in and nothing to tell: after a handler, a timer or finished work has run, zer0 calls `view` again, compares the tree with the one before, and changes what is different.
 
 ```zig
-const volume = try zer0.Cell(f32).create(graph, 40);
-try volume.set(60);
-const now = try volume.get();
+const App = struct {
+    const UI = z.UI(App);
+
+    volume: f32 = 40,
+
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.slider(.{
+            .label = "Volume",
+            .value = self.volume,
+            .max = 100,
+            .onChange = setVolume,
+        });
+    }
+
+    fn setVolume(self: *App, volume: f32) void {
+        self.volume = volume;
+    }
+};
 ```
 
-A cell is a small handle: copy it, put it in a struct, send it in an action. The value lives in the graph. Setting the value it already has does nothing.
+A view only reads: it gets a `*const App`. What it makes is gone after the window took it over, so never keep a `Node`.
 
-{{methods cell.zig:Cell}}
+## Controls show what the app has
 
-## Memos
+A control does not change its own value. It tells the app, and the next view says what it shows. So an app can correct what is typed or refuse a choice, and two controls for one value always agree.
 
-A `zer0.Memo(T)` is computed from cells and other memos. The function reads through `zer0.Reads`, which is how the memo knows what it depends on. It runs again when one of those changed and someone asks.
+A few things zer0 remembers by itself, because apps seldom care: where a list is scrolled to, where the caret is, which [disclosure](disclosure) is open, how wide a table column is.
+
+## Text
+
+What a field sends is gone when the handler returns. `z.TextBuffer(n)` keeps up to `n` bytes of it without an allocator:
 
 ```zig
-fn total(reads: *zer0.Reads, cart: Cart) anyerror!f32 {
-    return try reads.get(cart.price) * try reads.get(cart.amount);
+name: z.TextBuffer(64) = .{},
+
+ui.input(.{ .label = "Name", .value = self.name.text(), .onChange = rename })
+
+fn rename(self: *App, text: []const u8) void {
+    self.name.set(text);
 }
-
-const sum = try zer0.Memo(f32).create(graph, cart, total);
 ```
 
-## Showing state
+In a view, `ui.fmt("{d} files", .{count})` makes text that lasts as long as it has to.
 
-There are three ways to show a cell, from the cheapest up:
+## Which one was pressed
 
-| In a view | What a change does |
-|---|---|
-| `.bind(cell)` | Updates that one property. The view does not run. |
-| `try v.read(cell)` | Runs the view, or the [scope](components) it is in, again. |
-| `try v.peek(cell)` | Nothing. It only reads. |
-
-Use `read` when the *shape* of the window depends on the value, and `bind` when only a property does. The switches here are bound: flipping one runs no view at all.
-
-{{demo switch 240}}
-
-## Several changes at once
-
-Every action is one update, whatever it sets. Outside of one, `zer0.Tx` does the same: readers see all of the changes or none.
+`ui.bind` fills in the first values of a handler, for when many controls share one:
 
 ```zig
-var tx = try zer0.Tx.begin(graph);
-defer tx.deinit();
-try tx.set(first, "Ada");
-try tx.set(last, "Lovelace");
-try tx.apply();
+for (self.projects) |project| list.append(ui.button(.{
+    .label = project.name,
+    .onClick = ui.bind(open, project.id),
+}));
+
+fn open(self: *App, id: u32) void { ... }
 ```
 
-## State that is not a cell
+{{method bind}}
 
-Large or growing things, such as a list of documents, are often simpler as plain fields. Keep a cell that counts changes beside them, read it in the view, and raise it when they change. The [list](list) and [drag and drop](drag-and-drop) demos do that.
+## Keys
+
+zer0 matches the parts of one view with those of the next by where they are, which is right for most. Give a key to what can move among others, and to what you want to name elsewhere. An app says which there are:
+
+```zig
+pub const Key = union(enum) { search, note: u32 };
+
+ui.input(.{ .key = .search, ... })
+ui.listItem(.{ .key = .{ .note = note.id }, ... })
+
+window.focus(.search);
+```
+
+An app without a `Key` uses `.item(id)` and `.name("…")`.
+
+## Undo
+
+`z.History(T, steps)` keeps what a value was. Changes of the same kind in quick succession are one step, so a whole drag is.
+
+{{demo undo 320}}
+
+{{methods History}}

@@ -1,37 +1,51 @@
 //! One paragraph, several looks, and a link.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
 
 pub const App = struct {
-    pub const Action = union(enum) { link: []const u8 };
+    const UI = z.UI(App);
 
-    visits: zer0.Cell(u32),
+    visits: u32 = 0,
 
-    pub fn init(graph: *zer0.Graph) !App {
-        return .{ .visits = try .create(graph, 0) };
+    pub fn view(self: *const App, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.richText(.{
+                    .spans = &.{
+                        .{ .text = "Text can be " },
+                        .{ .text = "bold", .weight = .bold },
+                        .{ .text = ", " },
+                        .{ .text = "slanted", .italic = true },
+                        .{ .text = ", " },
+                        .{ .text = "warm", .color = .hex(0xf76b15) },
+                        .{ .text = " or " },
+                        .{ .text = "a link", .link = "guide" },
+                        .{ .text = ", all in one paragraph that wraps." },
+                    },
+                    .onLink = follow,
+                    .style = s.wPx(340).textPx(20),
+                }),
+                ui.text(.{
+                    .value = ui.fmt("Followed {d} times", .{self.visits}),
+                    .style = s.fg(.muted),
+                }),
+            },
+        });
     }
 
-    pub fn view(self: *App, v: *zer0.View(Action)) !void {
-        const visits = try v.read(self.visits);
-        var buf: [40]u8 = undefined;
-        var page = try v.column(.page, .{ .width = .fill, .height = .fill, .gap = 12, .align_items = .center, .justify_content = .center });
-        try page.richText(.text, &.{
-            .{ .text = "Text can be " },
-            .{ .text = "bold", .weight = 700 },
-            .{ .text = ", " },
-            .{ .text = "slanted", .italic = true },
-            .{ .text = ", " },
-            .{ .text = "warm", .color = .rgbHex(0xf76b15, 1) },
-            .{ .text = " or " },
-            .{ .text = "a link", .link = "guide" },
-            .{ .text = ", all in one paragraph that wraps." },
-        }, .{ .font_size = 20, .max_width = .{ .px = 340 }, .width = .{ .px = 340 }, .link = .to(.link) });
-        try page.label(.visits, try std.fmt.bufPrint(&buf, "Followed {d} times", .{visits}), .{ .color = .theme(.muted) });
-    }
-
-    pub fn onAction(self: *App, _: Action) !void {
-        try self.visits.set(try self.visits.get() + 1);
+    /// Gets the `.link` of the words that were pressed.
+    fn follow(self: *App, _: []const u8) void {
+        self.visits += 1;
     }
 };
 
-pub const main = zer0.entry(App, .{ .title = "Rich text", .width = 480, .height = 300 });
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{});
+    defer app.deinit();
+
+    var demo: App = .{};
+    _ = try app.open(&demo, .{ .title = "Rich text", .width = 480, .height = 300 });
+    try app.run();
+}

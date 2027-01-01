@@ -1,7 +1,7 @@
 //! Building blocks that no part of the zer0 runtime uses yet.
 //!
 //! Everything here compiles and is tested, but nothing is reachable from
-//! `@import("zer0")`. A module moves back to `ui`, `reactive` or `motion` once
+//! `@import("zer0").engine`. A module moves back to `ui`, `reactive` or `motion` once
 //! `View` or the runtime actually uses it.
 
 pub const ui = struct {

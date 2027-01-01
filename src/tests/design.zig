@@ -1,0 +1,681 @@
+//! Whole apps written as a user of zer0 writes them, used through
+//! `zer0.testing`.
+const std = @import("std");
+const z = @import("../root.zig");
+const s = z.style;
+const t = std.testing;
+
+fn headless(options: z.Application.Options) z.Application {
+    return z.testing.application(t.allocator, t.io, options);
+}
+
+const Counter = struct {
+    const UI = z.UI(Counter);
+    pub const Key = enum { value, plus, minus, reset };
+
+    count: i32 = 0,
+
+    pub fn view(self: *const Counter, ui: *UI) UI.Node {
+        return ui.col(.{
+            .style = s.fill().center().gap(3),
+            .children = &.{
+                ui.text(.{ .value = "Counter", .style = s.text(.sm).fg(.muted) }),
+                ui.number(.{
+                    .key = .value,
+                    .value = self.count,
+                    .style = s.text(.xl5).font(.bold).tabular(),
+                }),
+                ui.row(.{ .style = s.gap(2), .children = &.{
+                    ui.button(.{ .key = .plus, .label = "Increment", .onClick = increment }),
+                    ui.button(.{ .key = .minus, .label = "−", .onClick = decrement }),
+                    ui.button(.{
+                        .key = .reset,
+                        .label = "Reset",
+                        .onClick = reset,
+                        .enabled = self.count != 0,
+                        .variant = .ghost,
+                    }),
+                } }),
+            },
+            .shortcuts = &.{.{ .key = .key_r, .ctrl = true, .onPress = reset }},
+        });
+    }
+
+    fn increment(self: *Counter) void {
+        self.count += 1;
+    }
+    fn decrement(self: *Counter) void {
+        self.count -= 1;
+    }
+    fn reset(self: *Counter) void {
+        self.count = 0;
+    }
+};
+
+test "design: a counter counts, and disabled buttons do nothing" {
+    var app = headless(.{});
+    defer app.deinit();
+    var counter: Counter = .{};
+    const user = z.testing.user(Counter, try app.open(&counter, .{}));
+    try t.expectEqualStrings("0", try user.textOf(.value));
+    try user.click(.reset);
+    try user.click(.plus);
+    try user.click(.plus);
+    try user.click(.minus);
+    try t.expectEqualStrings("1", try user.textOf(.value));
+    try user.press(.key_r, .{ .ctrl = true });
+    try t.expectEqualStrings("0", try user.textOf(.value));
+}
+
+test "design: windows on the same data follow each other" {
+    var app = headless(.{});
+    defer app.deinit();
+    var counter: Counter = .{};
+    const first = z.testing.user(Counter, try app.open(&counter, .{}));
+    const other = try app.open(&counter, .{ .width = 300, .theme = .{
+        .components = .{ .button = .{ .radius = .sm } },
+    } });
+    const second = z.testing.user(Counter, other);
+    try first.click(.plus);
+    try t.expectEqualStrings("1", try second.textOf(.value));
+    other.close();
+    try t.expect(other.closed);
+    other.close();
+    other.setTitle("gone");
+    try first.click(.plus);
+    try t.expectEqual(2, counter.count);
+    try t.expectError(error.WindowClosed, second.textOf(.value));
+}
+
+/// Everything a form is made of.
+const Form = struct {
+    const UI = z.UI(Form);
+    pub const Key = union(enum) { name, loud, volume, pick, save, picked: usize, status, part };
+
+    app: *z.Application,
+    name: z.TextBuffer(16) = .{},
+    loud: bool = false,
+    volume: f32 = 0.1,
+    picked: ?usize = null,
+    pair: u32 = 0,
+    saved: bool = false,
+    failed: ?anyerror = null,
+    status: []const u8 = "",
+    nested: ?Nested = .{},
+
+    pub fn view(self: *const Form, ui: *UI) UI.Node {
+        var col = ui.beginCol(.{ .style = s.fill().p(4).gap(2) });
+        col.append(ui.input(.{
+            .key = .name,
+            .label = "Name",
+            .value = self.name.text(),
+            .onChange = rename,
+            .onSubmit = UI.attempt(save),
+        }));
+        col.append(ui.toggle(.{ .key = .loud, .label = "Loud", .on = self.loud, .onClick = flip }));
+        col.append(ui.slider(.{
+            .key = .volume,
+            .label = "Volume",
+            .value = self.volume,
+            .onChange = ui.bind(setVolume, 7),
+        }));
+        col.append(ui.select(.{
+            .key = .pick,
+            .label = "Pick",
+            .options = &.{ "a", "b" },
+            .selected = self.picked,
+        }));
+        for (0..3) |i| col.append(ui.button(.{
+            .key = .{ .picked = i },
+            .label = ui.fmt("Pick {d}", .{i}),
+            .selected = self.picked == i,
+            .onClick = ui.bind(pick, .{ i, 10 }),
+            .variant = .outline,
+        }));
+        col.append(ui.button(.{ .key = .save, .label = "Save", .onClick = ui.bind(saveAs, 3) }));
+        col.append(ui.text(.{ .key = .status, .value = self.status, .style = s.p(2).wrap() }));
+        if (self.nested) |*nested| col.append(ui.component(nested));
+        return col.end();
+    }
+
+    fn rename(self: *Form, text: []const u8) void {
+        self.name.set(text);
+    }
+    fn flip(self: *Form) void {
+        self.loud = !self.loud;
+    }
+    fn setVolume(self: *Form, scale: u8, value: f32) void {
+        self.volume = value * @as(f32, @floatFromInt(scale));
+    }
+    fn pick(self: *Form, index: usize, by: u32) void {
+        self.picked = index;
+        self.pair = by;
+    }
+    fn save(self: *Form) !void {
+        self.saved = true;
+    }
+    fn saveAs(_: *Form, _: u8) !void {
+        return error.DiskFull;
+    }
+    pub fn onError(self: *Form, err: anyerror) void {
+        self.failed = err;
+        self.status = "Failed";
+        self.app.after(self, .status, 1000, calm);
+    }
+    fn calm(self: *Form) void {
+        self.status = "";
+    }
+
+    const Nested = struct {
+        const NestedUI = z.UI(Nested);
+        pub const Key = enum { tap };
+        taps: u32 = 0,
+
+        pub fn view(self: *const Nested, ui: *NestedUI) NestedUI.Node {
+            return ui.button(.{
+                .key = .tap,
+                .label = ui.fmt("{d}", .{self.taps}),
+                .onClick = tap,
+            });
+        }
+        fn tap(self: *Nested) void {
+            self.taps += 1;
+        }
+    };
+};
+
+test "design: fields, sliders, bound and fallible handlers, and components" {
+    var app = headless(.{ .theme = &z.dark });
+    defer app.deinit();
+    var form: Form = .{ .app = &app };
+    const user = z.testing.user(Form, try app.open(&form, .{}));
+
+    try user.click(.name);
+    try t.expect(try user.isFocused(.name));
+    try user.write("Ada");
+    try t.expectEqualStrings("Ada", form.name.text());
+    try user.press(.enter, .{});
+    try t.expect(form.saved);
+
+    try user.click(.loud);
+    try t.expect(form.loud);
+    try user.click(.volume);
+    try t.expectApproxEqAbs(3.5, form.volume, 0.4);
+    try user.click(.{ .picked = 2 });
+    try t.expectEqual(2, form.picked.?);
+    try t.expectEqual(10, form.pair);
+
+    // The component's own keys and state.
+    try user.harness().click(".tap");
+    try t.expectEqual(1, form.nested.?.taps);
+    try t.expectEqualStrings("1", try user.harness().textOf(".tap"));
+}
+
+test "design: an error reaches onError, and a timer starts over" {
+    var app = headless(.{});
+    defer app.deinit();
+    var form: Form = .{ .app = &app };
+    const user = z.testing.user(Form, try app.open(&form, .{}));
+    try user.click(.save);
+    try t.expectEqual(error.DiskFull, form.failed.?);
+    try t.expectEqualStrings("Failed", try user.textOf(.status));
+    try user.wait(700);
+    try user.click(.save);
+    try user.wait(700);
+    try t.expectEqualStrings("Failed", form.status);
+    try user.wait(400);
+    try t.expectEqualStrings("", form.status);
+    try app.clipboard.writeText("copied");
+    try t.expectEqualStrings("copied", app.clipboard.text.items);
+}
+
+test "design: the timer of a component that went away does not go off" {
+    var app = headless(.{});
+    defer app.deinit();
+    var form: Form = .{ .app = &app };
+    const user = z.testing.user(Form, try app.open(&form, .{}));
+    const nested = &form.nested.?;
+    app.every(nested, .tick, 100, Form.Nested.tap);
+    try user.wait(350);
+    try t.expect(nested.taps >= 2);
+    form.nested = null;
+    app.refresh();
+    try user.wait(300);
+    try t.expectEqual(0, app.timers.items.len);
+}
+
+/// A long list whose rows draw and press.
+const Rows = struct {
+    const UI = z.UI(Rows);
+    pub const Key = union(enum) { all, row: usize };
+
+    count: usize = 10_000,
+    made: usize = 0,
+    pressed: ?usize = null,
+
+    pub fn view(self: *const Rows, ui: *UI) UI.Node {
+        return ui.list(.{
+            .key = .all,
+            .label = "Rows",
+            .count = self.count,
+            .row_height = 30,
+            .row = one,
+            .style = s.fill().text(.xs),
+        });
+    }
+
+    fn one(self: *const Rows, ui: *UI, index: usize) UI.Node {
+        @constCast(self).made += 1;
+        return ui.button(.{
+            .key = .{ .row = index },
+            .label = ui.fmt("Row {d}", .{index}),
+            .onClick = ui.bind(press, index),
+            .variant = .bare,
+            .content = ui.row(.{ .style = s.gap(2), .children = &.{
+                ui.canvas(.{ .alt = "", .style = s.size(4), .data = index, .paint = dot }),
+                ui.text(.{ .value = ui.fmt("Row {d}", .{index}) }),
+            } }),
+        });
+    }
+
+    fn dot(canvas: *z.Canvas, index: usize) void {
+        const color: z.Color = if (index % 2 == 0) .hex(0xff0000) else canvas.themed(.text);
+        canvas.circle(.{ .center = .init(8, 8), .radius = 4, .fill = .solid(color) });
+    }
+
+    fn press(self: *Rows, index: usize) void {
+        self.pressed = index;
+    }
+};
+
+test "design: a list makes only the rows in sight, and frees what they drew with" {
+    var app = headless(.{});
+    defer app.deinit();
+    var rows: Rows = .{};
+    const window = try app.open(&rows, .{ .height = 300 });
+    const user = z.testing.user(Rows, window);
+    try t.expect(rows.made < 100);
+    try user.click(.{ .row = 3 });
+    try t.expectEqual(3, rows.pressed.?);
+    try t.expectEqual(30, (try user.rectOf(.{ .row = 3 })).size.height);
+    for (0..60) |_| try user.harness().scroll(".all", 20);
+    try t.expect(!try user.isShown(.{ .row = 3 }));
+    for (0..200) |_| {
+        app.refresh();
+        try user.wait(16);
+    }
+    // What is in sight and what is kept until the next sweep, not 200 times it.
+    try t.expect(window.keeper.items.items.len < 300);
+}
+
+/// One of everything, for what has no test of its own.
+const Everything = struct {
+    const UI = z.UI(Everything);
+
+    pub fn view(_: *const Everything, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill(), .children = &.{
+            ui.titleBar(.{ .style = s.h(10), .children = &.{
+                ui.svg(.{
+                    .src = .bytes("<svg viewBox='0 0 4 4'><path d='M0 0h4v4z'/></svg>"),
+                    .decorative = true,
+                    .tint = .primary,
+                    .style = s.size(4),
+                }),
+                ui.spacer(),
+                ui.divider(.vertical),
+                ui.windowControls(.{ .size = .compact }),
+            } }),
+            ui.scroll(.{ .style = s.grow().p(4).gap(2), .children = &.{
+                ui.text(.{
+                    .value = "Long words that go on over more than one line of it",
+                    .style = s.w(20).lines(2).italic().face(.mono).tracking(0.02),
+                }),
+                ui.stack(.{ .style = s.size(20).shadow(.md).ring(1, .border), .children = &.{
+                    ui.box(.{ .style = s.size(4).absolute(.{ .right = 2, .top = 2 }).bg(.sky_400) }),
+                } }),
+                ui.checkbox(.{ .label = "Check", .on = true }),
+                ui.radio(.{ .label = "Radio", .on = false }),
+                ui.numberField(.{ .label = "Size", .value = 3 }),
+                ui.progress(.{ .label = "Done", .value = 0.3 }),
+                ui.textArea(.{ .label = "Notes", .value = "a\nb" }),
+                ui.menu(.{ .label = "More", .items = &.{.{ .label = "Do", .onClick = noop }} }),
+                ui.chart(.{
+                    .title = "Visits",
+                    .kind = .bar,
+                    .x = .{ .labels = &.{ "Mon", "Tue" } },
+                    .series = &.{.{ .name = "New", .values = &.{ 3, -1 } }},
+                    .style = s.h(40),
+                }),
+                ui.chart(.{
+                    .title = "Broken",
+                    .series = &.{.{ .name = "None", .values = &.{} }},
+                }),
+                ui.graph(.{
+                    .title = "Routing",
+                    .nodes = &.{ .{ .id = "in", .x = 0, .y = 0 }, .{ .id = "out", .x = 1, .y = 1 } },
+                    .edges = &.{.{ .from = "in", .to = "out" }},
+                }),
+                ui.button(.{ .key = .name("go"), .label = "Go", .onClick = noop }),
+                ui.button(.{ .label = "Add", .icon = .plus, .tip = "Add one", .onClick = noop }),
+            } }),
+            ui.dialog(.{ .title = "Sure?", .onDismiss = noop, .children = &.{
+                ui.text(.{ .value = "It cannot be undone" }),
+            } }),
+        } });
+    }
+
+    fn noop(_: *Everything) void {}
+};
+
+test "design: every part builds, in light and dark" {
+    // The broken chart is reported on purpose.
+    t.log_level = .err;
+    var app = headless(.{});
+    defer app.deinit();
+    var all: Everything = .{};
+    const user = z.testing.user(Everything, try app.open(&all, .{ .titlebar = .custom }));
+    try user.wait(50);
+    app.setTheme(&z.dark);
+    try user.wait(50);
+    try user.harness().expectShown(".go");
+}
+
+test "design: work in the background reports to the app" {
+    const Work = struct {
+        const Self = @This();
+        sum: u32 = 0,
+
+        pub fn view(_: *const Self, ui: *z.UI(Self)) z.Node {
+            return ui.text(.{ .value = "working" });
+        }
+        fn add(a: u32, b: u32) !u32 {
+            return a + b;
+        }
+        fn added(self: *Self, result: anyerror!u32) void {
+            self.sum = result catch 0;
+        }
+    };
+    var app = headless(.{});
+    defer app.deinit();
+    var work: Work = .{};
+    try t.expectError(error.NoWindow, app.background(&work, Work.add, .{ 1, 2 }, Work.added));
+    const user = z.testing.user(Work, try app.open(&work, .{}));
+    try app.background(&work, Work.add, .{ 1, 2 }, Work.added);
+    for (0..200) |_| {
+        if (work.sum != 0) break;
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+        try user.wait(1);
+    }
+    try t.expectEqual(3, work.sum);
+}
+
+const CustomLooks = struct {
+    card: z.LookWith(struct { playing: z.LookState = .{} }) = .{},
+};
+
+const day = z.light.with(.of(CustomLooks, .{
+    .custom = .{ .card = .{ .background = .surface, .padding = .{ .all = 10 } } },
+}));
+const night = z.dark.with(.{ .spacing = 10 });
+
+const Themed = struct {
+    const UI = z.UI(Themed);
+    pub const Custom = CustomLooks;
+    pub const Key = enum { plain, inside, small, regular, card, level, more };
+
+    level: f32 = 0,
+    open: bool = false,
+
+    pub fn view(self: *const Themed, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.items(.start), .children = &.{
+            ui.box(.{ .key = .plain, .style = s.size(4) }),
+            ui.theme(.{ .theme = &night, .content = ui.col(.{ .children = &.{
+                ui.box(.{ .key = .inside, .style = s.size(4) }),
+                ui.text(.{ .value = "Dark in here" }),
+            } }) }),
+            ui.button(.{ .key = .small, .label = "Small", .size = .sm }),
+            ui.button(.{ .key = .regular, .label = "Large", .size = .lg }),
+            ui.box(.{ .key = .card, .style = ui.style(.card).with(ui.style(.{ .card, .playing })) }),
+            ui.accordion(.{
+                .key = .more,
+                .title = "More",
+                .open = self.open,
+                .onToggle = turn,
+                .content = if (self.open) ui.text(.{ .value = "Inside" }) else .empty,
+            }),
+            ui.slider(.{
+                .key = .level,
+                .label = "Level",
+                .value = 0,
+                .onChange = setLevel,
+                .style = s.wPx(200),
+            }),
+        } });
+    }
+
+    fn turn(self: *Themed) void {
+        self.open = !self.open;
+    }
+    fn setLevel(self: *Themed, value: f32) void {
+        self.level = value;
+    }
+};
+
+test "design: a theme for a part, sizes, and looks of the app's own" {
+    var app = headless(.{ .theme = &day });
+    defer app.deinit();
+    var themed: Themed = .{};
+    const window = try app.open(&themed, .{});
+    const user = z.testing.user(Themed, window);
+    try t.expectEqual(16, (try user.rectOf(.plain)).size.width);
+    try t.expectEqual(40, (try user.rectOf(.inside)).size.width);
+    try t.expectEqual(28, (try user.rectOf(.small)).size.height);
+    try t.expectEqual(44, (try user.rectOf(.regular)).size.height);
+    try t.expectEqual(20, (try user.rectOf(.card)).size.height);
+
+    try user.click(.level);
+    try t.expectApproxEqAbs(0.5, themed.level, 0.06);
+    try user.click(.more);
+    try t.expect(themed.open);
+
+    // Building again finds the theme that is there.
+    for (0..5) |_| {
+        app.refresh();
+        _ = try user.rectOf(.plain);
+    }
+    try t.expectEqual(1, window.scopes.items.len);
+}
+
+test "design: a theme file is used, watched, and may be wrong" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/mine.zon", .{tmp.sub_path});
+    const write = struct {
+        fn write(dir: std.Io.Dir, text: []const u8) !void {
+            try dir.writeFile(t.io, .{ .sub_path = "mine.zon", .data = text });
+        }
+    }.write;
+    try write(tmp.dir, ".{ .spacing = 6, .custom = .{ .card = .{ .padding = .{ .all = 3 } } } }");
+
+    var app = headless(.{ .theme = &day });
+    defer app.deinit();
+    var themed: Themed = .{};
+    const user = z.testing.user(Themed, try app.open(&themed, .{}));
+    try app.loadTheme(path, .{ .watch = true });
+    try t.expectEqual(24, (try user.rectOf(.plain)).size.width);
+    try t.expectEqual(6, (try user.rectOf(.card)).size.height);
+
+    // A file that is saved half done changes nothing.
+    try write(tmp.dir, ".{ .spacing = ");
+    try user.wait(600);
+    try t.expectEqual(24, (try user.rectOf(.plain)).size.width);
+    try write(tmp.dir, ".{ .spacing = 8 }");
+    try user.wait(600);
+    try t.expectEqual(32, (try user.rectOf(.plain)).size.width);
+    try t.expectError(error.FileNotFound, app.loadTheme("no/such.zon", .{}));
+}
+
+test "design: themes come from files and build on each other" {
+    const base = comptime z.Theme.of(CustomLooks, @import("themes/base.zon"));
+    const alone: z.Theme = @import("themes/dark.zon");
+    const both = comptime base.with(@import("themes/dark.zon"));
+    try t.expect(alone.isDark() and both.isDark() and !base.isDark());
+    try t.expectEqualStrings("dark", both.name);
+    try t.expectEqual(5, both.complete().step());
+    try t.expectEqual(12, both.custom(CustomLooks).card.padding.all.?);
+}
+
+const Hint = struct {
+    const UI = z.UI(Hint);
+
+    words: []const u8 = "Short",
+
+    pub fn view(self: *const Hint, ui: *UI) UI.Node {
+        return ui.stack(.{ .style = s.fill(), .children = &.{
+            ui.button(.{ .key = .name("more"), .label = "More", .onClick = more }),
+            ui.row(.{
+                .style = s.absolute(.{ .left = 0, .right = 0, .bottom = 12 })
+                    .justify(.center),
+                .children = &.{ui.text(.{
+                    .key = .name("hint"),
+                    .value = self.words,
+                    .style = s.px(4).py(1).rounded(.lg).bg(.surface),
+                })},
+            }),
+        } });
+    }
+
+    fn more(self: *Hint) void {
+        self.words = "A good many more words than there were before";
+    }
+};
+
+test "design: text in a box is measured again when it changes" {
+    var app = headless(.{});
+    defer app.deinit();
+    var hint: Hint = .{};
+    const user = z.testing.user(Hint, try app.open(&hint, .{}));
+    const short = (try user.rectOf(.name("hint"))).size.width;
+    try user.click(.name("more"));
+    const long = (try user.rectOf(.name("hint"))).size.width;
+    try t.expect(long > short * 3);
+}
+
+const Places = struct {
+    pub const Key = enum { list, side, table, note, outer };
+    const UI = z.UI(Places);
+
+    pub fn view(_: *const Places, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().p(5), .children = &.{
+            ui.row(.{ .key = .outer, .style = s.grow().gap(2), .children = &.{
+                ui.list(.{
+                    .key = .list,
+                    .count = 500,
+                    .row_height = 30,
+                    .row = row,
+                    .style = s.grow(),
+                }),
+                ui.col(.{ .key = .side, .style = s.w(40) }),
+            } }),
+            ui.col(.{ .style = s.items(.start), .children = &.{
+                // Its parent is as high as what is in it, so this keeps its own.
+                ui.col(.{ .key = .note, .style = s.grow(), .children = &.{
+                    ui.text(.{ .value = "Kept" }),
+                } }),
+                ui.table(.{
+                    .key = .table,
+                    .columns = &.{.{ .title = "Name" }},
+                    .count = 9,
+                    .cell = cell,
+                    .style = s.wPx(200).hPx(90),
+                }),
+            } }),
+        } });
+    }
+
+    fn row(_: *const Places, ui: *UI, index: usize) UI.Node {
+        return ui.text(.{ .value = ui.fmt("Row {d}", .{index}) });
+    }
+
+    fn cell(_: *const Places, ui: *UI, index: usize, _: usize) UI.Node {
+        return ui.text(.{ .value = ui.fmt("Cell {d}", .{index}) });
+    }
+};
+
+test "design: what grows shares a known size, and keeps its own in an unknown one" {
+    var app = headless(.{});
+    defer app.deinit();
+    var places: Places = .{};
+    const window = try app.open(&places, .{ .width = 600, .height = 400 });
+    const user = z.testing.user(Places, window);
+    const outer = try user.rectOf(.outer);
+    try t.expectEqual(90, (try user.rectOf(.table)).size.height);
+    try t.expect((try user.rectOf(.note)).size.height >= 16);
+    // 500 rows do not push the table out of the window.
+    try t.expect(outer.size.height < 260);
+    try t.expectEqual(outer.size.height, (try user.rectOf(.list)).size.height);
+}
+
+const Letters = struct {
+    pub const Key = enum { usual, tall, typed, typed_tall };
+    const UI = z.UI(Letters);
+
+    pub fn view(_: *const Letters, ui: *UI) UI.Node {
+        const look = s.textPx(20);
+        return ui.col(.{ .style = s.fill().items(.start), .children = &.{
+            ui.text(.{ .key = .usual, .value = "a", .style = look }),
+            ui.text(.{ .key = .tall, .value = "a", .style = look.leading(2) }),
+            ui.textArea(.{
+                .key = .typed,
+                .label = "Usual",
+                .value = "",
+                .style = look.p(0),
+            }),
+            ui.textArea(.{
+                .key = .typed_tall,
+                .label = "Tall",
+                .value = "",
+                .style = look.p(0).leading(2).face(.mono),
+            }),
+        } });
+    }
+};
+
+test "design: lines are as far apart as the style says" {
+    var app = headless(.{});
+    defer app.deinit();
+    var letters: Letters = .{};
+    const user = z.testing.user(Letters, try app.open(&letters, .{}));
+    try t.expectEqual(25, (try user.rectOf(.usual)).size.height);
+    try t.expectEqual(40, (try user.rectOf(.tall)).size.height);
+    try t.expectEqual(100, (try user.rectOf(.typed)).size.height);
+    try t.expectEqual(160, (try user.rectOf(.typed_tall)).size.height);
+}
+
+const Piled = struct {
+    pub const Key = enum { pile, under, over, corner };
+    const UI = z.UI(Piled);
+
+    pub fn view(_: *const Piled, ui: *UI) UI.Node {
+        return ui.stack(.{ .key = .pile, .style = s.sizePx(200), .children = &.{
+            ui.box(.{ .key = .under, .style = s.fill() }),
+            ui.box(.{ .key = .over, .style = s.fill() }),
+            ui.box(.{
+                .key = .corner,
+                .style = s.sizePx(20).absolute(.{ .right = 0, .bottom = 0 }),
+            }),
+        } });
+    }
+};
+
+test "what is in a stack is on top of each other" {
+    var app = z.testing.application(t.allocator, t.io, .{});
+    defer app.deinit();
+    var piled: Piled = .{};
+    const user = z.testing.user(Piled, try app.open(&piled, .{}));
+    const pile = try user.rectOf(.pile);
+    try t.expectEqual(pile, try user.rectOf(.under));
+    try t.expectEqual(pile, try user.rectOf(.over));
+    try t.expectEqual(pile.right(), (try user.rectOf(.corner)).right());
+}

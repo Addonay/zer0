@@ -1,0 +1,39 @@
+.{
+    .name = "Strata",
+
+    .radius = .{ .sm = 4, .md = 6, .lg = 9 },
+    .typography = .{ .xs = 12, .sm = 14, .lg = 18, .xl3 = 30 },
+    .defaults = .{ .font = .sans, .font_size = .sm, .foreground = .text },
+
+    .components = .{
+        .button = .{
+            .radius = .lg,
+            .focus = .{ .ring = .{ .width = 2, .color = .secondary } },
+            .variants = .{
+                .primary = .{ .foreground = .background },
+                .ghost = .{ .hover = .{ .background = .border } },
+            },
+        },
+    },
+
+    .custom = .{
+        // A palette in the side bar.
+        .entry = .{
+            .padding = .{ .all = 12 },
+            .radius = .lg,
+            .hover = .{ .background = .border },
+            .selected = .{
+                .background = .background,
+                .border = .{ .width = 1, .color = .border },
+            },
+            .focus = .{ .ring = .{ .width = 2, .color = .secondary } },
+            .transition = .snappy,
+        },
+        // A colour to copy.
+        .swatch = .{
+            .radius = .md,
+            .hover = .{ .background = .surface },
+            .transition = .snappy,
+        },
+    },
+}

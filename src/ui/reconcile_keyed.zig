@@ -57,7 +57,7 @@ const KeyHashContext = struct {
     }
 };
 
-const KeyMap = std.HashMap(ids.Key, struct { index: usize, loc: source_loc.SourceLoc }, KeyHashContext, std.hash_map.default_max_load_percentage);
+pub const KeyMap = std.HashMap(ids.Key, struct { index: usize, loc: source_loc.SourceLoc }, KeyHashContext, std.hash_map.default_max_load_percentage);
 
 /// Reconcile `old_siblings` against `new_siblings` under `parent`.
 /// Rejects duplicate keys in `new_siblings` deterministically via `diagnostic`.

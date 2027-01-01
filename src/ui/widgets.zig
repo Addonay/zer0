@@ -400,6 +400,7 @@ pub const Column = struct {
     sortable: bool = false,
     /// Its right edge can be dragged.
     resizable: bool = true,
+    /// How narrow and how wide it can be made.
     min_width: f32 = 40,
     max_width: f32 = 2000,
 };
@@ -1165,7 +1166,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             const idx = w.parent_index;
             var line = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
             if (look.glyph) |g| try line.glyph(.glyph, g, .{ .color = ink });
-            if (text.len > 0) try line.label(.text, text, .{ .color = ink, .flex_grow = 1, .overflow = .ellipsis, .pointer_transparent = true });
+            if (text.len > 0) try line.label(.text, text, .{ .color = ink, .font_size = 14, .weight = 500, .flex_grow = 1, .overflow = .ellipsis, .pointer_transparent = true });
             if (look.chevron) try line.glyph(.arrow, .chevron_down, .{ .size = 14, .color = ink });
             return idx;
         }
@@ -1229,10 +1230,15 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             w.setRole(.menu_bar);
             if (opts.accessible_name.len > 0) try w.setName(opts.accessible_name);
             try w.arrowKeys(.horizontal);
+            const one_stop: widget.Roving = .{};
+            try self.staged.addProp(w.parent_index, .{
+                .tag = .roving,
+                .value = .{ .u32_val = one_stop.toInt() },
+            });
             return w;
         }
 
-        /// A row of buttons the arrow keys move between.
+        /// A row of buttons the arrow keys move between, one stop for Tab.
         pub fn toolbar(self: *Self, key: anytype, opts: ListOptions) !Self {
             const w = try menuBar(self, key, opts);
             self.staged.nodes.items[w.parent_index].role = .toolbar;
@@ -2083,7 +2089,7 @@ pub fn Widgets(comptime Self: type, comptime Action: type) type {
             const ink: Input(Rgba) = .theme(if (!on) .disabled else if (opts.pressed) .accent else .foreground);
             var face = try w.row(.face, .{ .gap = 6, .align_items = .center, .height = .{ .percent = 1 }, .pointer_transparent = true });
             if (opts.glyph) |g| try face.glyph(.glyph, g, .{ .color = ink });
-            if (opts.label.len > 0) try face.label(.text, opts.label, .{ .color = ink, .pointer_transparent = true, .overflow = .ellipsis });
+            if (opts.label.len > 0) try face.label(.text, opts.label, .{ .color = ink, .font_size = 14, .weight = 500, .pointer_transparent = true, .overflow = .ellipsis });
         }
 
         /// Options of which one is chosen. Tab reaches the group once; the arrow

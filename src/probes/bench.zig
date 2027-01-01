@@ -1,0 +1,233 @@
+//! How long a frame takes, for things apps do: change one row of a long page,
+//! draw again with nothing changed, scroll a list of many thousands, and type
+//! into a long text. No window and no GPU are needed.
+//!
+//! zig build bench -Doptimize=fast
+//! zig build bench -Doptimize=fast -- changes     (only what has this in its name)
+const std = @import("std");
+const z = @import("zer0");
+const s = z.style;
+
+const rounds = 300;
+
+/// A page of rows with words, a box to tick and a button, all in the view.
+const Page = struct {
+    const UI = z.UI(Page);
+    pub const Key = union(enum) { list, row: u32, add: u32, keep: u32 };
+    const rows = 150;
+
+    counts: [rows]u32 = @splat(0),
+    on: [rows]bool = @splat(false),
+
+    pub fn view(self: *const Page, ui: *UI) UI.Node {
+        var list = ui.beginScroll(.{ .key = .list, .style = s.grow().gap(1.5) });
+        for (0..rows) |i| list.append(self.row(ui, @intCast(i)));
+        return ui.col(.{ .style = s.fill().p(4).gap(2), .children = &.{
+            ui.text(.{ .value = "Inventory", .style = s.text(.xl).font(.semibold) }),
+            list.end(),
+        } });
+    }
+
+    fn row(self: *const Page, ui: *UI, i: u32) UI.Node {
+        return ui.row(.{
+            .key = .{ .row = i },
+            .style = s.gap(3).p(2).items(.center)
+                .rounded(.md).border(.border).bg(.surface),
+            .children = &.{
+                ui.text(.{ .value = ui.fmt("Item number {d}", .{i}), .style = s.grow() }),
+                ui.text(.{ .value = ui.fmt("{d} in stock", .{self.counts[i]}) }),
+                ui.checkbox(.{
+                    .key = .{ .keep = i },
+                    .label = "Keep",
+                    .on = self.on[i],
+                    .onClick = ui.bind(flip, i),
+                }),
+                ui.button(.{
+                    .key = .{ .add = i },
+                    .label = "Add",
+                    .onClick = ui.bind(add, i),
+                }),
+            },
+        });
+    }
+
+    fn add(self: *Page, i: u32) void {
+        self.counts[i] += 1;
+    }
+
+    fn flip(self: *Page, i: u32) void {
+        self.on[i] = !self.on[i];
+    }
+};
+
+/// Many more rows than fit, of which only those in sight are made.
+const Long = struct {
+    const UI = z.UI(Long);
+    pub const Key = enum { list };
+
+    pub fn view(_: *const Long, ui: *UI) UI.Node {
+        return ui.list(.{
+            .key = .list,
+            .count = 100_000,
+            .row_height = 28,
+            .row = row,
+            .style = s.fill(),
+        });
+    }
+
+    fn row(_: *const Long, ui: *UI, i: usize) UI.Node {
+        return ui.row(.{ .style = s.gap(2).px(3).items(.center), .children = &.{
+            ui.text(.{ .value = ui.fmt("Row {d}", .{i}), .style = s.grow() }),
+            ui.text(.{ .value = "ready", .style = s.fg(.muted) }),
+        } });
+    }
+};
+
+/// A text of two thousand lines being typed into.
+const Writer = struct {
+    const UI = z.UI(Writer);
+    pub const Key = enum { text };
+
+    text: z.TextBuffer(256 * 1024) = .{},
+
+    pub fn view(self: *const Writer, ui: *UI) UI.Node {
+        return ui.textArea(.{
+            .key = .text,
+            .label = "Text",
+            .value = self.text.text(),
+            .onChange = write,
+            .rows = 30,
+            .style = s.fill(),
+        });
+    }
+
+    fn write(self: *Writer, text: []const u8) void {
+        self.text.set(text);
+    }
+};
+
+const Bench = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    allocations: usize = 0,
+    /// Only what has this in its name.
+    only: []const u8 = "",
+
+    fn allocator(self: *Bench) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(raw: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Bench = @ptrCast(@alignCast(raw));
+        self.allocations += 1;
+        return self.gpa.rawAlloc(n, a, ra);
+    }
+    fn resize(raw: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *Bench = @ptrCast(@alignCast(raw));
+        return self.gpa.rawResize(m, a, n, ra);
+    }
+    fn remap(raw: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *Bench = @ptrCast(@alignCast(raw));
+        return self.gpa.rawRemap(m, a, n, ra);
+    }
+    fn free(raw: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *Bench = @ptrCast(@alignCast(raw));
+        self.gpa.rawFree(m, a, ra);
+    }
+
+    /// Do `step` and a frame after it, and print the middle times.
+    fn run(
+        self: *Bench,
+        name: []const u8,
+        harness: *z.testing.Harness,
+        ctx: anytype,
+        comptime step: fn (@TypeOf(ctx), usize) anyerror!void,
+    ) !void {
+        if (std.mem.indexOf(u8, name, self.only) == null) return;
+        const Profile = std.meta.Child(std.meta.Child(@FieldType(z.testing.Harness.Runtime, "profile")));
+        // Build, scene and the whole of it.
+        var times: [3][rounds]u64 = undefined;
+        const before = self.allocations;
+        for (0..rounds) |i| {
+            var profile = Profile.init(self.io);
+            harness.rt.profile = &profile;
+            defer harness.rt.profile = null;
+            const from = self.now();
+            try step(ctx, i);
+            try harness.advance(16);
+            times[2][i] = @intCast(self.now() - from);
+            times[0][i] = profile.ns[1];
+            times[1][i] = profile.ns[3];
+        }
+        for (&times) |*all| std.mem.sort(u64, all, {}, std.sort.asc(u64));
+        std.debug.print(
+            "{s:<28} build {d:>5} us  scene {d:>5} us  frame {d:>5} us  {d:>5} allocations\n",
+            .{
+                name,
+                times[0][rounds / 2] / 1000,
+                times[1][rounds / 2] / 1000,
+                times[2][rounds / 2] / 1000,
+                (self.allocations - before) / rounds,
+            },
+        );
+    }
+
+    fn now(self: *Bench) i64 {
+        return @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    var bench: Bench = .{ .io = init.io, .gpa = std.heap.smp_allocator };
+    const gpa = bench.allocator();
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+    if (args.next()) |name| bench.only = name;
+
+    var app = z.testing.application(gpa, init.io, .{});
+    defer app.deinit();
+
+    var page: Page = .{};
+    const on_page = z.testing.user(Page, try app.open(&page, .{ .width = 900, .height = 700 }));
+    const Change = struct { app: *z.Application, page: *Page };
+    const change: Change = .{ .app = &app, .page = &page };
+    try bench.run("a row of 150 changes", on_page.harness(), change, struct {
+        fn step(c: Change, i: usize) !void {
+            c.page.add(@intCast(i % 10));
+            c.app.refresh();
+        }
+    }.step);
+    try bench.run("the same page again", on_page.harness(), on_page.harness(), struct {
+        fn step(h: *z.testing.Harness, _: usize) !void {
+            h.rt.needs_paint = true;
+        }
+    }.step);
+
+    var long: Long = .{};
+    const on_list = z.testing.user(Long, try app.open(&long, .{ .width = 900, .height = 700 }));
+    try bench.run("scrolling 100 000 rows", on_list.harness(), on_list.harness(), struct {
+        fn step(h: *z.testing.Harness, _: usize) !void {
+            try h.scroll(.list, 3);
+        }
+    }.step);
+
+    const writer = try gpa.create(Writer);
+    defer gpa.destroy(writer);
+    writer.* = .{};
+    const line = "A line of words, as long as lines in a letter tend to be.\n";
+    for (0..2000) |i| @memcpy(writer.text.bytes[i * line.len ..][0..line.len], line);
+    writer.text.len = 2000 * line.len;
+    const window = try app.open(writer, .{ .width = 900, .height = 700 });
+    const on_text = z.testing.user(Writer, window);
+    try on_text.click(.text);
+    try bench.run("typing in 2 000 lines", on_text.harness(), on_text.harness(), struct {
+        fn step(h: *z.testing.Harness, _: usize) !void {
+            try h.typeText("a");
+        }
+    }.step);
+}

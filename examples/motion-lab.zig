@@ -1,173 +1,227 @@
-//! Every motion option of `View` and every animation call of `Ui` in one
-//! window (`zig build run-motion-lab`, `--smoke` draws three frames).
+//! Every kind of motion in one window (`zig build run-motion-lab`).
 //!
-//! - The card's opacity, scale and colour follow a spring when toggled, and
-//!   its width animates through layout.
-//! - Shuffle reorders the list; each row glides to its new place.
-//! - Rows come in as a staggered wave and leave with an exit.
-//! - Open flies the thumbnail into the hero card (a shared element).
-//! - Play runs a timeline with keyframes and reports when it is done.
-//! - The sheet on the right can be dragged; it flies to the stop its release
-//!   velocity points at. Arrow keys step between stops when it is focused.
-//! - The long list scrolls with momentum on a touchpad, stretches past its
-//!   ends, and rests on a row.
-//! - The dot keeps pulsing on a clock that stops when the window is hidden;
-//!   Burst throws particles.
+//! - Toggle: the card follows a spring in size, colour and opacity.
+//! - Shuffle, Add and Remove: rows glide to their places, come in as a wave
+//!   and leave to the side.
+//! - Open: the small picture flies into the large one.
+//! - Play: a few movements one after the other.
+//! - Burst: dots from a fountain.
+//! - The sheet on the right is thrown between three stops, and the arrow keys
+//!   move it too. The long list rests on a row.
 const std = @import("std");
-const zer0 = @import("zer0");
+const z = @import("zer0");
+const s = z.style;
+
+pub fn main(init: std.process.Init) !void {
+    var app = z.Application.init(init.gpa, .{ .app_id = "zer0-motion-lab" });
+    defer app.deinit();
+
+    var lab: Lab = .{};
+    _ = try app.open(&lab, .{ .title = "Motion", .width = 760, .height = 640 });
+    try app.run();
+}
+
+const cool: z.ThemeColor = .hex(0x5b8def);
+const warm: z.ThemeColor = .hex(0xef8a5b);
 
 const Lab = struct {
-    pub const Action = union(enum) {
-        toggle,
-        shuffle,
-        add,
-        remove,
-        open,
-        play,
-        played,
-        burst,
-        settled: u32,
-    };
+    pub const Key = union(enum) { card, sparks, row: usize };
+    const UI = z.UI(Lab);
 
-    graph: *zer0.Graph,
-    ui: ?zer0.Ui(Action) = null,
-    big: zer0.Cell(bool),
-    order: zer0.Cell(u32),
-    rows: zer0.Cell(u32),
-    detail: zer0.Cell(bool),
-    stop: zer0.Cell(u32),
-    plays: zer0.Cell(u32),
+    window: ?*z.Window = null,
+    big: bool = false,
+    turned: usize = 0,
+    rows: usize = 4,
+    opened: bool = false,
+    stop: u8 = 0,
 
-    const accent = zer0.Color.fromBytes(0x5b, 0x8d, 0xef, 0xff);
-    const warm = zer0.Color.fromBytes(0xef, 0x8a, 0x5b, 0xff);
-    const surface = zer0.Color.fromBytes(0x1c, 0x22, 0x30, 0xff);
-
-    pub fn init(graph: *zer0.Graph) !Lab {
-        return .{
-            .graph = graph,
-            .big = try .create(graph, false),
-            .order = try .create(graph, 0),
-            .rows = try .create(graph, 4),
-            .detail = try .create(graph, false),
-            .stop = try .create(graph, 0),
-            .plays = try .create(graph, 0),
-        };
+    pub fn onOpen(self: *Lab, window: *z.Window) void {
+        self.window = window;
     }
 
-    pub fn onStart(self: *Lab, handle: zer0.Ui(Action)) !void {
-        self.ui = handle;
+    pub fn view(self: *const Lab, ui: *UI) UI.Node {
+        return ui.row(.{ .style = s.fill().p(5).gap(5), .children = &.{
+            ui.col(.{ .style = s.grow().gap(3.5), .children = &.{
+                self.buttons(ui),
+                self.card(ui),
+                self.list(ui),
+                self.stage(ui),
+                long(ui),
+            } }),
+            self.sheet(ui),
+        } });
     }
 
-    pub fn view(self: *Lab, v: *zer0.View(Action)) !void {
-        const big = try v.read(self.big);
-        const order = try v.read(self.order);
-        const rows = try v.read(self.rows);
-        const detail = try v.read(self.detail);
-        const stop = try v.read(self.stop);
+    fn buttons(self: *const Lab, ui: *UI) UI.Node {
+        return ui.row(.{ .style = s.gap(2), .children = &.{
+            ui.button(.{ .label = "Toggle", .onClick = toggle }),
+            plain(ui, "Shuffle", shuffle),
+            plain(ui, "Add", add),
+            plain(ui, "Remove", remove),
+            plain(ui, if (self.opened) "Close" else "Open", open),
+            plain(ui, "Play", play),
+            plain(ui, "Burst", burst),
+        } });
+    }
 
-        var root = try v.row(.root, .{ .width = .fill, .height = .fill, .padding = .all(20), .gap = 20 });
-        var left = try root.column(.left, .{ .flex_grow = 1, .gap = 14 });
-
-        var bar = try left.row(.bar, .{ .gap = 8 });
-        try bar.button(.toggle, .{ .label = "Toggle", .activate = .toggle });
-        try bar.button(.shuffle, .{ .label = "Shuffle", .variant = .secondary, .activate = .shuffle });
-        try bar.button(.add, .{ .label = "Add", .variant = .secondary, .activate = .add });
-        try bar.button(.remove, .{ .label = "Remove", .variant = .secondary, .activate = .remove });
-        try bar.button(.open, .{ .label = if (detail) "Close" else "Open", .variant = .secondary, .activate = .open });
-        try bar.button(.play, .{ .label = "Play", .variant = .secondary, .activate = .play });
-        try bar.button(.burst, .{ .label = "Burst", .variant = .quiet, .activate = .burst });
-
-        // Values that follow a spring.
-        var card = try left.panel(.card, .{
-            .width = .{ .px = if (big) 360 else 220 },
-            .height = .{ .px = 70 },
-            .padding = .all(14),
-            .corner_radius = 12,
-            .background = .val(if (big) warm else accent),
-            .opacity = .val(if (big) 1 else 0.75),
-            .scale = .val(if (big) 1.04 else 1),
-            .animate = .{ .curve = .bouncy, .size = true },
+    fn plain(ui: *UI, label: []const u8, onClick: *const fn (*Lab) void) UI.Node {
+        return ui.button(.{
+            .label = label,
+            .variant = .secondary,
+            .onClick = onClick,
         });
-        try card.label(.text, if (big) "Big and warm" else "Small and cool", .{ .font_size = 16, .animate = .{} });
-
-        // A list that glides when reordered, and rows that come and go.
-        var list = try left.column(.list, .{ .gap = 6 });
-        for (0..rows) |n| {
-            const i = (n + order) % rows;
-            var row = try list.panel(i, .{
-                .height = .{ .px = 30 },
-                .padding = .{ .left = 10, .top = 6 },
-                .corner_radius = 6,
-                .background = .val(surface),
-                .animate_layout = .snappy,
-                .enter = (zer0.ui.view.Enter{ .opacity = 0, .x = -20, .duration_ms = 220 }).staggered(i, rows, .{ .step_ms = 40 }),
-                .exit = .{ .opacity = 0, .x = 30, .duration_ms = 240, .ease = .out_cubic },
-            });
-            var buf: [32]u8 = undefined;
-            try row.label(.name, try std.fmt.bufPrint(&buf, "Row {d}", .{i + 1}), .{});
-        }
-
-        // A shared element: the thumbnail becomes the hero.
-        var stage = try left.row(.stage, .{ .height = .{ .px = 140 }, .gap = 12 });
-        if (detail) {
-            var hero = try stage.panel(.hero, .{ .width = .{ .px = 260 }, .height = .{ .px = 130 }, .corner_radius = 16, .background = .val(warm), .transition_key = "art", .padding = .all(14) });
-            try hero.label(.caption, "Hero", .{ .font_size = 18 });
-        } else {
-            _ = try stage.panel(.thumb, .{ .width = .{ .px = 48 }, .height = .{ .px = 48 }, .corner_radius = 8, .background = .val(warm), .transition_key = "art" });
-        }
-        _ = try stage.panel(.dot, .{
-            .width = .{ .px = 18 },
-            .height = .{ .px = 18 },
-            .corner_radius = 9,
-            .background = .val(accent),
-            .loop = .{ .channel = .scale, .from = 0.7, .to = 1.2, .period_ms = 1200, .wave = .sine },
-        });
-        try stage.particles(.sparks, .{ .width = .{ .px = 120 }, .height = .{ .px = 120 }, .rate = 0, .burst = 0, .color_start = warm });
-
-        // A long list with momentum, a rubber band and resting rows.
-        var long = try left.scroll(.long, .{ .height = .{ .px = 160 }, .gap = 4, .scroll_motion = .{ .snap = .children } });
-        for (0..40) |i| {
-            var buf: [32]u8 = undefined;
-            try long.label(i, try std.fmt.bufPrint(&buf, "Item {d}", .{i + 1}), .{ .height = .{ .px = 28 } });
-        }
-
-        // A sheet to drag between three stops.
-        var track = try root.panel(.track, .{ .width = .{ .px = 140 }, .height = .fill, .corner_radius = 12, .background = .val(surface), .clip = .rounded });
-        var sheet = try track.interactive(.sheet, .{
-            .width = .fill,
-            .height = .{ .px = 120 },
-            .corner_radius = 12,
-            .background = .val(accent),
-            .padding = .all(12),
-            .drag = .{ .axis = .y, .min = 0, .max = 260, .stops = &.{ 0, 130, 260 }, .stop = @intCast(stop) },
-        }, .{ .accessible_name = "Sheet", .drag_settled = .to(.settled) });
-        try sheet.label(.grip, "Drag me", .{});
     }
 
-    pub fn onAction(self: *Lab, action: Action) !void {
-        switch (action) {
-            .toggle => try self.big.set(!try self.big.get()),
-            .shuffle => try self.order.set(try self.order.get() + 1),
-            .add => try self.rows.set(@min(try self.rows.get() + 1, 8)),
-            .remove => try self.rows.set(try self.rows.get() -| 1),
-            .open => try self.detail.set(!try self.detail.get()),
-            .play => if (self.ui) |u| {
-                _ = u.play(&.{
-                    .{ .target = .name("card"), .channel = .rotation, .keyframes = &.{
-                        .{ .at_ms = 0, .value = 0, .ease = .out_cubic },
-                        .{ .at_ms = 120, .value = 0.08, .ease = .in_out_sine },
-                        .{ .at_ms = 260, .value = -0.08, .ease = .in_out_sine },
-                        .{ .at_ms = 400, .value = 0 },
-                    } },
-                    .{ .target = .name("card"), .channel = .translate_x, .to = 40, .curve = .snappy, .after_previous = true },
-                    .{ .target = .name("card"), .channel = .translate_x, .to = 0, .curve = .gentle, .after_previous = true },
-                }, .{ .done = .played });
+    /// What changes in the style is a movement.
+    fn card(self: *const Lab, ui: *UI) UI.Node {
+        const look = s.h(17.5).p(3.5).rounded(.xl).fg(.white);
+        return ui.box(.{
+            .key = .card,
+            .style = if (self.big)
+                look.wPx(360).bg(warm).scale(1.04)
+            else
+                look.wPx(220).bg(cool).opacity(0.75),
+            .motion = .{ .animate = .{ .curve = .bouncy, .size = true } },
+            .children = &.{ui.text(.{
+                .value = if (self.big) "Big and warm" else "Small and cool",
+            })},
+        });
+    }
+
+    fn list(self: *const Lab, ui: *UI) UI.Node {
+        var out = ui.beginCol(.{ .style = s.gap(1.5) });
+        for (0..self.rows) |n| {
+            const i = (n + self.turned) % self.rows;
+            const enter: z.Enter = .{ .opacity = 0, .x = -20, .duration_ms = 220 };
+            out.append(ui.row(.{
+                .key = .{ .row = i },
+                .style = s.h(7.5).px(2.5).items(.center).rounded(.md).bg(.surface),
+                .motion = .{
+                    .layout = .snappy,
+                    .enter = enter.staggered(i, self.rows, .{ .step_ms = 40 }),
+                    .exit = .{ .opacity = 0, .x = 30, .duration_ms = 240 },
+                },
+                .children = &.{ui.text(.{ .value = ui.fmt("Row {d}", .{i + 1}) })},
+            }));
+        }
+        return out.end();
+    }
+
+    /// Boxes with the same `.shared` name are one box to the eye.
+    fn stage(self: *const Lab, ui: *UI) UI.Node {
+        const art: z.Motion = .{ .shared = "art" };
+        return ui.row(.{ .style = s.hPx(140).gap(3).items(.start), .children = &.{
+            if (self.opened) ui.box(.{
+                .style = s.wPx(260).hPx(130).p(3.5).rounded(.xl2).bg(warm),
+                .motion = art,
+                .children = &.{ui.text(.{
+                    .value = "The same picture",
+                    .style = s.text(.lg).fg(.white),
+                })},
+            }) else ui.box(.{
+                .style = s.size(12).rounded(.lg).bg(warm),
+                .motion = art,
+            }),
+            ui.box(.{
+                .style = s.size(4.5).rounded(.full).bg(cool),
+                .motion = .{ .loop = .{
+                    .channel = .scale,
+                    .from = 0.7,
+                    .to = 1.2,
+                    .period_ms = 1200,
+                    .wave = .sine,
+                } },
+            }),
+            ui.particles(.{
+                .key = .sparks,
+                .rate = 0,
+                .from = warm,
+                .style = s.size(30),
+            }),
+        } });
+    }
+
+    fn long(ui: *UI) UI.Node {
+        var items = ui.beginScroll(.{
+            .style = s.grow().gap(1),
+            .scrolling = .{ .motion = .{ .snap = .children } },
+        });
+        for (1..41) |n| items.append(ui.text(.{
+            .value = ui.fmt("Item {d}", .{n}),
+            .style = s.h(7),
+        }));
+        return items.end();
+    }
+
+    fn sheet(self: *const Lab, ui: *UI) UI.Node {
+        return ui.box(.{
+            .style = s.w(35).hFull().rounded(.xl).bg(.surface).clip(),
+            .children = &.{ui.box(.{
+                .label = "Sheet",
+                .style = s.wFull().h(30).p(3).rounded(.xl).bg(cool).fg(.white),
+                .motion = .{ .drag = .{
+                    .axis = .y,
+                    .min = 0,
+                    .max = 260,
+                    .stops = &.{ 0, 130, 260 },
+                    .stop = self.stop,
+                } },
+                .onSettle = settle,
+                .children = &.{ui.text(.{ .value = "Throw me" })},
+            })},
+        });
+    }
+
+    fn toggle(self: *Lab) void {
+        self.big = !self.big;
+    }
+
+    fn shuffle(self: *Lab) void {
+        self.turned += 1;
+    }
+
+    fn add(self: *Lab) void {
+        self.rows = @min(self.rows + 1, 8);
+    }
+
+    fn remove(self: *Lab) void {
+        self.rows -|= 1;
+    }
+
+    fn open(self: *Lab) void {
+        self.opened = !self.opened;
+    }
+
+    fn settle(self: *Lab, stop: u8) void {
+        self.stop = stop;
+    }
+
+    fn burst(self: *Lab) void {
+        self.window.?.burst(.sparks, 40);
+    }
+
+    fn play(self: *Lab) void {
+        _ = self.window.?.play(self, &.{
+            .{ .key = .card, .channel = .rotation, .keyframes = &.{
+                .{ .at_ms = 0, .value = 0, .ease = .out_cubic },
+                .{ .at_ms = 120, .value = 0.08, .ease = .in_out_sine },
+                .{ .at_ms = 260, .value = -0.08, .ease = .in_out_sine },
+                .{ .at_ms = 400, .value = 0 },
+            } },
+            .{
+                .key = .card,
+                .channel = .translate_x,
+                .to = 40,
+                .curve = .snappy,
+                .after_previous = true,
             },
-            .played => try self.plays.set(try self.plays.get() + 1),
-            .burst => if (self.ui) |u| u.burst(.sparks, 40),
-            .settled => |s| try self.stop.set(s),
-        }
+            .{
+                .key = .card,
+                .channel = .translate_x,
+                .to = 0,
+                .curve = .gentle,
+                .after_previous = true,
+            },
+        }, .{});
     }
 };
-
-pub const main = zer0.entry(Lab, .{ .title = "zer0 motion lab", .app_id = "zer0-motion-lab", .width = 760, .height = 640 });

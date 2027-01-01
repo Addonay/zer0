@@ -1,6 +1,6 @@
 //! zer0 reactive engine and state management: push-and-check incremental graph,
 //! signals, combinators, scoped ownership, context DI, lenses, transactions
-//! with savepoints & validators, reactive collections, undo/redo history, FSMs,
+//! with savepoints & validators, reactive collections, FSMs,
 //! turn scheduler, event bus, forms, selection, async resources & query cache,
 //! normalized entity tables, versioned persistence, time-travel logs, and a
 //! differential reference oracle.
@@ -25,8 +25,6 @@ pub const list_signal = @import("list_signal.zig");
 pub const resource = @import("resource.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const task = @import("task.zig");
-pub const form = @import("form.zig");
-pub const history = @import("history.zig");
 /// Combinators over cells and memos: map, combine, select, distinct, fold.
 pub const signal_ops = @import("signal_ops.zig");
 /// Keyed collections whose per-key watchers wake only for their key.
@@ -68,8 +66,6 @@ pub const SerialQueue = resource.SerialQueue;
 pub const JoinCoordinator = resource.JoinCoordinator;
 pub const BoundedPool = resource.BoundedPool;
 pub const Task = task.Task;
-pub const Form = form.Form;
-pub const History = history.History;
 pub const MapCell = map_signal.MapCell;
 pub const SetCell = map_signal.SetCell;
 pub const EntityTable = entity_store.EntityTable;

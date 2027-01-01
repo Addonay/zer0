@@ -31,7 +31,11 @@ pub fn Handler(comptime Action: type, comptime Payload: type) type {
 
 /// Replace the payload of `action`, looking through the wrappers that
 /// `View.child` adds. Null when no variant on the path carries `Payload`.
+///
+/// An action that is not a union says itself how it takes a value, with
+/// `pub fn withPayload(self: Action, value: anytype) ?Action`.
 pub fn withPayload(comptime Action: type, action: Action, payload: anytype) ?Action {
+    if (@typeInfo(Action) == .@"struct" and @hasDecl(Action, "withPayload")) return action.withPayload(payload);
     const info = @typeInfo(Action);
     if (info != .@"union" or info.@"union".tag_type == null) return null;
     switch (action) {

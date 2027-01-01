@@ -3,8 +3,7 @@ summary: A value between two ends.
 ---
 {{demo slider 220}}
 
-
-`change` sends the value while the thumb moves, already on a `step`.
+`onChange` gets the value while the thumb moves, already on a `step`.
 
 ## Keyboard
 
