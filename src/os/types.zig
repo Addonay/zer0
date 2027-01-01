@@ -630,6 +630,10 @@ pub const Event = struct {
     pub const Data = union(enum) {
         /// The user asked to close the window (title-bar button, Alt+F4).
         close_requested,
+        /// The connection to the display server is lost: the compositor or X
+        /// server ended. Nothing can be shown or asked any more, and no other
+        /// event of a window follows. Save what matters and leave.
+        desktop_gone,
         focus: bool,
         /// Mapped and possibly visible, or hidden/minimized/occluded.
         visible: bool,

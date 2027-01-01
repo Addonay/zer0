@@ -120,10 +120,27 @@ pub const Application = struct {
             while (i < self.windows.items.len) : (i += 1) {
                 const w = self.windows.items[i];
                 if (w.closing) continue;
-                if (try w.vtable.tick(w)) |ns| wait_ns = @min(wait_ns orelse ns, ns);
+                const due = w.vtable.tick(w) catch |err| {
+                    if (!self.desktopEnds()) return err;
+                    wait_ns = 0;
+                    break;
+                };
+                if (due) |ns| wait_ns = @min(wait_ns orelse ns, ns);
             }
             if (self.reap()) wait_ns = 0;
         }
+    }
+
+    /// Drawing is the first to fail when the desktop goes away, as it has a
+    /// connection of its own. See whether that is why.
+    fn desktopEnds(self: *Application) bool {
+        const patience_ns = 300 * std.time.ns_per_ms;
+        const start = self.platform.now();
+        while (self.platform.now() - start < patience_ns) {
+            self.platform.pump(20 * std.time.ns_per_ms);
+            if (self.platform.isGone()) return true;
+        }
+        return false;
     }
 
     /// An event of one window goes there; display, theme, clipboard, wake and
@@ -139,6 +156,8 @@ pub const Application = struct {
             const w = self.windows.items[i];
             if (!w.closing) try w.vtable.handle(w, event);
         }
+        // Every window has heard of it, and there is nothing to ask the user.
+        if (event.data == .desktop_gone) self.quit();
     }
 
     /// Destroy closed windows. True when there were any.
@@ -405,6 +424,7 @@ pub fn WindowHost(comptime App: type) type {
             // Pictures decoded before the first frame are uploaded for the
             // swapchain's colour space, which is known now.
             runtime.last_target_is_srgb = @import("scene_prep.zig").isSrgbFormat(self.surface.color_format);
+            runtime.inspector.enabled = options.inspector;
             if (options.profile) {
                 self.profile = profile_mod.Profile.init(io);
                 runtime.profile = &self.profile.?;
@@ -554,6 +574,7 @@ pub fn WindowHost(comptime App: type) type {
                     self.physical = r.pixels;
                     runtime.setViewport(core.geometry.Size.init(r.logical.width, r.logical.height));
                     runtime.needs_paint = true;
+                    try self.osEvent(event);
                 },
                 .pointer_enter, .pointer_motion => |p| {
                     self.pointer_inside = true;
@@ -573,10 +594,13 @@ pub fn WindowHost(comptime App: type) type {
                     self.pointer_inside = false;
                     runtime.handlePointerLeave();
                 },
-                .focus => |focused| if (!focused) {
-                    self.active_touches = .empty;
-                    runtime.handleWindowUnfocused();
-                } else runtime.handleWindowFocused(),
+                .focus => |focused| {
+                    if (focused) runtime.handleWindowFocused() else {
+                        self.active_touches = .empty;
+                        runtime.handleWindowUnfocused();
+                    }
+                    try self.osEvent(event);
+                },
                 .pointer_button => |b| {
                     self.pointer_pos = core.geometry.Point.init(b.x, b.y);
                     if (b.down) self.pointer_inside = true;
@@ -757,7 +781,8 @@ pub fn WindowHost(comptime App: type) type {
             }
         }
 
-        /// Hand an event the runtime has no use for to
+        /// Hand an event the runtime has no use for, a new size or a change of
+        /// focus to
         /// `pub fn onOsEvent(self: *App, event: zer0.os.Event) !void`: wakes,
         /// watched descriptors, moves, mode and decoration changes, raw
         /// relative motion, and service answers no request here waits for.

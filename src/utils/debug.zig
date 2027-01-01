@@ -2,7 +2,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-pub const is_debug = builtin.mode == .Debug;
+pub const is_debug = builtin.mode == .debug;
 
 pub fn assert(ok: bool) void {
     std.debug.assert(ok);

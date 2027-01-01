@@ -51,7 +51,7 @@ def ask_close(window):
 
 
 CLIENT = "/tmp/zer0-windows-client-%d" % os.getpid()
-sp.run(["gcc", "-O1", "-o", CLIENT, ROOT / "scripts/verify_os_x11_client.c", "-lX11", "-lXfixes"], check=True)
+sp.run(["gcc", "-O1", "-o", CLIENT, ROOT / "scripts/verify_os_x11_client.c", "-lX11", "-lXfixes", "-lXext"], check=True)
 server, ENV["DISPLAY"] = xvfb.start("1280x800x24")
 app = None
 try:

@@ -34,6 +34,8 @@ pub const RebuildReason = enum(u8) {
 pub const Rebuild = struct { reason: RebuildReason, anchor: MountId, frame: u64 };
 
 pub const Inspector = struct {
+    /// Off, its keys are the app's.
+    enabled: bool = true,
     open: bool = false,
     paused: bool = false,
     /// The app's clock is real time minus `paused_total_ns`; while paused it
@@ -119,6 +121,7 @@ pub const Inspector = struct {
 pub fn handleKey(rt: anytype, ev: ui.input_router.KeyEvent) bool {
     if (!ev.down) return false;
     const ins = &rt.inspector;
+    if (!ins.enabled) return false;
     const chord = ev.ctrl and ev.shift and !ev.alt;
     if (chord and ev.code == .key_i) {
         ins.open = !ins.open;

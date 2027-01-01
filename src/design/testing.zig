@@ -135,6 +135,15 @@ pub fn User(comptime App: type) type {
             try self.fresh();
         }
 
+        /// Give the keyboard to another window, or back to this one.
+        pub fn focusWindow(self: Self, focused: bool) !void {
+            try self.fresh();
+            const runtime = self.harness().rt;
+            if (focused) runtime.handleWindowFocused() else runtime.handleWindowUnfocused();
+            try runtime.app.onOsEvent(.{ .data = .{ .focus = focused } });
+            try self.fresh();
+        }
+
         /// Let time go by: timers go off and animations move on.
         pub fn wait(self: Self, ms: u64) !void {
             try self.fresh();

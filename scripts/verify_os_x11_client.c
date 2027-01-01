@@ -15,6 +15,9 @@
  *                                        of the pointer image on screen
  *   verify_os_x11_client hog   MS        own CLIPBOARD and never answer for MS
  *                                        milliseconds
+ *   verify_os_x11_client compositor MS   claim to be a compositor that blurs for
+ *                                        MS milliseconds
+ *   verify_os_x11_client shape WIN       print the rows of a window's shape
  *   verify_os_x11_client wm    MS        a stand-in EWMH window manager for MS
  *                                        milliseconds: claims _NET_SUPPORTING_WM_CHECK,
  *                                        applies _NET_WM_STATE requests to the
@@ -25,6 +28,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/Xfixes.h>
+#include <X11/extensions/shape.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -222,6 +226,25 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "target")) return target(argv[2]);
     if (!strcmp(argv[1], "wm")) return fake_wm(atol(argv[2]));
+    if (!strcmp(argv[1], "compositor")) {
+        Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
+        Atom blur = atom("_KDE_NET_WM_BLUR_BEHIND_REGION");
+        XChangeProperty(d, DefaultRootWindow(d), blur, blur, 8, PropModeReplace, (const unsigned char *)"", 0);
+        XSetSelectionOwner(d, atom("_NET_WM_CM_S0"), w, CurrentTime);
+        XSync(d, False);
+        long ms = atol(argv[2]);
+        struct timespec ts = {ms / 1000, ms % 1000 * 1000000};
+        nanosleep(&ts, NULL);
+        XDeleteProperty(d, DefaultRootWindow(d), blur);
+        XCloseDisplay(d);
+        return 0;
+    }
+    if (!strcmp(argv[1], "shape")) {
+        int n = 0, order = 0;
+        XRectangle *r = XShapeGetRectangles(d, strtoul(argv[2], NULL, 0), ShapeBounding, &n, &order);
+        printf("rows %d first %d,%d %dx%d\n", n, r[0].x, r[0].y, r[0].width, r[0].height);
+        return 0;
+    }
     if (!strcmp(argv[1], "hog")) {
         Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
         XSetSelectionOwner(d, atom("CLIPBOARD"), w, CurrentTime);

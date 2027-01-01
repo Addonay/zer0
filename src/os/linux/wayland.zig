@@ -176,6 +176,8 @@ pub const Platform = struct {
     serial_seat: ?*Seat = null,
     /// The connection failed; every window was told to close.
     dead: bool = false,
+    /// The compositor blurs, by `ext_background_effect_manager_v1`.
+    can_blur: bool = false,
     /// Startup roundtrips are over; outputs found later count as added.
     ready: bool = false,
     /// The theme frames were last drawn in.
@@ -206,6 +208,7 @@ pub const Platform = struct {
         const wm_base = self.g.wm_base orelse return error.NoDisplay;
         if (self.g.compositor == null) return error.NoDisplay;
         wl.listen(wm_base, self, onWmBase);
+        if (self.g.background_effect) |m| wl.listen(m, self, onBackgroundEffect);
         for (self.seats.items) |s| s.attach();
         for (self.outputs.items) |o| o.attach();
         if (wl.c.wl_display_roundtrip(display) < 0) return error.BackendFailed;
@@ -289,6 +292,17 @@ pub const Platform = struct {
         if (ev == .ping) wl.call(base, .pong, .{a[0].u});
     }
 
+    /// Which effects the compositor has; it may switch them on and off.
+    fn onBackgroundEffect(
+        self: *Platform,
+        _: *wl.ext_background_effect_manager_v1.Object,
+        _: wl.ext_background_effect_manager_v1.Ev,
+        a: [*]Arg,
+    ) void {
+        const blur = 1;
+        self.can_blur = a[0].u & blur != 0;
+    }
+
     fn windowFor(self: *const Platform, surface: ?*wl.Proxy) ?*Window {
         const s = surface orelse return null;
         for (self.windows.items) |w| if (wl.proxy(w.surface) == s) return w;
@@ -328,7 +342,7 @@ pub const Platform = struct {
     fn markDead(self: *Platform) void {
         if (self.dead) return;
         self.dead = true;
-        for (self.windows.items) |w| w.push(.close_requested);
+        self.core.push(.{ .data = .desktop_gone });
     }
 
     // ---- pump ------------------------------------------------------------
@@ -1976,11 +1990,7 @@ pub const Window = struct {
             dropOpt(&self.fractional);
             dropOpt(&self.viewport);
         }
-        if (self.blur_behind) {
-            if (g.background_effect) |m| {
-                self.background_effect = wl.create(m, .get_background_effect, .{surface});
-            } else if (g.kde_blur) |m| self.kde_blur = wl.create(m, .create, .{surface});
-        }
+        if (self.blur_behind) self.startBlur();
         errdefer self.dropBlur();
         self.guessScale();
         if (options.visible) {
@@ -2341,10 +2351,36 @@ pub const Window = struct {
         }
     }
 
+    fn startBlur(self: *Window) void {
+        const g = &self.plat.g;
+        if (g.background_effect) |m| {
+            self.background_effect = wl.create(m, .get_background_effect, .{self.surface});
+        } else if (g.kde_blur) |m| self.kde_blur = wl.create(m, .create, .{self.surface});
+    }
+
     fn dropBlur(self: *Window) void {
         dropOpt(&self.background_effect);
         if (self.kde_blur) |blur| wl.destroy(blur, .release);
         self.kde_blur = null;
+        self.blurred = .{ 0, 0, 0 };
+    }
+
+    pub fn setBlurBehind(self: *Window, on: bool) void {
+        if (on == self.blur_behind) return;
+        self.blur_behind = on;
+        if (on) {
+            self.startBlur();
+            if (self.configured) self.syncBlur();
+        } else {
+            if (self.kde_blur != null) wl.call(self.plat.g.kde_blur.?, .unset, .{self.surface});
+            self.dropBlur();
+        }
+        if (self.configured) wl.call(self.surface, .commit, .{});
+    }
+
+    pub fn blursBehind(self: *const Window) bool {
+        if (self.background_effect != null) return self.plat.can_blur;
+        return self.kde_blur != null;
     }
 
     /// Size or scale changed outside a configure.

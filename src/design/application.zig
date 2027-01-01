@@ -30,6 +30,7 @@ const source = @import("source.zig");
 const state = @import("../hmr/state.zig");
 const theme_mod = @import("theme.zig");
 const UI = @import("ui.zig").UI;
+const builtin = @import("builtin");
 const hosted = @import("build_options").hosted;
 
 const Event = event_mod.Event;
@@ -81,6 +82,9 @@ pub const Application = struct {
         /// What to read files and run work with. Without one the application
         /// makes its own.
         io: ?std.Io = null,
+        /// Ctrl+Shift+I opens the inspector, which shows how a window is
+        /// built. Off, those keys are the app's.
+        inspector: bool = builtin.mode == .debug,
     };
 
     /// What windows open on: the desktop, a test, a web page, or the program
@@ -566,6 +570,10 @@ pub const Window = struct {
     scopes: std.ArrayList(*KeptScope) = .empty,
     fonts: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     built: u64 = 0,
+    /// What was last heard from the desktop.
+    focused: bool = true,
+    pixel_scale: f32 = 1,
+    blurred: bool = false,
 
     fn create(app: *Application, root: Root, options: WindowOptions) !*Window {
         const self = try app.gpa.create(Window);
@@ -639,6 +647,33 @@ pub const Window = struct {
             return .init(@floatFromInt(self.options.width), @floatFromInt(self.options.height));
         };
         return frame.calls.size(frame.ctx);
+    }
+
+    /// How many pixels of the screen there are to a logical one, such as 1.5.
+    /// It can change, see `onScale`.
+    pub fn scale(self: *const Window) f32 {
+        const frame = self.frame orelse return self.pixel_scale;
+        return frame.calls.scale(frame.ctx);
+    }
+
+    /// Whether the keyboard goes to this window. See also `onFocus`.
+    pub fn isFocused(self: *const Window) bool {
+        const frame = self.frame orelse return self.focused;
+        return frame.calls.is_focused(frame.ctx);
+    }
+
+    /// Whether the desktop blurs what is behind it now, as `blur_behind`
+    /// asks for. Where it does not, text may need a more solid background.
+    /// On X11 only KDE tells.
+    pub fn blursBehind(self: *const Window) bool {
+        const frame = self.frame orelse return false;
+        return frame.calls.blurs_behind(frame.ctx);
+    }
+
+    /// Turn `blur_behind` on or off. The window has to be `transparent`.
+    pub fn setBlurBehind(self: *Window, on: bool) void {
+        if (self.closed or !self.options.transparent) return;
+        if (self.frame) |frame| frame.calls.set_blur_behind(frame.ctx, on);
     }
 
     /// Put its top left corner here on the desktop. X11 does as it is told,
@@ -792,6 +827,7 @@ pub const Window = struct {
             .blur_behind = o.blur_behind and o.transparent,
             .corner_radius = o.corner_radius,
             .linear_blending = o.blending == .linear,
+            .inspector = self.app.options.inspector,
             .visible = o.visible,
             .clear_color = backdrop,
         };
@@ -801,6 +837,8 @@ pub const Window = struct {
     fn open(self: *Window) void {
         if (self.opened) return;
         self.opened = true;
+        self.pixel_scale = self.scale();
+        self.blurred = self.blursBehind();
         self.root.on_open(self.root.pointer, self);
     }
 
@@ -959,6 +997,9 @@ const Root = struct {
     on_key: ?*const fn (*anyopaque, ui.KeyEvent) bool,
     on_drop: ?*const fn (*anyopaque, types.OsDropEvent) void,
     on_appearance: ?*const fn (*anyopaque, os.Appearance) void,
+    on_focus: ?*const fn (*anyopaque, bool) void,
+    on_scale: ?*const fn (*anyopaque, f32) void,
+    on_desktop_gone: ?*const fn (*anyopaque) void,
     on_event: ?*const fn (*anyopaque, os.Event) void,
 
     /// How hot reload takes its state to the next library.
@@ -1021,6 +1062,15 @@ const Root = struct {
             fn onAppearance(raw: *anyopaque, appearance: os.Appearance) void {
                 settle(raw, App.onAppearance(@ptrCast(@alignCast(raw)), appearance));
             }
+            fn onFocus(raw: *anyopaque, focused: bool) void {
+                settle(raw, App.onFocus(@ptrCast(@alignCast(raw)), focused));
+            }
+            fn onScale(raw: *anyopaque, scale: f32) void {
+                settle(raw, App.onScale(@ptrCast(@alignCast(raw)), scale));
+            }
+            fn onDesktopGone(raw: *anyopaque) void {
+                settle(raw, App.onDesktopGone(@ptrCast(@alignCast(raw))));
+            }
             fn onEvent(raw: *anyopaque, event: os.Event) void {
                 settle(raw, App.onEvent(@ptrCast(@alignCast(raw)), event));
             }
@@ -1039,6 +1089,9 @@ const Root = struct {
             .on_key = if (@hasDecl(App, "onKey")) Calls.onKey else null,
             .on_drop = if (@hasDecl(App, "onDrop")) Calls.onDrop else null,
             .on_appearance = if (@hasDecl(App, "onAppearance")) Calls.onAppearance else null,
+            .on_focus = if (@hasDecl(App, "onFocus")) Calls.onFocus else null,
+            .on_scale = if (@hasDecl(App, "onScale")) Calls.onScale else null,
+            .on_desktop_gone = if (@hasDecl(App, "onDesktopGone")) Calls.onDesktopGone else null,
             .on_event = if (@hasDecl(App, "onEvent")) Calls.onEvent else null,
         };
     }
@@ -1093,12 +1146,37 @@ pub const Host = struct {
 
     pub fn onOsEvent(self: *Host, event: os.Event) !void {
         const window = self.window;
-        if (event.data == .clipboard_data) {
-            if (try window.app.clipboard.answer(event.data.clipboard_data)) return;
+        switch (event.data) {
+            .clipboard_data => |data| if (try window.app.clipboard.answer(data)) return,
+            .focus => |focused| return self.focusChanged(focused),
+            .resized => |to| return self.scaleChanged(to.scale),
+            .desktop_gone => if (window.root.on_desktop_gone) |call| {
+                return call(window.root.pointer);
+            },
+            else => {},
         }
         const call = window.root.on_event orelse return;
         defer window.app.refresh();
         call(window.root.pointer, event);
+    }
+
+    /// Before `onOpen` the app is not told: it can ask in there.
+    fn focusChanged(self: *Host, focused: bool) void {
+        const window = self.window;
+        window.focused = focused;
+        defer window.app.refresh();
+        if (!window.opened) return;
+        if (window.root.on_focus) |call| call(window.root.pointer, focused);
+    }
+
+    /// The window has another size, and maybe another scale.
+    fn scaleChanged(self: *Host, scale: f32) void {
+        const window = self.window;
+        if (window.pixel_scale == scale) return;
+        window.pixel_scale = scale;
+        defer window.app.refresh();
+        if (!window.opened) return;
+        if (window.root.on_scale) |call| call(window.root.pointer, scale);
     }
 
     /// The first thing of a build: the screen is there from here on.
@@ -1140,6 +1218,11 @@ pub const Host = struct {
         if (window.frame) |frame| {
             const maximized = frame.calls.mode(frame.ctx) == .maximized;
             const draws_frame = frame.calls.draws_frame(frame.ctx);
+            const blurred = frame.calls.blurs_behind(frame.ctx);
+            if (window.blurred != blurred) {
+                window.blurred = blurred;
+                return true;
+            }
             if (window.core.maximized != maximized or window.core.draws_frame != draws_frame) {
                 window.core.maximized = maximized;
                 window.core.draws_frame = draws_frame;

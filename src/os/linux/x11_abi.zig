@@ -511,6 +511,8 @@ pub const RR = struct {
 
 const D = ?*Display;
 pub const ErrorHandler = *const fn (D, *ErrorEvent) callconv(.c) c_int;
+pub const IOErrorHandler = *const fn (D) callconv(.c) c_int;
+pub const IOErrorExitHandler = *const fn (D, ?*anyopaque) callconv(.c) void;
 
 pub const X11 = struct {
     XOpenDisplay: *const fn (?[*:0]const u8) callconv(.c) D,
@@ -536,6 +538,9 @@ pub const X11 = struct {
     XFilterEvent: *const fn (*XEvent, Window) callconv(.c) Bool,
     XSendEvent: *const fn (D, Window, Bool, c_long, *XEvent) callconv(.c) c_int,
     XSetErrorHandler: *const fn (?ErrorHandler) callconv(.c) ?ErrorHandler,
+    XSetIOErrorHandler: *const fn (?IOErrorHandler) callconv(.c) ?IOErrorHandler,
+    /// From libX11 1.7 on. Without it Xlib ends the program.
+    XSetIOErrorExitHandler: ?*const fn (D, IOErrorExitHandler, ?*anyopaque) callconv(.c) void,
     XQueryExtension: *const fn (D, [*:0]const u8, *c_int, *c_int, *c_int) callconv(.c) Bool,
     XGetEventData: *const fn (D, *GenericEventCookie) callconv(.c) Bool,
     XFreeEventData: *const fn (D, *GenericEventCookie) callconv(.c) void,
@@ -621,12 +626,25 @@ pub const Xfixes = struct {
     XFixesQueryExtension: *const fn (D, *c_int, *c_int) callconv(.c) Bool,
     XFixesSelectSelectionInput: *const fn (D, Window, Atom, c_ulong) callconv(.c) void,
 };
+pub const XRectangle = extern struct { x: c_short, y: c_short, width: c_ushort, height: c_ushort };
+/// libXext, for windows that are not rectangles.
+pub const Xshape = struct {
+    XShapeQueryExtension: *const fn (D, *c_int, *c_int) callconv(.c) Bool,
+    XShapeCombineRectangles: *const fn (D, Window, kind: c_int, x: c_int, y: c_int, [*]XRectangle, c_int, op: c_int, ordering: c_int) callconv(.c) void,
+    XShapeCombineMask: *const fn (D, Window, kind: c_int, x: c_int, y: c_int, Pixmap, op: c_int) callconv(.c) void,
+
+    pub const Bounding = 0;
+    pub const Set = 0;
+    pub const YXBanded = 3;
+};
 /// libXss, the MIT-SCREEN-SAVER extension.
 pub const Xss = struct {
     XScreenSaverQueryExtension: *const fn (D, *c_int, *c_int) callconv(.c) Bool,
     XScreenSaverSuspend: *const fn (D, Bool) callconv(.c) void,
 };
 pub const XFixesSetSelectionOwnerNotifyMask: c_ulong = 1;
+pub const XFixesSelectionWindowDestroyNotifyMask: c_ulong = 2;
+pub const XFixesSelectionClientCloseNotifyMask: c_ulong = 4;
 pub const XFixesSelectionNotify = 0;
 /// XFixesSelectionNotifyEvent: header, window, subtype, owner, selection.
 pub const XFixesSelectionEvent = extern struct { h: Header, window: Window, subtype: c_int, owner: Window, selection: Atom };

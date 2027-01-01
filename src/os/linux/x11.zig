@@ -149,6 +149,7 @@ pub const Platform = struct {
     xi: ?abi.Xi = null,
     fixes: ?abi.Xfixes = null,
     xcursor: ?abi.Xcursor = null,
+    shape: ?abi.Xshape = null,
     /// libXss, loaded the first time a window inhibits idle.
     xss: ?abi.Xss = null,
     xss_tried: bool = false,
@@ -161,12 +162,20 @@ pub const Platform = struct {
     fd: sys.fd_t,
     atoms: Atoms,
     prev_handler: ?abi.ErrorHandler,
+    prev_io_handler: ?abi.IOErrorHandler = null,
     helper: XWindow = 0,
     windows: std.ArrayList(*Window) = .empty,
     scale: f32 = 1,
     scale_from_env: bool = false,
     /// An EWMH window manager is running.
     wm: bool = false,
+    /// The selection a compositor owns while it runs.
+    compositor_atom: Atom = 0,
+    composited: bool = false,
+    /// KWin with its blur effect on.
+    can_blur: bool = false,
+    /// The X server is gone and Xlib does nothing any more.
+    dead: bool = false,
     xkb_event: c_int = -1,
     rr_event: c_int = -1,
     fixes_event: c_int = -1,
@@ -214,7 +223,13 @@ pub const Platform = struct {
             .prev_handler = x.XSetErrorHandler(onXError),
             .monitors = .init(core.allocator),
         };
+        if (x.XSetIOErrorExitHandler) |set| {
+            self.prev_io_handler = x.XSetIOErrorHandler(onIoError);
+            set(dpy, onLost, self);
+        }
         _ = x.XInternAtoms(dpy, &atom_names, atom_names.len, 0, @ptrCast(&self.atoms));
+        var name: [32]u8 = undefined;
+        self.compositor_atom = self.intern(std.fmt.bufPrint(&name, "_NET_WM_CM_S{d}", .{screen}) catch unreachable);
         self.initExtensions();
         _ = x.XSelectInput(dpy, self.root, abi.PropertyChangeMask);
         var attrs: abi.SetWindowAttributes = .{ .event_mask = abi.PropertyChangeMask };
@@ -223,6 +238,7 @@ pub const Platform = struct {
         self.sel.chunk = @min(max_req * 4 -| 1024, 256 * 1024);
         self.scale = self.readScale();
         self.detectWm();
+        self.detectCompositor();
         self.openIm();
         self.monitors.refresh(self, false);
         clip.probe(self, .clipboard);
@@ -273,9 +289,14 @@ pub const Platform = struct {
                 self.fixes = fx;
                 fx.XFixesSelectSelectionInput(self.dpy, self.root, self.atoms.CLIPBOARD, abi.XFixesSetSelectionOwnerNotifyMask);
                 fx.XFixesSelectSelectionInput(self.dpy, self.root, abi.XA.PRIMARY, abi.XFixesSetSelectionOwnerNotifyMask);
+                fx.XFixesSelectSelectionInput(self.dpy, self.root, self.compositor_atom, abi.XFixesSetSelectionOwnerNotifyMask | abi.XFixesSelectionWindowDestroyNotifyMask | abi.XFixesSelectionClientCloseNotifyMask);
             }
         }
         self.xcursor = load(abi.Xcursor, &.{ "libXcursor.so.1", "libXcursor.so" });
+        if (load(abi.Xshape, &.{ "libXext.so.6", "libXext.so" })) |shape| {
+            var ev: c_int = 0;
+            if (shape.XShapeQueryExtension(self.dpy, &ev, &base) != 0) self.shape = shape;
+        }
     }
 
     fn loadXss(self: *Platform) bool {
@@ -355,6 +376,7 @@ pub const Platform = struct {
         _ = self.x.XSetErrorHandler(self.prev_handler);
         if (self.gpu_dpy) |d| _ = self.x.XCloseDisplay(d);
         _ = self.x.XCloseDisplay(self.dpy);
+        if (self.x.XSetIOErrorExitHandler != null) _ = self.x.XSetIOErrorHandler(self.prev_io_handler);
         a.destroy(self);
     }
 
@@ -448,6 +470,31 @@ pub const Platform = struct {
         const child = self.getProp(check.longs()[0], self.atoms._NET_SUPPORTING_WM_CHECK, abi.XA.WINDOW, false) orelse return;
         defer child.deinit(self);
         self.wm = child.longs().len > 0 and child.longs()[0] == check.longs()[0];
+    }
+
+    /// Whether something blends windows with what is behind them, and blurs it.
+    fn detectCompositor(self: *Platform) void {
+        self.composited = self.x.XGetSelectionOwner(self.dpy, self.compositor_atom) != abi.None;
+        self.can_blur = false;
+        if (self.composited) if (self.getProp(self.root, self.atoms._KDE_NET_WM_BLUR_BEHIND_REGION, 0, false)) |prop| {
+            self.can_blur = true;
+            prop.deinit(self);
+        };
+        for (self.windows.items) |w| w.syncShape();
+    }
+
+    /// Xlib's own ends the program here. This one leaves it to `onLost`, or
+    /// to what other connections in the program have in its place.
+    fn onIoError(_: ?*abi.Display) callconv(.c) c_int {
+        return 0;
+    }
+
+    /// Xlib calls this in place of ending the program.
+    fn onLost(_: ?*abi.Display, raw: ?*anyopaque) callconv(.c) void {
+        const self: *Platform = @ptrCast(@alignCast(raw.?));
+        if (self.dead) return;
+        self.dead = true;
+        self.core.push(.{ .data = .desktop_gone });
     }
 
     fn scanDevices(self: *Platform) void {
@@ -547,6 +594,10 @@ pub const Platform = struct {
     // ---- contract --------------------------------------------------------
 
     pub fn pump(self: *Platform, timeout_ns: ?u64, extra: []sys.pollfd) void {
+        if (self.dead) {
+            _ = sys.pollFds(extra, timeout_ns);
+            return;
+        }
         _ = self.x.XFlush(self.dpy);
         const now = sys.nowNs();
         var timeout = timeout_ns;
@@ -566,11 +617,12 @@ pub const Platform = struct {
         } else _ = sys.pollFds(extra, timeout);
 
         var ev: abi.XEvent = undefined;
-        while (self.x.XPending(self.dpy) > 0) {
+        while (!self.dead and self.x.XPending(self.dpy) > 0) {
             _ = self.x.XNextEvent(self.dpy, &ev);
             if (self.x.XFilterEvent(&ev, abi.None) != 0) continue;
             self.dispatch(&ev);
         }
+        if (self.dead) return;
         const t = sys.nowNs();
         clip.expire(self, t);
         drag.expire(self, t);
@@ -592,7 +644,10 @@ pub const Platform = struct {
     fn gpuDisplay(self: *Platform) *anyopaque {
         // The other connection must find the window on the server.
         _ = self.x.XSync(self.dpy, 0);
-        if (self.gpu_dpy == null) self.gpu_dpy = self.x.XOpenDisplay(null);
+        if (self.gpu_dpy == null) {
+            self.gpu_dpy = self.x.XOpenDisplay(null);
+            if (self.gpu_dpy) |dpy| if (self.x.XSetIOErrorExitHandler) |set| set(dpy, onLost, self);
+        }
         return self.gpu_dpy orelse self.dpy;
     }
 
@@ -641,7 +696,9 @@ pub const Platform = struct {
             return;
         };
         if (self.fixes != null and t == self.fixes_event + abi.XFixesSelectionNotify) {
-            return clip.onOwnerChange(self, @ptrCast(ev));
+            const change: *const abi.XFixesSelectionEvent = @ptrCast(ev);
+            if (change.selection == self.compositor_atom) return self.detectCompositor();
+            return clip.onOwnerChange(self, change);
         }
         switch (t) {
             abi.SelectionRequest => return clip.onRequest(self, &ev.selection_request),
@@ -670,6 +727,8 @@ pub const Platform = struct {
             self.monitors.refresh(self, true);
         } else if (atom == self.atoms._NET_SUPPORTING_WM_CHECK) {
             self.detectWm();
+        } else if (atom == self.atoms._KDE_NET_WM_BLUR_BEHIND_REGION) {
+            self.detectCompositor();
         }
     }
 
@@ -847,6 +906,9 @@ pub const Window = struct {
     /// Blur what is behind the window, within corners of this radius.
     blur_behind: bool = false,
     corner_radius: f32 = 0,
+    transparent: bool = false,
+    /// It is cut to its round corners.
+    shaped: bool = false,
     mapped: bool = false,
     /// This window counts in `Platform.xss_holds`.
     xss_held: bool = false,
@@ -885,6 +947,7 @@ pub const Window = struct {
             .wanted_mode = options.mode,
             .blur_behind = options.blur_behind,
             .corner_radius = options.corner_radius,
+            .transparent = options.transparent,
         };
         self.pixels = self.toPixels(options.size);
         var attrs: abi.SetWindowAttributes = .{ .event_mask = self.event_mask };
@@ -974,12 +1037,52 @@ pub const Window = struct {
         return @floatCast(v / self.plat.scale);
     }
 
+    /// The window without what its round corners leave out.
+    fn roundRows(self: *const Window) RoundRows {
+        const radius: f32 = if (self.mode == .normal) self.corner_radius * self.plat.scale else 0;
+        return .init(@intCast(self.pixels[0]), @intCast(self.pixels[1]), @round(radius));
+    }
+
+    /// Without a compositor nothing shows through a transparent window, so
+    /// its round corners are cut out of it.
+    fn syncShape(self: *Window) void {
+        const p = self.plat;
+        const shape = p.shape orelse return;
+        const cut = self.transparent and !p.composited and self.mode == .normal and self.corner_radius > 0;
+        if (!cut) {
+            if (self.shaped) shape.XShapeCombineMask(p.dpy, self.xwin, abi.Xshape.Bounding, 0, 0, abi.None, abi.Xshape.Set);
+            self.shaped = false;
+            return;
+        }
+        var rows = self.roundRows();
+        var parts: std.ArrayList(abi.XRectangle) = .empty;
+        defer parts.deinit(p.alloc);
+        while (rows.next()) |part| parts.append(p.alloc, .{
+            .x = @intCast(part.x),
+            .y = @intCast(part.y),
+            .width = @intCast(part.width),
+            .height = @intCast(part.height),
+        }) catch return;
+        shape.XShapeCombineRectangles(p.dpy, self.xwin, abi.Xshape.Bounding, 0, 0, parts.items.ptr, @intCast(parts.items.len), abi.Xshape.Set, abi.Xshape.YXBanded);
+        self.shaped = true;
+    }
+
+    pub fn setBlurBehind(self: *Window, on: bool) void {
+        if (on == self.blur_behind) return;
+        self.blur_behind = on;
+        const p = self.plat;
+        if (on) self.syncBlur() else _ = p.x.XDeleteProperty(p.dpy, self.xwin, p.atoms._KDE_NET_WM_BLUR_BEHIND_REGION);
+    }
+
+    pub fn blursBehind(self: *const Window) bool {
+        return self.blur_behind and self.plat.can_blur;
+    }
+
     /// KWin and some other compositors blur what this property names.
     fn syncBlur(self: *Window) void {
         if (!self.blur_behind) return;
         const p = self.plat;
-        const radius: f32 = if (self.mode == .normal) self.corner_radius * p.scale else 0;
-        var rows: RoundRows = .init(@intCast(self.pixels[0]), @intCast(self.pixels[1]), @round(radius));
+        var rows = self.roundRows();
         var region: std.ArrayList(c_ulong) = .empty;
         defer region.deinit(p.alloc);
         while (rows.next()) |part| region.appendSlice(p.alloc, &.{
@@ -990,6 +1093,7 @@ pub const Window = struct {
 
     fn pushResize(self: *Window) void {
         self.syncBlur();
+        self.syncShape();
         const s = self.plat.scale;
         self.plat.core.push(.{ .window = self.win.id, .data = .{ .resized = .{
             .logical = .{ .width = @as(f32, @floatFromInt(self.pixels[0])) / s, .height = @as(f32, @floatFromInt(self.pixels[1])) / s },
@@ -1496,6 +1600,7 @@ pub const Window = struct {
         if (m == self.mode) return;
         self.mode = m;
         self.syncBlur();
+        self.syncShape();
         self.plat.core.push(.{ .window = self.win.id, .data = .{ .mode = m } });
     }
 

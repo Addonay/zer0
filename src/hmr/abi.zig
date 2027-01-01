@@ -21,7 +21,7 @@ const types = @import("../app/types.zig");
 const ui_handle = @import("../app/ui_handle.zig");
 const os = @import("../os/types.zig");
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
 
 /// Value-copied opaque action stored inside `UiRuntime(HmrHostApp)` so the host
@@ -64,6 +64,7 @@ pub const WindowHints = struct {
     blur_behind: bool,
     corner_radius: f32,
     linear_blending: bool,
+    inspector: bool,
     clear_color: @FieldType(types.WindowOptions, "clear_color"),
 };
 
