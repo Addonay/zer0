@@ -30,6 +30,8 @@ const write_timeout_ns = 5 * std.time.ns_per_s;
 /// How long a new window waits for the compositor to say its scale before
 /// its first size is reported at a guessed one.
 const scale_wait_ns = 60 * std.time.ns_per_ms;
+/// How long a new window waits for its first configure.
+const configure_wait_ns = 2 * std.time.ns_per_s;
 const clipboard_limit = 256 << 20;
 /// xdg_toplevel tiled_left..tiled_bottom.
 const tiled_states: u32 = 0b1_1110_0000;
@@ -2051,7 +2053,9 @@ pub const Window = struct {
         self.held_first = false;
         wl.call(self.surface, .commit, .{});
         _ = wl.c.wl_display_roundtrip(self.plat.display);
-        if (self.holding) self.awaitScale(scale_wait_ns);
+        // A busy compositor answers later, and drawing before that is an error.
+        if (!self.configured) self.awaitUntil(configure_wait_ns, isConfigured);
+        if (self.holding) self.awaitUntil(scale_wait_ns, hasScale);
         self.releaseHold();
         if (self.start_mode == .minimized) self.request(.set_minimized, .{});
     }
@@ -2068,19 +2072,28 @@ pub const Window = struct {
         return outputs > 1;
     }
 
-    /// Dispatch the display's events until a preferred scale arrives or
-    /// `limit_ns` passes. Only this connection is read; everything else
-    /// waits for the next `pump`.
-    fn awaitScale(self: *Window, limit_ns: u64) void {
+    fn isConfigured(self: *const Window) bool {
+        return self.configured;
+    }
+
+    /// The compositor told its preferred scale.
+    fn hasScale(self: *const Window) bool {
+        return self.fractional_120 != 0 or self.buffer_scale != 0;
+    }
+
+    /// Dispatch the display's events until `done` or until `limit_ns` passes.
+    /// Only this connection is read; everything else waits for the next
+    /// `pump`.
+    fn awaitUntil(self: *Window, limit_ns: u64, comptime done: fn (*const Window) bool) void {
         const d = self.plat.display;
         const deadline = sys.nowNs() +| limit_ns;
-        while (self.fractional_120 == 0 and self.buffer_scale == 0) {
+        while (!done(self)) {
             const now = sys.nowNs();
             if (now >= deadline) return;
             while (wl.c.wl_display_prepare_read(d) != 0) {
                 if (wl.c.wl_display_dispatch_pending(d) < 0) return;
             }
-            if (self.fractional_120 != 0 or self.buffer_scale != 0) {
+            if (done(self)) {
                 wl.c.wl_display_cancel_read(d);
                 return;
             }

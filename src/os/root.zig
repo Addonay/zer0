@@ -328,9 +328,16 @@ pub const Platform = struct {
         };
     }
 
-    /// Next queued event, or null.
+    /// Next queued event, or null. `modifiers` is then as it was at that
+    /// event, whatever was pressed since.
     pub fn next(self: *Platform) ?Event {
-        return self.events.pop();
+        const event = self.events.pop() orelse return null;
+        switch (event.data) {
+            .key => |k| self.mods = k.mods,
+            .modifiers => |m| self.mods = m,
+            else => {},
+        }
+        return event;
     }
 
     /// Append an event. Backends use this; tests use it to inject input on
@@ -338,12 +345,7 @@ pub const Platform = struct {
     pub fn push(self: *Platform, event: Event) void {
         var e = event;
         if (e.time_ns == 0) e.time_ns = sys.nowNs();
-        switch (e.data) {
-            .key => |k| self.mods = k.mods,
-            .modifiers => |m| self.mods = m,
-            .desktop_gone => self.gone = true,
-            else => {},
-        }
+        if (e.data == .desktop_gone) self.gone = true;
         if (e.window != .none) {
             if (self.findWindow(e.window)) |w| w.observe(e);
         }
@@ -1116,8 +1118,20 @@ test "headless platform runs a window through its lifecycle" {
     plat.push(.{ .window = win.id, .data = .{ .key = .{ .key = .key_a, .physical = .key_a, .down = true, .mods = .{ .ctrl = true } } } });
     _ = plat.next();
     try std.testing.expectEqual(@as(f32, 640), win.logicalSize().width);
-    try std.testing.expect(plat.modifiers().ctrl);
     try std.testing.expect(plat.next().?.data == .key);
+    try std.testing.expect(plat.modifiers().ctrl);
+}
+
+test "modifiers are those at the event in hand, not of what comes after" {
+    const plat = try Platform.init(.{ .allocator = std.testing.allocator, .backend = .headless });
+    defer plat.deinit();
+    plat.push(.{ .data = .{ .text = "k" } });
+    plat.push(.{ .data = .{ .modifiers = .{ .ctrl = true } } });
+    plat.push(.{ .data = .{ .key = .{ .key = .key_s, .physical = .key_s, .down = true, .mods = .{ .ctrl = true } } } });
+    try std.testing.expect(plat.next().?.data == .text);
+    try std.testing.expect(!plat.modifiers().ctrl);
+    _ = plat.next();
+    try std.testing.expect(plat.modifiers().ctrl);
 }
 
 test "headless clipboard round trip and wake" {

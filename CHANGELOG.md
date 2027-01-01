@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.3
+
+### Fixed
+- A letter followed quickly by a shortcut, such as `k` and Ctrl+S, could be lost: it was taken to be typed
+  with Ctrl held. Clicks and the wheel had the same mistake.
+- On Wayland a window could draw before a busy compositor had configured it.
+
 ## 0.13.2
 
 ### Fixed
