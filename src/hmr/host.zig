@@ -232,6 +232,8 @@ pub const Guest = struct {
 /// `UiRuntime(HmrHostApp)` and `runWindowWith`.
 pub const HmrHostApp = struct {
     pub const Action = abi.OpaqueAction;
+    /// See `design/application.zig`.
+    pub const view_shows_all = true;
 
     allocator: std.mem.Allocator,
     io: std.Io,

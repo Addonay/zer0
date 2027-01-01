@@ -296,13 +296,18 @@ fn lowerKind(
         },
         .canvas => |canvas| {
             canvas.around.* = .{ .theme = scene.theme, .services = scene.services };
+            const version: ?u64 = if (canvas.version) |version| std.hash.Wyhash.hash(
+                scene.core.looks_version,
+                std.mem.asBytes(&[_]u64{ version, @intFromPtr(scene.theme) }),
+            ) else null;
             try v.canvasWith(key, sized(ui.view.CanvasOptions, .{
                 .accessible_name = canvas.alt,
                 .ctx = canvas.ctx,
                 .paint_fn = canvas.draw,
                 .measure_fn = canvas.measure,
-                // A canvas is made anew with its data, and measured again.
-                .revision = @truncate(@intFromPtr(canvas.ctx)),
+                // Without a version it is another one each time.
+                .revision = @truncate(version orelse @intFromPtr(canvas.ctx)),
+                .version = version,
                 .corner_radius = px(look.layout.radius) orelse 0,
                 .background = scene.input(look.paint.background),
                 .role = .image,

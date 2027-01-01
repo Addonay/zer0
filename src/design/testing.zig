@@ -144,6 +144,15 @@ pub fn User(comptime App: type) type {
             try self.fresh();
         }
 
+        /// Say that there is something to read from `fd`, which
+        /// `Application.watch` was told to watch. A test has no desktop that
+        /// would look.
+        pub fn readable(self: Self, fd: std.posix.fd_t) !void {
+            try self.fresh();
+            try self.harness().rt.app.onOsEvent(.{ .data = .{ .fd_ready = fd } });
+            try self.fresh();
+        }
+
         /// Let time go by: timers go off and animations move on.
         pub fn wait(self: Self, ms: u64) !void {
             try self.fresh();

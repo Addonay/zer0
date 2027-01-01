@@ -11,6 +11,21 @@ When the data has a `pub fn measure(self: Data, width: ?f32) z.Size`, the canvas
 
 {{method canvas}}
 
+## Drawing only what changed
+
+Without more to go by, a canvas is painted each time something in the window changes. Give a large one a `.version`, a number the app changes whenever the picture would be another:
+
+```zig
+ui.canvas(.{
+    .alt = "The map",
+    .data = &self.map,
+    .version = self.map.edits,
+    .paint = Map.paint,
+})
+```
+
+While it is the same, and so are the size and the theme, `.paint` is not called and what it drew before is used again. The picture then stays as it was even when the data is another, so count every change. `Window.stats` tells how often canvases were painted.
+
 ## What it can draw
 
 {{methods Canvas}}

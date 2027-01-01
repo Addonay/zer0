@@ -813,6 +813,9 @@ pub const CanvasOptions = struct {
     measure_fn: ?descriptor.CanvasMeasureFn = null,
     /// Change it when the size from `measure_fn` would be another.
     revision: u32 = 0,
+    /// As long as it is the same, what was painted is kept. Null paints with
+    /// every frame.
+    version: ?u64 = null,
     /// What it is to a screen reader, such as `.image` for a chart.
     role: semantics_mod.Role = .canvas,
     /// What answers the pointer: the whole box, or only what was painted
@@ -2749,6 +2752,7 @@ pub fn View(comptime Action: type) type {
                     .hit_painted = opts.hit == .painted,
                     .hit_fn = opts.hit_fn,
                     .measure_fn = opts.measure_fn,
+                    .version = opts.version,
                 });
                 if (opts.measure_fn != null) try self.staged.addProp(idx, .{ .tag = .canvas_measure, .value = .{ .u32_val = opts.revision } });
             }

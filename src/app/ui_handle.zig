@@ -54,6 +54,20 @@ pub const StepData = struct {
 /// The mark on a toast, and how urgently it is announced.
 pub const ToastKind = enum(u8) { info, success, warning, failure };
 
+/// New pixels for a part of a picture.
+pub const TexturePart = struct {
+    /// Where its left edge goes, in pixels of the picture.
+    x: u32,
+    /// Where its top edge goes.
+    y: u32,
+    /// How wide the part is.
+    width: u32,
+    /// How high it is.
+    height: u32,
+    /// As for `Window.setTexture`, but only those of the part.
+    pixels: []const u8,
+};
+
 pub const Command = union(enum) {
     action: []u8,
     focus: ui.Key,
@@ -76,6 +90,7 @@ pub const Command = union(enum) {
     repaint,
     /// Pixels for `ImageSource.texture`; null takes them away.
     texture: struct { id: u32, width: u32, height: u32, pixels: ?[]u8 },
+    texture_part: struct { id: u32, part: TexturePart },
     /// A file dialog, opening, a notification or inhibiting.
     service: *services.Call,
     animate: struct { key: ui.Key, channel: Channel, to: [4]f32, curve: Curve, release: bool },
@@ -105,6 +120,7 @@ pub const Command = union(enum) {
             .toast => |t| t.deinit(a),
             .announce => |c| a.free(c.text),
             .texture => |c| if (c.pixels) |p| a.free(p),
+            .texture_part => |c| a.free(c.part.pixels),
             .open => |c| freeKey(a, c.key),
             .service => |c| c.destroy(),
             .animate => |c| freeKey(a, c.key),
@@ -394,6 +410,15 @@ pub fn Ui(comptime Action: type) type {
             const len = try std.math.mul(usize, try std.math.mul(usize, width, height), 4);
             if (len == 0 or rgba.len != len) return error.InvalidExtent;
             self.core.push(.{ .texture = .{ .id = id, .width = width, .height = height, .pixels = try self.core.allocator.dupe(u8, rgba) } });
+        }
+
+        /// Change only a part of what `setTexture` set.
+        pub fn updateTexture(self: Self, id: u32, part: TexturePart) !void {
+            const len = try std.math.mul(usize, try std.math.mul(usize, part.width, part.height), 4);
+            if (len == 0 or part.pixels.len != len) return error.InvalidExtent;
+            var kept = part;
+            kept.pixels = try self.core.allocator.dupe(u8, part.pixels);
+            self.core.push(.{ .texture_part = .{ .id = id, .part = kept } });
         }
 
         /// Free what `setTexture` set.

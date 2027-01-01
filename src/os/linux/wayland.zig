@@ -1947,6 +1947,8 @@ pub const Window = struct {
     idle_inhibitor: ?*wl.zwp_idle_inhibitor_v1.Object = null,
     /// Blur what is behind the window, within corners of this radius.
     blur_behind: bool = false,
+    /// A picture was asked for since it was last configured anew.
+    drawn: bool = false,
     corner_radius: f32 = 0,
     background_effect: ?*wl.ext_background_effect_surface_v1.Object = null,
     kde_blur: ?*wl.org_kde_kwin_blur.Object = null,
@@ -2133,6 +2135,13 @@ pub const Window = struct {
         self.push(.{ .visible = false });
     }
 
+    /// Have the compositor take over what was set on the surface. Before the
+    /// first picture it goes with that: GNOME takes a commit without one for
+    /// the answer to its configure, and then misses it at the first picture.
+    fn commitState(self: *Window) void {
+        if (self.configured and self.drawn) wl.call(self.surface, .commit, .{});
+    }
+
     fn dropRole(self: *Window) void {
         self.dropFrameCallback();
         if (self.frame) |f| {
@@ -2143,6 +2152,7 @@ pub const Window = struct {
         self.frame_hover = .none;
         self.frame_pressed = .none;
         self.configured = false;
+        self.drawn = false;
         dropOpt(&self.token);
         dropOpt(&self.exported);
         self.export_len = 0;
@@ -2388,7 +2398,7 @@ pub const Window = struct {
             if (self.kde_blur != null) wl.call(self.plat.g.kde_blur.?, .unset, .{self.surface});
             self.dropBlur();
         }
-        if (self.configured) wl.call(self.surface, .commit, .{});
+        self.commitState();
     }
 
     pub fn blursBehind(self: *const Window) bool {
@@ -2478,7 +2488,7 @@ pub const Window = struct {
             self.sendSizeLimits();
             commit = true;
         }
-        if (commit and look_only) wl.call(self.surface, .commit, .{});
+        if (commit and look_only) self.commitState();
     }
 
     /// Hover only changes pixels over the buttons.
@@ -2587,6 +2597,8 @@ pub const Window = struct {
 
     /// The callback rides on the next commit, which the swapchain's present makes.
     pub fn requestFrame(self: *Window) void {
+        // What is drawn next goes with a commit of its own.
+        self.drawn = self.configured;
         if (self.frame_cb != null) return;
         self.frame_cb = wl.create(self.surface, .frame, .{});
         if (self.frame_cb) |cb| wl.listen(cb, self, onFrame);
@@ -2634,7 +2646,7 @@ pub const Window = struct {
     /// do not wait for the next frame.
     fn commitLimits(self: *Window) void {
         self.sendSizeLimits();
-        if (self.configured) wl.call(self.surface, .commit, .{});
+        self.commitState();
     }
 
     pub fn setMinSize(self: *Window, size: ?types.LogicalSize) void {
@@ -2766,7 +2778,7 @@ pub const Window = struct {
             }
         }
         self.sendIcon();
-        if (self.configured) wl.call(self.surface, .commit, .{});
+        self.commitState();
     }
 
     fn sendIcon(self: *Window) void {

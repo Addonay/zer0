@@ -273,6 +273,13 @@ pub const TextEngine = struct {
         for (self.pages.items) |*page| self.syncPage(&page.atlas, page.staging);
     }
 
+    /// Letters were drawn into the atlas that the GPU does not have yet.
+    pub fn atlasChanged(self: *const TextEngine) bool {
+        if (self.atlas.dirty_regions.items.len > 0) return true;
+        for (self.pages.items) |*page| if (page.atlas.dirty_regions.items.len > 0) return true;
+        return false;
+    }
+
     pub fn loadSystemFonts(self: *TextEngine, io: std.Io) !usize {
         const stats = self.fsys.loadSystemFonts(io);
         try self.raster.addFromFontSystem(&self.fsys, self.fsys.fontIds());

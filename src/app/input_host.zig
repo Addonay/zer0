@@ -624,7 +624,7 @@ pub const InputHost = struct {
         rt.stats.actions_dispatched += 1;
         try rt.dispatchPayload(act, value);
         _ = try rt.graph.flushBindings();
-        rt.needs_paint = true;
+        rt.noteHandled();
     }
 
     fn parentOf(tree: *const ui.MountTree, mount: MountId) ?MountId {

@@ -59,6 +59,10 @@ pub const RuntimeStats = struct {
     draws_emitted: u64 = 0,
     atlas_uploads: u64 = 0,
     frames_presented: u64 = 0,
+    /// Frames that turned out to be what the window shows already.
+    frames_skipped: u64 = 0,
+    /// Pixels sent to the GPU for pictures, in bytes.
+    texture_bytes: u64 = 0,
     actions_dispatched: u64 = 0,
     drags_started: u64 = 0,
     drags_committed: u64 = 0,
@@ -101,6 +105,8 @@ pub const OwnedTexture = struct {
     width: u32,
     height: u32,
     format: gpu.PixelFormat,
+    /// Rows of `pixels` that the GPU does not have yet.
+    stale_rows: ?[2]u32 = null,
 
     pub fn releaseGpu(self: *OwnedTexture, dev: *gpu.Device) void {
         if (self.view != .invalid) dev.destroy(self.view);
@@ -228,6 +234,13 @@ pub fn UiRuntime(comptime App: type) type {
         keyboard_focus_visible: bool = false,
         needs_paint: bool = true,
         needs_rebuild: bool = false,
+        /// The fingerprint of the frame in the window. Null when the next one
+        /// has to be shown whatever it is.
+        shown_frame: ?u64 = null,
+        /// Something asked for the frame that was prepared last.
+        frame_due: bool = true,
+        /// A texture is another than in the frame in the window.
+        textures_changed: bool = false,
         stats: RuntimeStats = .{},
         candidate_snap: ?scene.snapshot.SceneSnapshot = null,
         candidate_w: u32 = 0,
@@ -784,11 +797,13 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn registerTexture(self: *Self, id: u32, binding: renderer_mod.gpu_renderer.TextureBinding) !void {
+            self.textures_changed = true;
             try self.user_textures.put(self.allocator, id, binding);
             self.needs_paint = true;
         }
 
         pub fn unregisterTexture(self: *Self, id: u32) void {
+            self.textures_changed = true;
             _ = self.user_textures.remove(id);
             if (self.owned_textures.fetchRemove(id)) |kv| {
                 var ot = kv.value;
@@ -834,16 +849,120 @@ pub fn UiRuntime(comptime App: type) type {
             }
             self.owned_textures.putAssumeCapacity(id, tex);
             self.user_textures.putAssumeCapacity(id, .{ .view = tex.view, .sampler = self.renderer.sampler_linear });
+            self.textures_changed = true;
             self.needs_paint = true;
         }
 
-        /// Create `tex`'s GPU objects on the current device from its pixels.
+        /// Change part of a texture that `createTextureWithFormat` made. The
+        /// GPU gets it with the next frame, all such parts at once.
+        pub fn updateTexturePart(self: *Self, id: u32, part: ui_handle.TexturePart) !void {
+            const tex = self.owned_textures.getPtr(id) orelse return error.NoSuchTexture;
+            if (part.x > tex.width or part.width > tex.width - part.x) return error.InvalidExtent;
+            if (part.y > tex.height or part.height > tex.height - part.y) return error.InvalidExtent;
+            const pitch = @as(usize, tex.width) * 4;
+            const row = @as(usize, part.width) * 4;
+            for (0..part.height) |y| {
+                const at = (part.y + y) * pitch + @as(usize, part.x) * 4;
+                @memcpy(tex.pixels[at..][0..row], part.pixels[y * row ..][0..row]);
+            }
+            const before = tex.stale_rows orelse .{ part.y, part.y };
+            tex.stale_rows = .{ @min(before[0], part.y), @max(before[1], part.y + part.height) };
+            self.textures_changed = true;
+            self.needs_paint = true;
+        }
+
+        /// Give the GPU letters and pictures that changed, before a pass.
+        pub fn uploadTextures(self: *Self) void {
+            self.text.syncAtlasToGpu();
+            self.stats.atlas_uploads = self.text.atlas_uploads;
+            var it = self.owned_textures.valueIterator();
+            while (it.next()) |tex| self.uploadRows(tex);
+        }
+
+        fn uploadRows(self: *Self, tex: *OwnedTexture) void {
+            const rows = tex.stale_rows orelse return;
+            tex.stale_rows = null;
+            const pitch = @as(usize, tex.width) * 4;
+            const from = rows[0] * pitch;
+            const bytes = tex.pixels[from .. rows[1] * pitch];
+            self.dev.writeBuffer(tex.staging, 0, bytes);
+            self.dev.copyBufferToImage(.{
+                .src = tex.staging,
+                .dst = tex.image,
+                .region = .{ .y = rows[0], .width = tex.width, .height = rows[1] - rows[0] },
+                .layout = .{ .bytes_per_row = tex.width * 4 },
+            });
+            self.stats.texture_bytes += bytes.len;
+        }
+
+        /// Whether anything in the window may have changed.
+        pub fn wantsFrame(self: *const Self) bool {
+            return self.needs_paint or self.scheduler.hasDirty() or self.motions.needsFrame();
+        }
+
+        /// Whether `frame` would change nothing in the window.
+        pub fn isShown(self: *const Self, frame: renderer_mod.gpu_renderer.PreparedFrame) bool {
+            const shown = self.shown_frame orelse return false;
+            // What an external texture holds is not known here.
+            if (self.textures_changed or self.external_textures != null) return false;
+            return !self.text.atlasChanged() and shown == frame.fingerprint();
+        }
+
+        /// `frame` is in the window now.
+        pub fn noteShown(self: *Self, frame: renderer_mod.gpu_renderer.PreparedFrame) void {
+            self.shown_frame = frame.fingerprint();
+            self.textures_changed = false;
+            self.stats.frames_presented += 1;
+        }
+
+        /// The next frame is shown even when it is the same: the window lost
+        /// its picture or has another size.
+        pub fn forgetShown(self: *Self) void {
+            self.shown_frame = null;
+            self.needs_paint = true;
+        }
+
+        /// An app's function ran. Apps whose view says all they show are
+        /// asked for that next, and only what comes of it counts.
+        pub fn noteHandled(self: *Self) void {
+            if (!@hasDecl(App, "view_shows_all")) {
+                self.needs_paint = true;
+            } else if (self.treeChanged()) self.needs_paint = true;
+        }
+
+        fn treeChanged(self: *const Self) bool {
+            return self.host.tree.dirty_summary.count() > 0;
+        }
+
+        /// After a build: whether there is anything new to draw. Rows of
+        /// lists are built with the frame, and what a shader reads is not
+        /// compared, so a window with either gets one.
+        fn noteBuilt(self: *Self, canvases_changed: bool) void {
+            if (!@hasDecl(App, "view_shows_all") or canvases_changed or self.treeChanged() or
+                self.virtual_host.lists.items.len > 0 or self.virtual_host.grids.items.len > 0 or
+                self.material_bindings.count() > 0) self.needs_paint = true;
+        }
+
+        /// Whether the canvases of a build paint something else than before.
+        /// Those that do not get their new data at once: the old goes away.
+        fn canvasesChanged(self: *Self, staged: *const ui.descriptor.StagedTree) bool {
+            var changed = false;
+            for (staged.canvases.items) |now| {
+                const mount = self.staged_to_mount.get(now.node_index) orelse continue;
+                const before = self.canvases.get(mount);
+                if (before == null or !now.paintsAs(before.?)) {
+                    changed = true;
+                } else if (self.canvas_host.states.get(mount)) |state| state.hit_ctx = now.ctx;
+            }
+            return changed;
+        }
+
+        /// Create `tex`'s GPU objects on the current device. Its pixels follow
+        /// with the next frame.
         pub fn uploadOwnedTexture(self: *Self, tex: *OwnedTexture) !void {
             const width = tex.width;
             const height = tex.height;
             const format = tex.format;
-            const expected_len = tex.pixels.len;
-            const pixels_rgba = tex.pixels;
             const img = try self.dev.createImage(.{
                 .width = width,
                 .height = height,
@@ -853,19 +972,14 @@ pub fn UiRuntime(comptime App: type) type {
             });
             errdefer self.dev.destroy(img);
             const staging = try self.dev.createBuffer(.{
-                .size = expected_len,
+                .size = tex.pixels.len,
                 .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
                 .label = "zer0_user_rgba_staging",
             });
             errdefer self.dev.destroy(staging);
             const view = try self.dev.createView(.{ .texture = .{ .image = img } });
-            self.dev.writeBuffer(staging, 0, pixels_rgba[0..expected_len]);
-            self.dev.copyBufferToImage(.{
-                .src = staging,
-                .dst = img,
-                .region = .{ .width = width, .height = height },
-                .layout = .{ .bytes_per_row = width * 4 },
-            });
+            // `uploadTextures` fills it: a buffer is written once in a frame.
+            tex.stale_rows = .{ 0, height };
             tex.image = img;
             tex.staging = staging;
             tex.view = view;
@@ -1563,6 +1677,7 @@ pub fn UiRuntime(comptime App: type) type {
                 rs.build_runs += 1;
                 rs.commits += 1;
             }
+            const canvases_changed = self.canvasesChanged(&self.host.staged);
             try self.registerStagedScopesAndVirtualLists(&self.host.staged, null);
 
             try self.sanitizeAfterTopologyChange();
@@ -1571,7 +1686,7 @@ pub fn UiRuntime(comptime App: type) type {
             try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
             self.stats.commits += 1;
             self.needs_rebuild = false;
-            self.needs_paint = true;
+            self.noteBuilt(canvases_changed);
             self.last_rebuild_error = null;
             self.diagnostic_len = 0;
         }
@@ -2193,7 +2308,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.actions_dispatched += 1;
             try self.dispatchPayload(action, value);
             _ = try self.graph.flushBindings();
-            self.needs_paint = true;
+            self.noteHandled();
         }
 
         /// Text the keyboard or an input method made, all at once.
@@ -2303,7 +2418,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.actions_dispatched += 1;
             try self.deliverAction(act);
             if (self.scheduler.hasDirty()) self.needs_rebuild = false; // scopes handle themselves
-            self.needs_paint = true;
+            self.noteHandled();
             return true;
         }
 
@@ -3483,6 +3598,7 @@ pub fn UiRuntime(comptime App: type) type {
                 if (self.hasOpenOverlay()) self.needs_rebuild = true;
             }
             try self.pumpAt(now);
+            self.frame_due = self.wantsFrame();
             widgets_mod.restoreKept(self);
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);
@@ -3697,12 +3813,11 @@ pub fn UiRuntime(comptime App: type) type {
                 self.discardCandidate();
                 return error.ExtentMismatch;
             }
-            self.text.syncAtlasToGpu();
+            self.uploadTextures();
             const draws_before = self.renderer.stats.draws_emitted;
             self.renderer.executePass(prep, .{ .attachments = target.attachments() }, true);
             self.stats.draws_emitted += (self.renderer.stats.draws_emitted - draws_before);
-            self.stats.atlas_uploads = self.text.atlas_uploads;
-            self.stats.frames_presented += 1;
+            self.noteShown(prep);
             self.promoteCandidate();
         }
 
@@ -3748,7 +3863,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.actions_dispatched += 1;
             try self.deliverAction(act);
             if (self.scheduler.hasDirty()) self.needs_rebuild = false;
-            self.needs_paint = true;
+            self.noteHandled();
             return true;
         }
 

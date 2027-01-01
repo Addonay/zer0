@@ -522,13 +522,19 @@ pub fn UI(comptime Root: type) type {
         /// `.pointer`, `.keyboard`, `.typing`, `.onDrag` and `.motion` of a box. When
         /// `Data` has a `pub fn measure(Data, width: ?f32) zer0.Size`, the
         /// canvas is as big as that says.
+        ///
+        /// `.version` is a number that the app changes whenever the picture
+        /// would be another. While it stays the same, and so do the size and
+        /// the theme, `.paint` and `measure` are not called again.
         pub fn canvas(ui: *Self, options: anytype) Node {
             const Options = @TypeOf(options);
             const Data = @TypeOf(options.data);
             comptime only(Options, &.{
                 "key",     "style",    "alt",    "data",   "paint",
                 "pointer", "keyboard", "typing", "onDrag", "motion",
+                "version",
             });
+            const version: ?u64 = if (@hasField(Options, "version")) options.version else null;
             const Drawing = canvas_mod.Drawing(Data);
             const look: Style = if (@hasField(Options, "style")) options.style else .{};
             const kept = ui.core.keeper.keep(Drawing{
@@ -545,6 +551,7 @@ pub fn UI(comptime Root: type) type {
                 .ctx = kept,
                 .draw = Drawing.draw,
                 .measure = if (Drawing.measures) Drawing.measure else null,
+                .version = version,
                 .around = &kept.around,
                 .extras = ui.extrasOf(&.{
                     .motion = if (@hasField(Options, "motion")) options.motion else null,

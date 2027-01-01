@@ -106,6 +106,14 @@ pub const StagedCanvas = struct {
     /// Decides presses instead, with the same `ctx`.
     hit_fn: ?CanvasHitFn = null,
     measure_fn: ?CanvasMeasureFn = null,
+    /// With the same one as before it would paint the same.
+    version: ?u64 = null,
+
+    /// Whether it paints what `other` did, in the same place and size.
+    pub fn paintsAs(self: StagedCanvas, other: StagedCanvas) bool {
+        const version = self.version orelse return false;
+        return version == other.version and self.paint_fn == other.paint_fn;
+    }
 };
 
 /// An image node's source, recorded by `v.image(...)`. Paths and copied bytes

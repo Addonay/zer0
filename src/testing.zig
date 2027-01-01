@@ -170,8 +170,20 @@ pub fn Harness(comptime App: type) type {
             const sig: renderer_mod.gpu_renderer.TargetSignature = .{ .color_format = .rgba8, .depth_format = .depth, .sample_count = 1 };
             const w: u32 = @intFromFloat(@ceil(self.size.width));
             const h: u32 = @intFromFloat(@ceil(self.size.height));
-            _ = try self.rt.prepareFrame(self.now(), dt_s, 1.0, sig, w, h, scene.color_space.LinearPremul.black_opaque);
-            self.rt.promoteCandidate();
+            const rt = self.rt;
+            const black = scene.color_space.LinearPremul.black_opaque;
+            const frame_ = try rt.prepareFrame(self.now(), dt_s, 1.0, sig, w, h, black);
+            if (rt.isShown(frame_)) {
+                rt.stats.frames_skipped += 1;
+            } else {
+                // A window would not have drawn this.
+                const missed = !rt.frame_due and rt.shown_frame != null;
+                if (missed and @hasDecl(App, "view_shows_all")) return error.ChangeNotNoticed;
+                rt.uploadTextures();
+                self.dev.commit();
+                rt.noteShown(frame_);
+            }
+            rt.promoteCandidate();
         }
 
         /// Run due timers, rebuild what changed, lay out and paint, without

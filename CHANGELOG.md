@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.14.0
+
+Nothing is drawn when nothing changed, and apps hear of more.
+
+Making zer0 faster and smaller comes later, when the API is complete and has no known bugs. What is here
+only leaves out work that had no use. Render passes of an app's own are still to come too.
+
+### Added
+- `.version` of a canvas. As long as it is the same number, `.paint` is not called again.
+- `onUpdate`, called before each `view`, for what the view needs ready and may not change itself.
+- `Window.refresh`, for one window. `Application.refresh` is still for all of them.
+- `Application.watch` and `unwatch`, to hear when there is something to read from a pipe, a terminal, a
+  socket or another file descriptor.
+- `Window.updateTexture`, for a part of a picture from `setTexture`.
+- `Window.stats`: how often the window was built, laid out and drawn, and what went to the graphics card.
+- `readable` for the user of `z.testing`.
+
+### Changed
+- A handler, a timer or a finished task that changes nothing in the window draws nothing. Before, each
+  drew a whole frame, also each move of the pointer over something that hears of it.
+- A frame that would look just like the one in the window is not shown.
+- Pixels from `setTexture` go to the graphics card once per frame, however often they were set.
+
+### Fixed
+- Buttons faded in when they were first shown. Now they are there at once.
+- GNOME logged "Buggy client" for a window with a blurred background, an icon or a smallest size. 0.13.3
+  said so of another cause, which was not it.
+
 ## 0.13.3
 
 ### Fixed

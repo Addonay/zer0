@@ -91,7 +91,7 @@ pub fn runWindowWith(
 
 pub fn printTrace(runtime: anytype) void {
     std.debug.print(
-        "TRACE builders={d} commits={d} layouts={d} reshapes={d} draws={d} uploads={d} frames={d} actions={d} idle_waits={d} drags={d} cancels={d} scrolls={d} scopes={d} vrows={d} reveals={d} sel={d} snaps={d}\n",
+        "TRACE builders={d} commits={d} layouts={d} reshapes={d} draws={d} uploads={d} frames={d} actions={d} idle_waits={d} drags={d} cancels={d} scrolls={d} scopes={d} vrows={d} reveals={d} sel={d} snaps={d} skipped={d}\n",
         .{
             runtime.stats.builder_runs,
             runtime.stats.commits,
@@ -110,6 +110,7 @@ pub fn printTrace(runtime: anytype) void {
             runtime.stats.virtual_reveals,
             runtime.stats.selection_toggles,
             runtime.stats.snaps_reused,
+            runtime.stats.frames_skipped,
         },
     );
 }

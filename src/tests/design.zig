@@ -971,3 +971,329 @@ test "design: work in the background may return nothing" {
     }
     try t.expectEqual(2, whole.count);
 }
+
+/// Draws by hand, and counts what is asked of it.
+const Steady = struct {
+    const UI = z.UI(Steady);
+    pub const Key = enum { pad, nothing, draw };
+
+    updates: u32 = 0,
+    views: u32 = 0,
+    read: u32 = 0,
+    moved: u32 = 0,
+    version: ?u64 = null,
+    dot: f32 = 10,
+    seen: *Seen,
+
+    const Seen = struct { views: u32 = 0, paints: u32 = 0 };
+    const Dot = struct { x: f32, seen: *Seen };
+
+    pub fn onUpdate(self: *Steady) void {
+        self.updates += 1;
+    }
+
+    pub fn view(self: *const Steady, ui: *UI) UI.Node {
+        self.seen.views += 1;
+        return ui.col(.{ .children = &.{
+            ui.canvas(.{
+                .key = .pad,
+                .alt = "A dot",
+                .style = z.style.wPx(100).hPx(50),
+                .version = self.version,
+                .data = Dot{ .x = self.dot, .seen = self.seen },
+                .paint = paint,
+                .pointer = UI.Pointer{ .onMove = move },
+            }),
+            ui.button(.{ .key = .nothing, .label = "Nothing", .onClick = nothing }),
+            ui.button(.{ .key = .draw, .label = "Draw", .onClick = draw }),
+        } });
+    }
+
+    fn paint(canvas: *z.Canvas, dot: Dot) void {
+        dot.seen.paints += 1;
+        canvas.circle(.{
+            .center = .init(dot.x, 20),
+            .radius = 5,
+            .fill = .solid(canvas.themed(.primary)),
+        });
+    }
+
+    fn move(self: *Steady, _: z.PointerInfo) void {
+        self.moved += 1;
+    }
+    fn nothing(_: *Steady) void {}
+    fn draw(self: *Steady) void {
+        self.dot += 10;
+        if (self.version) |*version| version.* += 1;
+    }
+    fn more(self: *Steady) void {
+        self.read += 1;
+    }
+};
+
+test "design: what changes nothing draws nothing" {
+    var app = headless(.{});
+    defer app.deinit();
+    var seen: Steady.Seen = .{};
+    var steady: Steady = .{ .seen = &seen };
+    const window = try app.open(&steady, .{});
+    const user = z.testing.user(Steady, window);
+
+    // A button is there at once: only a change of it is a transition.
+    try user.wait(1);
+    const opened = window.stats().frames;
+    for (0..20) |_| try user.wait(16);
+    try t.expectEqual(opened, window.stats().frames);
+
+    // Timers start, go off and stop, and the view runs each time.
+    try user.hover(.pad);
+    const before = window.stats();
+    try t.expect(before.frames > 0);
+    app.after(&steady, .soon, 50, Steady.nothing);
+    app.every(&steady, .often, 20, Steady.nothing);
+    try user.wait(100);
+    app.cancel(&steady, .often);
+    try user.wait(20);
+    const moved = steady.moved;
+    try user.harness().moveTo(.init(30, 30));
+    try user.harness().moveTo(.init(40, 30));
+    try t.expectEqual(moved + 2, steady.moved);
+    app.refresh();
+    try user.wait(1);
+    const after = window.stats();
+    try t.expect(after.views > before.views + 5);
+    try t.expectEqual(before.frames, after.frames);
+
+    // Without a version the canvas is asked, and what it draws is shown.
+    steady.dot = 60;
+    window.refresh();
+    try user.wait(1);
+    try t.expectEqual(after.frames + 1, window.stats().frames);
+}
+
+test "design: a canvas with a version paints when that is another" {
+    var app = headless(.{ .theme = &z.light });
+    defer app.deinit();
+    var seen: Steady.Seen = .{};
+    var steady: Steady = .{ .seen = &seen, .version = 1 };
+    const window = try app.open(&steady, .{});
+    const user = z.testing.user(Steady, window);
+    const first = seen.paints;
+    try user.hover(.pad);
+    app.refresh();
+    try user.wait(50);
+    try t.expectEqual(first, seen.paints);
+
+    try user.click(.draw);
+    try t.expectEqual(first + 1, seen.paints);
+    try t.expectEqual(seen.paints, window.stats().canvas_paints);
+
+    // Its colours are those of the theme.
+    const frames = window.stats().frames;
+    app.setTheme(&z.dark);
+    try user.wait(1);
+    try t.expect(seen.paints > first + 1);
+    try t.expect(window.stats().frames > frames);
+
+    // What it keeps goes with it: many builds sweep the data of old ones.
+    for (0..300) |_| {
+        app.refresh();
+        try user.wait(1);
+    }
+    const settled = seen.paints;
+    try user.click(.draw);
+    try t.expectEqual(settled + 1, seen.paints);
+}
+
+test "design: one window is shown anew, and the app gets ready before" {
+    var app = headless(.{});
+    defer app.deinit();
+    var seen: [2]Steady.Seen = .{ .{}, .{} };
+    var one: Steady = .{ .seen = &seen[0] };
+    var two: Steady = .{ .seen = &seen[1] };
+    const first = try app.open(&one, .{});
+    const user_one = z.testing.user(Steady, first);
+    const user_two = z.testing.user(Steady, try app.open(&two, .{}));
+    try user_one.wait(1);
+    try user_two.wait(1);
+
+    const views = .{ seen[0].views, seen[1].views };
+    first.refresh();
+    try user_one.wait(1);
+    try user_two.wait(1);
+    try t.expectEqual(views[0] + 1, seen[0].views);
+    try t.expectEqual(views[1], seen[1].views);
+    app.refresh();
+    try user_one.wait(1);
+    try user_two.wait(1);
+    try t.expectEqual(views[1] + 1, seen[1].views);
+    try t.expectEqual(one.updates, seen[0].views);
+    try t.expectEqual(two.updates, seen[1].views);
+}
+
+test "design: part of a picture is changed" {
+    var app = headless(.{});
+    defer app.deinit();
+    var seen: Steady.Seen = .{};
+    var steady: Steady = .{ .seen = &seen };
+    const window = try app.open(&steady, .{});
+    const user = z.testing.user(Steady, window);
+    const clear: [4 * 3 * 4]u8 = @splat(0);
+    const white: [2 * 1 * 4]u8 = @splat(255);
+
+    // Both in one frame, and then another.
+    try window.setTexture(7, 4, 3, &clear);
+    try window.updateTexture(7, .{ .x = 1, .y = 2, .width = 2, .height = 1, .pixels = &white });
+    try user.wait(1);
+    const sent = window.stats();
+    try t.expectEqual(clear.len, sent.texture_bytes);
+    const pixels = user.harness().rt.owned_textures.get(7).?.pixels;
+    try t.expectEqualSlices(u8, &white, pixels[(2 * 4 + 1) * 4 ..][0..white.len]);
+    try t.expectEqual(0, pixels[(2 * 4) * 4]);
+    try t.expectEqual(0, pixels[(2 * 4 + 3) * 4]);
+
+    try window.updateTexture(7, .{ .x = 0, .y = 0, .width = 2, .height = 1, .pixels = &white });
+    try user.wait(1);
+    const again = window.stats();
+    // Whole rows go, and it is shown although nothing else is new.
+    try t.expectEqual(sent.texture_bytes + 4 * 4, again.texture_bytes);
+    try t.expectEqual(sent.frames + 1, again.frames);
+
+    const wrong: z.TexturePart = .{ .x = 0, .y = 0, .width = 2, .height = 2, .pixels = &white };
+    try t.expectError(error.InvalidExtent, window.updateTexture(7, wrong));
+    // Outside of the picture, or of none: only logged.
+    const outside: z.TexturePart = .{ .x = 3, .y = 0, .width = 2, .height = 1, .pixels = &white };
+    try window.updateTexture(7, outside);
+    try window.updateTexture(8, outside);
+    try user.wait(1);
+}
+
+test "design: an app hears that there is something to read" {
+    var app = headless(.{});
+    defer app.deinit();
+    var seen: [2]Steady.Seen = .{ .{}, .{} };
+    var one: Steady = .{ .seen = &seen[0] };
+    var two: Steady = .{ .seen = &seen[1] };
+    const user = z.testing.user(Steady, try app.open(&one, .{}));
+    const other = z.testing.user(Steady, try app.open(&two, .{}));
+    try app.watch(&one, .pipe, 40, Steady.more);
+    try app.watch(&one, .again, 40, Steady.more);
+    try app.watch(&one, .again, 41, Steady.more);
+    try app.watch(&two, .pipe, 40, Steady.more);
+
+    try user.readable(40);
+    try other.readable(40);
+    try t.expectEqual(1, one.read);
+    try t.expectEqual(1, two.read);
+    app.unwatch(&one, .pipe);
+    try user.readable(40);
+    try t.expectEqual(1, one.read);
+    try user.readable(41);
+    try t.expectEqual(2, one.read);
+
+    user.window.close();
+    try t.expectEqual(1, app.watches.items.len);
+    try other.readable(40);
+    try t.expectEqual(2, two.read);
+}
+
+/// A part that knows nothing of the app it is in: it gets what it shows, and
+/// says what happened through a function of its owner.
+const Stars = struct {
+    const UI = z.UI(Stars);
+    pub const Key = union(enum) { star: u8 };
+
+    given: u8 = 0,
+    owner: *anyopaque,
+    onRate: *const fn (*anyopaque, u8) void,
+
+    pub fn view(self: *const Stars, ui: *UI) UI.Node {
+        var row = ui.beginRow(.{});
+        for (1..6) |n| {
+            const star: u8 = @intCast(n);
+            row.append(ui.button(.{
+                .key = .{ .star = star },
+                .label = if (star <= self.given) "Full" else "Empty",
+                .onClick = ui.bind(rate, star),
+            }));
+        }
+        return row.end();
+    }
+
+    fn rate(self: *Stars, star: u8) void {
+        self.given = star;
+        self.onRate(self.owner, star);
+    }
+};
+
+fn Rated(comptime name: []const u8) type {
+    return struct {
+        const Self = @This();
+        const UI = z.UI(Self);
+        pub const title = name;
+        pub const Key = enum { total, drop };
+        const Wide = struct { a: u64, b: u64, c: *const u8, d: u64 };
+
+        stars: ?Stars = null,
+        total: u32 = 0,
+        mark: u8 = 7,
+
+        pub fn view(self: *const Self, ui: *UI) UI.Node {
+            return ui.col(.{
+                .children = &.{
+                    ui.number(.{ .key = .total, .value = self.total }),
+                    if (self.stars) |*stars| ui.component(stars) else .empty,
+                    ui.button(.{
+                        .key = .drop,
+                        .label = "Drop",
+                        // All of the 32 bytes there are for bound values.
+                        .onClick = ui.bind(drop, Wide{ .a = 1, .b = 2, .c = &self.mark, .d = 3 }),
+                    }),
+                },
+            });
+        }
+
+        fn rated(raw: *anyopaque, star: u8) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.total += star;
+        }
+
+        fn drop(self: *Self, wide: Wide) void {
+            std.debug.assert(wide.a == 1 and wide.b == 2 and wide.c.* == 7 and wide.d == 3);
+            self.stars = null;
+        }
+    };
+}
+
+test "design: a component of its own works in any app, and goes with its handlers" {
+    inline for (.{ Rated("one"), Rated("two") }) |App| {
+        var app = headless(.{});
+        defer app.deinit();
+        var rated: App = .{};
+        rated.stars = .{ .owner = &rated, .onRate = App.rated };
+        const window = try app.open(&rated, .{});
+        const user = z.testing.user(App, window);
+        const inside = z.testing.user(Stars, window);
+
+        // What is bound is made anew with every build.
+        for (0..40) |_| {
+            try inside.click(.{ .star = 2 });
+            try inside.click(.{ .star = 5 });
+        }
+        try t.expectEqual(40 * 7, rated.total);
+        try t.expectEqual(5, rated.stars.?.given);
+
+        // It goes while a press on it is under way.
+        const star = try inside.rectOf(.{ .star = 3 });
+        try user.harness().moveTo(.init(star.origin.x + 2, star.origin.y + 2));
+        try user.harness().press(0, .{});
+        rated.stars = null;
+        app.refresh();
+        try user.wait(1);
+        try user.harness().release(0, .{});
+        try user.wait(1);
+        try t.expectEqual(40 * 7, rated.total);
+        try user.click(.drop);
+        try t.expect(!try inside.isShown(.{ .star = 3 }));
+    }
+}

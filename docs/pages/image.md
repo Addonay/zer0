@@ -27,6 +27,22 @@ PNG, JPEG, WebP, GIF, BMP, QOI and SVG are decoded on another thread. An SVG is 
 
 `part` shows a part of a picture, in shares of it, which is how a sheet of small pictures is used.
 
+## Pixels of your own
+
+`window.setTexture(id, width, height, pixels)` takes four bytes for each pixel: red, green, blue and alpha. The id is a number of your choice. When only some of it is new, give only that:
+
+```zig
+try window.updateTexture(frame_id, .{
+    .x = 0,
+    .y = line * line_height,
+    .width = width,
+    .height = line_height,
+    .pixels = new_line,
+});
+```
+
+{{options TexturePart}}
+
 ## Options
 
 {{options PictureOptions}}
