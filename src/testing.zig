@@ -389,7 +389,7 @@ pub fn Harness(comptime App: type) type {
         /// content up, as scrolling down a page does.
         pub fn scroll(self: *Self, target: anytype, dy: f32) !void {
             try self.hover(target);
-            try self.rt.handlePointer(.{ .kind = .wheel, .position = self.pointer, .wheel_dy = dy, .timestamp_ns = self.now_ns });
+            try self.rt.handlePointer(.{ .kind = .wheel, .position = self.pointer, .wheel_dy = dy, .wheel_steps_y = dy, .timestamp_ns = self.now_ns });
             try self.frame();
         }
 
@@ -406,8 +406,8 @@ pub fn Harness(comptime App: type) type {
 
         /// Type text into whatever has focus, as an input method would.
         pub fn typeText(self: *Self, text: []const u8) !void {
-            var it = (try std.unicode.Utf8View.init(text)).iterator();
-            while (it.nextCodepoint()) |cp| try self.rt.handleChar(cp);
+            if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+            try self.rt.handleText(text);
             try self.frame();
         }
 

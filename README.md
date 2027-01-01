@@ -33,7 +33,7 @@ zer0 is not at 1.0 yet, and the API may still change.
 ## Add zer0 to a project
 
 ```sh
-zig fetch --save git+https://github.com/Addonay/zer0.git#v0.12.0
+zig fetch --save git+https://github.com/Addonay/zer0.git#v0.13.0
 ```
 
 Then import the `zer0` module in `build.zig`:

@@ -82,7 +82,7 @@ pub const Kind = union(enum) {
         ctx: *anyopaque,
         draw: canvas.CanvasPaintFn,
         measure: ?canvas.CanvasMeasureFn,
-        theme: **const Theme,
+        around: *@import("canvas.zig").Around,
         extras: ?*const behaviour.Extras,
     },
     controls: struct { compact: bool },

@@ -52,6 +52,9 @@ A box hears both when it is given functions for them. The [canvas](drawing#heari
 {{options Pointer}}
 {{options Keyboard}}
 {{options PointerInfo}}
+{{options WheelInfo}}
+
+Something that draws its own text, such as an editor, takes what is typed with [`.typing`](drawing#taking-text).
 
 ## Shortcuts
 

@@ -567,31 +567,37 @@ const Places = struct {
     const UI = z.UI(Places);
 
     pub fn view(_: *const Places, ui: *UI) UI.Node {
-        return ui.col(.{ .style = s.fill().p(5), .children = &.{
-            ui.row(.{ .key = .outer, .style = s.grow().gap(2), .children = &.{
-                ui.list(.{
-                    .key = .list,
-                    .count = 500,
-                    .row_height = 30,
-                    .row = row,
-                    .style = s.grow(),
-                }),
-                ui.col(.{ .key = .side, .style = s.w(40) }),
-            } }),
-            ui.col(.{ .style = s.items(.start), .children = &.{
-                // Its parent is as high as what is in it, so this keeps its own.
-                ui.col(.{ .key = .note, .style = s.grow(), .children = &.{
-                    ui.text(.{ .value = "Kept" }),
+        return ui.col(.{
+            .style = s.fill().p(5),
+            .children = &.{
+                ui.row(.{ .key = .outer, .style = s.grow().gap(2), .children = &.{
+                    ui.list(.{
+                        .key = .list,
+                        .count = 500,
+                        .row_height = 30,
+                        .row = row,
+                        .style = s.grow(),
+                    }),
+                    ui.col(.{ .key = .side, .style = s.w(40) }),
                 } }),
-                ui.table(.{
-                    .key = .table,
-                    .columns = &.{.{ .title = "Name" }},
-                    .count = 9,
-                    .cell = cell,
-                    .style = s.wPx(200).hPx(90),
+                ui.col(.{
+                    .style = s.items(.start),
+                    .children = &.{
+                        // Its parent is as high as what is in it, so this keeps its own.
+                        ui.col(.{ .key = .note, .style = s.grow(), .children = &.{
+                            ui.text(.{ .value = "Kept" }),
+                        } }),
+                        ui.table(.{
+                            .key = .table,
+                            .columns = &.{.{ .title = "Name" }},
+                            .count = 9,
+                            .cell = cell,
+                            .style = s.wPx(200).hPx(90),
+                        }),
+                    },
                 }),
-            } }),
-        } });
+            },
+        });
     }
 
     fn row(_: *const Places, ui: *UI, index: usize) UI.Node {
@@ -678,4 +684,167 @@ test "what is in a stack is on top of each other" {
     try t.expectEqual(pile, try user.rectOf(.under));
     try t.expectEqual(pile, try user.rectOf(.over));
     try t.expectEqual(pile.right(), (try user.rectOf(.corner)).right());
+}
+
+/// A line of text that is drawn by hand, as in an editor.
+const Drawn = struct {
+    const UI = z.UI(Drawn);
+    pub const Key = enum { page, paper, other };
+
+    text: [64]u8 = undefined,
+    len: usize = 0,
+    making: [16]u8 = undefined,
+    made: usize = 0,
+    scrolled: f32 = 0,
+    notches: f32 = 0,
+    pressed: u32 = 0,
+    keys: u32 = 0,
+    outer: f32 = 0,
+    painted: bool = false,
+
+    pub fn view(self: *Drawn, ui: *UI) UI.Node {
+        return ui.col(.{
+            .key = .page,
+            .pointer = .{ .onWheel = outerWheel },
+            .style = s.p(5).gap(2),
+            .children = &.{
+                ui.canvas(.{
+                    .key = .paper,
+                    .alt = "Paper",
+                    .data = self,
+                    .paint = paint,
+                    .style = s.size(50),
+                    .pointer = UI.Pointer{ .onDown = press, .onWheel = wheel },
+                    .keyboard = UI.Keyboard{ .onDown = key, .instead = true },
+                    .typing = UI.Typing{
+                        .onText = typed,
+                        .onCompose = compose,
+                        .onDelete = delete,
+                        .caret = .init(@floatFromInt(self.len * 8), 4, 2, 18),
+                        .purpose = .terminal,
+                        .around = .{ .text = self.text[0..self.len], .caret = @intCast(self.len) },
+                    },
+                }),
+                ui.button(.{ .key = .other, .label = "Other" }),
+            },
+        });
+    }
+
+    fn paint(canvas: *z.Canvas, self: *Drawn) void {
+        const box: z.Rect = .init(0, 0, 40, 20);
+        canvas.shadow(.{ .bounds = box, .color = .hex(0x000000), .blur = 8, .radius = 4 });
+        canvas.rect(.{ .bounds = box, .fill = .solid(.hex(0xffffff)), .corners = .{ 4, 0, 4, 0 } });
+        var outline = canvas.path();
+        outline.rect(box, 4);
+        outline.stroke(.{ .color = .hex(0x000000) });
+        canvas.text(.{
+            .at = .init(0, 0),
+            .value = self.text[0..self.len],
+            .color = .hex(0x000000),
+            .font = .mono,
+            .italic = true,
+        });
+        canvas.image(.{
+            .src = .{ .texture = 1 },
+            .bounds = box,
+            .part = .{ 0, 0, 0.5, 0.5 },
+            .opacity = 0.5,
+            .radius = 3,
+        });
+        self.painted = true;
+    }
+
+    fn press(self: *Drawn, _: z.PointerInfo) void {
+        self.pressed += 1;
+    }
+    fn wheel(self: *Drawn, info: z.WheelInfo) void {
+        self.scrolled += info.dy;
+        self.notches += info.notches_y;
+    }
+    fn outerWheel(self: *Drawn, info: z.WheelInfo) void {
+        self.outer += info.dy;
+    }
+    fn key(self: *Drawn, _: z.KeyInfo) void {
+        self.keys += 1;
+    }
+    fn typed(self: *Drawn, text: []const u8) void {
+        @memcpy(self.text[self.len..][0..text.len], text);
+        self.len += text.len;
+    }
+    fn compose(self: *Drawn, composition: z.Composition) void {
+        @memcpy(self.making[0..composition.text.len], composition.text);
+        self.made = composition.text.len;
+    }
+    fn delete(self: *Drawn, what: z.TextDelete) void {
+        self.len -= what.before;
+    }
+};
+
+test "design: a canvas takes the wheel, typed text and input methods" {
+    var app = headless(.{});
+    defer app.deinit();
+    var drawn: Drawn = .{};
+    const window = try app.open(&drawn, .{});
+    const user = z.testing.user(Drawn, window);
+    const runtime = user.harness().rt;
+
+    // Nothing has the focus yet, so typing goes nowhere.
+    try user.write("lost");
+    try t.expectEqual(0, drawn.len);
+
+    // `instead` of the keyboard leaves the pointer alone: a press focuses.
+    try user.click(.paper);
+    try t.expectEqual(1, drawn.pressed);
+    try t.expect(try user.isFocused(.paper));
+    try t.expect(drawn.painted);
+
+    try user.write("né 語");
+    try t.expectEqualStrings("né 語", drawn.text[0..drawn.len]);
+    try user.press(.tab, .{});
+    try t.expectEqual(1, drawn.keys);
+    try t.expect(try user.isFocused(.paper));
+
+    // What the input method is told, in the window's pixels.
+    try t.expect(runtime.takesText());
+    const state = runtime.focusedInputImeOptions().?;
+    try t.expectEqual(.terminal, state.purpose);
+    try t.expectEqualStrings("né 語", state.surrounding);
+    try t.expectEqual(7, state.cursor);
+    const paper = try user.rectOf(.paper);
+    try t.expectEqual(paper.origin.x + 7 * 8, state.caret.x);
+    try t.expectEqual(paper.origin.y + 4, state.caret.y);
+
+    try user.compose("に");
+    try t.expectEqualStrings("に", drawn.making[0..drawn.made]);
+    try t.expect(runtime.isComposing());
+    try runtime.handleDeleteSurrounding(.{ .before = 3, .after = 0 });
+    try t.expectEqualStrings("né ", drawn.text[0..drawn.len]);
+    // Going elsewhere drops what was being made.
+    try user.click(.other);
+    try t.expectEqual(0, drawn.made);
+    try t.expect(!runtime.takesText());
+
+    try user.scroll(.paper, 2);
+    try t.expectEqual(80, drawn.scrolled);
+    try t.expectEqual(2, drawn.notches);
+    try t.expectEqual(0, drawn.outer);
+    try user.scroll(.other, 1);
+    try t.expectEqual(40, drawn.outer);
+}
+
+test "design: words are measured as they are drawn" {
+    var app = headless(.{});
+    defer app.deinit();
+    var drawn: Drawn = .{};
+    const window = try app.open(&drawn, .{});
+    try t.expectEqual(0, window.measureText(.{ .value = "" }).width);
+    const one = window.measureText(.{ .value = "wide" });
+    // Without a font on this machine nothing has a size.
+    if (one.width == 0) return error.SkipZigTest;
+    const two = window.measureText(.{ .value = "widewide" });
+    try t.expectApproxEqAbs(one.width * 2, two.width, 1);
+    const large = window.measureText(.{ .value = "wide", .size = 28 });
+    try t.expectApproxEqAbs(one.width * 2, large.width, 1);
+    const wrapped = window.measureText(.{ .value = "wide wide", .max_width = one.width + 4 });
+    try t.expectApproxEqAbs(one.height * 2, wrapped.height, 1);
 }

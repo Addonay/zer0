@@ -56,6 +56,9 @@ pub const PointerEvent = struct {
     /// What made a wheel event. Touchpads end a scroll with `wheel_stop`.
     wheel_source: WheelSource = .wheel,
     wheel_stop: bool = false,
+    /// Notches as the device counts them, 0 when it has none.
+    wheel_steps_x: f32 = 0,
+    wheel_steps_y: f32 = 0,
 };
 
 pub const WheelSource = enum(u8) { wheel, finger, continuous };

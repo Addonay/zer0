@@ -69,6 +69,7 @@ pub const all = .{
     .{ .name = "toggle_button", .file = @import("toggle_button.zig") },
     .{ .name = "tooltip", .file = @import("tooltip.zig") },
     .{ .name = "tree", .file = @import("tree.zig") },
+    .{ .name = "typing", .file = @import("typing.zig") },
     .{ .name = "undo", .file = @import("undo.zig") },
     .{ .name = "virtual_list", .file = @import("virtual_list.zig") },
     .{ .name = "zero", .file = @import("zero.zig") },

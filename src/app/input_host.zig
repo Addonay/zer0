@@ -668,6 +668,47 @@ pub const InputHost = struct {
         };
     }
 
+    fn wheelInfo(self: *const InputHost, rt: anytype, mount: MountId, ev: ui.input_router.PointerEvent) node_input.WheelInfo {
+        const at = self.pointerInfo(rt, mount, ev);
+        return .{
+            .x = at.x,
+            .y = at.y,
+            .dx = ev.wheel_dx * notch_px,
+            .dy = ev.wheel_dy * notch_px,
+            .notches_x = ev.wheel_steps_x,
+            .notches_y = ev.wheel_steps_y,
+            .mods = at.mods,
+            .source = switch (ev.wheel_source) {
+                .wheel => .wheel,
+                .finger => .touchpad,
+                .continuous => .other,
+            },
+            .done = ev.wheel_stop,
+            .inverted = ev.scroll_inverted,
+        };
+    }
+
+    /// Give the wheel to the node under the pointer that handles it, or the
+    /// closest around it. A scroll area in between is closer and keeps it.
+    /// True when nothing else should scroll.
+    fn nodeWheel(self: *InputHost, rt: anytype, hit: MountId, ev: ui.input_router.PointerEvent) !bool {
+        const tree = &rt.host.tree;
+        var cur: ?MountId = if (hit.isValid()) hit else null;
+        var guard: usize = 0;
+        while (cur) |m| : (guard += 1) {
+            if (guard > 256 or !tree.isAlive(m)) break;
+            if (hasAction(rt, m, .wheel)) {
+                const flags = flagsOf(tree, m);
+                try self.send(rt, m, .wheel, self.wheelInfo(rt, m, ev));
+                if (flags & (ui.props.input_stop_pointer | ui.props.input_prevent_pointer) != 0) return true;
+            } else if (ScrollController.nearestScrollAncestor(tree, m)) |area| {
+                if (area.eql(m)) return false;
+            }
+            cur = parentOf(tree, m);
+        }
+        return false;
+    }
+
     const Bubbled = struct { first: MountId = MountId.invalid(), prevent: bool = false };
 
     /// Send `event` to `start` and the nodes around it that handle it, until
@@ -765,7 +806,7 @@ pub const InputHost = struct {
                 self.buttons_held = 0;
                 return false;
             },
-            .wheel => return false,
+            .wheel => return self.nodeWheel(rt, hit, ev),
         }
     }
 

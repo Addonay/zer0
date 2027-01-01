@@ -13,8 +13,12 @@ const core = @import("../core/root.zig");
 const paint = @import("../ui/custom_paint.zig");
 const Theme = @import("theme.zig").Theme;
 const ThemeColor = @import("color.zig").ThemeColor;
-const Source = @import("source.zig").Source;
+const lower = @import("lower.zig");
+const source = @import("source.zig");
 const style = @import("style.zig");
+
+const Source = source.Source;
+const Font = source.Font;
 
 pub const Color = core.color.Rgba;
 pub const Point = core.geometry.Point;
@@ -72,11 +76,47 @@ pub const StrokeOptions = struct {
     dash: []const f32 = &.{},
 };
 
+/// Words, for finding out how much room they take. Use the same size, weight
+/// and font as for drawing them.
+pub const MeasureOptions = struct {
+    /// The words.
+    value: []const u8,
+    /// How large the letters are.
+    size: f32 = 14,
+    /// How thick they are.
+    weight: style.Weight = .regular,
+    /// The window's own when it is left out.
+    font: ?Font = null,
+    /// Slanted letters.
+    italic: bool = false,
+    /// Go on in a new line before this width.
+    max_width: ?f32 = null,
+
+    /// As the engine takes it.
+    pub fn lettering(self: *const MeasureOptions, around: Around) paint.TextOptions {
+        return .{
+            .size = self.size,
+            .weight = @backingInt(self.weight),
+            .italic = self.italic,
+            .family = lower.familyIn(around.theme, around.services, self.font),
+            .max_width = self.max_width,
+        };
+    }
+};
+
+/// What a canvas knows of where it is.
+pub const Around = struct {
+    theme: *const Theme,
+    services: ?lower.Services = null,
+};
+
 /// What a paint function draws into. Drawing never fails: when memory runs out
 /// the picture is left unfinished and the frame reports it.
 pub const Canvas = struct {
     list: *paint.PaintList,
     theme: *const Theme,
+    /// Where the fonts an app brought are loaded.
+    services: ?lower.Services = null,
     /// The room there is, in the units drawn in.
     size: Size,
     failed: ?anyerror = null,
@@ -120,6 +160,10 @@ pub const Canvas = struct {
         self.open(moved, options.clip, options.radius);
     }
 
+    fn surroundings(self: *const Canvas) Around {
+        return .{ .theme = self.theme, .services = self.services };
+    }
+
     /// Back to how it was before the last `push`.
     pub fn pop(self: *Canvas) void {
         if (self.depth == 0) return;
@@ -145,13 +189,31 @@ pub const Canvas = struct {
         bounds: Rect,
         fill: Fill,
         radius: f32 = 0,
+        /// Each corner its own, clockwise from the top left.
+        corners: ?[4]f32 = null,
     }) void {
+        const radii = radiiOf(options.radius, options.corners);
         if (options.fill == .color) {
-            return self.note(self.list.fillRect(options.bounds, options.fill.color, options.radius));
+            return self.note(self.list.fillRounded(options.bounds, options.fill.color, radii));
         }
         var shape = self.path();
-        shape.note(shape.builder.roundedRect(options.bounds, options.radius));
+        shape.note(shape.builder.roundedCorners(options.bounds, radii));
         shape.fill(options.fill);
+    }
+
+    /// The soft shadow of a rectangle. Draw it before the rectangle itself,
+    /// moved down a little.
+    pub fn shadow(self: *Canvas, options: struct {
+        bounds: Rect,
+        color: Color,
+        /// How far the edge fades out.
+        blur: f32,
+        radius: f32 = 0,
+        /// Each corner its own, clockwise from the top left.
+        corners: ?[4]f32 = null,
+    }) void {
+        const radii = radiiOf(options.radius, options.corners);
+        self.note(self.list.shadow(options.bounds, options.color, radii, options.blur));
     }
 
     /// A filled circle.
@@ -206,17 +268,47 @@ pub const Canvas = struct {
         color: Color,
         size: f32 = 14,
         weight: style.Weight = .regular,
+        /// The window's own when it is left out.
+        font: ?Font = null,
+        italic: bool = false,
+        /// Go on in a new line before this width.
+        max_width: ?f32 = null,
     }) void {
-        self.note(self.list.text(options.at, options.value, .{
-            .color = options.color,
+        const words: MeasureOptions = .{
+            .value = options.value,
             .size = options.size,
-            .weight = @backingInt(options.weight),
-        }));
+            .weight = options.weight,
+            .font = options.font,
+            .italic = options.italic,
+            .max_width = options.max_width,
+        };
+        var how = words.lettering(self.surroundings());
+        how.color = options.color;
+        self.note(self.list.text(options.at, options.value, how));
+    }
+
+    /// How much room words take. `Window.measureText` says the same outside
+    /// of a paint function.
+    pub fn measure(self: *const Canvas, options: MeasureOptions) Size {
+        return self.list.measure(options.value, options.lettering(self.surroundings()));
     }
 
     /// A picture, stretched over `bounds`.
-    pub fn image(self: *Canvas, options: struct { src: Source, bounds: Rect }) void {
-        self.note(self.list.image(options.src.toImage(), options.bounds, .{}));
+    pub fn image(self: *Canvas, options: struct {
+        src: Source,
+        bounds: Rect,
+        /// Only this part of it: `x`, `y`, width and height as shares of the
+        /// whole.
+        part: [4]f32 = .{ 0, 0, 1, 1 },
+        opacity: f32 = 1,
+        radius: f32 = 0,
+    }) void {
+        const part = options.part;
+        self.note(self.list.image(options.src.toImage(), options.bounds, .{
+            .uv = .init(part[0], part[1], part[2], part[3]),
+            .opacity = options.opacity,
+            .corner_radius = options.radius,
+        }));
     }
 
     /// Start a shape of your own, and end it with `fill` or `stroke`.
@@ -259,6 +351,11 @@ pub const Path = struct {
     /// Part of a circle, from one angle to another, in radians.
     pub fn arc(self: *Path, center: Point, radius: f32, from: f32, to: f32) void {
         self.note(self.builder.arc(center.x, center.y, radius, from, to, to < from));
+    }
+
+    /// A rectangle, with round corners if you like.
+    pub fn rect(self: *Path, box: Rect, radius: f32) void {
+        self.note(self.builder.roundedRect(box, radius));
     }
 
     /// Back to where it started.
@@ -327,6 +424,11 @@ pub const Path = struct {
     }
 };
 
+fn radiiOf(radius: f32, corners: ?[4]f32) core.geometry.CornerRadii {
+    const each = corners orelse return .uniform(radius);
+    return .{ .tl = each[0], .tr = each[1], .br = each[2], .bl = each[3] };
+}
+
 fn copyStops(out: *[8]paint.Stop, stops: []const Stop) []const paint.Stop {
     const n = @min(out.len, stops.len);
     for (out[0..n], stops[0..n]) |*to, from| to.* = .{ .position = from[0], .color = from[1] };
@@ -358,7 +460,7 @@ pub fn Drawing(comptime Data: type) type {
     return struct {
         data: Data,
         paint: *const fn (*Canvas, Data) void,
-        theme: *const Theme,
+        around: Around,
 
         /// The data knows how big a picture of it is.
         pub const measures = switch (@typeInfo(Data)) {
@@ -375,7 +477,8 @@ pub fn Drawing(comptime Data: type) type {
             const self: *const @This() = @ptrCast(@alignCast(ctx.?));
             var canvas: Canvas = .{
                 .list = list,
-                .theme = self.theme,
+                .theme = self.around.theme,
+                .services = self.around.services,
                 .size = list.clip_bounds.size,
             };
             self.paint(&canvas, self.data);

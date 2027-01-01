@@ -10,6 +10,7 @@ const types = @import("../types.zig");
 const Payload = @import("../payload.zig").Payload;
 const sys = @import("sys.zig");
 const keymap = @import("keymap.zig");
+const RoundRows = @import("../round_region.zig").Rows;
 const abi = @import("x11_abi.zig");
 const clip = @import("x11_clip.zig");
 const drag = @import("x11_drag.zig");
@@ -50,6 +51,7 @@ const Atoms = extern struct {
     _NET_SUPPORTING_WM_CHECK: Atom,
     _MOTIF_WM_HINTS: Atom,
     _GTK_SHOW_WINDOW_MENU: Atom,
+    _KDE_NET_WM_BLUR_BEHIND_REGION: Atom,
     UTF8_STRING: Atom,
     RESOURCE_MANAGER: Atom,
     CLIPBOARD: Atom,
@@ -842,6 +844,9 @@ pub const Window = struct {
     above: bool,
     mode: types.WindowMode = .normal,
     wanted_mode: types.WindowMode,
+    /// Blur what is behind the window, within corners of this radius.
+    blur_behind: bool = false,
+    corner_radius: f32 = 0,
     mapped: bool = false,
     /// This window counts in `Platform.xss_holds`.
     xss_held: bool = false,
@@ -878,6 +883,8 @@ pub const Window = struct {
             .resizable = options.resizable,
             .above = options.always_on_top,
             .wanted_mode = options.mode,
+            .blur_behind = options.blur_behind,
+            .corner_radius = options.corner_radius,
         };
         self.pixels = self.toPixels(options.size);
         var attrs: abi.SetWindowAttributes = .{ .event_mask = self.event_mask };
@@ -967,7 +974,22 @@ pub const Window = struct {
         return @floatCast(v / self.plat.scale);
     }
 
+    /// KWin and some other compositors blur what this property names.
+    fn syncBlur(self: *Window) void {
+        if (!self.blur_behind) return;
+        const p = self.plat;
+        const radius: f32 = if (self.mode == .normal) self.corner_radius * p.scale else 0;
+        var rows: RoundRows = .init(@intCast(self.pixels[0]), @intCast(self.pixels[1]), @round(radius));
+        var region: std.ArrayList(c_ulong) = .empty;
+        defer region.deinit(p.alloc);
+        while (rows.next()) |part| region.appendSlice(p.alloc, &.{
+            @intCast(part.x), @intCast(part.y), @intCast(part.width), @intCast(part.height),
+        }) catch return;
+        p.setProp32(self.xwin, p.atoms._KDE_NET_WM_BLUR_BEHIND_REGION, abi.XA.CARDINAL, region.items);
+    }
+
     fn pushResize(self: *Window) void {
+        self.syncBlur();
         const s = self.plat.scale;
         self.plat.core.push(.{ .window = self.win.id, .data = .{ .resized = .{
             .logical = .{ .width = @as(f32, @floatFromInt(self.pixels[0])) / s, .height = @as(f32, @floatFromInt(self.pixels[1])) / s },
@@ -1473,6 +1495,7 @@ pub const Window = struct {
     fn reportMode(self: *Window, m: types.WindowMode) void {
         if (m == self.mode) return;
         self.mode = m;
+        self.syncBlur();
         self.plat.core.push(.{ .window = self.win.id, .data = .{ .mode = m } });
     }
 

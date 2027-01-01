@@ -20,6 +20,10 @@ When the data has a `pub fn measure(self: Data, width: ?f32) z.Size`, the canvas
 {{methods canvas.zig:Path}}
 {{options StrokeOptions}}
 
+`canvas.measure` tells how much room words take:
+
+{{options MeasureOptions}}
+
 `push` moves, turns, scales or clips all that follows until `pop`:
 
 ```zig
@@ -34,6 +38,21 @@ defer canvas.pop();
 `.pointer` and `.keyboard` are as on a [box](handlers#the-pointer-and-the-keyboard). Places are in the canvas's own pixels, and a press keeps sending moves until it is let go, also outside.
 
 {{demo drawing 340}}
+
+`.onWheel` gets the wheel and two fingers on a touchpad. What is around the canvas does not scroll then, unless `.pass_on` is set.
+
+## Taking text
+
+Keys alone do not make text: accents, other keyboard layouts and input methods for Chinese or Japanese all need more. With `.typing` a canvas, or any box, gets the text itself while it has the focus. Enter, Backspace and the arrows are keys and go to `.keyboard`.
+
+{{demo typing 300}}
+
+Say where the caret is, and input methods open their list of words below it. `Window.measureText` tells how wide words are, with the same options as `canvas.text`, which is also how to find the letter that was clicked.
+
+{{options design/ui.zig:Typing}}
+{{options Composition}}
+{{options TextDelete}}
+{{options TextAround}}
 
 ## Shaders
 

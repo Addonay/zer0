@@ -292,8 +292,10 @@ pub fn Services(comptime Window: type) type {
 
         // ---- pictures made while the app runs ----
 
-        /// Pixels to show with `Source.texture(id)`, four bytes each. Setting
-        /// them again changes the picture wherever it is shown.
+        /// Pixels to show with `Source{ .texture = id }`, row by row from the
+        /// top, four bytes each: red, green and blue, already multiplied by
+        /// alpha, and alpha. Setting them again changes the picture wherever
+        /// it is shown.
         pub fn setTexture(self: *Window, id: u32, width: u32, height: u32, rgba: []const u8) !void {
             const handle = self.handle orelse return error.NoWindow;
             try handle.setTexture(id, width, height, rgba);

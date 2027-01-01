@@ -399,6 +399,11 @@ pub const zxdg_exporter_v2 = I("zxdg_exporter_v2", 1, "destroy: export_toplevel:
 pub const zxdg_exported_v2 = I("zxdg_exported_v2", 1, "destroy:", "handle:s");
 pub const zwp_idle_inhibit_manager_v1 = I("zwp_idle_inhibit_manager_v1", 1, "destroy: create_inhibitor:n[zwp_idle_inhibitor_v1]o", "");
 pub const zwp_idle_inhibitor_v1 = I("zwp_idle_inhibitor_v1", 1, "destroy:", "");
+pub const ext_background_effect_manager_v1 = I("ext_background_effect_manager_v1", 1, "destroy: get_background_effect:n[ext_background_effect_surface_v1]o", "capabilities:u");
+pub const ext_background_effect_surface_v1 = I("ext_background_effect_surface_v1", 1, "destroy: set_blur_region:?o", "");
+/// KDE's own, from before there was one for all.
+pub const org_kde_kwin_blur_manager = I("org_kde_kwin_blur_manager", 1, "create:n[org_kde_kwin_blur]o unset:o", "");
+pub const org_kde_kwin_blur = I("org_kde_kwin_blur", 1, "commit: set_region:?o release:", "");
 
 test "interface tables match the protocol" {
     const t = std.testing;

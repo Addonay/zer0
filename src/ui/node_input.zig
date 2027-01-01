@@ -59,6 +59,49 @@ pub const KeyInfo = extern struct {
     down: bool = true,
 };
 
+/// What turned the wheel: notches, or fingers that move smoothly.
+pub const WheelSource = enum(u8) { wheel, touchpad, other };
+
+/// What a wheel handler receives.
+pub const WheelInfo = extern struct {
+    /// Where the pointer is, in the node's own coordinates (its top-left is 0, 0).
+    x: f32 = 0,
+    y: f32 = 0,
+    /// How far to scroll, in logical pixels: right and down are positive.
+    dx: f32 = 0,
+    dy: f32 = 0,
+    /// The same in notches of a wheel, 0 when it has none.
+    notches_x: f32 = 0,
+    notches_y: f32 = 0,
+    /// The keys held. With Shift a plain wheel already goes sideways.
+    mods: Mods = .{},
+    /// A wheel with notches, a touchpad, or something else.
+    source: WheelSource = .wheel,
+    /// The fingers were lifted, and nothing moved: time to glide on.
+    done: bool = false,
+    /// The user has scrolling turned around ("natural").
+    inverted: bool = false,
+};
+
+/// What an input method is still making. Show it at the caret, without
+/// keeping it: the finished text comes as typed text.
+pub const Composition = struct {
+    /// All of it so far. Empty when it is over. Good until the handler returns.
+    text: []const u8 = "",
+    /// The caret in it, or what is marked, in bytes.
+    from: u32 = 0,
+    to: u32 = 0,
+};
+
+/// Text an input method takes away around the caret, to put something better
+/// in its place.
+pub const TextDelete = struct {
+    /// How many bytes before the caret or selection.
+    before: u32 = 0,
+    /// How many bytes after it.
+    after: u32 = 0,
+};
+
 /// Up to this many keys in a handler's `keys`.
 pub const max_filter_keys = 12;
 
@@ -103,6 +146,14 @@ pub fn NodeHandlers(comptime Action: type) type {
         pointer_enter: ?payload.Handler(Action, PointerInfo) = null,
         /// The pointer left it.
         pointer_leave: ?payload.Handler(Action, PointerInfo) = null,
+        /// The wheel or two fingers scrolled over the node.
+        wheel: ?payload.Handler(Action, WheelInfo) = null,
+        /// Text was typed while the node has focus.
+        text: ?payload.Handler(Action, []const u8) = null,
+        /// An input method is making text, or stopped.
+        compose: ?payload.Handler(Action, Composition) = null,
+        /// An input method removes text around the caret.
+        text_delete: ?payload.Handler(Action, TextDelete) = null,
         /// Keys while the node or something inside it has focus.
         key_down: ?payload.Handler(Action, KeyInfo) = null,
         /// A key was let go while it has focus.
@@ -110,15 +161,24 @@ pub fn NodeHandlers(comptime Action: type) type {
         /// Only these keys reach `key_down` and `key_up`; empty takes all.
         /// At most `max_filter_keys`.
         keys: []const KeyCode = &.{},
-        /// Events this node handles do not go on to enclosing nodes' handlers.
-        stop_propagation: bool = true,
-        /// Events this node handles skip the library's own reaction to them:
-        /// for the pointer, focus, clicks, drags and scrolling; for keys,
-        /// editing, focus moves, `onKeyEvent` and the rest.
-        prevent_default: bool = false,
+        /// Pointer events this node handles do not go on to enclosing nodes'
+        /// handlers, and a wheel it handles scrolls nothing around it.
+        stop_pointer: bool = true,
+        /// The same for keys.
+        stop_keys: bool = true,
+        /// Pointer events this node handles skip the library's own reaction:
+        /// focus, clicks, drags and scrolling.
+        prevent_pointer: bool = false,
+        /// Keys this node handles skip the library's own reaction: editing,
+        /// focus moves, `onKeyEvent` and the rest.
+        prevent_keys: bool = false,
 
         pub fn hasPointer(self: @This()) bool {
-            return self.pointer_down != null or self.pointer_move != null or self.pointer_up != null or self.pointer_enter != null or self.pointer_leave != null;
+            return self.pointer_down != null or self.pointer_move != null or self.pointer_up != null or self.pointer_enter != null or self.pointer_leave != null or self.wheel != null;
+        }
+
+        pub fn hasText(self: @This()) bool {
+            return self.text != null or self.compose != null or self.text_delete != null;
         }
 
         pub fn hasKey(self: @This()) bool {
@@ -129,12 +189,12 @@ pub fn NodeHandlers(comptime Action: type) type {
         pub fn flags(self: @This()) u32 {
             var f: u32 = 0;
             if (self.hasPointer()) {
-                if (self.stop_propagation) f |= props.input_stop_pointer;
-                if (self.prevent_default) f |= props.input_prevent_pointer;
+                if (self.stop_pointer) f |= props.input_stop_pointer;
+                if (self.prevent_pointer) f |= props.input_prevent_pointer;
             }
             if (self.hasKey()) {
-                if (self.stop_propagation) f |= props.input_stop_key;
-                if (self.prevent_default) f |= props.input_prevent_key;
+                if (self.stop_keys) f |= props.input_stop_key;
+                if (self.prevent_keys) f |= props.input_prevent_key;
             }
             return f;
         }
@@ -154,9 +214,9 @@ test "a key filter holds up to twelve keys and finds them" {
 
 test "handler flags follow which handlers are set" {
     const A = union(enum) { p: PointerInfo, k: KeyInfo };
-    const h: NodeHandlers(A) = .{ .pointer_down = .to(.p), .prevent_default = true };
+    const h: NodeHandlers(A) = .{ .pointer_down = .to(.p), .prevent_pointer = true };
     try std.testing.expectEqual(props.input_stop_pointer | props.input_prevent_pointer, h.flags());
-    const k: NodeHandlers(A) = .{ .key_down = .to(.k), .stop_propagation = false };
+    const k: NodeHandlers(A) = .{ .key_down = .to(.k), .stop_keys = false };
     try std.testing.expectEqual(@as(u32, 0), k.flags());
     const info: PointerInfo = .{ .buttons = 0b101 };
     try std.testing.expect(info.held(0) and !info.held(1) and info.held(2));

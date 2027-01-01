@@ -295,7 +295,7 @@ fn lowerKind(
             try finish(v, scene, look);
         },
         .canvas => |canvas| {
-            canvas.theme.* = scene.theme;
+            canvas.around.* = .{ .theme = scene.theme, .services = scene.services };
             try v.canvasWith(key, sized(ui.view.CanvasOptions, .{
                 .accessible_name = canvas.alt,
                 .ctx = canvas.ctx,
@@ -554,7 +554,30 @@ fn behave(v: *View, at: u32, extras: *const behaviour.Extras) !void {
     }
     if (extras.settled) |event| try v.recordAction(at, .value_change, event);
     if (extras.secondary) |event| try v.recordAction(at, .secondary_activate, event);
+    if (extras.typing) |typing| try takeText(v, at, &typing);
     try v.handlersOf(at, extras.handlers);
+}
+
+/// Where typed text goes, for the input method. Byte places are whole
+/// numbers, which a float holds exactly far beyond the 4000 that are used.
+fn takeText(v: *View, at: u32, typing: *const behaviour.Typing) !void {
+    const caret = typing.caret;
+    const around = typing.around;
+    const most: u32 = @intCast(around.text.len);
+    try late(v, at, .typing_caret, .{ .f32x4 = .{
+        caret.origin.x,
+        caret.origin.y,
+        caret.size.width,
+        caret.size.height,
+    } });
+    try late(v, at, .typing_how, .{ .f32x4 = .{
+        @floatFromInt(@backingInt(typing.purpose)),
+        @floatFromInt(@min(around.caret, most)),
+        @floatFromInt(@min(around.anchor orelse around.caret, most)),
+        0,
+    } });
+    const text = if (most > 0) try v.staged.copyString(around.text) else null;
+    v.staged.nodes.items[at].placeholder_slice = text;
 }
 
 pub fn menuItems(list: *View, items: []const node.MenuEntry) anyerror!void {
@@ -1254,11 +1277,23 @@ pub fn pixels(measure: ?style_mod.Length) ?f32 {
 }
 
 pub fn familyOf(scene: Scene, face: ?source_mod.Font) ?[]const u8 {
+    return familyIn(scene.theme, scene.services, face);
+}
+
+/// The name the engine knows a font by. Null is the window's own.
+pub fn familyIn(
+    theme: *const Theme,
+    services: ?Services,
+    face: ?source_mod.Font,
+) ?[]const u8 {
     const font = face orelse return null;
-    if (font.source != null) return scene.services.font(scene.services.ctx, font);
+    if (font.source != null) {
+        const from = services orelse return null;
+        return from.font(from.ctx, font);
+    }
     if (font.name.len > 0) return font.name;
     const named = switch (font.family) {
-        inline else => |which| @field(scene.theme.fonts, @tagName(which)),
+        inline else => |which| @field(theme.fonts, @tagName(which)),
     };
     if (named.len > 0) return named;
     return switch (font.family) {

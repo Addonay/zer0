@@ -20,6 +20,7 @@
 //! };
 //! ```
 const std = @import("std");
+const core_mod = @import("../core/root.zig");
 const keys = @import("../core/keys.zig");
 const props = @import("../ui/props.zig");
 const node = @import("node.zig");
@@ -93,6 +94,8 @@ pub fn UI(comptime Root: type) type {
             pointer: ?Pointer = null,
             /// The keys, while it has the focus.
             keyboard: ?Keyboard = null,
+            /// It takes typed text itself, while it has the focus.
+            typing: ?Typing = null,
             /// It can be dragged. Gets each step of it. With `.motion.drag`
             /// the box itself follows the pointer.
             onDrag: ?Handler(DragEvent) = null,
@@ -107,6 +110,7 @@ pub fn UI(comptime Root: type) type {
         pub const Motion = behaviour.Motion;
         pub const PointerInfo = behaviour.PointerInfo;
         pub const KeyInfo = behaviour.KeyInfo;
+        pub const WheelInfo = behaviour.WheelInfo;
         pub const DragEvent = types.DragEvent;
 
         /// What a box does with the pointer. Places are in its own pixels.
@@ -122,6 +126,10 @@ pub fn UI(comptime Root: type) type {
             onEnter: ?Handler(PointerInfo) = null,
             /// The pointer left it.
             onLeave: ?Handler(PointerInfo) = null,
+            /// The wheel turned over it, or two fingers moved on a touchpad.
+            /// What is around it does not scroll then, unless `pass_on` is
+            /// set, and what scrolls inside of it comes first.
+            onWheel: ?Handler(WheelInfo) = null,
             /// Boxes around it get the same.
             pass_on: bool = false,
             /// Nothing else comes of it: no focus, click or scrolling.
@@ -138,6 +146,31 @@ pub fn UI(comptime Root: type) type {
             only: []const behaviour.KeyCode = &.{},
             /// Nothing else comes of it: no typing or moving of the focus.
             instead: bool = false,
+        };
+
+        /// Text for something that draws its own letters, such as an editor
+        /// or a terminal. It can have the focus then. Accents, other layouts
+        /// and input methods for Chinese or Japanese all work.
+        ///
+        /// Enter, Tab, Backspace and the arrows are keys and not text: they
+        /// go to `keyboard`.
+        pub const Typing = struct {
+            /// Text to put in place of the selection, or at the caret. Good
+            /// until the handler returns.
+            onText: Handler([]const u8),
+            /// An input method is still making text. Draw it at the caret
+            /// until `onText` brings what came of it.
+            onCompose: ?Handler(behaviour.Composition) = null,
+            /// An input method takes away text around the caret, to put
+            /// something better there.
+            onDelete: ?Handler(behaviour.TextDelete) = null,
+            /// Where the caret is, in the box's own pixels. Input methods
+            /// open their list of words below it.
+            caret: core_mod.geometry.Rect = .init(0, 0, 1, 16),
+            /// What kind of text it is.
+            purpose: behaviour.TextPurpose = .multiline,
+            /// What is written there already.
+            around: behaviour.TextAround = .{},
         };
 
         /// A key, with what has to be held, and what it does.
@@ -196,6 +229,7 @@ pub fn UI(comptime Root: type) type {
                 .scroll = options.scrolling,
                 .pointer = options.pointer,
                 .keyboard = options.keyboard,
+                .typing = options.typing,
                 .drag = options.onDrag,
                 .settle = options.onSettle,
                 .menu = options.menu,
@@ -213,6 +247,7 @@ pub fn UI(comptime Root: type) type {
             scroll: ?behaviour.ScrollOptions = null,
             pointer: ?Pointer = null,
             keyboard: ?Keyboard = null,
+            typing: ?Typing = null,
             drag: ?Handler(DragEvent) = null,
             settle: ?Handler(u8) = null,
             secondary: ?Click = null,
@@ -222,7 +257,8 @@ pub fn UI(comptime Root: type) type {
                 return does.motion == null and does.scroll == null and
                     does.pointer == null and does.keyboard == null and
                     does.drag == null and does.settle == null and
-                    does.secondary == null and does.menu.len == 0;
+                    does.secondary == null and does.menu.len == 0 and
+                    does.typing == null;
             }
         };
 
@@ -244,15 +280,28 @@ pub fn UI(comptime Root: type) type {
                 out.handlers.pointer_up = ui.sends(PointerInfo, pointer.onUp);
                 out.handlers.pointer_enter = ui.sends(PointerInfo, pointer.onEnter);
                 out.handlers.pointer_leave = ui.sends(PointerInfo, pointer.onLeave);
-                out.handlers.stop_propagation = !pointer.pass_on;
-                out.handlers.prevent_default = pointer.instead;
+                out.handlers.wheel = ui.sends(WheelInfo, pointer.onWheel);
+                out.handlers.stop_pointer = !pointer.pass_on;
+                out.handlers.prevent_pointer = pointer.instead;
             }
             if (does.keyboard) |keyboard| {
                 out.focusable = true;
                 out.handlers.key_down = ui.sends(KeyInfo, keyboard.onDown);
                 out.handlers.key_up = ui.sends(KeyInfo, keyboard.onUp);
                 out.handlers.keys = core.slice(behaviour.KeyCode, keyboard.only);
-                if (keyboard.instead) out.handlers.prevent_default = true;
+                out.handlers.prevent_keys = keyboard.instead;
+            }
+            if (does.typing) |typing| {
+                out.focusable = true;
+                out.handlers.text = ui.sends([]const u8, typing.onText);
+                out.handlers.compose = ui.sends(behaviour.Composition, typing.onCompose);
+                out.handlers.text_delete = ui.sends(behaviour.TextDelete, typing.onDelete);
+                out.typing = .{
+                    .caret = typing.caret,
+                    .purpose = typing.purpose,
+                    .around = typing.around,
+                };
+                out.typing.?.around.text = core.copy(typing.around.text);
             }
             if (out.isPlain()) return null;
             if (out.motion) |*motion| {
@@ -470,7 +519,7 @@ pub fn UI(comptime Root: type) type {
 
         /// A drawing made by `.paint`, a `fn (*zer0.Canvas, Data) void`, from
         /// `.data` alone. Also takes `.key`, `.style`, `.alt`, and the
-        /// `.pointer`, `.keyboard`, `.onDrag` and `.motion` of a box. When
+        /// `.pointer`, `.keyboard`, `.typing`, `.onDrag` and `.motion` of a box. When
         /// `Data` has a `pub fn measure(Data, width: ?f32) zer0.Size`, the
         /// canvas is as big as that says.
         pub fn canvas(ui: *Self, options: anytype) Node {
@@ -478,14 +527,14 @@ pub fn UI(comptime Root: type) type {
             const Data = @TypeOf(options.data);
             comptime only(Options, &.{
                 "key",     "style",    "alt",    "data",   "paint",
-                "pointer", "keyboard", "onDrag", "motion",
+                "pointer", "keyboard", "typing", "onDrag", "motion",
             });
             const Drawing = canvas_mod.Drawing(Data);
             const look: Style = if (@hasField(Options, "style")) options.style else .{};
             const kept = ui.core.keeper.keep(Drawing{
                 .data = options.data,
                 .paint = options.paint,
-                .theme = ui.core.theme,
+                .around = .{ .theme = ui.core.theme },
             }) catch |err| {
                 ui.core.fail(err);
                 return .empty;
@@ -496,7 +545,7 @@ pub fn UI(comptime Root: type) type {
                 .ctx = kept,
                 .draw = Drawing.draw,
                 .measure = if (Drawing.measures) Drawing.measure else null,
-                .theme = &kept.theme,
+                .around = &kept.around,
                 .extras = ui.extrasOf(&.{
                     .motion = if (@hasField(Options, "motion")) options.motion else null,
                     .pointer = if (@hasField(Options, "pointer")) options.pointer else null,
@@ -504,6 +553,7 @@ pub fn UI(comptime Root: type) type {
                         options.keyboard
                     else
                         null,
+                    .typing = if (@hasField(Options, "typing")) options.typing else null,
                     .drag = if (@hasField(Options, "onDrag")) options.onDrag else null,
                 }),
             } });

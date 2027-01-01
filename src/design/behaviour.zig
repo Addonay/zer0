@@ -5,6 +5,8 @@ const motion_spec = @import("../ui/motion_spec.zig");
 const node_input = @import("../ui/node_input.zig");
 const view = @import("../ui/view.zig");
 const props = @import("../ui/props.zig");
+const core = @import("../core/root.zig");
+const os = @import("../os/types.zig");
 const event = @import("event.zig");
 const node = @import("node.zig");
 
@@ -69,11 +71,34 @@ pub const ScrollOptions = struct {
 pub const PointerInfo = node_input.PointerInfo;
 pub const KeyInfo = node_input.KeyInfo;
 pub const KeyCode = node_input.KeyCode;
+pub const WheelInfo = node_input.WheelInfo;
+pub const Composition = node_input.Composition;
+pub const TextDelete = node_input.TextDelete;
+pub const TextPurpose = os.TextPurpose;
+
+/// The text around the caret of something that takes text itself. Input
+/// methods use it to guess what comes next, and to put words right.
+pub const TextAround = struct {
+    /// A few lines are enough, and at most 4000 bytes are used.
+    text: []const u8 = "",
+    /// Where the caret is in `text`, in bytes.
+    caret: u32 = 0,
+    /// Where the selection began. The same as `caret` without one.
+    anchor: ?u32 = null,
+};
+
+/// Where typed text goes, for a node that takes it.
+pub const Typing = struct {
+    caret: core.geometry.Rect,
+    purpose: TextPurpose,
+    around: TextAround,
+};
 
 /// All of it, as lowering takes it. Only boxes that do something have one.
 pub const Extras = struct {
     motion: ?Motion = null,
     scroll: ?ScrollOptions = null,
+    typing: ?Typing = null,
     /// The keyboard can stop at it.
     focusable: bool = false,
     handlers: node_input.NodeHandlers(Event) = .{},
@@ -87,6 +112,7 @@ pub const Extras = struct {
     pub fn isPlain(self: *const Extras) bool {
         return self.motion == null and self.scroll == null and self.menu.len == 0 and
             self.drag == null and self.settled == null and self.secondary == null and
-            !self.focusable and !self.handlers.hasPointer() and !self.handlers.hasKey();
+            !self.focusable and !self.handlers.hasPointer() and !self.handlers.hasKey() and
+            self.typing == null;
     }
 };

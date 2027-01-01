@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.13.0
+
+Enough for an app that draws its own editor, terminal or map.
+
+### Added
+- `.onWheel` in `.pointer`: the wheel and the touchpad for a box or canvas, with the distance in pixels,
+  the notches, what it came from, and when the fingers were lifted.
+- `.typing` for a box or canvas that takes text itself: what is typed, what an input method is making,
+  and where the caret is, so that accents, other layouts, Chinese and Japanese work there too.
+- On a canvas: `measure`, `shadow`, a radius for each corner, fonts, italics and wrapping for `text`, and a
+  part, opacity and round corners for `image`. A path can have a `rect`.
+- `Window.measureText`, for carets and clicks in text an app draws.
+- `.icon` of a window and `Window.setIcon`, from any picture or SVG.
+- `.blur_behind` and `.corner_radius` for transparent windows, on KDE, recent GNOME and other
+  desktops with `ext-background-effect`.
+- `.blending`, for colours and letters that mix as they do in browsers.
+- `Window.activateWith`, `startMove` and `showMenu`.
+- `scroll` and `compose` for the user of `z.testing`.
+
+### Fixed
+- `.instead` of a box's `.keyboard` also kept the pointer from giving it the focus, and `.pass_on` of its
+  `.pointer` passed its keys on.
+- Hot reload opened transparent windows as solid ones.
+
 ## 0.12.0
 
 zer0 has a new API, and the old one is gone. An app written for 0.11.0 has to be rewritten; the
