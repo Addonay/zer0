@@ -31,6 +31,7 @@ zer0 has a new API, and the old one is gone. An app written for 0.11.0 has to be
   and thumb can be set.
 
 ### Fixed
+- zer0 builds as a package again: a file that its `build.zig` needs was missing from 0.11.0.
 - On X11, a window with its own title bar was told that the window manager drew its frame.
 - A label that changed kept the width of the text before it.
 - Text in something selected, hovered or disabled follows the colour of that state.

@@ -24,6 +24,6 @@
             .hash = "zvg-0.1.1-xUR0mGneIQAVhUPPxXNBzuo4arzlvNJ_jco66PqWuJAt",
         },
     },
-    .paths = .{ "src", "examples", "SOURCES.md", "build.zig", "build.zig.zon" },
+    .paths = .{ "src", "examples", "docs/build.zig", "SOURCES.md", "build.zig", "build.zig.zon" },
     .fingerprint = 0x500abdf7e61233cc,
 }
