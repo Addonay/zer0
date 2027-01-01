@@ -21,7 +21,7 @@ const types = @import("../app/types.zig");
 const ui_handle = @import("../app/ui_handle.zig");
 const os = @import("../os/types.zig");
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
 
 /// Value-copied opaque action stored inside `UiRuntime(HmrHostApp)` so the host
@@ -60,6 +60,10 @@ pub const WindowHints = struct {
     height: u16,
     custom_chrome: bool,
     escape_quits: bool,
+    transparent: bool,
+    blur_behind: bool,
+    corner_radius: f32,
+    linear_blending: bool,
     clear_color: @FieldType(types.WindowOptions, "clear_color"),
 };
 
@@ -79,6 +83,9 @@ pub const payloads = [_]type{
     core.color.Rgba,
     ui_node_input.PointerInfo,
     ui_node_input.KeyInfo,
+    ui_node_input.WheelInfo,
+    ui_node_input.Composition,
+    ui_node_input.TextDelete,
     ui_virtual_list.ListRange,
     types.DragEvent,
     os.FileDialogResult,
@@ -204,6 +211,7 @@ pub const abi_hash: u64 = blk: {
     hashStructLayout(types.DragEvent, &h);
     hashStructLayout(ui_node_input.PointerInfo, &h);
     hashStructLayout(ui_node_input.KeyInfo, &h);
+    hashStructLayout(ui_node_input.WheelInfo, &h);
     hashStructLayout(ui_virtual_list.ListRange, &h);
     hashUnionLayout(types.OsDropEvent, &h);
     hashStructLayout(os.Appearance, &h);

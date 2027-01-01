@@ -17,6 +17,7 @@ const keymap = @import("keymap.zig");
 const wl = @import("wl_proto.zig");
 const xcursor = @import("wl_cursor.zig");
 const uris = @import("uri_list.zig");
+const RoundRows = @import("../round_region.zig").Rows;
 const wf = @import("wl_frame.zig");
 
 const Event = types.Event;
@@ -64,6 +65,8 @@ const Globals = struct {
     icons: ?*wl.xdg_toplevel_icon_manager_v1.Object = null,
     exporter: ?*wl.zxdg_exporter_v2.Object = null,
     idle_inhibit: ?*wl.zwp_idle_inhibit_manager_v1.Object = null,
+    background_effect: ?*wl.ext_background_effect_manager_v1.Object = null,
+    kde_blur: ?*wl.org_kde_kwin_blur_manager.Object = null,
 };
 
 /// Free an object with its destructor request when the protocol has one.
@@ -90,6 +93,9 @@ fn cstr(buf: []u8, s: []const u8) [:0]const u8 {
     buf[n] = 0;
     return buf[0..n :0];
 }
+
+/// Width, height and corner radius of the area that is blurred.
+const BlurShape = [3]i32;
 
 const SurroundingWindow = struct { start: usize = 0, end: usize = 0 };
 
@@ -1923,6 +1929,12 @@ pub const Window = struct {
     export_handle: [128]u8 = undefined,
     export_len: usize = 0,
     idle_inhibitor: ?*wl.zwp_idle_inhibitor_v1.Object = null,
+    /// Blur what is behind the window, within corners of this radius.
+    blur_behind: bool = false,
+    corner_radius: f32 = 0,
+    background_effect: ?*wl.ext_background_effect_surface_v1.Object = null,
+    kde_blur: ?*wl.org_kde_kwin_blur.Object = null,
+    blurred: BlurShape = .{ 0, 0, 0 },
 
     fn push(self: *Window, data: Event.Data) void {
         self.plat.core.push(.{ .window = self.win.id, .data = data });
@@ -1946,6 +1958,8 @@ pub const Window = struct {
             .decorations = options.decorations,
             .accept_drops = options.accept_drops,
             .start_mode = options.mode,
+            .blur_behind = options.blur_behind,
+            .corner_radius = options.corner_radius,
         };
         self.title_len = cstr(&self.title, options.title).len;
         self.app_id_len = cstr(&self.app_id, options.app_id orelse plat.core.app_id).len;
@@ -1962,6 +1976,12 @@ pub const Window = struct {
             dropOpt(&self.fractional);
             dropOpt(&self.viewport);
         }
+        if (self.blur_behind) {
+            if (g.background_effect) |m| {
+                self.background_effect = wl.create(m, .get_background_effect, .{surface});
+            } else if (g.kde_blur) |m| self.kde_blur = wl.create(m, .create, .{surface});
+        }
+        errdefer self.dropBlur();
         self.guessScale();
         if (options.visible) {
             self.activate_on_map = sys.env("XDG_ACTIVATION_TOKEN") != null;
@@ -2135,6 +2155,7 @@ pub const Window = struct {
         dropOpt(&self.locked);
         dropOpt(&self.confined);
         dropOpt(&self.idle_inhibitor);
+        self.dropBlur();
         dropOpt(&self.fractional);
         dropOpt(&self.viewport);
         self.dropRole();
@@ -2203,6 +2224,7 @@ pub const Window = struct {
             self.logical = size;
         }
         const resized = if (self.holding) false else self.updateScale();
+        self.syncBlur();
         self.reportDecorations();
         if (mode != st.mode) self.push(.{ .mode = mode });
         const visible = !self.has(9);
@@ -2289,6 +2311,7 @@ pub const Window = struct {
             wl.call(self.surface, .set_buffer_scale, .{self.applied_buffer_scale});
         }
         self.reported.logical = logical;
+        self.syncBlur();
         self.reported.scale = s;
         self.push(.{ .resized = .{
             .logical = logical,
@@ -2297,6 +2320,31 @@ pub const Window = struct {
         } });
         for (self.plat.seats.items) |seat| if ((seat.focus == self or seat.frame_win == self) and (seat.cursor_shape == null or self.cursor_image != null)) seat.applyCursor();
         return true;
+    }
+
+    /// Keep the blurred area at the window's size. It takes effect with the
+    /// next commit, together with the new size.
+    fn syncBlur(self: *Window) void {
+        if (self.background_effect == null and self.kde_blur == null) return;
+        const radius: f32 = if (self.frame_mode == .normal) self.corner_radius else 0;
+        const now: BlurShape = .{ int(self.logical.width), int(self.logical.height), int(radius) };
+        if (std.meta.eql(self.blurred, now)) return;
+        const region = wl.create(self.plat.g.compositor.?, .create_region, .{}) orelse return;
+        defer wl.destroy(region, .destroy);
+        self.blurred = now;
+        var rows: RoundRows = .init(now[0], now[1], now[2]);
+        while (rows.next()) |part| wl.call(region, .add, .{ part.x, part.y, part.width, part.height });
+        if (self.background_effect) |effect| wl.call(effect, .set_blur_region, .{region});
+        if (self.kde_blur) |blur| {
+            wl.call(blur, .set_region, .{region});
+            wl.call(blur, .commit, .{});
+        }
+    }
+
+    fn dropBlur(self: *Window) void {
+        dropOpt(&self.background_effect);
+        if (self.kde_blur) |blur| wl.destroy(blur, .release);
+        self.kde_blur = null;
     }
 
     /// Size or scale changed outside a configure.

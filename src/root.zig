@@ -56,6 +56,7 @@ pub const Application = application.Application;
 /// One window, from `Application.open`.
 pub const Window = application.Window;
 pub const WindowOptions = application.WindowOptions;
+pub const Blending = application.Blending;
 
 /// A dialog for files, for `Window.askForFile`, and what came of it.
 pub const FileDialog = services.FileDialog;
@@ -141,6 +142,7 @@ pub const Path = canvas.Path;
 /// A colour on the way through a `Fill`: `.{ 0.5, .hex(0xffca3a) }`.
 pub const Stop = canvas.Stop;
 pub const StrokeOptions = canvas.StrokeOptions;
+pub const MeasureOptions = canvas.MeasureOptions;
 pub const LineCap = canvas.LineCap;
 pub const LineJoin = canvas.LineJoin;
 /// A concrete colour, for canvases: `.hex(0xe66951)`, `lerp`, `alpha`.
@@ -167,6 +169,14 @@ pub const Caret = data.Caret;
 pub const PointerInfo = behaviour.PointerInfo;
 pub const KeyInfo = behaviour.KeyInfo;
 pub const KeyCode = behaviour.KeyCode;
+/// The wheel or two fingers, for `onWheel`.
+pub const WheelInfo = behaviour.WheelInfo;
+/// Text an input method is still making, for `onCompose`.
+pub const Composition = behaviour.Composition;
+/// Text an input method takes away, for `onDelete`.
+pub const TextDelete = behaviour.TextDelete;
+pub const TextAround = behaviour.TextAround;
+pub const TextPurpose = behaviour.TextPurpose;
 /// A step of a drag.
 pub const DragEvent = @import("app/types.zig").DragEvent;
 

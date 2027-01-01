@@ -221,6 +221,8 @@ export fn zer0_pointer(kind: u32, x: f32, y: f32, button: u8, clicks: u8, a: f32
         .clicks = clicks,
         .wheel_dx = a,
         .wheel_dy = b,
+        .wheel_steps_x = a,
+        .wheel_steps_y = b,
         .source = if (touch) .touch else .mouse,
         .shift = mods.shift,
         .ctrl = mods.ctrl,
@@ -252,7 +254,10 @@ export fn zer0_key(name: [*]const u8, len: usize, down: bool, mods: Mods) void {
 
 export fn zer0_char(cp: u32) void {
     const d = demo orelse return;
-    d.handleChar(std.math.cast(u21, cp) orelse return) catch |err| failed("text", err);
+    var letter: [4]u8 = undefined;
+    const code = std.math.cast(u21, cp) orelse return;
+    const len = std.unicode.utf8Encode(code, &letter) catch return;
+    d.handleText(letter[0..len]) catch |err| failed("text", err);
 }
 
 export fn zer0_paste(text: [*]const u8, len: usize) void {

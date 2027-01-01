@@ -8,9 +8,11 @@ const std = @import("std");
 const core = @import("../core/root.zig");
 const ui = @import("../ui/root.zig");
 const os = @import("../os/types.zig");
+const Source = @import("source.zig").Source;
 
 const ThemeId = ui.ids.ThemeId;
 const TokenDef = ui.style_tokens.TokenDef;
+const TextOptions = ui.custom_paint.TextOptions;
 
 pub const Screen = struct {
     ctx: *anyopaque,
@@ -22,6 +24,7 @@ pub const Screen = struct {
         replace_theme: *const fn (*anyopaque, ThemeId, dark: bool, []const TokenDef) bool,
         load_font: *const fn (*anyopaque, []const u8, family: []const u8, mono: bool) bool,
         now: *const fn (*anyopaque) i64,
+        measure_text: *const fn (*anyopaque, []const u8, *const TextOptions) core.geometry.Size,
         each_used: *const fn (*anyopaque, *anyopaque, Visit) void,
     };
 
@@ -57,6 +60,11 @@ pub const Screen = struct {
         return self.calls.now(self.ctx);
     }
 
+    /// How much room words take.
+    pub fn measureText(self: Screen, text: []const u8, options: TextOptions) core.geometry.Size {
+        return self.calls.measure_text(self.ctx, text, &options);
+    }
+
     /// Tell `visit` of everything of the view that is still in use.
     pub fn eachUsed(self: Screen, visitor: *anyopaque, visit: Visit) void {
         self.calls.each_used(self.ctx, visitor, visit);
@@ -71,6 +79,7 @@ fn OfRuntime(comptime Runtime: type) type {
             .replace_theme = replaceTheme,
             .load_font = loadFont,
             .now = now,
+            .measure_text = measureText,
             .each_used = eachUsed,
         };
 
@@ -115,6 +124,14 @@ fn OfRuntime(comptime Runtime: type) type {
             return of(raw).now.ns;
         }
 
+        fn measureText(
+            raw: *anyopaque,
+            text: []const u8,
+            options: *const TextOptions,
+        ) core.geometry.Size {
+            return of(raw).measureText(text, options);
+        }
+
         fn eachUsed(raw: *anyopaque, visitor: *anyopaque, visit: Screen.Visit) void {
             const rt = of(raw);
             var canvases = rt.canvases.valueIterator();
@@ -143,7 +160,11 @@ pub const Frame = struct {
         set_mode: *const fn (*anyopaque, os.WindowMode) void,
         draws_frame: *const fn (*anyopaque) bool,
         activate: *const fn (*anyopaque) void,
+        activate_with: *const fn (*anyopaque, token: []const u8) void,
         request_attention: *const fn (*anyopaque) void,
+        start_move: *const fn (*anyopaque) void,
+        show_menu: *const fn (*anyopaque, x: f32, y: f32) void,
+        set_icon: *const fn (*anyopaque, ?*const Source) bool,
         read_clipboard: *const fn (*anyopaque) u32,
         write_clipboard: *const fn (*anyopaque, []const u8) bool,
     };

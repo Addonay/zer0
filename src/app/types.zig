@@ -117,6 +117,10 @@ pub const WindowOptions = struct {
     parent: os.WindowId = .none,
     /// See `os.Window.setIcon`.
     icon: []const os.Image = &.{},
+    /// Blur what is behind a transparent window, where the desktop can.
+    blur_behind: bool = false,
+    /// Round corners the app draws, which the blur keeps within.
+    corner_radius: f32 = 0,
     /// Close after this many frames, for tests.
     frame_limit: ?usize = null,
     /// Print what each frame did (`ZER0_TRACE`).

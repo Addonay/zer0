@@ -373,7 +373,7 @@ pub fn Ui(comptime Action: type) type {
         }
 
         /// Give `id` pixels of the app's own, four bytes each (red, green,
-        /// blue, alpha, in sRGB as in a picture file), row by row from the top, for an image with the source
+        /// blue, alpha, in sRGB, the colours multiplied by alpha), row by row from the top, for an image with the source
         /// `.{ .texture = id }`. They are copied. Setting them again replaces
         /// the picture, so this also does for video or a plot.
         pub fn setTexture(self: Self, id: u32, width: u32, height: u32, rgba: []const u8) !void {

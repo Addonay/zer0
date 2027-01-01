@@ -118,6 +118,23 @@ pub fn User(comptime App: type) type {
             try self.fresh();
         }
 
+        /// Turn the wheel over it by this many notches, down when positive.
+        pub fn scroll(self: Self, key: Key, notches: f32) !void {
+            var name: Name = undefined;
+            try self.fresh();
+            try self.harness().scroll(try name.of(key), notches);
+            try self.fresh();
+        }
+
+        /// Be in the middle of typing with an input method: `text` is what it
+        /// has so far, with the caret at its end. Empty ends it.
+        pub fn compose(self: Self, text: []const u8) !void {
+            try self.fresh();
+            const end: u16 = @intCast(text.len);
+            try self.harness().rt.handlePreeditText(text, .{ end, end });
+            try self.fresh();
+        }
+
         /// Let time go by: timers go off and animations move on.
         pub fn wait(self: Self, ms: u64) !void {
             try self.fresh();

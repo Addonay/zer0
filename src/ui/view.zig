@@ -1787,7 +1787,7 @@ pub fn View(comptime Action: type) type {
         }
 
         fn stageHandlers(self: *Self, idx: u32, h: node_input.NodeHandlers(Action)) !void {
-            if (!h.hasPointer() and !h.hasKey()) return;
+            if (!h.hasPointer() and !h.hasKey() and !h.hasText()) return;
             inline for (.{
                 .{ "pointer_down", descriptor.HandlerEvent.pointer_down },
                 .{ "pointer_move", descriptor.HandlerEvent.pointer_move },
@@ -1796,6 +1796,10 @@ pub fn View(comptime Action: type) type {
                 .{ "pointer_leave", descriptor.HandlerEvent.pointer_leave_at },
                 .{ "key_down", descriptor.HandlerEvent.key_down },
                 .{ "key_up", descriptor.HandlerEvent.key_up },
+                .{ "wheel", descriptor.HandlerEvent.wheel },
+                .{ "text", descriptor.HandlerEvent.text },
+                .{ "compose", descriptor.HandlerEvent.compose },
+                .{ "text_delete", descriptor.HandlerEvent.text_delete },
             }) |pair| {
                 if (@field(h, pair[0])) |handler| try self.recordAction(idx, pair[1], handler.action);
             }

@@ -59,6 +59,10 @@ pub const HandlerEvent = enum(u8) {
     pointer_leave_at,
     key_down,
     key_up,
+    wheel,
+    text,
+    compose,
+    text_delete,
     /// A field's caret or selection moved.
     caret_change,
     /// It is being dragged. Without one, `activate` is sent along.

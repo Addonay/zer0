@@ -358,14 +358,14 @@ const Handlers = struct {
             .pointer_down = .to(.down),
             .pointer_move = .to(.move),
             .pointer_up = .to(.up),
-            .stop_propagation = !self.bubble,
-            .prevent_default = true,
+            .stop_pointer = !self.bubble,
+            .prevent_pointer = true,
         });
         var keys = try root.row(.keys, .{ .gap = 8 });
         try keys.button(.ok, .{ .label = "OK", .activate = .clicked });
-        try keys.on(.{ .key_down = .to(.key), .keys = &.{.enter}, .prevent_default = true });
+        try keys.on(.{ .key_down = .to(.key), .keys = &.{.enter}, .prevent_keys = true });
         // The row around the button hears every key, after the button.
-        try root.on(.{ .key_down = .to(.key), .stop_propagation = false });
+        try root.on(.{ .key_down = .to(.key), .stop_keys = false });
     }
 
     pub fn onAction(self: *Handlers, act: Action) !void {

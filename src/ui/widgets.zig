@@ -2772,7 +2772,7 @@ fn testBuild(v: *view.View(TestAction)) !void {
     try cells.label(.wide, "Wide", .{});
     try cells.place(.{ .column_span = 2 });
     _ = try cells.panel(.placed, .{ .column = -2, .row = 2, .row_span = 2, .sticky = true });
-    try cells.on(.{ .pointer_down = .to(.pointer), .pointer_move = .to(.pointer), .key_down = .to(.key), .keys = &.{.enter}, .prevent_default = true });
+    try cells.on(.{ .pointer_down = .to(.pointer), .pointer_move = .to(.pointer), .key_down = .to(.key), .keys = &.{.enter}, .prevent_pointer = true, .prevent_keys = true });
     _ = try v.interactive(.pad, .{ .direction = .rtl }, .{ .accessible_name = "Pad", .on = .{ .pointer_enter = .to(.pointer), .pointer_leave = .to(.pointer) } });
     try v.adaptive(.fits, .{ .breakpoints = &.{ 200, 400 }, .hysteresis = 4 }, &ctx, testFits);
     try v.virtualGrid(.sheet, .{ .rows = 100, .columns = 10, .sticky_rows = 1, .sticky_columns = 1, .row_heights = &.{30}, .accessible_name = "Sheet" }, &ctx, testCell);

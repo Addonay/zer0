@@ -6,6 +6,10 @@ const engine_mod = @import("../app/application.zig");
 const application = @import("application.zig");
 const screen = @import("screen.zig");
 const types = @import("../app/types.zig");
+const window_icon = @import("window_icon.zig");
+const Source = @import("source.zig").Source;
+
+const log = std.log.scoped(.zer0);
 
 const Application = application.Application;
 const Window = application.Window;
@@ -40,7 +44,19 @@ fn open(window: *Window) anyerror!void {
         if (parent.frame) |frame_of| options.parent = of(frame_of.ctx).window.id;
     }
     askEnvironment(&options);
+    const icon = if (window.options.icon) |from| readIcon(window.app, from) else null;
+    defer if (icon) |image| image.deinit(window.app.gpa);
+    if (icon) |*image| options.icon = image[0..1];
     _ = try engine.open(application.Host, window, options);
+}
+
+/// An app works without its icon, so one that cannot be read is only logged.
+fn readIcon(app: *Application, from: Source) ?os.Image {
+    const io = app.ioOf() catch return null;
+    return window_icon.read(app.gpa, io, from) catch |err| {
+        log.err("cannot read the window icon: {s}", .{@errorName(err)});
+        return null;
+    };
 }
 
 /// What is useful when looking into an app, without a change to it:
@@ -103,7 +119,11 @@ const frame: screen.Frame.Calls = .{
     .set_mode = setMode,
     .draws_frame = drawsFrame,
     .activate = activate,
+    .activate_with = activateWith,
     .request_attention = requestAttention,
+    .start_move = startMove,
+    .show_menu = showMenu,
+    .set_icon = setIcon,
     .read_clipboard = readClipboard,
     .write_clipboard = writeClipboard,
 };
@@ -155,6 +175,31 @@ fn drawsFrame(raw: *anyopaque) bool {
 
 fn activate(raw: *anyopaque) void {
     of(raw).window.activate();
+}
+
+fn activateWith(raw: *anyopaque, token: []const u8) void {
+    of(raw).window.activateWith(token);
+}
+
+fn startMove(raw: *anyopaque) void {
+    of(raw).window.startMove();
+}
+
+fn showMenu(raw: *anyopaque, x: f32, y: f32) void {
+    of(raw).window.showWindowMenu(.{ .x = x, .y = y });
+}
+
+fn setIcon(raw: *anyopaque, source: ?*const Source) bool {
+    const engine = of(raw);
+    const from = source orelse {
+        engine.window.setIcon(&.{}) catch return false;
+        return true;
+    };
+    const gpa = engine.application.allocator;
+    const image = window_icon.read(gpa, engine.application.io, from.*) catch return false;
+    defer image.deinit(gpa);
+    engine.window.setIcon(&.{image}) catch return false;
+    return true;
 }
 
 fn requestAttention(raw: *anyopaque) void {

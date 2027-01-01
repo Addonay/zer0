@@ -613,6 +613,10 @@ pub const WindowOptions = struct {
     parent: WindowId = .none,
     /// See `Window.setIcon`.
     icon: []const Image = &.{},
+    /// Blur what is behind a transparent window, where the system can.
+    blur_behind: bool = false,
+    /// Round corners the application draws, which the blur keeps within.
+    corner_radius: f32 = 0,
 };
 
 /// Everything a backend can report. Text and byte slices live until the next

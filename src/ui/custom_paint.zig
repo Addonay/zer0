@@ -15,6 +15,8 @@ const image_source = @import("image_source.zig");
 
 const Rect = core.geometry.Rect;
 const Point = core.geometry.Point;
+const Size = core.geometry.Size;
+const CornerRadii = core.geometry.CornerRadii;
 const Rgba = core.color.Rgba;
 
 /// What is inside a path that crosses itself.
@@ -133,18 +135,26 @@ pub const ImageOptions = struct {
     corner_radius: f32 = 0,
 };
 
+/// Tells a paint function how much room words take.
+pub const Measurer = struct {
+    ctx: *anyopaque,
+    call: *const fn (*anyopaque, []const u8, *const TextOptions) Size,
+};
+
 pub const TextOptions = struct {
     size: f32 = 14,
     color: Rgba = Rgba.white,
     /// Font family; the window's default when null. Copied.
     family: ?[]const u8 = null,
     weight: u16 = 400,
+    italic: bool = false,
     /// Wraps at this width when set.
     max_width: ?f32 = null,
 };
 
 pub const PaintCommand = union(enum) {
-    fill_rect: struct { rect: Rect, color: Rgba, radius: f32 = 0 },
+    fill_rect: struct { rect: Rect, color: Rgba, radii: CornerRadii = .zero },
+    shadow: struct { rect: Rect, radii: CornerRadii, color: Rgba, blur: f32 },
     stroke_rect: struct { rect: Rect, color: Rgba, width: f32 = 1 },
     line: struct { from: Point, to: Point, color: Rgba, width: f32 = 1 },
     push_clip: Rect,
@@ -175,6 +185,9 @@ pub const PaintList = struct {
     /// Copies of stops, dashes, text and image bytes the commands refer to.
     arena: std.heap.ArenaAllocator,
 
+    /// Set while a canvas paints.
+    measurer: ?Measurer = null,
+
     /// The runtime makes the list a canvas paints into. Make one yourself
     /// only to test a paint function.
     pub fn init(allocator: std.mem.Allocator, clip_bounds: Rect, scale: f32) PaintList {
@@ -200,7 +213,23 @@ pub const PaintList = struct {
 
     /// A filled rectangle, with corners rounded by `radius`.
     pub fn fillRect(self: *PaintList, rect: Rect, color: Rgba, radius: f32) !void {
-        try self.commands.append(self.allocator, .{ .fill_rect = .{ .rect = rect, .color = color, .radius = radius } });
+        try self.commands.append(self.allocator, .{ .fill_rect = .{ .rect = rect, .color = color, .radii = .uniform(radius) } });
+    }
+
+    /// As `fillRect`, each corner with a radius of its own.
+    pub fn fillRounded(self: *PaintList, rect: Rect, color: Rgba, radii: CornerRadii) !void {
+        try self.commands.append(self.allocator, .{ .fill_rect = .{ .rect = rect, .color = color, .radii = radii } });
+    }
+
+    /// A rectangle with soft edges. `blur` is how far they reach, as in CSS.
+    pub fn shadow(self: *PaintList, rect: Rect, color: Rgba, radii: CornerRadii, blur: f32) !void {
+        try self.commands.append(self.allocator, .{ .shadow = .{ .rect = rect, .color = color, .radii = radii, .blur = blur } });
+    }
+
+    /// How much room `str` takes. Nothing when no canvas is being painted.
+    pub fn measure(self: *const PaintList, str: []const u8, opts: TextOptions) Size {
+        const m = self.measurer orelse return .init(0, 0);
+        return m.call(m.ctx, str, &opts);
     }
 
     /// The outline of a rectangle.
@@ -344,7 +373,7 @@ pub const PaintList = struct {
 
     fn commandHits(self: *const PaintList, cmd: PaintCommand, lp: Point, poly: *std.ArrayList(Point), starts: *std.ArrayList(usize)) bool {
         switch (cmd) {
-            .fill_rect => |fr| return if (fr.radius > 0) inRoundedRect(fr.rect, fr.radius, lp) else fr.rect.contains(lp),
+            .fill_rect => |fr| return inRoundedRect(fr.rect, radiusAt(fr.rect, fr.radii, lp), lp),
             .stroke_rect => |sr| {
                 const hw = sr.width * 0.5;
                 const outer = Rect.init(sr.rect.origin.x - hw, sr.rect.origin.y - hw, sr.rect.size.width + sr.width, sr.rect.size.height + sr.width);
@@ -498,14 +527,23 @@ pub const PathBuilder = struct {
     }
 
     pub fn roundedRect(self: *PathBuilder, r: Rect, radius: f32) !void {
-        const rr = std.math.clamp(radius, 0, @min(r.size.width, r.size.height) * 0.5);
-        if (rr <= 0) return self.rect(r);
+        return self.roundedCorners(r, .uniform(radius));
+    }
+
+    /// As `roundedRect`, each corner with a radius of its own.
+    pub fn roundedCorners(self: *PathBuilder, r: Rect, radii: CornerRadii) !void {
+        if (radii.isZero()) return self.rect(r);
+        const most = @max(0, @min(r.size.width, r.size.height) * 0.5);
+        const tl = std.math.clamp(radii.tl, 0, most);
+        const tr = std.math.clamp(radii.tr, 0, most);
+        const br = std.math.clamp(radii.br, 0, most);
+        const bl = std.math.clamp(radii.bl, 0, most);
         const hp = std.math.pi / 2.0;
         self.pen = null;
-        try self.arc(r.origin.x + rr, r.origin.y + rr, rr, std.math.pi, 3 * hp, false);
-        try self.arc(r.right() - rr, r.origin.y + rr, rr, 3 * hp, 2 * std.math.pi, false);
-        try self.arc(r.right() - rr, r.bottom() - rr, rr, 0, hp, false);
-        try self.arc(r.origin.x + rr, r.bottom() - rr, rr, hp, std.math.pi, false);
+        try self.arc(r.origin.x + tl, r.origin.y + tl, tl, std.math.pi, 3 * hp, false);
+        try self.arc(r.right() - tr, r.origin.y + tr, tr, 3 * hp, 2 * std.math.pi, false);
+        try self.arc(r.right() - br, r.bottom() - br, br, 0, hp, false);
+        try self.arc(r.origin.x + bl, r.bottom() - bl, bl, hp, std.math.pi, false);
         try self.close();
     }
 
@@ -519,6 +557,14 @@ pub const PathBuilder = struct {
         return .{ .start = self.start, .len = @intCast(self.list.elems.items.len - self.start) };
     }
 };
+
+/// The radius of the corner `p` is closest to.
+fn radiusAt(r: Rect, radii: CornerRadii, p: Point) f32 {
+    const left = p.x < r.origin.x + r.size.width * 0.5;
+    const top = p.y < r.origin.y + r.size.height * 0.5;
+    if (top) return if (left) radii.tl else radii.tr;
+    return if (left) radii.bl else radii.br;
+}
 
 fn inRoundedRect(r: Rect, radius: f32, p: Point) bool {
     if (!r.contains(p)) return false;

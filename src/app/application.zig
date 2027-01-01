@@ -367,6 +367,8 @@ pub fn WindowHost(comptime App: type) type {
                 .visible = options.visible,
                 .parent = options.parent,
                 .icon = options.icon,
+                .blur_behind = options.blur_behind,
+                .corner_radius = options.corner_radius,
             });
             errdefer window.destroy();
             const native = try platform.nativeSurface(window);
@@ -504,17 +506,7 @@ pub fn WindowHost(comptime App: type) type {
             defer profile_mod.add(runtime.profile, .events, events_t);
             try self.dispatch(event);
             if (handle.closing) return;
-            if (runtime.ime_state_changed or (self.ime_enabled and runtime.ime_area_dirty)) {
-                runtime.ime_state_changed = false;
-                runtime.ime_area_dirty = false;
-                if (runtime.isInputFocused()) {
-                    window.setTextInput(runtime.focusedInputImeOptions() orelse os.TextInputState{});
-                    self.ime_enabled = true;
-                } else if (self.ime_enabled) {
-                    window.setTextInput(null);
-                    self.ime_enabled = false;
-                }
-            }
+            self.syncTextInput();
 
             const desired_cursor = runtime.cursorShape();
             if (desired_cursor != self.last_cursor) {
@@ -524,6 +516,22 @@ pub fn WindowHost(comptime App: type) type {
 
             if (self.options.trace and (runtime.stats.actions_dispatched > 0 or runtime.stats.drags_started > 0 or runtime.stats.drags_cancelled > 0 or runtime.stats.scroll_events > 0)) {
                 printTrace(runtime);
+            }
+        }
+
+        /// Tell the input method where text goes now, when that changed.
+        fn syncTextInput(self: *Self) void {
+            const runtime = self.runtime;
+            const window = self.handle.window;
+            if (!runtime.ime_state_changed and !(self.ime_enabled and runtime.ime_area_dirty)) return;
+            runtime.ime_state_changed = false;
+            runtime.ime_area_dirty = false;
+            if (runtime.takesText()) {
+                window.setTextInput(runtime.focusedInputImeOptions() orelse os.TextInputState{});
+                self.ime_enabled = true;
+            } else if (self.ime_enabled) {
+                window.setTextInput(null);
+                self.ime_enabled = false;
             }
         }
 
@@ -589,9 +597,13 @@ pub fn WindowHost(comptime App: type) type {
                     // The router works in wheel notches of 40 logical points.
                     var dx = s.dx / 40.0;
                     var dy = s.dy / 40.0;
+                    var steps_x = s.steps_x;
+                    var steps_y = s.steps_y;
                     if (mods.shift and dx == 0) {
                         dx = dy;
                         dy = 0;
+                        steps_x = steps_y;
+                        steps_y = 0;
                     }
                     if (dx != 0 or dy != 0 or s.phase == .stop) try runtime.handlePointer(.{
                         .kind = .wheel,
@@ -604,6 +616,8 @@ pub fn WindowHost(comptime App: type) type {
                             else => .wheel,
                         },
                         .wheel_stop = s.phase == .stop,
+                        .wheel_steps_x = steps_x,
+                        .wheel_steps_y = steps_y,
                         .scroll_inverted = s.inverted,
                         .shift = mods.shift,
                         .ctrl = mods.ctrl,
@@ -723,10 +737,7 @@ pub fn WindowHost(comptime App: type) type {
                     const verdict = try runtime.handleAccessibilityRequest(req);
                     if (self.options.trace) std.debug.print("A11Y {s} node={x} {s}\n", .{ @tagName(req.action), req.node, @tagName(verdict) });
                 },
-                .text => |text| if (!mods.ctrl and !mods.super) {
-                    var it = (std.unicode.Utf8View.init(text) catch return).iterator();
-                    while (it.nextCodepoint()) |cp| try runtime.handleChar(cp);
-                },
+                .text => |text| if (!mods.ctrl and !mods.super) try runtime.handleText(text),
                 .preedit => |p| try runtime.handlePreeditText(p.text, .{
                     std.math.lossyCast(u16, p.cursor_begin orelse @as(u32, @intCast(p.text.len))),
                     std.math.lossyCast(u16, p.cursor_end orelse @as(u32, @intCast(p.text.len))),
@@ -859,6 +870,10 @@ pub fn WindowHost(comptime App: type) type {
             } else if (!active) {
                 runtime.stats.idle_waits += 1;
             }
+
+            // The view may have moved the focus, or the caret of a canvas.
+            runtime.noteTyping();
+            self.syncTextInput();
 
             if (plat.accessibility()) |bridge| {
                 const stamp = runtime.accessStamp();

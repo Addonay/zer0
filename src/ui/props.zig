@@ -401,6 +401,11 @@ pub const PropTag = enum(ids.PropId) {
     input_flags = 405,
     /// The keys a node's key handler takes (`node_input.KeyFilter`); absent takes all.
     key_filter = 406,
+    /// On a node that takes typed text itself: its caret, in its own pixels.
+    /// What is written around it is the node's placeholder text.
+    typing_caret = 410,
+    /// Purpose (`os.TextPurpose`), then caret and anchor in that text.
+    typing_how = 411,
     /// Position in its set and the set's size, for assistive technology:
     /// `(position << 32) | size`, position from 1. Rows of a virtual list.
     set_position = 407,
@@ -624,7 +629,7 @@ pub const PropTag = enum(ids.PropId) {
                 mask.insert(.hit);
                 mask.insert(.semantics);
             },
-            .smooth_wheel, .input_flags, .key_filter => {},
+            .smooth_wheel, .input_flags, .key_filter, .typing_caret, .typing_how => {},
             .set_position => mask.insert(.semantics),
             .adaptive_breaks, .adaptive_how => {},
             .shadow_color_0,

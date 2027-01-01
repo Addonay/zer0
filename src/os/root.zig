@@ -1066,6 +1066,7 @@ test {
     _ = types;
     _ = payload;
     _ = @import("image.zig");
+    _ = @import("round_region.zig");
     _ = @import("window_icons.zig");
     _ = queue;
     _ = keymap;

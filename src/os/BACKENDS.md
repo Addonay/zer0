@@ -315,6 +315,11 @@ again whenever it changes.
   checked by `root.zig`); the system picks. X11 sets `_NET_WM_ICON`. Wayland
   sends `xdg_toplevel_icon` where the compositor has it and otherwise shows
   the desktop file's icon for `app_id`. An empty list restores that icon.
+- **Blur behind.** With `blur_behind` a backend keeps the blurred area at the
+  window's size, inside `corner_radius` (`round_region.zig`), and square while
+  maximized. Wayland uses `ext_background_effect_manager_v1` or KDE's older
+  protocol, X11 sets `_KDE_NET_WM_BLUR_BEHIND_REGION`. Without any of them
+  nothing happens.
 - **Window-control glyphs.** `window_icons.zig` draws minimize, maximize,
   restore and close as geometry; the Wayland frame uses it.
 

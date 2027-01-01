@@ -18,13 +18,14 @@ const ui_handle = @import("../app/ui_handle.zig");
 const types = @import("../app/types.zig");
 const os = @import("../os/types.zig");
 const core_mod = @import("../core/root.zig");
+const canvas = @import("canvas.zig");
 const event_mod = @import("event.zig");
 const key_mod = @import("key.zig");
 const keep = @import("keep.zig");
 const lower = @import("lower.zig");
 const node = @import("node.zig");
 const screen_mod = @import("screen.zig");
-const services = @import("services.zig");
+const services_mod = @import("services.zig");
 const source = @import("source.zig");
 const state = @import("../hmr/state.zig");
 const theme_mod = @import("theme.zig");
@@ -512,8 +513,29 @@ pub const WindowOptions = struct {
     always_on_top: bool = false,
     /// What is behind the window shows where the app draws nothing.
     transparent: bool = false,
+    /// Blur what shows through a `transparent` window. KDE and recent GNOME
+    /// do, and others with the Wayland protocol for it. Elsewhere nothing
+    /// changes.
+    blur_behind: bool = false,
+    /// How round the corners are that the app draws for a `transparent`
+    /// window, in pixels. The blur keeps within them.
+    corner_radius: f32 = 0,
+    /// For the list of windows, in the place of the icon of the `.desktop`
+    /// file: a picture up to 1024 pixels wide, or an SVG.
+    icon: ?source.Source = null,
+    /// How colours mix where one is over another.
+    blending: Blending = .linear,
     /// Off: it opens hidden, until `Window.setVisible`.
     visible: bool = true,
+};
+
+/// How colours mix where one is over another, as at the edges of letters.
+pub const Blending = enum {
+    /// As light does, which keeps soft edges even.
+    linear,
+    /// As browsers and most design programs do. Light text on a dark ground
+    /// looks thinner.
+    srgb,
 };
 
 /// An open window. Good until the application's `deinit`, closed or not.
@@ -655,6 +677,49 @@ pub const Window = struct {
         if (self.frame) |frame| frame.calls.activate(frame.ctx);
     }
 
+    /// As `activate`, with a token another program handed over, such as one
+    /// that asked this one to open a file. Wayland needs it.
+    pub fn activateWith(self: *Window, token: []const u8) void {
+        if (self.frame) |frame| frame.calls.activate_with(frame.ctx, token);
+    }
+
+    /// Let the pointer that was just pressed move the window. `UI.titleBar`
+    /// and `.moves_window` do this by themselves.
+    pub fn startMove(self: *Window) void {
+        if (self.closed) return;
+        if (self.frame) |frame| frame.calls.start_move(frame.ctx);
+    }
+
+    /// Open the desktop's own menu for the window, here in it.
+    pub fn showMenu(self: *Window, x: f32, y: f32) void {
+        if (self.closed) return;
+        if (self.frame) |frame| frame.calls.show_menu(frame.ctx, x, y);
+    }
+
+    /// Another icon in the list of windows. Null is that of the app.
+    pub fn setIcon(self: *Window, icon: ?source.Source) !void {
+        const frame = self.frame orelse return;
+        const from = if (icon) |*one| one else null;
+        if (!frame.calls.set_icon(frame.ctx, from)) return error.BadIcon;
+    }
+
+    /// How much room words take, with the same options as on a canvas. For
+    /// finding the letter that was clicked, and the place of a caret.
+    pub fn measureText(
+        self: *Window,
+        options: canvas.MeasureOptions,
+    ) core_mod.geometry.Size {
+        const screen = self.screen orelse return .init(0, 0);
+        return screen.measureText(options.value, options.lettering(.{
+            .theme = &self.theme,
+            .services = self.services(),
+        }));
+    }
+
+    fn services(self: *Window) lower.Services {
+        return .{ .ctx = self, .font = loadFont, .scope = enterScope };
+    }
+
     /// Ask for the user's attention without taking it.
     pub fn requestAttention(self: *Window) void {
         if (self.frame) |frame| frame.calls.request_attention(frame.ctx);
@@ -665,7 +730,7 @@ pub const Window = struct {
         if (self.handle) |handle| handle.setDirection(direction);
     }
 
-    const Services = services.Services(Window);
+    const Services = services_mod.Services(Window);
     pub const toast = Services.toast;
     pub const toastWith = Services.toastWith;
     pub const closeToasts = Services.closeToasts;
@@ -724,6 +789,9 @@ pub const Window = struct {
             .escape_quits = o.close_on_escape,
             .always_on_top = o.always_on_top,
             .transparent = o.transparent,
+            .blur_behind = o.blur_behind and o.transparent,
+            .corner_radius = o.corner_radius,
+            .linear_blending = o.blending == .linear,
             .visible = o.visible,
             .clear_color = backdrop,
         };
@@ -754,11 +822,7 @@ pub const Window = struct {
 
         const root = self.root.view(self.root.pointer, core);
         if (core.failed) |err| return err;
-        try lower.window(v, core, .{
-            .ctx = self,
-            .font = loadFont,
-            .scope = enterScope,
-        }, root, self.options.transparent);
+        try lower.window(v, core, self.services(), root, self.options.transparent);
 
         self.owners.clearRetainingCapacity();
         try self.owners.appendSlice(self.app.gpa, core.owners.items);

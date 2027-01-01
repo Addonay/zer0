@@ -238,6 +238,10 @@ pub fn UiRuntime(comptime App: type) type {
         last_focus_for_ime: ui.ids.MountId = ui.ids.MountId.invalid(),
         ime_state_changed: bool = false,
         ime_area_dirty: bool = false,
+        /// What the input method knows of a node that takes text itself.
+        typing_seen: u64 = 0,
+        /// The node an input method is making text for.
+        composing_node: ui.ids.MountId = ui.ids.MountId.invalid(),
         last_target_is_srgb: bool = false,
         /// Optional hook called when `rebuildAndCommit` fails (for diagnostics).
         last_rebuild_error: ?anyerror = null,
@@ -2130,11 +2134,86 @@ pub fn UiRuntime(comptime App: type) type {
             return hn.kindId() == .input and hn.isEnabled();
         }
 
+        /// How much room words take when a canvas draws them.
+        pub fn measureText(self: *Self, text: []const u8, options: *const ui.custom_paint.TextOptions) core.geometry.Size {
+            return self.canvas_host.measure(&self.text, text, options, self.host.frame_number);
+        }
+
+        /// The focused node when it takes typed text itself, as a canvas with
+        /// `typing` does.
+        fn typingNode(self: *const Self) ?ui.ids.MountId {
+            const cur = self.host.focus.current();
+            if (!cur.isValid()) return null;
+            const hn = self.host.tree.resolveConst(cur) orelse return null;
+            if (!hn.isEnabled() or self.host.tree.propOf(cur, .typing_caret) == null) return null;
+            return cur;
+        }
+
+        /// Whether typed text goes anywhere.
+        pub fn takesText(self: *const Self) bool {
+            return self.isInputFocused() or self.typingNode() != null;
+        }
+
+        /// After a build: see whether the input method has to hear of it.
+        pub fn noteTyping(self: *Self) void {
+            self.updateImeFocusFlag();
+            const mount = self.typingNode() orelse return;
+            const state = self.typingState(mount) orelse return;
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&state.area));
+            h.update(std.mem.asBytes(&state.caret));
+            h.update(std.mem.asBytes(&.{ state.cursor, state.anchor, @as(u32, @backingInt(state.purpose)) }));
+            h.update(state.surrounding);
+            const seen = h.final();
+            if (seen == self.typing_seen) return;
+            self.typing_seen = seen;
+            self.ime_area_dirty = true;
+        }
+
+        fn typingState(self: *const Self, mount: ui.ids.MountId) ?os.TextInputState {
+            const tree = &self.host.tree;
+            const caret = (tree.propOf(mount, .typing_caret) orelse return null).f32x4;
+            const how = (tree.propOf(mount, .typing_how) orelse return null).f32x4;
+            const box = widgets_mod.windowRect(self, mount) orelse tree.resolveConst(mount).?.rect;
+            const np = tree.getPropsConst(mount);
+            return .{
+                .area = .{ .x = box.origin.x, .y = box.origin.y, .width = @max(1, box.size.width), .height = @max(1, box.size.height) },
+                .caret = .{ .x = box.origin.x + caret[0], .y = box.origin.y + caret[1], .width = @max(1, caret[2]), .height = @max(1, caret[3]) },
+                .purpose = @fromBackingInt(@as(u8, @intFromFloat(how[0]))),
+                .surrounding = if (np) |p| (if (p.placeholder_text.isValid()) tree.texts.get(p.placeholder_text) orelse "" else "") else "",
+                .cursor = @intFromFloat(how[1]),
+                .anchor = @intFromFloat(how[2]),
+            };
+        }
+
+        /// Send a node that takes text itself what was typed, or what an input
+        /// method does.
+        fn sendTyping(self: *Self, mount: ui.ids.MountId, event: ui.descriptor.HandlerEvent, value: anytype) !void {
+            const action = self.actions.get(.{ .mount = mount, .event = event }) orelse return;
+            self.stats.actions_dispatched += 1;
+            try self.dispatchPayload(action, value);
+            _ = try self.graph.flushBindings();
+            self.needs_paint = true;
+        }
+
+        /// Text the keyboard or an input method made, all at once.
+        pub fn handleText(self: *Self, text: []const u8) !void {
+            if (!std.unicode.utf8ValidateSlice(text)) return;
+            if (self.typingNode()) |mount| {
+                // Enter, Tab, Backspace and the like are keys, not text.
+                if (text.len == 0 or text[0] < 0x20 or text[0] == 0x7f) return;
+                return self.sendTyping(mount, .text, text);
+            }
+            var it = std.unicode.Utf8View.initUnchecked(text).iterator();
+            while (it.nextCodepoint()) |cp| try self.handleChar(cp);
+        }
+
         /// Compute the live logical window-space IME caret rectangle and content
         /// purpose for the currently focused `TextField` (SDL3 `SDL_SetTextInputArea`).
         pub fn focusedInputImeOptions(self: *const Self) ?os.TextInputState {
             const cur = self.host.focus.current();
             if (!cur.isValid()) return null;
+            if (self.typingNode()) |mount| return self.typingState(mount);
             const hn = self.host.tree.resolveConst(cur) orelse return null;
             if (hn.kindId() != .input or !hn.isEnabled()) return null;
 
@@ -2187,6 +2266,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn isComposing(self: *const Self) bool {
             const cur = self.host.focus.current();
             if (!cur.isValid()) return false;
+            if (self.composing_node.eql(cur)) return true;
             const entry = self.fields.getConst(cur) orelse return false;
             return entry.field.composing;
         }
@@ -2438,9 +2518,22 @@ pub fn UiRuntime(comptime App: type) type {
             const cur = self.host.focus.current();
             if (!cur.eql(self.last_focus_for_ime)) {
                 self.fields.cancelAllPreeditExcept(cur);
+                self.typing_seen = 0;
+                self.endComposition(cur);
                 self.last_focus_for_ime = cur;
                 self.ime_state_changed = true;
             }
+        }
+
+        /// The focus went elsewhere: what was being made is dropped.
+        fn endComposition(self: *Self, focused: ui.ids.MountId) void {
+            const mount = self.composing_node;
+            if (!mount.isValid() or mount.eql(focused)) return;
+            self.composing_node = ui.ids.MountId.invalid();
+            if (!self.host.tree.isAlive(mount)) return;
+            self.sendTyping(mount, .compose, ui.node_input.Composition{}) catch |err| {
+                std.log.scoped(.zer0).err("ending a composition: {s}", .{@errorName(err)});
+            };
         }
 
         pub fn handlePointerLeave(self: *Self) void {
@@ -2494,6 +2587,15 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handlePreeditText(self: *Self, text: []const u8, cursor: [2]u16) !void {
             const focused = self.host.focus.current();
             if (!focused.isValid()) return;
+            if (self.typingNode()) |mount| {
+                if (text.len == 0 and !self.composing_node.isValid()) return;
+                self.composing_node = if (text.len > 0) mount else ui.ids.MountId.invalid();
+                return self.sendTyping(mount, .compose, ui.node_input.Composition{
+                    .text = text,
+                    .from = @min(cursor[0], text.len),
+                    .to = @min(cursor[1], text.len),
+                });
+            }
             if (text.len == 0) {
                 self.fields.handlePreeditReset(focused);
             } else {
@@ -2507,6 +2609,10 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn handleDeleteSurrounding(self: *Self, ev: os.Event.DeleteSurrounding) !void {
             const focused = self.host.focus.current();
             if (!focused.isValid()) return;
+            if (self.typingNode()) |mount| return self.sendTyping(mount, .text_delete, ui.node_input.TextDelete{
+                .before = ev.before,
+                .after = ev.after,
+            });
             if (try self.fields.deleteSurrounding(&self.host.tree, focused, ev.before, ev.after)) {
                 try self.dispatchTextChange(focused);
                 self.ime_area_dirty = true;

@@ -126,6 +126,7 @@ pub const CanvasHost = struct {
         h.update(cfg.text);
         h.update(std.mem.asBytes(&.{ cfg.font_size, cfg.line_height, cfg.max_width orelse -1 }));
         h.update(std.mem.asBytes(&cfg.weight));
+        h.update(&.{@intFromBool(cfg.style == .italic)});
         if (cfg.family) |f| h.update(f);
         const key = h.final();
         const gop = try self.texts.getOrPut(self.allocator, key);
@@ -142,6 +143,13 @@ pub const CanvasHost = struct {
         }
         gop.value_ptr.frame = frame;
         return &gop.value_ptr.label;
+    }
+
+    /// How much room `str` takes, from the same shaped runs that are drawn.
+    /// Nothing when this machine has no font for it.
+    pub fn measure(self: *CanvasHost, engine: *renderer_mod.TextEngine, str: []const u8, opts: *const cp.TextOptions, frame: u64) core.geometry.Size {
+        const label = self.shaped(engine, labelOf(str, opts), frame) catch return .init(0, 0);
+        return .init(label.measured_width, label.measured_height);
     }
 
     fn wantImage(self: *CanvasHost, key: u64, src: ui.image_source.Source, frame: u64) !void {
@@ -203,6 +211,35 @@ pub const CanvasHost = struct {
         core.table.tidy(&self.shown);
     }
 };
+
+fn labelOf(str: []const u8, opts: *const cp.TextOptions) renderer_mod.text_system.LabelConfig {
+    return .{
+        .text = str,
+        .font_size = opts.size,
+        .line_height = opts.size * 1.3,
+        .weight = opts.weight,
+        .style = if (opts.italic) .italic else .normal,
+        .family = opts.family,
+        .max_width = opts.max_width,
+        .wrap = if (opts.max_width != null) .word else .none,
+    };
+}
+
+/// Measures for the canvas that is being painted.
+const Measuring = struct {
+    host: *CanvasHost,
+    text: *renderer_mod.TextEngine,
+    frame: u64,
+
+    fn call(raw: *anyopaque, str: []const u8, opts: *const cp.TextOptions) core.geometry.Size {
+        const self: *Measuring = @ptrCast(@alignCast(raw));
+        return self.host.measure(self.text, str, opts, self.frame);
+    }
+};
+
+fn sceneRadii(r: core.geometry.CornerRadii) scene.geometry.CornerRadii {
+    return .{ .tl = r.tl, .tr = r.tr, .br = r.br, .bl = r.bl };
+}
 
 fn freeSource(a: std.mem.Allocator, s: ui.image_source.Source) void {
     switch (s) {
@@ -336,6 +373,9 @@ pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.Scene
     st.hit_painted = c.staged.hit_painted;
     st.hit_ctx = c.staged.ctx;
     st.hit_fn = c.staged.hit_fn;
+    var measuring: Measuring = .{ .host = host, .text = ec.text, .frame = ec.frame_num };
+    st.list.measurer = .{ .ctx = &measuring, .call = Measuring.call };
+    defer st.list.measurer = null;
     try c.staged.paint_fn(c.staged.ctx, &st.list);
     if (snap.layers.items.len > c.layer.slot) {
         const layer = &snap.layers.items[c.layer.slot];
@@ -357,11 +397,28 @@ pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.Scene
         switch (cmd) {
             .fill_rect => |fr| {
                 const col = lin(fr.color, srgb);
-                if (fr.radius > 0) {
-                    try snap.paint.emitRoundedRect(tx, clip, c.eff, .{ .rect = fr.rect, .radii = .uniform(fr.radius) }, col, c.mount);
+                if (!fr.radii.isZero()) {
+                    try snap.paint.emitRoundedRect(tx, clip, c.eff, .{ .rect = fr.rect, .radii = sceneRadii(fr.radii) }, col, c.mount);
                 } else {
                     try snap.paint.emitSolidRect(tx, clip, c.eff, fr.rect, col, c.mount);
                 }
+            },
+            .shadow => |sh| {
+                // A sharp one still needs a little blur to have smooth edges.
+                const sigma: f64 = @max(sh.blur * 0.5, 0.5);
+                try snap.paint.emit(.{
+                    .kind = .shadow,
+                    .transform = tx,
+                    .clip = clip,
+                    .effect = c.eff,
+                    .local_bounds = sh.rect,
+                    .ink_bounds = scene.geometry.InkBounds.fromRect(sh.rect).expand(scene.geometry.InkBounds.blurHaloPx(sigma, snap.scale_factor)),
+                    .radii = sceneRadii(sh.radii),
+                    .shadow_step = true,
+                    .color = lin(sh.color, srgb),
+                    .blur_sigma = sigma,
+                    .mount = c.mount,
+                });
             },
             .stroke_rect => |sr| try snap.paint.emit(.{
                 .kind = .border,
@@ -476,15 +533,7 @@ pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.Scene
                 });
             },
             .text => |t| {
-                const label = host.shaped(ec.text, .{
-                    .text = t.text,
-                    .font_size = t.opts.size,
-                    .line_height = t.opts.size * 1.3,
-                    .weight = t.opts.weight,
-                    .family = t.opts.family,
-                    .max_width = t.opts.max_width,
-                    .wrap = if (t.opts.max_width != null) .word else .none,
-                }, ec.frame_num) catch |e| switch (e) {
+                const label = host.shaped(ec.text, labelOf(t.text, &t.opts), ec.frame_num) catch |e| switch (e) {
                     // No font on this machine: the run is skipped, as a label would be.
                     error.OutOfMemory => return e,
                     else => continue,

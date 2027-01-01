@@ -65,6 +65,23 @@ A double click on the bar maximises the window and a right click opens its menu,
 
 {{options WindowControlsOptions}}
 
+## Seeing through it
+
+With `.transparent` the desktop shows where the app draws nothing. `.blur_behind` blurs it, on KDE, recent GNOME and other desktops with the Wayland protocol for that. Draw round corners and say how round, so that the blur keeps within them:
+
+```zig
+_ = try app.open(&panel, .{
+    .title = "Panel",
+    .titlebar = .custom,
+    .transparent = true,
+    .blur_behind = true,
+    .corner_radius = 12,
+    .icon = .embed(@embedFile("panel.svg")),
+});
+```
+
+{{options Blending}}
+
 ## The window
 
 What is not in the tree is asked of the window: messages, the focus, scrolling to somewhere, dialogs for files. Things are named by their [key](state#keys).
