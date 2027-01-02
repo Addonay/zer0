@@ -186,6 +186,8 @@ pub fn advance(rt: anytype, now: core.time.Instant) !void {
                 try rt.deliverAction(a);
                 _ = try rt.graph.flushBindings();
                 if (rt.scheduler.hasDirty()) rt.needs_rebuild = false;
+                rt.noteHandled();
+                continue;
             },
             .tip => showTip(rt),
             .menu_hover => try settleMenuHover(rt),
@@ -1985,10 +1987,20 @@ fn find(rt: anytype, key: ui.Key) ?MountId {
     };
 }
 
+/// Whether a call by itself changes nothing in the window.
+fn onlyRuns(c: ui_handle.Command) bool {
+    return switch (c) {
+        .action, .task_done, .timer, .cancel_timer, .service, .window, .announce => true,
+        else => false,
+    };
+}
+
 fn runCommand(rt: anytype, c: ui_handle.Command) !void {
     const Rt = @TypeOf(rt.*);
     const tree = &rt.host.tree;
-    rt.needs_paint = true;
+    defer if (onlyRuns(c)) rt.noteHandled() else {
+        rt.needs_paint = true;
+    };
     switch (c) {
         .action => |bytes| {
             try rt.deliverAction(Rt.decodeAction(bytes));
@@ -2048,6 +2060,9 @@ fn runCommand(rt: anytype, c: ui_handle.Command) !void {
         .close_menus => try closeMenus(rt),
         .repaint => {},
         .service => |call| try services.run(rt, call),
+        .texture_part => |t| rt.updateTexturePart(t.id, t.part) catch |err| {
+            std.log.scoped(.zer0).warn("texture {d} was not updated: {t}", .{ t.id, err });
+        },
         .texture => |t| if (t.pixels) |p| try rt.createPictureTexture(t.id, t.width, t.height, p) else rt.unregisterTexture(t.id),
         .animate, .play, .stop_timeline, .burst => try rt.motion_host.runCommand(rt, c),
         .window => |wc| switch (wc) {

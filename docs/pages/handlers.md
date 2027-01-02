@@ -45,6 +45,19 @@ fn loaded(self: *App, result: anyerror!Notes) void {
 
 {{method backgroundLatest}}
 
+## Pipes, terminals and sockets
+
+`app.watch` calls a handler when there is something to read from a file descriptor, without a thread that waits for it. It is for those that do not hold up the app: open them with `NONBLOCK`, and read until nothing is left.
+
+```zig
+try app.watch(self, .output, self.terminal.fd, UI.attempt(readOutput));
+```
+
+It is called on the app's thread, as all handlers are, and ends with its owner. Call `unwatch` before closing the descriptor.
+
+{{method watch}}
+{{method unwatch}}
+
 ## The pointer and the keyboard
 
 A box hears both when it is given functions for them. The [canvas](drawing#hearing-the-pointer) has a demo.

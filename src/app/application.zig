@@ -495,6 +495,7 @@ pub fn WindowHost(comptime App: type) type {
             try self.initGpu(self.handle.application.allocator, try platform.nativeSurface(self.handle.window));
             try device_host.adoptGpu(self.runtime, &self.dev);
             self.frame_ready = true;
+            self.runtime.forgetShown();
             if (self.options.trace) std.debug.print("DEVICE recovered resets={d} on {s}\n", .{ self.runtime.stats.device_resets, self.ctx.device_label() });
         }
 
@@ -518,7 +519,7 @@ pub fn WindowHost(comptime App: type) type {
 
         fn repaint(handle: *AppWindow) void {
             const self: *Self = @alignCast(@fieldParentPtr("handle", handle));
-            self.runtime.needs_paint = true;
+            self.runtime.forgetShown();
         }
 
         /// Runs one event through the runtime and brings the window's input
@@ -533,16 +534,18 @@ pub fn WindowHost(comptime App: type) type {
             try self.dispatch(event);
             if (handle.closing) return;
             self.syncTextInput();
-
-            const desired_cursor = runtime.cursorShape();
-            if (desired_cursor != self.last_cursor) {
-                window.setCursor(platform.mapCursor(desired_cursor));
-                self.last_cursor = desired_cursor;
-            }
+            self.syncCursor();
 
             if (self.options.trace and (runtime.stats.actions_dispatched > 0 or runtime.stats.drags_started > 0 or runtime.stats.drags_cancelled > 0 or runtime.stats.scroll_events > 0)) {
                 printTrace(runtime);
             }
+        }
+
+        fn syncCursor(self: *Self) void {
+            const wanted = self.runtime.cursorShape();
+            if (wanted == self.last_cursor) return;
+            self.handle.window.setCursor(platform.mapCursor(wanted));
+            self.last_cursor = wanted;
         }
 
         /// Tell the input method where text goes now, when that changed.
@@ -571,15 +574,17 @@ pub fn WindowHost(comptime App: type) type {
                     self.handle.closing = true;
                     return;
                 },
-                .visible => runtime.needs_paint = true,
+                .visible => runtime.forgetShown(),
                 .frame => {
                     self.frame_ready = true;
+                    // Without pacing it is only sent for a picture that got lost.
+                    if (!self.paced) runtime.forgetShown();
                     runtime.needs_paint = runtime.needs_paint or self.options.frame_limit != null;
                 },
                 .resized => |r| {
                     self.physical = r.pixels;
                     runtime.setViewport(core.geometry.Size.init(r.logical.width, r.logical.height));
-                    runtime.needs_paint = true;
+                    runtime.forgetShown();
                     try self.osEvent(event);
                 },
                 .pointer_enter, .pointer_motion => |p| {
@@ -817,8 +822,9 @@ pub fn WindowHost(comptime App: type) type {
 
             const logical = window.logicalSize();
             const drawable = window.isVisible() and logical.width > 0 and logical.height > 0 and self.physical.width > 0 and self.physical.height > 0;
-            const active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame();
+            const active = runtime.wantsFrame();
             var presented = false;
+            var skipped = false;
             if (drawable and (active or self.options.frame_limit != null) and (!self.paced or self.frame_ready)) {
                 const eff_scale: f64 = @as(f64, @floatFromInt(self.physical.width)) / @as(f64, logical.width);
                 const sig: renderer_mod.gpu_renderer.TargetSignature = .{
@@ -829,72 +835,83 @@ pub fn WindowHost(comptime App: type) type {
                 // STRICT prepare-before-acquire: if prepare fails, NO swapchain image is acquired.
                 const rel_ns: i64 = @intCast(@max(0, now.nanoseconds - self.start.nanoseconds));
                 var prep = try runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), dt, eff_scale, sig, self.physical.width, self.physical.height, self.options.clear_color);
-                if (self.paced) window.requestFrame();
-                const acquired = self.surface.acquire(self.physical.width, self.physical.height) catch |err| switch (err) {
-                    error.DeviceLost => {
-                        runtime.discardCandidate();
-                        try self.recoverDevice();
-                        return 0;
-                    },
-                    else => return err,
-                };
-                if (acquired) |sc| {
-                    // Verify the acquired extent matches the prepared candidate.
-                    if (!runtime.candidateMatchesExtent(sc.width, sc.height)) {
-                        runtime.stats.extent_mismatches += 1;
-                        runtime.discardCandidate();
-                        self.physical = .{ .width = sc.width, .height = sc.height };
-                        const retry_scale: f64 = @as(f64, @floatFromInt(sc.width)) / @as(f64, logical.width);
-                        prep = runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), 0.0, retry_scale, sig, sc.width, sc.height, self.options.clear_color) catch |err| {
-                            self.ctx.wait_idle();
-                            self.surface.needs_recreate = true;
-                            runtime.needs_paint = true;
-                            return err;
-                        };
-                        if (!runtime.candidateMatchesExtent(sc.width, sc.height)) {
-                            runtime.discardCandidate();
-                            self.ctx.wait_idle();
-                            self.surface.needs_recreate = true;
-                            runtime.needs_paint = true;
-                            self.frame_ready = true;
-                            return 0;
-                        }
-                    }
-                    const upload_t = profile_mod.mark(runtime.profile);
-                    runtime.text.syncAtlasToGpu();
-                    profile_mod.add(runtime.profile, .upload, upload_t);
-                    const submit_t = profile_mod.mark(runtime.profile);
-                    const draws_before = runtime.renderer.stats.draws_emitted;
-                    runtime.renderer.executePass(prep, .{ .swapchain = sc }, true);
-                    self.surface.present() catch |err| {
-                        runtime.discardCandidate();
-                        if (err != error.DeviceLost) return err;
-                        try self.recoverDevice();
-                        return 0;
-                    };
-                    presented = true;
-                    runtime.stats.draws_emitted += (runtime.renderer.stats.draws_emitted - draws_before);
-                    runtime.stats.atlas_uploads = runtime.text.atlas_uploads;
-                    runtime.stats.frames_presented += 1;
-                    if (self.profile) |*p| {
-                        p.add(.submit, submit_t);
-                        var buf: [512]u8 = undefined;
-                        var w = std.Io.File.stderr().writer(io, &buf);
-                        p.finish(&w.interface, runtime.stats.frames_presented, runtime.host.tree.memoryStats().live_nodes);
-                    }
-                    if (self.options.lose_device_after == runtime.stats.frames_presented) self.dev.notifyLost(-4);
-                    // Promote candidate -> displayed_snap ONLY after a successful present.
+                // It may look just like what is there: a handler ran that changed
+                // nothing, or something out of sight moved.
+                var fingerprint = prep.fingerprint();
+                skipped = self.options.frame_limit == null and runtime.isShown(fingerprint);
+                if (skipped) {
+                    runtime.stats.frames_skipped += 1;
                     runtime.promoteCandidate();
-                    if (self.options.trace) printTrace(runtime);
-                    if (self.options.frame_limit == runtime.stats.frames_presented) {
-                        std.debug.print("presented {d} frames at {d}x{d}\n", .{ runtime.stats.frames_presented, sc.width, sc.height });
-                        if (self.options.trace) printTrace(runtime);
-                        handle.closing = true;
-                        return null;
-                    }
                 } else {
-                    runtime.discardCandidate();
-                    runtime.needs_paint = true;
+                    const acquired = self.surface.acquire(self.physical.width, self.physical.height) catch |err| switch (err) {
+                        error.DeviceLost => {
+                            runtime.discardCandidate();
+                            try self.recoverDevice();
+                            return 0;
+                        },
+                        else => return err,
+                    };
+                    if (acquired) |sc| {
+                        // Verify the acquired extent matches the prepared candidate.
+                        if (!runtime.candidateMatchesExtent(sc.width, sc.height)) {
+                            runtime.stats.extent_mismatches += 1;
+                            runtime.discardCandidate();
+                            self.physical = .{ .width = sc.width, .height = sc.height };
+                            const retry_scale: f64 = @as(f64, @floatFromInt(sc.width)) / @as(f64, logical.width);
+                            prep = runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), 0.0, retry_scale, sig, sc.width, sc.height, self.options.clear_color) catch |err| {
+                                self.ctx.wait_idle();
+                                self.surface.needs_recreate = true;
+                                runtime.needs_paint = true;
+                                return err;
+                            };
+                            if (!runtime.candidateMatchesExtent(sc.width, sc.height)) {
+                                runtime.discardCandidate();
+                                self.ctx.wait_idle();
+                                self.surface.needs_recreate = true;
+                                runtime.needs_paint = true;
+                                self.frame_ready = true;
+                                return 0;
+                            }
+                            // The retry replaced the prepared vertices and packets.
+                            fingerprint = prep.fingerprint();
+                        }
+                        const upload_t = profile_mod.mark(runtime.profile);
+                        runtime.uploadTextures();
+                        profile_mod.add(runtime.profile, .upload, upload_t);
+                        const submit_t = profile_mod.mark(runtime.profile);
+                        const draws_before = runtime.renderer.stats.draws_emitted;
+                        runtime.renderer.executePass(prep, .{ .swapchain = sc }, true);
+                        // Only now it is sure that a picture goes there.
+                        if (self.paced) window.requestFrame();
+                        self.surface.present() catch |err| {
+                            runtime.discardCandidate();
+                            if (err != error.DeviceLost) return err;
+                            try self.recoverDevice();
+                            return 0;
+                        };
+                        presented = true;
+                        runtime.stats.draws_emitted += (runtime.renderer.stats.draws_emitted - draws_before);
+                        runtime.noteShown(fingerprint);
+                        if (self.profile) |*p| {
+                            p.add(.submit, submit_t);
+                            var buf: [512]u8 = undefined;
+                            var w = std.Io.File.stderr().writer(io, &buf);
+                            p.finish(&w.interface, runtime.stats.frames_presented, runtime.host.tree.memoryStats().live_nodes);
+                        }
+                        if (self.options.lose_device_after == runtime.stats.frames_presented) self.dev.notifyLost(-4);
+                        // Promote candidate -> displayed_snap ONLY after a successful present.
+                        runtime.promoteCandidate();
+                        if (self.options.trace) printTrace(runtime);
+                        if (self.options.frame_limit == runtime.stats.frames_presented) {
+                            std.debug.print("presented {d} frames at {d}x{d}\n", .{ runtime.stats.frames_presented, sc.width, sc.height });
+                            if (self.options.trace) printTrace(runtime);
+                            handle.closing = true;
+                            return null;
+                        }
+                    } else {
+                        runtime.discardCandidate();
+                        runtime.needs_paint = true;
+                    }
                 }
                 // A frame callback rides on a commit; without a present none comes.
                 self.frame_ready = !self.paced or !presented;
@@ -905,6 +922,7 @@ pub fn WindowHost(comptime App: type) type {
             // The view may have moved the focus, or the caret of a canvas.
             runtime.noteTyping();
             self.syncTextInput();
+            self.syncCursor();
 
             if (plat.accessibility()) |bridge| {
                 const stamp = runtime.accessStamp();
@@ -917,12 +935,16 @@ pub fn WindowHost(comptime App: type) type {
             } else runtime.host.a11y.platform_status = .in_process_only;
             access_host.flushAnnouncements(runtime, plat.accessibility(), window.id);
 
-            const still_active = runtime.needs_paint or runtime.scheduler.hasDirty() or runtime.motions.needsFrame() or self.options.frame_limit != null;
+            const still_active = runtime.wantsFrame() or self.options.frame_limit != null;
             var wait_ns: ?u64 = if (!drawable or !still_active)
                 null
             else if (self.paced and !self.frame_ready)
                 // Wait for the compositor, but never forever if it stops calling back.
                 100 * std.time.ns_per_ms
+            else if (skipped)
+                // Nothing waited for the screen, so an animation that does not
+                // move a pixel yet must not go round and round.
+                8 * std.time.ns_per_ms
             else
                 0;
             if (runtime.nextWake(turn)) |due| wait_ns = @min(wait_ns orelse due, due);

@@ -14,6 +14,24 @@ const ThemeId = ui.ids.ThemeId;
 const TokenDef = ui.style_tokens.TokenDef;
 const TextOptions = ui.custom_paint.TextOptions;
 
+/// What a window has done since it opened. `Window.stats` gives it, and the
+/// difference between two of them tells what something costs: a handler that
+/// changes nothing in the window should leave `frames` as it was.
+pub const RenderStats = struct {
+    /// How often the `view` ran.
+    views: u64 = 0,
+    /// How often the places and sizes of things were worked out.
+    layouts: u64 = 0,
+    /// How often the paint function of a canvas ran.
+    canvas_paints: u64 = 0,
+    /// Pictures of the window that went to the screen.
+    frames: u64 = 0,
+    /// Those that were made, and then looked just like the one before.
+    frames_skipped: u64 = 0,
+    /// Pixels of pictures sent to the graphics card, in bytes.
+    texture_bytes: u64 = 0,
+};
+
 pub const Screen = struct {
     ctx: *anyopaque,
     calls: *const Calls,
@@ -26,6 +44,7 @@ pub const Screen = struct {
         now: *const fn (*anyopaque) i64,
         measure_text: *const fn (*anyopaque, []const u8, *const TextOptions) core.geometry.Size,
         each_used: *const fn (*anyopaque, *anyopaque, Visit) void,
+        stats: *const fn (*anyopaque) RenderStats,
     };
 
     pub const Visit = *const fn (*anyopaque, *anyopaque) void;
@@ -65,6 +84,10 @@ pub const Screen = struct {
         return self.calls.measure_text(self.ctx, text, &options);
     }
 
+    pub fn stats(self: Screen) RenderStats {
+        return self.calls.stats(self.ctx);
+    }
+
     /// Tell `visit` of everything of the view that is still in use.
     pub fn eachUsed(self: Screen, visitor: *anyopaque, visit: Visit) void {
         self.calls.each_used(self.ctx, visitor, visit);
@@ -81,6 +104,7 @@ fn OfRuntime(comptime Runtime: type) type {
             .now = now,
             .measure_text = measureText,
             .each_used = eachUsed,
+            .stats = stats,
         };
 
         fn of(raw: *anyopaque) *Runtime {
@@ -132,6 +156,18 @@ fn OfRuntime(comptime Runtime: type) type {
             return of(raw).measureText(text, options);
         }
 
+        fn stats(raw: *anyopaque) RenderStats {
+            const rt = of(raw);
+            return .{
+                .views = rt.stats.builder_runs,
+                .layouts = rt.stats.layout_runs,
+                .canvas_paints = rt.canvas_host.paints,
+                .frames = rt.stats.frames_presented,
+                .frames_skipped = rt.stats.frames_skipped,
+                .texture_bytes = rt.stats.texture_bytes,
+            };
+        }
+
         fn eachUsed(raw: *anyopaque, visitor: *anyopaque, visit: Screen.Visit) void {
             const rt = of(raw);
             var canvases = rt.canvases.valueIterator();
@@ -171,5 +207,7 @@ pub const Frame = struct {
         set_icon: *const fn (*anyopaque, ?*const Source) bool,
         read_clipboard: *const fn (*anyopaque) u32,
         write_clipboard: *const fn (*anyopaque, []const u8) bool,
+        /// Send `fd_ready` events for it, or stop that.
+        watch: *const fn (*anyopaque, fd: std.posix.fd_t, on: bool) bool,
     };
 };

@@ -46,6 +46,7 @@ pub var host_stage: *const Application.Stage = undefined;
 pub const Material = types.MaterialDesc;
 pub const Screen = screen_mod.Screen;
 pub const Frame = screen_mod.Frame;
+pub const RenderStats = screen_mod.RenderStats;
 pub const MaterialId = ui.view.MaterialId;
 
 /// Keep it in `main` and give its address to whoever needs it. It must not
@@ -68,6 +69,8 @@ pub const Application = struct {
     own_io: ?*std.Io.Threaded = null,
     windows: std.ArrayList(*Window) = .empty,
     timers: std.ArrayList(Timer) = .empty,
+    watches: std.ArrayList(Watch) = .empty,
+    next_watch: u64 = 0,
     /// Goes up with everything that may have changed what windows show.
     version: u64 = 1,
 
@@ -140,6 +143,7 @@ pub const Application = struct {
         for (self.windows.items) |window| window.destroy();
         self.windows.deinit(self.gpa);
         self.timers.deinit(self.gpa);
+        self.watches.deinit(self.gpa);
         self.files.deinit();
         self.clipboard.text.deinit(self.gpa);
         if (self.own_io) |own| {
@@ -277,8 +281,9 @@ pub const Application = struct {
         return self.stage.displays(self);
     }
 
-    /// Show what changed outside of a handler. After handlers, timers and
-    /// finished work it happens by itself.
+    /// Show what changed outside of a handler, in every window. After
+    /// handlers, timers and finished work it happens by itself. See also
+    /// `Window.refresh`.
     pub fn refresh(self: *Application) void {
         self.version += 1;
         for (self.windows.items) |window| {
@@ -349,6 +354,78 @@ pub const Application = struct {
             return;
         }
     }
+
+    // ---- files, pipes and sockets ----
+
+    /// Call `then` on `owner` whenever there is something to read from `fd`:
+    /// a pipe of another program, a terminal, a socket, a file watcher. It is
+    /// called again until all is read, and when the other end was closed.
+    ///
+    /// `fd` stays the app's. Watching with the same key again replaces the
+    /// first, and it ends with its owner, as a timer does. Stop it with
+    /// `unwatch` before closing `fd`.
+    pub fn watch(
+        self: *Application,
+        owner: anytype,
+        key: anytype,
+        fd: std.posix.fd_t,
+        then: *const event_mod.Function(Pointee(@TypeOf(owner)), void),
+    ) !void {
+        self.unwatch(owner, key);
+        const window = self.windowOf(.of(owner)) orelse return error.NoWindow;
+        try self.watches.ensureUnusedCapacity(self.gpa, 1);
+        if (window.frame) |frame| {
+            if (!frame.calls.watch(frame.ctx, fd, true)) return error.OutOfMemory;
+        }
+        self.watches.appendAssumeCapacity(.{
+            .serial = self.next_watch,
+            .owner = .of(owner),
+            .key = keyHash(key),
+            .window = window,
+            .fd = fd,
+            .event = .of(Pointee(@TypeOf(owner)), void, owner, then),
+            .shown = window.owns(.of(owner)),
+        });
+        self.next_watch += 1;
+    }
+
+    /// Stop what `watch` started. Harmless when there is none.
+    pub fn unwatch(self: *Application, owner: anytype, key: anytype) void {
+        const who: Owner = .of(owner);
+        const which = keyHash(key);
+        for (self.watches.items, 0..) |one, i| {
+            if (one.key == which and std.meta.eql(one.owner, who)) return self.endWatch(i);
+        }
+    }
+
+    fn endWatch(self: *Application, at: usize) void {
+        const gone = self.watches.orderedRemove(at);
+        for (self.watches.items) |other| if (other.fd == gone.fd) return;
+        if (gone.window.frame) |frame| _ = frame.calls.watch(frame.ctx, gone.fd, false);
+    }
+
+    /// There is something to read. Every window hears of it, and calls those
+    /// that are its own. They may stop themselves or others.
+    fn readable(self: *Application, window: *Window, fd: std.posix.fd_t) !void {
+        // A callback may remove earlier entries, moving itself down, or
+        // append replacements. Visit only registrations older than the one
+        // just called. orderedRemove keeps those in their original order.
+        var before = self.next_watch;
+        var handled = false;
+        defer if (handled) self.refresh();
+        var i = self.watches.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (i >= self.watches.items.len) continue;
+            const one = self.watches.items[i];
+            if (one.serial >= before or one.fd != fd or one.window != window) continue;
+            before = one.serial;
+            handled = true;
+            try one.event.run();
+        }
+    }
+
+    // ---- work on other threads ----
 
     /// Run `work` on another thread and call `done` on `owner` with what it
     /// returns:
@@ -441,6 +518,17 @@ const Timer = struct {
     fn stop(self: Timer) void {
         if (self.window.handle) |handle| handle.cancel(self.id);
     }
+};
+
+const Watch = struct {
+    serial: u64,
+    owner: Owner,
+    key: u64,
+    window: *Window,
+    fd: std.posix.fd_t,
+    event: Event,
+    /// As of a timer.
+    shown: bool,
 };
 
 /// Text to paste elsewhere, and from elsewhere. Fields do this by themselves.
@@ -570,6 +658,8 @@ pub const Window = struct {
     scopes: std.ArrayList(*KeptScope) = .empty,
     fonts: std.AutoHashMapUnmanaged(u64, []const u8) = .empty,
     built: u64 = 0,
+    /// `refresh` was called since.
+    stale: bool = false,
     /// What was last heard from the desktop.
     focused: bool = true,
     pixel_scale: f32 = 1,
@@ -620,6 +710,19 @@ pub const Window = struct {
     fn end(self: *Window) void {
         if (self.closed) return;
         self.app.stage.end(self);
+    }
+
+    /// Show what changed outside of a handler, in this window only.
+    /// `Application.refresh` is for what several of them show.
+    pub fn refresh(self: *Window) void {
+        self.stale = true;
+        if (self.handle) |handle| handle.core.wake();
+    }
+
+    /// What it has done since it opened, to find out what something costs.
+    pub fn stats(self: *const Window) RenderStats {
+        const screen = self.screen orelse return .{};
+        return screen.stats();
     }
 
     /// Milliseconds on a clock that only goes forward, for how long ago
@@ -789,6 +892,7 @@ pub const Window = struct {
     pub const stop = Services.stop;
     pub const burst = Services.burst;
     pub const setTexture = Services.setTexture;
+    pub const updateTexture = Services.updateTexture;
     pub const removeTexture = Services.removeTexture;
     pub const askForFile = Services.askForFile;
     pub const openUri = Services.openUri;
@@ -844,6 +948,7 @@ pub const Window = struct {
 
     fn takeTheme(self: *Window) void {
         self.theme = self.app.theme.with(self.options.theme).complete();
+        self.core.looks_version += 1;
     }
 
     /// Run the app's view and hand the result to the engine.
@@ -865,6 +970,28 @@ pub const Window = struct {
         self.owners.clearRetainingCapacity();
         try self.owners.appendSlice(self.app.gpa, core.owners.items);
         self.endTimers();
+        self.endWatches();
+    }
+
+    /// Those that were asked for before the window was there.
+    fn startWatches(self: *Window) void {
+        const frame = self.frame.?;
+        for (self.app.watches.items) |one| {
+            if (one.window != self or frame.calls.watch(frame.ctx, one.fd, true)) continue;
+            log.warn("file descriptor {d} is not watched: out of memory", .{one.fd});
+        }
+    }
+
+    /// As `endTimers`.
+    fn endWatches(self: *Window) void {
+        const watches = &self.app.watches;
+        var i = watches.items.len;
+        while (i > 0) {
+            i -= 1;
+            const one = &watches.items[i];
+            if (one.window != self) continue;
+            if (self.owns(one.owner)) one.shown = true else if (one.shown) self.app.endWatch(i);
+        }
     }
 
     /// Stop the timers of components that are not in the window any more.
@@ -906,6 +1033,7 @@ pub const Window = struct {
         for (self.scopes.items) |kept| {
             if (kept.used) continue;
             try screen.replaceTheme(kept.id, dark, &tokens);
+            self.core.looks_version += 1;
             kept.theme = theme;
             kept.used = true;
             return .{ .theme = &kept.theme, .id = kept.id };
@@ -1001,6 +1129,7 @@ const Root = struct {
     on_scale: ?*const fn (*anyopaque, f32) void,
     on_desktop_gone: ?*const fn (*anyopaque) void,
     on_event: ?*const fn (*anyopaque, os.Event) void,
+    on_update: ?*const fn (*anyopaque) void,
 
     /// How hot reload takes its state to the next library.
     const Reload = struct {
@@ -1074,6 +1203,9 @@ const Root = struct {
             fn onEvent(raw: *anyopaque, event: os.Event) void {
                 settle(raw, App.onEvent(@ptrCast(@alignCast(raw)), event));
             }
+            fn onUpdate(raw: *anyopaque) void {
+                settle(raw, App.onUpdate(@ptrCast(@alignCast(raw))));
+            }
             fn onClose(raw: *anyopaque) void {
                 if (@hasDecl(App, "onClose")) App.onClose(@ptrCast(@alignCast(raw)));
             }
@@ -1093,6 +1225,7 @@ const Root = struct {
             .on_scale = if (@hasDecl(App, "onScale")) Calls.onScale else null,
             .on_desktop_gone = if (@hasDecl(App, "onDesktopGone")) Calls.onDesktopGone else null,
             .on_event = if (@hasDecl(App, "onEvent")) Calls.onEvent else null,
+            .on_update = if (@hasDecl(App, "onUpdate")) Calls.onUpdate else null,
         };
     }
 };
@@ -1100,6 +1233,9 @@ const Root = struct {
 /// What the engine runs in every window, whatever the app.
 pub const Host = struct {
     pub const Action = Event;
+    /// What is in the window comes from the view alone, so nothing has to be
+    /// drawn when an app's function ran and the view then is as before.
+    pub const view_shows_all = true;
 
     window: *Window,
 
@@ -1115,6 +1251,7 @@ pub const Host = struct {
     /// The desktop has a window for it. Called before anything is built.
     pub fn connect(window: *Window, engine: anytype) void {
         window.frame = @import("desktop.zig").frameOf(engine);
+        window.startWatches();
     }
 
     /// Before the focused control gets it.
@@ -1152,6 +1289,7 @@ pub const Host = struct {
             .wake => return,
             .focus => |focused| return self.focusChanged(focused),
             .resized => |to| return self.scaleChanged(to.scale),
+            .fd_ready => |fd| return window.app.readable(window, fd),
             .desktop_gone => if (window.root.on_desktop_gone) |call| {
                 return call(window.root.pointer);
             },
@@ -1194,7 +1332,10 @@ pub const Host = struct {
             try window.loadNamedFonts();
             window.open();
         }
+        if (window.root.on_update) |call| call(window.root.pointer);
+        // After it, so that it may call `refresh` itself.
         window.built = window.app.version;
+        window.stale = false;
         if (window.theme_from == window.app.theme) return;
         window.takeTheme();
         const tokens = window.theme.tokens();
@@ -1232,7 +1373,7 @@ pub const Host = struct {
                 return true;
             }
         }
-        return window.built != window.app.version;
+        return window.stale or window.built != window.app.version;
     }
 
     pub fn onCloseRequested(self: *Host) !bool {
@@ -1250,6 +1391,11 @@ pub const Host = struct {
         while (i > 0) {
             i -= 1;
             if (timers.items[i].window == window) _ = timers.swapRemove(i);
+        }
+        i = window.app.watches.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (window.app.watches.items[i].window == window) window.app.endWatch(i);
         }
         window.closed = true;
         window.handle = null;

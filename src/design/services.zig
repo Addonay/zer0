@@ -1,6 +1,7 @@
 //! What a `Window` can be asked to do, apart from showing its view: move the
 //! focus and things in it, tell the user something, and reach the desktop.
 //! Each can be called from any handler, and is carried out after it.
+pub const TexturePart = @import("../app/ui_handle.zig").TexturePart;
 const std = @import("std");
 const ui = @import("../ui/root.zig");
 const os = @import("../os/types.zig");
@@ -299,6 +300,13 @@ pub fn Services(comptime Window: type) type {
         pub fn setTexture(self: *Window, id: u32, width: u32, height: u32, rgba: []const u8) !void {
             const handle = self.handle orelse return error.NoWindow;
             try handle.setTexture(id, width, height, rgba);
+        }
+
+        /// Change only a part of it, such as the line of a terminal that got
+        /// new text. Less goes to the graphics card than with `setTexture`.
+        pub fn updateTexture(self: *Window, id: u32, part: TexturePart) !void {
+            const handle = self.handle orelse return error.NoWindow;
+            try handle.updateTexture(id, part);
         }
 
         /// Free what `setTexture` was given.

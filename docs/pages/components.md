@@ -58,3 +58,22 @@ A component with fields is a struct with a `view`, as an app is. Whoever uses it
 {{demo component 220}}
 
 {{method component}}
+
+## Components for any app
+
+A component with state knows only itself: `z.UI(Stars)`, and not the app. So the same one works in any app, also one from another package. What it shows it has in its fields, and what happened it tells through a function it was given:
+
+```zig
+pub const Stars = struct {
+    const UI = z.UI(Stars);
+
+    given: u8 = 0,
+    owner: *anyopaque,
+    onRate: *const fn (*anyopaque, u8) void,
+
+    fn rate(self: *Stars, star: u8) void {
+        self.given = star;
+        self.onRate(self.owner, star);
+    }
+};
+```

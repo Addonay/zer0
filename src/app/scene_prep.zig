@@ -853,7 +853,8 @@ pub const Looks = struct {
 
     const Look = struct {
         from: [3]LinearPremul = @splat(.transparent),
-        to: [3]LinearPremul = @splat(.transparent),
+        /// Null before its colours were ever drawn.
+        to: ?[3]LinearPremul = null,
         since: i64 = 0,
         shown_at: i64 = 0,
         frame: u64 = 0,
@@ -900,11 +901,11 @@ pub const Looks = struct {
         if (removed) core.table.tidy(&self.map);
     }
 
-    fn get(self: *Looks, mount: ui.ids.MountId, now: i64, frame: u64) !struct { look: *Look, fresh: bool } {
+    fn get(self: *Looks, mount: ui.ids.MountId, now: i64, frame: u64) !struct { look: *Look } {
         const e = try self.map.getOrPut(self.allocator, mount);
         if (!e.found_existing) e.value_ptr.* = .{ .shown_at = now };
         e.value_ptr.frame = frame;
-        return .{ .look = e.value_ptr, .fresh = !e.found_existing };
+        return .{ .look = e.value_ptr };
     }
 
     fn eased(since: i64, now: i64, dur_ms: f32, ease: ui.motion_spec.Ease) f32 {
@@ -1658,20 +1659,21 @@ fn emitTreeWithTheme(
     if (transition_ms > 0 and !ec.reduce_motion) {
         const l = try ec.looks.get(mount, ec.now_ns, ec.frame_num);
         const want = [3]LinearPremul{ bg_col, fg_col, border_col };
-        const t = if (l.fresh) 1 else Looks.eased(l.look.since, ec.now_ns, transition_ms, transition_ease);
-        var shown: [3]LinearPremul = undefined;
-        for (&shown, l.look.from, l.look.to) |*out, a, b| out.* = mix(a, b, t);
-        if (l.fresh) {
+        if (l.look.to) |to| {
+            const t = Looks.eased(l.look.since, ec.now_ns, transition_ms, transition_ease);
+            var shown: [3]LinearPremul = undefined;
+            for (&shown, l.look.from, to) |*out, a, b| out.* = mix(a, b, t);
+            if (!std.meta.eql(want, to)) {
+                l.look.from = shown;
+                l.look.to = want;
+                l.look.since = ec.now_ns;
+                ec.looks.moving = true;
+            } else if (t < 1) ec.looks.moving = true;
+            bg_col, fg_col, border_col = shown;
+        } else {
             l.look.from = want;
             l.look.to = want;
-            shown = want;
-        } else if (!std.meta.eql(want, l.look.to)) {
-            l.look.from = shown;
-            l.look.to = want;
-            l.look.since = ec.now_ns;
-            ec.looks.moving = true;
-        } else if (t < 1) ec.looks.moving = true;
-        bg_col, fg_col, border_col = shown;
+        }
     }
     if (ec.motion) |mh| if (has_motion or mh.hasOverrides()) {
         var cols = [3]LinearPremul{ bg_col, fg_col, border_col };

@@ -35,6 +35,7 @@ A struct can have these functions. All of them are optional.
 | Function | Called |
 |---|---|
 | `onOpen(self, window: *z.Window) void` | once, before the first view |
+| `onUpdate(self) void` | before each `view` |
 | `onClose(self) void` | when the window is gone |
 | `onCloseRequested(self) bool` | when someone wants to close it; `false` keeps it open |
 | `onDesktopGone(self) void` | when the desktop has ended or crashed, before the window closes |
@@ -47,6 +48,8 @@ A struct can have these functions. All of them are optional.
 | `onError(self, err: anyerror) void` | when something wrapped in `UI.attempt`, or one of these, failed |
 
 Each of them can also return an error, such as `!void` or `!bool`, which then goes to `onError`.
+
+`view` only reads the app. `onUpdate` is the place to get ready what it reads, such as the lines of a terminal that came in since. It may run often, so it should do little when nothing is new.
 
 `onFocus` and `onScale` tell of changes after `onOpen`. `Window.isFocused` and `Window.scale` tell how it is now, in `onOpen` too.
 
@@ -97,6 +100,20 @@ What is not in the tree is asked of the window: messages, the focus, scrolling t
 
 {{methods services.zig:Services}}
 {{methods application.zig:Window}}
+
+## What is drawn when
+
+After each handler, timer and finished task zer0 calls `view` again, and draws only when something in the window is another than before. For changes that come from elsewhere there is `app.refresh()` for all windows, and `window.refresh()` for one.
+
+`window.stats()` counts since the window was opened. Compare two of them to see what something costs:
+
+```zig
+const before = window.stats();
+// ... later
+const frames = window.stats().frames - before.frames;
+```
+
+{{options RenderStats}}
 
 ## Files
 

@@ -20,6 +20,15 @@ pub const CanvasState = struct {
     hit_painted: bool = false,
     hit_ctx: ?*anyopaque = null,
     hit_fn: ?ui.descriptor.CanvasHitFn = null,
+    /// What `list` holds, when it may be used again.
+    painted: ?Painted = null,
+
+    const Painted = struct {
+        version: u64,
+        paint_fn: ui.descriptor.CanvasPaintFn,
+        box: core.geometry.Rect,
+        scale: f64,
+    };
 
     /// The scene layer's hit test, in canvas coordinates.
     pub fn hitTest(raw: ?*const anyopaque, x: f32, y: f32) bool {
@@ -52,6 +61,8 @@ pub const CanvasHost = struct {
     pending: std.ArrayList(PendingImage) = .empty,
     /// The last frame each cached picture was drawn by a canvas.
     shown: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// How often an app's paint function ran.
+    paints: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator) CanvasHost {
         return .{ .allocator = allocator };
@@ -111,6 +122,7 @@ pub const CanvasHost = struct {
         while (it.next()) |s| {
             s.*.hit_fn = null;
             s.*.hit_ctx = null;
+            s.*.painted = null;
         }
     }
 
@@ -363,20 +375,42 @@ pub const CanvasPaint = struct {
     staged: ui.descriptor.StagedCanvas,
 };
 
+/// Have the app paint into the canvas's list, unless what is there will do.
+fn record(
+    ec: *const scene_prep.EmitContext,
+    host: *CanvasHost,
+    st: *CanvasState,
+    c: CanvasPaint,
+    scale: f64,
+) !void {
+    const wanted: ?CanvasState.Painted = if (c.staged.version) |version| .{
+        .version = version,
+        .paint_fn = c.staged.paint_fn,
+        .box = c.box,
+        .scale = scale,
+    } else null;
+    if (wanted != null and std.meta.eql(st.painted, wanted)) return;
+
+    st.painted = null;
+    st.list.clear();
+    st.list.clip_bounds = c.box;
+    st.list.scale = @floatCast(scale);
+    var measuring: Measuring = .{ .host = host, .text = ec.text, .frame = ec.frame_num };
+    st.list.measurer = .{ .ctx = &measuring, .call = Measuring.call };
+    defer st.list.measurer = null;
+    host.paints += 1;
+    try c.staged.paint_fn(c.staged.ctx, &st.list);
+    st.painted = wanted;
+}
+
 /// Record the canvas into its own list and map the list onto scene ops.
 pub fn emitCanvas(ec: *const scene_prep.EmitContext, snap: *scene.snapshot.SceneSnapshot, c: CanvasPaint) !void {
     const host = ec.canvas_host orelse return;
     const st = try host.stateFor(c.mount);
-    st.list.clear();
-    st.list.clip_bounds = c.box;
-    st.list.scale = @floatCast(snap.scale_factor);
     st.hit_painted = c.staged.hit_painted;
     st.hit_ctx = c.staged.ctx;
     st.hit_fn = c.staged.hit_fn;
-    var measuring: Measuring = .{ .host = host, .text = ec.text, .frame = ec.frame_num };
-    st.list.measurer = .{ .ctx = &measuring, .call = Measuring.call };
-    defer st.list.measurer = null;
-    try c.staged.paint_fn(c.staged.ctx, &st.list);
+    try record(ec, host, st, c, snap.scale_factor);
     if (snap.layers.items.len > c.layer.slot) {
         const layer = &snap.layers.items[c.layer.slot];
         layer.hit_ctx = st;

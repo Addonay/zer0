@@ -59,6 +59,10 @@ pub const RuntimeStats = struct {
     draws_emitted: u64 = 0,
     atlas_uploads: u64 = 0,
     frames_presented: u64 = 0,
+    /// Frames that turned out to be what the window shows already.
+    frames_skipped: u64 = 0,
+    /// Pixels sent to the GPU for pictures, in bytes.
+    texture_bytes: u64 = 0,
     actions_dispatched: u64 = 0,
     drags_started: u64 = 0,
     drags_committed: u64 = 0,
@@ -101,6 +105,20 @@ pub const OwnedTexture = struct {
     width: u32,
     height: u32,
     format: gpu.PixelFormat,
+    dirty: ?Dirty = null,
+
+    // Exclusive upper bounds. Each transient staging buffer permits one
+    // write per frame, so combine all pending patches into one rectangle.
+    const Dirty = struct {
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+    };
+
+    fn markAll(self: *OwnedTexture) void {
+        self.dirty = .{ .left = 0, .top = 0, .right = self.width, .bottom = self.height };
+    }
 
     pub fn releaseGpu(self: *OwnedTexture, dev: *gpu.Device) void {
         if (self.view != .invalid) dev.destroy(self.view);
@@ -228,6 +246,13 @@ pub fn UiRuntime(comptime App: type) type {
         keyboard_focus_visible: bool = false,
         needs_paint: bool = true,
         needs_rebuild: bool = false,
+        /// The fingerprint of the frame in the window. Null when the next one
+        /// has to be shown whatever it is.
+        shown_frame: ?u64 = null,
+        /// Something asked for the frame that was prepared last.
+        frame_due: bool = true,
+        /// A texture is another than in the frame in the window.
+        textures_changed: bool = false,
         stats: RuntimeStats = .{},
         candidate_snap: ?scene.snapshot.SceneSnapshot = null,
         candidate_w: u32 = 0,
@@ -784,11 +809,13 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         pub fn registerTexture(self: *Self, id: u32, binding: renderer_mod.gpu_renderer.TextureBinding) !void {
+            self.textures_changed = true;
             try self.user_textures.put(self.allocator, id, binding);
             self.needs_paint = true;
         }
 
         pub fn unregisterTexture(self: *Self, id: u32) void {
+            self.textures_changed = true;
             _ = self.user_textures.remove(id);
             if (self.owned_textures.fetchRemove(id)) |kv| {
                 var ot = kv.value;
@@ -834,16 +861,162 @@ pub fn UiRuntime(comptime App: type) type {
             }
             self.owned_textures.putAssumeCapacity(id, tex);
             self.user_textures.putAssumeCapacity(id, .{ .view = tex.view, .sampler = self.renderer.sampler_linear });
+            self.textures_changed = true;
             self.needs_paint = true;
         }
 
-        /// Create `tex`'s GPU objects on the current device from its pixels.
+        /// Change part of a texture that `createTextureWithFormat` made. The
+        /// GPU gets it with the next frame, all such parts at once.
+        pub fn updateTexturePart(self: *Self, id: u32, part: ui_handle.TexturePart) !void {
+            const tex = self.owned_textures.getPtr(id) orelse return error.NoSuchTexture;
+            if (part.x > tex.width or part.width > tex.width - part.x) return error.InvalidExtent;
+            if (part.y > tex.height or part.height > tex.height - part.y) return error.InvalidExtent;
+            const pitch = @as(usize, tex.width) * 4;
+            const row = @as(usize, part.width) * 4;
+            for (0..part.height) |y| {
+                const at = (part.y + y) * pitch + @as(usize, part.x) * 4;
+                @memcpy(tex.pixels[at..][0..row], part.pixels[y * row ..][0..row]);
+            }
+            const before = tex.dirty orelse OwnedTexture.Dirty{
+                .left = part.x,
+                .top = part.y,
+                .right = part.x,
+                .bottom = part.y,
+            };
+            tex.dirty = .{
+                .left = @min(before.left, part.x),
+                .top = @min(before.top, part.y),
+                .right = @max(before.right, part.x + part.width),
+                .bottom = @max(before.bottom, part.y + part.height),
+            };
+            self.textures_changed = true;
+            self.needs_paint = true;
+        }
+
+        /// Give the GPU letters and pictures that changed, before a pass.
+        pub fn uploadTextures(self: *Self) void {
+            self.text.syncAtlasToGpu();
+            self.stats.atlas_uploads = self.text.atlas_uploads;
+            var it = self.owned_textures.valueIterator();
+            while (it.next()) |tex| self.uploadDirty(tex);
+        }
+
+        fn uploadDirty(self: *Self, tex: *OwnedTexture) void {
+            var rect = tex.dirty orelse return;
+            const pitch = @as(usize, tex.width) * 4;
+            const height = rect.bottom - rect.top;
+            const row_bytes = @as(usize, rect.right - rect.left) * 4;
+            const start = rect.top * pitch + @as(usize, rect.left) * 4;
+
+            // Full rows and single-row edits already form a contiguous slice.
+            // Otherwise pack the columns before the one staging write.
+            const arena = self.frame_arena.allocator();
+            const scratch = if (height > 1 and row_bytes != pitch)
+                arena.alloc(u8, row_bytes * height) catch null
+            else
+                null;
+            defer if (scratch) |buf| arena.free(buf);
+
+            const bytes = if (scratch) |buf| blk: {
+                for (0..height) |y| {
+                    const src = tex.pixels[start + y * pitch ..][0..row_bytes];
+                    @memcpy(buf[y * row_bytes ..][0..row_bytes], src);
+                }
+                break :blk buf;
+            } else if (height == 1)
+                tex.pixels[start..][0..row_bytes]
+            else blk: {
+                // Also safe under allocation pressure: upload whole rows.
+                rect.left = 0;
+                rect.right = tex.width;
+                break :blk tex.pixels[rect.top * pitch .. rect.bottom * pitch];
+            };
+
+            const width = rect.right - rect.left;
+            self.dev.writeBuffer(tex.staging, 0, bytes);
+            self.dev.copyBufferToImage(.{
+                .src = tex.staging,
+                .dst = tex.image,
+                .region = .{
+                    .x = rect.left,
+                    .y = rect.top,
+                    .width = width,
+                    .height = height,
+                },
+                .layout = .{ .bytes_per_row = width * 4 },
+            });
+            tex.dirty = null;
+            self.stats.texture_bytes += bytes.len;
+        }
+
+        /// Whether anything in the window may have changed.
+        pub fn wantsFrame(self: *const Self) bool {
+            return self.needs_paint or self.scheduler.hasDirty() or self.motions.needsFrame();
+        }
+
+        /// Compare the candidate once and retain its fingerprint through presentation.
+        pub fn isShown(self: *const Self, fingerprint: u64) bool {
+            const shown = self.shown_frame orelse return false;
+            // What an external texture holds is not known here.
+            if (self.textures_changed or self.external_textures != null) return false;
+            return !self.text.atlasChanged() and shown == fingerprint;
+        }
+
+        /// Record only a successfully presented candidate.
+        pub fn noteShown(self: *Self, fingerprint: u64) void {
+            self.shown_frame = fingerprint;
+            self.textures_changed = false;
+            self.stats.frames_presented += 1;
+        }
+
+        /// The next frame is shown even when it is the same: the window lost
+        /// its picture or has another size.
+        pub fn forgetShown(self: *Self) void {
+            self.shown_frame = null;
+            self.needs_paint = true;
+        }
+
+        /// An app's function ran. Apps whose view says all they show are
+        /// asked for that next, and only what comes of it counts.
+        pub fn noteHandled(self: *Self) void {
+            if (!@hasDecl(App, "view_shows_all")) {
+                self.needs_paint = true;
+            } else if (self.treeChanged()) self.needs_paint = true;
+        }
+
+        fn treeChanged(self: *const Self) bool {
+            return self.host.tree.dirty_summary.count() > 0;
+        }
+
+        /// After a build: whether there is anything new to draw. Rows of
+        /// lists are built with the frame, and what a shader reads is not
+        /// compared, so a window with either gets one.
+        fn noteBuilt(self: *Self, canvases_changed: bool) void {
+            if (!@hasDecl(App, "view_shows_all") or canvases_changed or self.treeChanged() or
+                self.virtual_host.lists.items.len > 0 or self.virtual_host.grids.items.len > 0 or
+                self.material_bindings.count() > 0) self.needs_paint = true;
+        }
+
+        /// Whether the canvases of a build paint something else than before.
+        /// Those that do not get their new data at once: the old goes away.
+        fn canvasesChanged(self: *Self, staged: *const ui.descriptor.StagedTree) bool {
+            var changed = false;
+            for (staged.canvases.items) |now| {
+                const mount = self.staged_to_mount.get(now.node_index) orelse continue;
+                const before = self.canvases.get(mount);
+                if (before == null or !now.paintsAs(before.?)) {
+                    changed = true;
+                } else if (self.canvas_host.states.get(mount)) |state| state.hit_ctx = now.ctx;
+            }
+            return changed;
+        }
+
+        /// Create `tex`'s GPU objects on the current device. Its pixels follow
+        /// with the next frame.
         pub fn uploadOwnedTexture(self: *Self, tex: *OwnedTexture) !void {
             const width = tex.width;
             const height = tex.height;
             const format = tex.format;
-            const expected_len = tex.pixels.len;
-            const pixels_rgba = tex.pixels;
             const img = try self.dev.createImage(.{
                 .width = width,
                 .height = height,
@@ -853,19 +1026,14 @@ pub fn UiRuntime(comptime App: type) type {
             });
             errdefer self.dev.destroy(img);
             const staging = try self.dev.createBuffer(.{
-                .size = expected_len,
+                .size = tex.pixels.len,
                 .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
                 .label = "zer0_user_rgba_staging",
             });
             errdefer self.dev.destroy(staging);
             const view = try self.dev.createView(.{ .texture = .{ .image = img } });
-            self.dev.writeBuffer(staging, 0, pixels_rgba[0..expected_len]);
-            self.dev.copyBufferToImage(.{
-                .src = staging,
-                .dst = img,
-                .region = .{ .width = width, .height = height },
-                .layout = .{ .bytes_per_row = width * 4 },
-            });
+            // `uploadTextures` fills it: a buffer is written once in a frame.
+            tex.markAll();
             tex.image = img;
             tex.staging = staging;
             tex.view = view;
@@ -1166,41 +1334,8 @@ pub fn UiRuntime(comptime App: type) type {
             if (pending_fenwicks.items.len > 0) {
                 try self.virtual_host.fenwicks.ensureUnusedCapacity(self.allocator, @intCast(pending_fenwicks.items.len));
             }
-            if (staged.canvases.items.len > 0) {
-                try self.canvases.ensureUnusedCapacity(self.allocator, @intCast(staged.canvases.items.len));
-            }
-            if (staged.images.items.len > 0) {
-                try self.image_bindings.ensureUnusedCapacity(self.allocator, @intCast(staged.images.items.len));
-            }
-            // Material bindings are built (allocated) before anything changes,
-            // and swapped in at the infallible point below.
-            var pending_materials: std.ArrayList(struct { mount: ui.ids.MountId, binding: materials_mod.Binding }) = .empty;
-            var materials_committed = false;
-            defer {
-                if (!materials_committed) for (pending_materials.items) |pm| self.allocator.free(pm.binding.uniforms);
-                pending_materials.deinit(self.allocator);
-            }
-            for (staged.materials.items) |sm| {
-                const mm = self.staged_to_mount.get(sm.node_index) orelse continue;
-                try pending_materials.ensureUnusedCapacity(self.allocator, 1);
-                var binding: materials_mod.Binding = .{ .id = sm.id, .uniforms = try self.allocator.dupe(u8, sm.uniforms) };
-                pending_materials.appendAssumeCapacity(.{ .mount = mm, .binding = binding });
-                for (sm.textures, 0..) |t, i| {
-                    binding.textures[i] = switch (t) {
-                        .texture => |id| .{ .texture = id },
-                        else => .{ .cached = ui.image_source.keyOf(t) },
-                    };
-                    if (t != .texture) try self.images.request(ui.image_source.keyOf(t), t);
-                }
-                pending_materials.items[pending_materials.items.len - 1].binding = binding;
-            }
-            try self.material_bindings.ensureUnusedCapacity(self.allocator, @intCast(pending_materials.items.len));
-            // Starting a decode early is harmless if the commit fails: the
-            // next sweep cancels what no node shows.
-            for (staged.images.items) |si| {
-                if (self.staged_to_mount.get(si.node_index) == null) continue;
-                try self.images.requestAs(si.key, si.source, .{ .mask = si.mask });
-            }
+            var content = try self.prepareContent(staged);
+            defer content.deinit(self.allocator);
 
             // Build replacement list preserving runtime range/selection state for
             // surviving virtual-list mounts so overlapping rows stay cached!
@@ -1290,46 +1425,102 @@ pub fn UiRuntime(comptime App: type) type {
             virtual_host_mod.afterRegister(self, first_registered);
 
             try virtual_host_mod.registerGrids(self, staged, owner_scope_mount);
-            if (owner_scope_mount == null) {
-                self.canvases.clearRetainingCapacity();
+            self.commitContent(staged, &content);
+        }
+
+        /// What nodes show that is not in their props: canvases, pictures
+        /// and shaders. Made ready here, where it can fail, and taken over by
+        /// `commitContent`, which cannot.
+        const Content = struct {
+            materials: std.ArrayList(Material) = .empty,
+
+            const Material = struct { mount: ui.ids.MountId, binding: materials_mod.Binding };
+
+            fn deinit(self: *Content, gpa: std.mem.Allocator) void {
+                for (self.materials.items) |one| gpa.free(one.binding.uniforms);
+                self.materials.deinit(gpa);
+            }
+        };
+
+        /// For a build of the window or a scope, and for rows of lists and
+        /// cells of grids. `staged_to_mount` says where its nodes went.
+        fn prepareContent(self: *Self, staged: *const ui.descriptor.StagedTree) !Content {
+            try self.canvases.ensureUnusedCapacity(self.allocator, @intCast(staged.canvases.items.len));
+            try self.image_bindings.ensureUnusedCapacity(self.allocator, @intCast(staged.images.items.len));
+            try self.material_bindings.ensureUnusedCapacity(self.allocator, @intCast(staged.materials.items.len));
+            var content: Content = .{};
+            errdefer content.deinit(self.allocator);
+            for (staged.materials.items) |sm| {
+                const mount = self.staged_to_mount.get(sm.node_index) orelse continue;
+                try content.materials.ensureUnusedCapacity(self.allocator, 1);
+                content.materials.appendAssumeCapacity(.{ .mount = mount, .binding = .{
+                    .id = sm.id,
+                    .uniforms = try self.allocator.dupe(u8, sm.uniforms),
+                } });
+                const binding = &content.materials.items[content.materials.items.len - 1].binding;
+                for (sm.textures, 0..) |t, i| {
+                    binding.textures[i] = switch (t) {
+                        .texture => |id| .{ .texture = id },
+                        else => .{ .cached = ui.image_source.keyOf(t) },
+                    };
+                    if (t != .texture) try self.images.request(ui.image_source.keyOf(t), t);
+                }
+            }
+            // Starting a decode early is harmless if the commit fails: the
+            // next sweep cancels what no node shows.
+            for (staged.images.items) |si| {
+                if (self.staged_to_mount.get(si.node_index) == null) continue;
+                try self.images.requestAs(si.key, si.source, .{ .mask = si.mask });
+            }
+            return content;
+        }
+
+        /// The nodes of this build lose what they showed before and get the
+        /// new. Others are left alone, such as rows of a list, which are
+        /// built on their own.
+        fn commitContent(self: *Self, staged: *const ui.descriptor.StagedTree, content: *Content) void {
+            for (self.staged_to_mount.mounts.items) |mount| {
+                if (!mount.isValid()) continue;
+                _ = self.canvases.remove(mount);
+                _ = self.image_bindings.remove(mount);
+                if (self.material_bindings.fetchRemove(mount)) |old| self.allocator.free(old.value.uniforms);
             }
             for (staged.canvases.items) |sc| {
-                const cm = self.staged_to_mount.get(sc.node_index) orelse continue;
-                self.canvases.putAssumeCapacity(cm, sc);
+                const mount = self.staged_to_mount.get(sc.node_index) orelse continue;
+                self.canvases.putAssumeCapacity(mount, sc);
             }
-            // A rebuilt node that no longer shows a cached image loses its binding.
-            if (owner_scope_mount) |owner| {
-                var stale: ?ui.ids.MountId = null;
-                while (true) : (_ = self.image_bindings.remove(stale.?)) {
-                    stale = null;
-                    var it = self.image_bindings.keyIterator();
-                    while (it.next()) |m| if (self.isDescendantOf(m.*, owner)) {
-                        stale = m.*;
-                        break;
-                    };
-                    if (stale == null) break;
-                }
-            } else self.image_bindings.clearRetainingCapacity();
             for (staged.images.items) |si| {
-                const im = self.staged_to_mount.get(si.node_index) orelse continue;
-                self.image_bindings.putAssumeCapacity(im, si.key);
+                const mount = self.staged_to_mount.get(si.node_index) orelse continue;
+                self.image_bindings.putAssumeCapacity(mount, si.key);
             }
-            // Rebuilt nodes lose their old material bindings, then get the new ones.
-            {
-                var stale: ?ui.ids.MountId = null;
-                while (true) {
-                    stale = null;
-                    var it = self.material_bindings.keyIterator();
-                    while (it.next()) |m| if (owner_scope_mount == null or self.isDescendantOf(m.*, owner_scope_mount.?)) {
-                        stale = m.*;
-                        break;
-                    };
-                    const m = stale orelse break;
-                    self.allocator.free(self.material_bindings.fetchRemove(m).?.value.uniforms);
-                }
+            for (content.materials.items) |one| self.material_bindings.putAssumeCapacity(one.mount, one.binding);
+            content.materials.clearRetainingCapacity();
+        }
+
+        /// As for a build, for rows or cells that were just committed.
+        pub fn registerRows(self: *Self, staged: *const ui.descriptor.StagedTree) !void {
+            var content = try self.prepareContent(staged);
+            defer content.deinit(self.allocator);
+            self.commitContent(staged, &content);
+            self.pruneContent();
+        }
+
+        /// Forget what nodes showed that are gone.
+        fn pruneContent(self: *Self) void {
+            while (true) {
+                var dead: ?ui.ids.MountId = null;
+                var it = self.canvases.keyIterator();
+                while (it.next()) |mount| if (!self.host.tree.isAlive(mount.*)) {
+                    dead = mount.*;
+                    break;
+                };
+                _ = self.canvases.remove(dead orelse break);
             }
-            for (pending_materials.items) |pm| self.material_bindings.putAssumeCapacity(pm.mount, pm.binding);
-            materials_committed = true;
+            self.canvas_host.pruneDead(&self.host.tree);
+            self.sweepImages();
+            core.table.tidy(&self.canvases);
+            core.table.tidy(&self.image_bindings);
+            core.table.tidy(&self.material_bindings);
         }
 
         pub fn isDescendantOf(self: *const Self, node: ui.ids.MountId, ancestor: ui.ids.MountId) bool {
@@ -1359,24 +1550,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (self.active_slider.isValid() and !self.host.tree.isAlive(self.active_slider)) {
                 self.active_slider = ui.ids.MountId.invalid();
             }
-            while (true) {
-                var dead_canvas: ?ui.ids.MountId = null;
-                var cit = self.canvases.keyIterator();
-                while (cit.next()) |kp| {
-                    if (!self.host.tree.isAlive(kp.*)) {
-                        dead_canvas = kp.*;
-                        break;
-                    }
-                }
-                if (dead_canvas) |dm| {
-                    _ = self.canvases.remove(dm);
-                } else break;
-            }
-            self.canvas_host.pruneDead(&self.host.tree);
-            self.sweepImages();
-            core.table.tidy(&self.canvases);
-            core.table.tidy(&self.image_bindings);
-            core.table.tidy(&self.material_bindings);
+            self.pruneContent();
             // Prune dead virtual row offsets so filtered-out mounts do not linger.
             self.virtual_host.pruneDeadOffsets(&self.host.tree);
             self.stats.scopes_pruned += self.scheduler.pruneDead(&self.host.tree, self.graph);
@@ -1563,6 +1737,7 @@ pub fn UiRuntime(comptime App: type) type {
                 rs.build_runs += 1;
                 rs.commits += 1;
             }
+            const canvases_changed = self.canvasesChanged(&self.host.staged);
             try self.registerStagedScopesAndVirtualLists(&self.host.staged, null);
 
             try self.sanitizeAfterTopologyChange();
@@ -1571,7 +1746,7 @@ pub fn UiRuntime(comptime App: type) type {
             try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
             self.stats.commits += 1;
             self.needs_rebuild = false;
-            self.needs_paint = true;
+            self.noteBuilt(canvases_changed);
             self.last_rebuild_error = null;
             self.diagnostic_len = 0;
         }
@@ -1870,6 +2045,7 @@ pub fn UiRuntime(comptime App: type) type {
                         self.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
                     }
                     self.applyPreparedScopeActions(vl.mount, &rctx);
+                    try self.registerRows(&self.host.staged);
                     vl.last_start = range.start;
                     vl.last_end = range.end;
                     vl.last_item_count = vl.item_count;
@@ -2193,7 +2369,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.actions_dispatched += 1;
             try self.dispatchPayload(action, value);
             _ = try self.graph.flushBindings();
-            self.needs_paint = true;
+            self.noteHandled();
         }
 
         /// Text the keyboard or an input method made, all at once.
@@ -2303,7 +2479,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.actions_dispatched += 1;
             try self.deliverAction(act);
             if (self.scheduler.hasDirty()) self.needs_rebuild = false; // scopes handle themselves
-            self.needs_paint = true;
+            self.noteHandled();
             return true;
         }
 
@@ -3483,6 +3659,7 @@ pub fn UiRuntime(comptime App: type) type {
                 if (self.hasOpenOverlay()) self.needs_rebuild = true;
             }
             try self.pumpAt(now);
+            self.frame_due = self.wantsFrame();
             widgets_mod.restoreKept(self);
             if (self.motions.tracks.items.len > 0) {
                 _ = try self.motions.tick(dt_s);
@@ -3697,12 +3874,11 @@ pub fn UiRuntime(comptime App: type) type {
                 self.discardCandidate();
                 return error.ExtentMismatch;
             }
-            self.text.syncAtlasToGpu();
+            self.uploadTextures();
             const draws_before = self.renderer.stats.draws_emitted;
             self.renderer.executePass(prep, .{ .attachments = target.attachments() }, true);
             self.stats.draws_emitted += (self.renderer.stats.draws_emitted - draws_before);
-            self.stats.atlas_uploads = self.text.atlas_uploads;
-            self.stats.frames_presented += 1;
+            self.noteShown(prep.fingerprint());
             self.promoteCandidate();
         }
 
@@ -3748,7 +3924,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.stats.actions_dispatched += 1;
             try self.deliverAction(act);
             if (self.scheduler.hasDirty()) self.needs_rebuild = false;
-            self.needs_paint = true;
+            self.noteHandled();
             return true;
         }
 

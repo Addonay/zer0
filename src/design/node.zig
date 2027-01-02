@@ -82,6 +82,8 @@ pub const Kind = union(enum) {
         ctx: *anyopaque,
         draw: canvas.CanvasPaintFn,
         measure: ?canvas.CanvasMeasureFn,
+        /// What tells its picture from others, when the app says so.
+        version: ?u64,
         around: *@import("canvas.zig").Around,
         extras: ?*const behaviour.Extras,
     },
@@ -326,6 +328,8 @@ pub const Core = struct {
     theme: *const Theme,
     looks: *Looks,
     /// What `UI.bind` made, by the address that passes for its function.
+    /// Goes up when colours or fonts are others, which a canvas may use.
+    looks_version: u64 = 0,
     bound: std.AutoHashMapUnmanaged(usize, *const Event) = .empty,
     /// Keeps the table, which is large, from one build to the next.
     gpa: std.mem.Allocator,
@@ -345,6 +349,7 @@ pub const Core = struct {
             .keeper = self.keeper,
             .theme = theme,
             .looks = self.looks,
+            .looks_version = self.looks_version,
             .themed = self.themed,
             .maximized = self.maximized,
             .draws_frame = self.draws_frame,

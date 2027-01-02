@@ -57,6 +57,10 @@ pub const Application = application.Application;
 pub const Window = application.Window;
 pub const WindowOptions = application.WindowOptions;
 pub const Blending = application.Blending;
+/// What `Window.stats` tells.
+pub const RenderStats = application.RenderStats;
+/// For `Window.updateTexture`.
+pub const TexturePart = services.TexturePart;
 
 /// A dialog for files, for `Window.askForFile`, and what came of it.
 pub const FileDialog = services.FileDialog;

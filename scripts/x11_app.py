@@ -16,8 +16,8 @@ DRIVERS = ("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json", "/usr/share/vulkan/icd
 class App:
     """`with App("counter", "Counter") as app:` starts it and ends it."""
 
-    def __init__(self, name, title):
-        self.name, self.title = name, title
+    def __init__(self, name, title, *args):
+        self.name, self.title, self.args = name, title, args
         self.folder = Path(tempfile.mkdtemp(prefix=f"zer0-{name}-x11-"))
         self.shots = 0
 
@@ -30,7 +30,7 @@ class App:
             self.env["VK_DRIVER_FILES"] = driver
         self.log = open(self.folder / "log.txt", "w+")
         exe = ROOT / f"zig-out/bin/zer0-{self.name}"
-        self.process = sp.Popen([exe], env=self.env, stdout=self.log, stderr=sp.STDOUT)
+        self.process = sp.Popen([exe, *self.args], env=self.env, stdout=self.log, stderr=sp.STDOUT)
         try:
             self._ready()
         except BaseException:

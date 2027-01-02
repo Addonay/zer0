@@ -130,6 +130,7 @@ const frame: screen.Frame.Calls = .{
     .set_icon = setIcon,
     .read_clipboard = readClipboard,
     .write_clipboard = writeClipboard,
+    .watch = watch,
 };
 
 fn of(raw: *anyopaque) *engine_mod.AppWindow {
@@ -232,5 +233,11 @@ fn readClipboard(raw: *anyopaque) u32 {
 
 fn writeClipboard(raw: *anyopaque, text: []const u8) bool {
     of(raw).application.platform.setClipboardText(.clipboard, text) catch return false;
+    return true;
+}
+
+fn watch(raw: *anyopaque, fd: std.posix.fd_t, on: bool) bool {
+    const platform = of(raw).application.platform;
+    if (on) platform.watchFd(fd) catch return false else platform.unwatchFd(fd);
     return true;
 }

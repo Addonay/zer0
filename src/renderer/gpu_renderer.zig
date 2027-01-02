@@ -126,7 +126,53 @@ pub const PreparedFrame = struct {
     ops_recorded: u64,
     ops_culled_scissor: u64,
     ops_unsupported: u64,
+
+    /// A number for everything the GPU is told, so that two frames with the
+    /// same one look the same as long as no texture changed.
+    pub fn fingerprint(self: *const PreparedFrame) u64 {
+        var h = std.hash.Wyhash.init(0);
+        hashValue(&h, self.target);
+        hashValue(&h, .{ self.viewport_w, self.viewport_h, self.scale_factor, self.clear_color });
+        h.update(std.mem.sliceAsBytes(self.vertices));
+        hashValue(&h, self.packets);
+        hashValue(&h, self.passes);
+        return h.final();
+    }
 };
+
+/// Field by field, as the bytes between fields can be anything.
+fn hashValue(h: *std.hash.Wyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .int, .float, .bool, .@"enum" => h.update(std.mem.asBytes(&value)),
+        .void => {},
+        .optional => if (value) |some| {
+            h.update(&.{1});
+            hashValue(h, some);
+        } else h.update(&.{0}),
+        .array => |info| switch (@typeInfo(info.child)) {
+            .int, .float => h.update(std.mem.asBytes(&value)),
+            else => for (value) |item| hashValue(h, item),
+        },
+        .pointer => {
+            hashValue(h, value.len);
+            if (std.meta.Elem(T) == u8) return h.update(value);
+            for (value) |item| hashValue(h, item);
+        },
+        .@"struct" => |info| inline for (info.field_names) |name| {
+            // Only for merging packets: it is another one in every scene.
+            if (T == DrawPacket and comptime std.mem.eql(u8, name, "clip_id")) continue;
+            hashValue(h, @field(value, name));
+        },
+        .@"union" => switch (value) {
+            inline else => |payload, tag| {
+                hashValue(h, tag);
+                hashValue(h, payload);
+            },
+        },
+        else => @compileError("no hash for " ++ @typeName(T)),
+    }
+}
 
 pub const GroupSurface = struct {
     target: OffscreenTarget,
