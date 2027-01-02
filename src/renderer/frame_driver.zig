@@ -78,6 +78,8 @@ fn applyChannelPose(
                             op.color.g *= op_clamped;
                             op.color.b *= op_clamped;
                             op.color.a *= op_clamped;
+                            // Glyphs of a run with colors of their own.
+                            if (op.glyphs.len > 0) op.group_opacity *= op_clamped;
                         }
                     }
                 }

@@ -1728,6 +1728,40 @@ pub const GpuRenderer = struct {
                         break :blk p;
                     };
                     const is_srgb = active_pb.target_sig.color_format == .srgb8a8 or active_pb.target_sig.color_format == .sbgr8a8;
+                    if (op.glyphs.len > 0) {
+                        // A run: each glyph is placed and kept or left out just
+                        // as it would be as an op of its own.
+                        var bound_texture = op.texture_id;
+                        var run_bind = bind;
+                        for (op.glyphs) |g| {
+                            if (g.texture_id != bound_texture) {
+                                run_bind = resolver.resolve_fn(resolver.ctx, g.texture_id) orelse {
+                                    unsupported += 1;
+                                    if (self.strict_ops) return error.UnsupportedPaintOp;
+                                    continue;
+                                };
+                                bound_texture = g.texture_id;
+                            }
+                            const glyph_px = mapWorldRect(tw.world, g.local_bounds, scale) orelse {
+                                culled += 1;
+                                continue;
+                            };
+                            if (glyph_px.intersect(sc_rect) == null) {
+                                culled += 1;
+                                continue;
+                            }
+                            var glyph_pl = Placement.init(tw.world, scale, glyph_px, g.local_bounds);
+                            if (glyph_pl.aligned) glyph_pl.world_px = scene.geometry.Rect.init(@round(glyph_px.origin.x), @round(glyph_px.origin.y), glyph_px.size.width, glyph_px.size.height);
+                            const color = if (g.color) |own| own.scaleAlpha(op.group_opacity) else op.color;
+                            const first = (try self.placeQuad(glyph_pl, 0, g.source_uv, color, .{ if (is_srgb) 1.0 else 0.0, 0, 0, 5 })) orelse {
+                                culled += 1;
+                                continue;
+                            };
+                            try self.pushOrMergePacket(&active_pb.packets, pipe, scissor, op.clip, clip_ubo, first, 6, run_bind);
+                            expandGroupBounds(self.group_stack_scratch.items, glyph_px);
+                        }
+                        continue;
+                    }
                     // Upright glyphs snap to the pixel grid for crisp stems; a
                     // turned run follows its transform exactly.
                     var glyph_pl = pl;
@@ -2241,4 +2275,73 @@ test "gradient/backdrop_blur carry native radii, large sigma uses pyramid with r
     const sig_srgb = TargetSignature{ .color_format = .sbgr8a8, .depth_format = .none, .sample_count = 1 };
     const g_srgb = try renderer.prepareSnapshot(&snap, sig_srgb, 256, 256, .black_opaque, tres);
     try std.testing.expectEqual(@as(f32, 1.0), g_srgb.vertices[0].params[0]);
+}
+
+test "a run of glyphs draws just what the same glyphs draw one by one" {
+    const a = std.testing.allocator;
+    var dev = try gpu.Device.init(a, .{ .backend = .dummy });
+    defer dev.deinit();
+    var renderer = try GpuRenderer.init(a, &dev, 64);
+    defer renderer.deinit();
+    const DummyTex = struct {
+        bind: TextureBinding,
+        fn resolve(ctx: ?*anyopaque, _: u32) ?TextureBinding {
+            return @as(*const @This(), @ptrCast(@alignCast(ctx.?))).bind;
+        }
+    };
+    const tex_img = try dev.createImage(.{ .width = 4, .height = 4, .format = .r8, .usage = .{ .writes = .copy } });
+    defer dev.destroy(tex_img);
+    const tex_view = try dev.createView(.{ .texture = .{ .image = tex_img } });
+    defer dev.destroy(tex_view);
+    var dtex = DummyTex{ .bind = .{ .view = tex_view, .sampler = renderer.sampler_linear } };
+    const tres = TextureResolver{ .ctx = &dtex, .resolve_fn = DummyTex.resolve };
+    const sig = TargetSignature{ .color_format = .rgba8, .depth_format = .none, .sample_count = 1 };
+
+    var snap = try scene.snapshot.SceneSnapshot.init(a, @fromBackingInt(@intCast(1)), .{ .scene = 1, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 100, 40), 1.5);
+    defer snap.deinit();
+    const moved = try snap.transforms.add(snap.transforms.root_id, scene.geometry.Mat4.translation(3.3, 4.7, 0));
+    const clip = try snap.clips.add(snap.clips.root_id, snap.transforms.root_id, .rect, .{ .rect = .init(0, 0, 60, 40) });
+    const red = scene.color_space.LinearPremul.fromLinearStraight(1, 0, 0, 1);
+    // The last one is out of the clip, and one has a color of its own.
+    const glyphs = [_]scene.paint_record.GlyphQuad{
+        .{ .local_bounds = .init(1.2, 2.1, 7, 9), .source_uv = .init(0, 0, 0.25, 0.5), .texture_id = 1 },
+        .{ .local_bounds = .init(9.6, 2.4, 6, 9), .source_uv = .init(0.25, 0, 0.25, 0.5), .texture_id = 1, .color = red },
+        .{ .local_bounds = .init(17.1, 1.9, 7, 10), .source_uv = .init(0.5, 0, 0.25, 0.5), .texture_id = 1 },
+        .{ .local_bounds = .init(80, 2, 7, 9), .source_uv = .init(0.75, 0, 0.25, 0.5), .texture_id = 1 },
+    };
+    for (glyphs) |g| try snap.paint.emit(.{
+        .kind = .glyph_run,
+        .transform = moved,
+        .clip = clip,
+        .effect = snap.effects.root_id,
+        .local_bounds = g.local_bounds,
+        .ink_bounds = .fromRect(g.local_bounds),
+        .color = g.color orelse .white_opaque,
+        .texture_id = g.texture_id,
+        .source_uv = g.source_uv,
+    });
+    const single = try renderer.prepareSnapshot(&snap, sig, 150, 60, .black_opaque, tres);
+    const single_vertices = try a.dupe(abi.UiVertex, single.vertices);
+    defer a.free(single_vertices);
+    const single_packets = single.packets.len;
+
+    snap.paint.clear();
+    var bounds = glyphs[0].local_bounds;
+    for (glyphs[1..]) |g| bounds = bounds.unite(g.local_bounds);
+    try snap.paint.emit(.{
+        .kind = .glyph_run,
+        .glyphs = &glyphs,
+        .transform = moved,
+        .clip = clip,
+        .effect = snap.effects.root_id,
+        .local_bounds = bounds,
+        .ink_bounds = .fromRect(bounds),
+        .color = .white_opaque,
+        .texture_id = 1,
+        .source_uv = glyphs[0].source_uv,
+    });
+    const run = try renderer.prepareSnapshot(&snap, sig, 150, 60, .black_opaque, tres);
+    try std.testing.expectEqual(@as(usize, 18), single_vertices.len);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(single_vertices), std.mem.sliceAsBytes(run.vertices));
+    try std.testing.expectEqual(single_packets, run.packets.len);
 }

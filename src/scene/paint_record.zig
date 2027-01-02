@@ -43,7 +43,21 @@ pub const Particle = struct {
     radius: f32 = 0,
 };
 
+/// One glyph of a `glyph_run`, placed in the op's own coordinates.
+pub const GlyphQuad = struct {
+    local_bounds: geometry.Rect,
+    source_uv: geometry.Rect,
+    texture_id: u32,
+    /// A color of its own, else the op's.
+    color: ?color_space.LinearPremul = null,
+};
+
 pub const PaintOp = struct {
+    /// A `glyph_run` of many glyphs, drawn as one op: `local_bounds` holds
+    /// them all, and each is drawn in `color` unless it has its own, scaled by
+    /// `group_opacity`. Borrowed through prepareSnapshot. When empty, the op
+    /// is one glyph at `local_bounds`.
+    glyphs: []const GlyphQuad = &.{},
     /// Borrowed through prepareSnapshot. Stroke width uses border_width.
     path: ?*const @import("path.zig").Path2D = null,
     fill_rule: @import("path.zig").FillRule = .nonzero,
@@ -91,20 +105,29 @@ pub const PaintOp = struct {
 pub const PaintRecord = struct {
     allocator: std.mem.Allocator,
     ops: std.ArrayList(PaintOp) = .empty,
+    /// Glyphs of runs that nothing else keeps, until the record is cleared.
+    glyphs: std.heap.ArenaAllocator,
     total_ink: geometry.InkBounds = .{ .rect = geometry.Rect.zero },
     has_unknown_ink: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) PaintRecord {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .glyphs = .init(allocator) };
     }
 
     pub fn deinit(self: *PaintRecord) void {
         self.ops.deinit(self.allocator);
+        self.glyphs.deinit();
         self.* = undefined;
+    }
+
+    /// A copy of `glyphs` that lasts as long as the ops of this record.
+    pub fn keepGlyphs(self: *PaintRecord, glyphs: []const GlyphQuad) ![]const GlyphQuad {
+        return self.glyphs.allocator().dupe(GlyphQuad, glyphs);
     }
 
     pub fn clear(self: *PaintRecord) void {
         self.ops.clearRetainingCapacity();
+        _ = self.glyphs.reset(.retain_capacity);
         self.total_ink = .{ .rect = geometry.Rect.zero };
         self.has_unknown_ink = false;
     }

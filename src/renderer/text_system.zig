@@ -540,6 +540,35 @@ pub const CachedGlyphQuad = struct {
     solid: bool = false,
 };
 
+/// The glyphs in `pending` as one `glyph_run` op, kept by the snapshot.
+fn flushRun(
+    snap: *scene.snapshot.SceneSnapshot,
+    pending: *std.ArrayList(scene.paint_record.GlyphQuad),
+    bounds: scene.geometry.Rect,
+    transform: scene.ids.TransformId,
+    clip: scene.ids.ClipId,
+    effect: scene.ids.EffectId,
+    color: scene.color_space.LinearPremul,
+    mount: scene.ids.MountId,
+) !void {
+    if (pending.items.len == 0) return;
+    defer pending.clearRetainingCapacity();
+    const glyphs = try snap.paint.keepGlyphs(pending.items);
+    try snap.paint.emit(.{
+        .kind = .glyph_run,
+        .glyphs = glyphs,
+        .transform = transform,
+        .clip = clip,
+        .effect = effect,
+        .local_bounds = bounds,
+        .ink_bounds = scene.geometry.InkBounds.fromRect(bounds),
+        .color = color,
+        .texture_id = glyphs[0].texture_id,
+        .source_uv = glyphs[0].source_uv,
+        .mount = mount,
+    });
+}
+
 /// An underline or strike line of `span` as a solid quad (cosmic-text's
 /// `renderDecoration` geometry).
 fn appendDecoration(
@@ -590,6 +619,11 @@ pub const ShapedLabel = struct {
     face_buf: std.ArrayList(u8) = .empty,
     max_height: ?f32 = 10_000.0,
     cached_quads: std.ArrayList(CachedGlyphQuad) = .empty,
+    /// The mask glyphs of `cached_quads`, in order, for the runs drawn of them.
+    cached_glyphs: std.ArrayList(scene.paint_record.GlyphQuad) = .empty,
+    /// The frame whose ops borrow `cached_glyphs`: they stay as they are
+    /// until that frame is prepared.
+    cached_glyphs_frame: u64 = std.math.maxInt(u64),
     cached_quads_shape: u64 = 0,
     cached_quads_scale: f32 = 0,
     cached_quads_ox: f32 = 0,
@@ -641,6 +675,7 @@ pub const ShapedLabel = struct {
 
     pub fn deinit(self: *ShapedLabel) void {
         self.cached_quads.deinit(self.allocator);
+        self.cached_glyphs.deinit(self.allocator);
         self.face_buf.deinit(self.allocator);
         self.family_buf.deinit(self.allocator);
         self.text_buf.deinit(self.allocator);
@@ -945,7 +980,10 @@ pub const ShapedLabel = struct {
             @abs(self.cached_quads_ox - origin_x) < 0.001 and
             @abs(self.cached_quads_oy - origin_y) < 0.001;
         if (!cache_hit) {
+            // Ops of this frame borrow the glyphs: draw them one by one instead.
+            if (self.cached_glyphs_frame == frame_num) return self.emitLines(engine, snap, transform, clip, effect, origin_x, origin_y, color, mount, frame_num, null);
             self.cached_quads.clearRetainingCapacity();
+            self.cached_glyphs.clearRetainingCapacity();
             var it = self.buffer.layoutRuns();
             var remaining = self.line_count;
             while (it.next()) |run| {
@@ -989,6 +1027,10 @@ pub const ShapedLabel = struct {
                 }
                 for (run.decorations) |*span| try appendDecoration(self.allocator, &self.cached_quads, run, span, origin_x, origin_y);
             }
+            for (self.cached_quads.items) |q| {
+                if (q.solid or q.color_glyph) continue;
+                try self.cached_glyphs.append(self.allocator, .{ .local_bounds = q.local_bounds, .source_uv = q.source_uv, .texture_id = q.texture_id, .color = q.explicit_color });
+            }
             self.cached_quads_shape = self.shape_count;
             self.cached_quads_scale = scale;
             self.cached_quads_ox = origin_x;
@@ -997,28 +1039,55 @@ pub const ShapedLabel = struct {
 
         const quads = self.cached_quads.items;
         if (quads.len == 0) return 0;
-        try snap.paint.ops.ensureUnusedCapacity(snap.paint.allocator, quads.len);
-        for (quads) |q| {
+        // Mask glyphs next to each other are one op; lines and color glyphs
+        // between them are ops of their own, in the same order.
+        var next: usize = 0;
+        var i: usize = 0;
+        while (i < quads.len) {
+            const q = quads[i];
             if (q.solid) {
                 try snap.paint.emitSolidRect(transform, clip, effect, q.local_bounds, q.explicit_color orelse color, mount);
+                i += 1;
                 continue;
             }
+            if (q.color_glyph) {
+                try snap.paint.emit(.{
+                    .kind = .image,
+                    .transform = transform,
+                    .clip = clip,
+                    .effect = effect,
+                    .local_bounds = q.local_bounds,
+                    .ink_bounds = scene.geometry.InkBounds.fromRect(q.local_bounds),
+                    .color = scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a),
+                    .texture_id = q.texture_id,
+                    .source_uv = q.source_uv,
+                    .mount = mount,
+                });
+                i += 1;
+                continue;
+            }
+            const first = next;
+            var bounds = q.local_bounds;
+            while (i < quads.len and !quads[i].solid and !quads[i].color_glyph) : (i += 1) {
+                bounds = bounds.unite(quads[i].local_bounds);
+                next += 1;
+            }
+            const glyphs = self.cached_glyphs.items[first..next];
             try snap.paint.emit(.{
-                .kind = if (q.color_glyph) .image else .glyph_run,
+                .kind = .glyph_run,
+                .glyphs = glyphs,
                 .transform = transform,
                 .clip = clip,
                 .effect = effect,
-                .local_bounds = q.local_bounds,
-                .ink_bounds = scene.geometry.InkBounds.fromRect(q.local_bounds),
-                .color = if (q.color_glyph)
-                    scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a)
-                else
-                    (q.explicit_color orelse color),
-                .texture_id = q.texture_id,
-                .source_uv = q.source_uv,
+                .local_bounds = bounds,
+                .ink_bounds = scene.geometry.InkBounds.fromRect(bounds),
+                .color = color,
+                .texture_id = glyphs[0].texture_id,
+                .source_uv = glyphs[0].source_uv,
                 .mount = mount,
             });
         }
+        self.cached_glyphs_frame = frame_num;
         return quads.len;
     }
 
@@ -1058,6 +1127,10 @@ pub const ShapedLabel = struct {
     ) !usize {
         const scale: f32 = @floatCast(snap.scale_factor);
         var emitted: usize = 0;
+        // Mask glyphs next to each other on a line are drawn as one op.
+        var pending: std.ArrayList(scene.paint_record.GlyphQuad) = .empty;
+        defer pending.deinit(self.allocator);
+        var pending_bounds = scene.geometry.Rect.zero;
         var it = self.buffer.layoutRuns();
         var remaining = self.line_count;
         while (it.next()) |run| {
@@ -1089,23 +1162,35 @@ pub const ShapedLabel = struct {
                     cached.rect.u1 - cached.rect.u0,
                     cached.rect.v1 - cached.rect.v0,
                 );
+                emitted += 1;
+                if (!cached.color) {
+                    if (pending.items.len == 0) pending_bounds = rect_logical else pending_bounds = pending_bounds.unite(rect_logical);
+                    try pending.append(self.allocator, .{
+                        .local_bounds = rect_logical,
+                        .source_uv = uv,
+                        .texture_id = cached.texture,
+                        .color = if (g.style.color_opt) |c| scene.color_space.LinearPremul.fromSrgbHex(
+                            (@as(u32, c.r()) << 16) | (@as(u32, c.g()) << 8) | c.b(),
+                            @as(f32, @floatFromInt(c.a())) / 255.0,
+                        ) else null,
+                    });
+                    continue;
+                }
+                try flushRun(snap, &pending, pending_bounds, transform, clip, effect, color, mount);
                 try snap.paint.emit(.{
-                    .kind = if (cached.color) .image else .glyph_run,
+                    .kind = .image,
                     .transform = transform,
                     .clip = clip,
                     .effect = effect,
                     .local_bounds = rect_logical,
                     .ink_bounds = scene.geometry.InkBounds.fromRect(rect_logical),
-                    .color = if (cached.color) scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a) else if (g.style.color_opt) |c| scene.color_space.LinearPremul.fromSrgbHex(
-                        (@as(u32, c.r()) << 16) | (@as(u32, c.g()) << 8) | c.b(),
-                        @as(f32, @floatFromInt(c.a())) / 255.0,
-                    ) else color,
+                    .color = scene.color_space.LinearPremul.white_opaque.scaleAlpha(color.a),
                     .texture_id = cached.texture,
                     .source_uv = uv,
                     .mount = mount,
                 });
-                emitted += 1;
             }
+            try flushRun(snap, &pending, pending_bounds, transform, clip, effect, color, mount);
             if (run.decorations.len > 0) {
                 var lines: std.ArrayList(CachedGlyphQuad) = .empty;
                 defer lines.deinit(self.allocator);

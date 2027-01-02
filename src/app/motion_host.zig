@@ -1743,6 +1743,7 @@ pub const MotionHost = struct {
                 .mesh => g,
             };
             if (op.particles.len > 0) copy.particles = try a.dupe(scene.paint_record.Particle, op.particles);
+            if (op.glyphs.len > 0) copy.glyphs = try a.dupe(scene.paint_record.GlyphQuad, op.glyphs);
             const effect: ?scene.effect_tree.EffectOp = switch (op.kind) {
                 .group_push, .backdrop_blur => if (snap.effects.resolveConst(op.effect)) |en| en.op else null,
                 else => null,

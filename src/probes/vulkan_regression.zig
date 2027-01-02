@@ -902,7 +902,10 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
         snap.paint.clear();
         _ = try probe.update(&small, .{ .text = "Red", .spans = &.{.{ .text = "Red", .color = zer0.Color.fromHex(0xff0000ff) }} });
         _ = try probe.emitToSnapshot(&small, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 0, 0, .white_opaque, scene.ids.MountId.init(1, 1), 2);
-        try std.testing.expect(snap.paint.ops.items.len > 0 and snap.paint.ops.items[0].color.g == 0);
+        try std.testing.expect(snap.paint.ops.items.len > 0 and snap.paint.ops.items[0].glyphs.len > 0);
+        // The color of the span, not the label's white.
+        const red = snap.paint.ops.items[0].glyphs[0].color orelse snap.paint.ops.items[0].color;
+        try std.testing.expect(red.g == 0 and red.r > 0);
         const emoji_path = "/usr/share/fonts/google-noto-color-emoji-fonts/Noto-COLRv1.ttf";
         if (renderer_mod.TextEngine.supports_colrv1) if (std.Io.Dir.cwd().access(io, emoji_path, .{})) |_| {
             _ = try small.loadFontFile(io, emoji_path, "Probe Emoji", false);
@@ -1084,9 +1087,10 @@ fn runMilestoneC(allocator: std.mem.Allocator, io: std.Io, dev: *gpu.Device, ren
         var snap = try scene.snapshot.SceneSnapshot.init(allocator, @fromBackingInt(@intCast(22)), .{ .scene = 22, .sequence = 0 }, scene.geometry.Rect.init(0, 0, 200, 80), 1.0);
         defer snap.deinit();
         _ = try bl_lbl.emitToSnapshot(&te, &snap, snap.transforms.root_id, snap.clips.root_id, snap.effects.root_id, 10, 10, scene.color_space.LinearPremul.white_opaque, scene.ids.MountId.init(1, 1), 3);
-        if (snap.paint.ops.items.len < 2) return error.TestUnexpectedResult;
-        const a_bot = snap.paint.ops.items[0].local_bounds.bottom();
-        const g_bot = snap.paint.ops.items[1].local_bounds.bottom();
+        // One run of both glyphs.
+        if (snap.paint.ops.items.len < 1 or snap.paint.ops.items[0].glyphs.len < 2) return error.TestUnexpectedResult;
+        const a_bot = snap.paint.ops.items[0].glyphs[0].local_bounds.bottom();
+        const g_bot = snap.paint.ops.items[0].glyphs[1].local_bounds.bottom();
         if (!(g_bot > a_bot + 2.0)) {
             std.debug.print("FAIL [C_baseline]: expected 'g' bottom ({d:.1}) > 'A' bottom ({d:.1})\n", .{ g_bot, a_bot });
             return error.TestUnexpectedResult;
