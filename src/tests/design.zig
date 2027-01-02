@@ -1,6 +1,7 @@
 //! Whole apps written as a user of zer0 writes them, used through
 //! `zer0.testing`.
 const std = @import("std");
+const gpu = @import("gpu");
 const z = @import("../root.zig");
 const s = z.style;
 const t = std.testing;
@@ -1317,6 +1318,44 @@ test "design: part of a picture is changed" {
     try window.updateTexture(7, outside);
     try window.updateTexture(8, outside);
     try user.wait(1);
+}
+
+test "design: an upload that failed goes with the next frame" {
+    var app = headless(.{});
+    defer app.deinit();
+    var seen: Steady.Seen = .{};
+    var steady: Steady = .{ .seen = &seen };
+    const window = try app.open(&steady, .{});
+    const user = z.testing.user(Steady, window);
+    const rt = user.harness().rt;
+    try user.wait(500);
+    try t.expect(!rt.wantsFrame());
+
+    // A large picture needs a buffer, and the device has none left.
+    const pixels = try t.allocator.alloc(u8, 512 * 512 * 4);
+    defer t.allocator.free(pixels);
+    @memset(pixels, 7);
+    try window.setTexture(7, 512, 512, pixels);
+    var taken: std.ArrayList(@TypeOf(rt.uploads.buffer)) = .empty;
+    defer taken.deinit(t.allocator);
+    const Quiet = struct {
+        fn say(_: gpu.Diagnostic) void {}
+    };
+    rt.dev.context.options.diagnostics = Quiet.say;
+    const small: gpu.BufferDesc = .{ .size = 16, .usage = .{ .vertex = true, .writes = .transient } };
+    while (rt.dev.createBuffer(small)) |buffer| {
+        try taken.append(t.allocator, buffer);
+    } else |_| {}
+    const before = window.stats().texture_bytes;
+    try t.expect(taken.items.len > 10);
+    try user.wait(1);
+    try t.expectEqual(before, window.stats().texture_bytes);
+    try t.expect(rt.wantsFrame());
+
+    for (taken.items) |buffer| rt.dev.destroy(buffer);
+    try user.wait(1);
+    try t.expectEqual(before + pixels.len, window.stats().texture_bytes);
+    try t.expect(!rt.wantsFrame());
 }
 
 test "design: an app hears that there is something to read" {

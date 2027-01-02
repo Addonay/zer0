@@ -256,6 +256,8 @@ pub fn UiRuntime(comptime App: type) type {
         frame_due: bool = true,
         /// A texture is another than in the frame in the window.
         textures_changed: bool = false,
+        /// The last upload failed, and the next frame tries again.
+        upload_failed: bool = false,
         stats: RuntimeStats = .{},
         candidate_snap: ?scene.snapshot.SceneSnapshot = null,
         candidate_w: u32 = 0,
@@ -902,11 +904,15 @@ pub fn UiRuntime(comptime App: type) type {
         /// Give the GPU letters and pictures that changed, before a pass.
         pub fn uploadTextures(self: *Self) void {
             const sent = self.sendTextures() catch |err| {
-                // They stay marked as changed and go with a later frame.
-                log.err("pictures and letters did not reach the GPU: {s}", .{@errorName(err)});
+                // They stay marked as changed and go with the next frame.
+                if (!self.upload_failed) {
+                    log.warn("pictures and letters did not reach the GPU: {s}", .{@errorName(err)});
+                }
+                self.upload_failed = true;
                 self.uploads.pending.clearRetainingCapacity();
                 return;
             };
+            self.upload_failed = false;
             self.stats.texture_bytes += sent;
             self.text.noteUploaded();
             self.stats.atlas_uploads = self.text.atlas_uploads;
@@ -984,7 +990,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn noteShown(self: *Self, fingerprint: u64) void {
             self.renderer.noteShown();
             self.shown_frame = fingerprint;
-            self.textures_changed = false;
+            self.textures_changed = self.upload_failed;
             self.stats.frames_presented += 1;
         }
 
@@ -2266,7 +2272,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.candidate_h = 0;
             self.displayed_frame_seq += 1;
             self.stats.displayed_promotions += 1;
-            self.needs_paint = self.looks.moving or self.input_host.wantsRepick(self);
+            self.needs_paint = self.looks.moving or self.upload_failed or
+                self.input_host.wantsRepick(self);
             self.updatePortalOverlayBoundsFromDisplayed();
         }
 
