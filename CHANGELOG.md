@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+Faster, and lighter on memory.
+
+### Changed
+- A handler that changes nothing in what the view returns does not lay out, reconcile or draw anything. The
+  view still runs, and the rows of lists and tables are built again, since they read the app's data.
+- Windows with a list or a table no longer prepare a frame after every handler.
+- A frame is compared with the one on screen directly, not by a hash of all of it.
+- The glyphs of a line are one draw op instead of one each.
+- Fonts are mapped once and shared by all windows instead of being copied into each.
+- Elements that look the same share one style, and the vertex buffer starts small and grows.
+- Shaping text, placing things and finding theme colors do less work per frame.
+
+In microseconds per frame, with `zig build bench -Doptimize=ReleaseFast` on the dummy GPU, 0.14.0 and now:
+
+| | 0.14.0 | now |
+|---|---:|---:|
+| Change one row of 150 | 1,024 | 919 |
+| A handler that changes nothing | 895 | 413 |
+| Type in 2,000 lines | 924 | 571 |
+| Scroll 100,000 rows | 328 | 253 |
+| Memory of a window of 150 rows | 16.1 MB | 11.2 MB |
+| Memory of 2,000 lines of text | 44.5 MB | 33.8 MB |
+
+The bench makes a frame after every step to measure it. In a window, a handler that changes nothing
+draws no frame, so it costs about 150 µs.
+
 ## 0.14.0
 
 Nothing is drawn when nothing changed, and apps hear of more.
