@@ -36,7 +36,7 @@ A struct can have these functions. All of them are optional.
 |---|---|
 | `onOpen(self, window: *z.Window) void` | once, before the first view |
 | `onUpdate(self) void` | before each `view` |
-| `onFrame(self) void` | once before a picture of the window is made |
+| `onFrame(self) void` | before a picture of the window is made, at most once for each |
 | `onClose(self) void` | when the window is gone |
 | `onCloseRequested(self) bool` | when someone wants to close it; `false` keeps it open |
 | `onDesktopGone(self) void` | when the desktop has ended or crashed, before the window closes |
@@ -52,7 +52,7 @@ Each of them can also return an error, such as `!void` or `!bool`, which then go
 
 `view` only reads the app. `onUpdate` is the place to get ready what it reads, such as the lines of a terminal that came in since. It may run often, so it should do little when nothing is new.
 
-`onFrame` is for work that is worth doing once for each picture and not for each event, such as drawing the pixels of a terminal or a video. The data may come in a thousand times a second: keep it, call `window.refresh()`, and do the work in `onFrame`. It is called at the pace of the screen, and not at all while the window is hidden or nothing asked for a picture. What it changes is in the picture that follows:
+`onFrame` is for work that is worth doing once for each picture and not for each event, such as drawing the pixels of a terminal or a video. The data may come in a thousand times a second: keep it, call `window.refresh()`, and do the work in `onFrame`. It is called at the pace of the screen, and not at all while the window is hidden or nothing happened. What it changes is in the picture that follows, and when it changes nothing, none is made for it:
 
 ```zig
 fn received(self: *Player, bytes: []const u8) void {

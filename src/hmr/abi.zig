@@ -21,7 +21,7 @@ const types = @import("../app/types.zig");
 const ui_handle = @import("../app/ui_handle.zig");
 const os = @import("../os/types.zig");
 
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
 pub const ENTRY_SYMBOL: [:0]const u8 = "zer0_hmr_entry";
 
 /// Value-copied opaque action stored inside `UiRuntime(HmrHostApp)` so the host
@@ -143,6 +143,8 @@ pub const GuestVTable = extern struct {
     set_frame: *const fn (*anyopaque, *const screen.Frame) callconv(.c) void,
     /// Before each `view`.
     prepare: *const fn (*anyopaque, *const screen.Screen) callconv(.c) bool,
+    /// Whether something happened since `on_frame`.
+    frame_hook_due: *const fn (*anyopaque) callconv(.c) bool,
     /// Before each picture.
     on_frame: *const fn (*anyopaque) callconv(.c) void,
     view: *const fn (*anyopaque, *const Build, *Failure) callconv(.c) bool,

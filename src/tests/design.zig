@@ -1235,7 +1235,7 @@ test "design: an app works once for a picture, and it is in that picture" {
     }
     try t.expectEqual(updates + 4, feed.updates);
     try t.expectEqual(frames, feed.frames);
-    try t.expect(rt.wantsFrame());
+    try t.expect(rt.frameHookDue());
 
     // Its picture, its canvas and its view are all of the same moment.
     feed.tells = true;
@@ -1251,6 +1251,23 @@ test "design: an app works once for a picture, and it is in that picture" {
     for (0..5) |_| try user.wait(16);
     try t.expectEqual(frames + 1, feed.frames);
     try t.expectEqual(after.frames, window.stats().frames);
+
+    // It is asked after an event with nothing for it, and no picture is made.
+    const now = user.harness().now_ns;
+    window.refresh();
+    try rt.pump(.fromNs(now));
+    try rt.announceFrame(.fromNs(now));
+    try t.expectEqual(frames + 2, feed.frames);
+    try t.expect(!rt.wantsFrame() and !rt.frameHookDue());
+
+    // With something for it there is one, and its own refresh asks nothing.
+    feed.take(1);
+    try rt.pump(.fromNs(now));
+    try t.expect(!rt.wantsFrame());
+    try rt.announceFrame(.fromNs(now));
+    try t.expectEqual(frames + 3, feed.frames);
+    try t.expect(rt.wantsFrame() and !rt.frameHookDue());
+    try user.wait(1);
 
     feed.fails = true;
     window.refresh();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.16.1
+
+### Fixed
+- In an app with `onFrame`, every event led to a picture being prepared, also when nothing had changed, such as a
+  move of the pointer. `onFrame` is still called then, and a picture follows only when something came of it.
+
 ## 0.16.0
 
 Work once for each picture, and less memory for pictures.
