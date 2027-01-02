@@ -823,6 +823,8 @@ pub fn WindowHost(comptime App: type) type {
             const logical = window.logicalSize();
             const drawable = window.isVisible() and logical.width > 0 and logical.height > 0 and self.physical.width > 0 and self.physical.height > 0;
             const ready = !self.paced or self.frame_ready;
+            // With a number of frames to show, each of them is a picture.
+            if (self.options.frame_limit != null) runtime.needs_paint = true;
             if (drawable and ready) try runtime.announceFrame(turn);
             const active = runtime.wantsFrame();
             var presented = false;
