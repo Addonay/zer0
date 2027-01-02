@@ -159,6 +159,8 @@ pub const Widget = struct {
         style.Style,
         ids.Key,
     ) anyerror!void,
+    /// Whether the data of two of the same kind lower the same.
+    same: *const fn (*const anyopaque, *const anyopaque) bool,
 };
 
 pub const Box = struct {
@@ -408,6 +410,7 @@ pub const Core = struct {
             .name = @typeName(Data),
             .data = kept,
             .lower = Call.lower,
+            .same = @import("same.zig").widgetData(Data),
         } } });
     }
 

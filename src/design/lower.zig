@@ -205,7 +205,8 @@ pub fn one(v: *View, scene: Scene, child: Node, key: ui.Key) !void {
 
 fn lower(v: *View, outer: Scene, element: *Element, key: ui.Key) anyerror!void {
     if (!outer.core.themed) {
-        // One theme for all: nobody needs the style as it was before.
+        // One theme for all: nobody needs the style as it was before. The
+        // next tree is resolved the same way when it is compared with this.
         element.style.resolve(outer.theme);
         return lowerKind(v, outer, element, key, &element.style);
     }

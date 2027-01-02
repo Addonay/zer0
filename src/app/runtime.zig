@@ -47,6 +47,8 @@ pub const WindowOptions = types.WindowOptions;
 
 pub const RuntimeStats = struct {
     builder_runs: u64 = 0,
+    /// Builds left out because the view returned what it did before.
+    views_reused: u64 = 0,
     scope_builder_runs: u64 = 0,
     virtual_row_builds: u64 = 0,
     virtual_reveals: u64 = 0,
@@ -246,6 +248,8 @@ pub fn UiRuntime(comptime App: type) type {
         keyboard_focus_visible: bool = false,
         needs_paint: bool = true,
         needs_rebuild: bool = false,
+        /// `onBeforeView` ran for the build that comes next.
+        before_view_done: bool = false,
         /// The fingerprint of the frame in the window. Null when the next one
         /// has to be shown whatever it is.
         shown_frame: ?u64 = null,
@@ -1619,6 +1623,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn rebuildAndCommit(self: *Self) !void {
             var diag: ui.errors.Diagnostic = .{};
             const rows_after = self.rebuildAndCommitWith(&diag) catch |err| {
+                if (@hasDecl(App, "onBuildFailed")) self.app.onBuildFailed();
                 self.reportFailure(err, &diag);
                 return err;
             };
@@ -1631,7 +1636,9 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// True when the rows of lists and grids are to be built next.
         fn rebuildAndCommitWith(self: *Self, diag: *ui.errors.Diagnostic) !bool {
-            if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
+            const before_done = self.before_view_done;
+            self.before_view_done = false;
+            if (@hasDecl(App, "onBeforeView") and !before_done) try self.app.onBeforeView(self);
             self.reusable_vlist_pending.clearRetainingCapacity();
             var rctx: RecorderCtx = .{
                 .alloc = self.allocator,
@@ -1916,6 +1923,31 @@ pub fn UiRuntime(comptime App: type) type {
             self.diagnostic_len = 0;
         }
 
+        /// Before a build the app asked for: an app that can tell whether
+        /// its view returns what it did is asked, and the build is left out
+        /// when it does. The rows of lists and grids come from the app's data
+        /// and not from the view, so they are built again all the same.
+        fn viewUnchanged(self: *Self) !bool {
+            if (!@hasDecl(App, "viewUnchanged")) return false;
+            if (self.scheduler.rootScopeMut()) |rs| if (rs.dirty) return false;
+            if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
+            self.before_view_done = true;
+            const unchanged = self.app.viewUnchanged() catch |err| {
+                // The build that follows finds the same and reports it.
+                log.debug("a view to compare failed: {s}", .{@errorName(err)});
+                return false;
+            };
+            if (!unchanged) return false;
+            self.before_view_done = false;
+            self.needs_rebuild = false;
+            self.stats.views_reused += 1;
+            for (self.virtual_host.lists.items) |*vl| vl.dirty = true;
+            for (self.virtual_host.grids.items) |*g| g.dirty = true;
+            if (self.virtual_host.lists.items.len > 0) try self.syncVirtualListsWith(false);
+            if (self.virtual_host.grids.items.len > 0) try virtual_host_mod.syncGrids(self);
+            return true;
+        }
+
         fn flushDirtyScopes(self: *Self) !void {
             if (@hasDecl(App, "consumeNeedsRebuild") and self.app.consumeNeedsRebuild()) {
                 self.needs_rebuild = true;
@@ -1930,6 +1962,7 @@ pub fn UiRuntime(comptime App: type) type {
                 else
                     self.changedRead(self.scheduler.rootScopeMut().?.reads.items));
                 const reason: inspector_host.RebuildReason = if (by_widgets) .widget_state else if (self.needs_rebuild) .app_request else .root_read;
+                if (reason == .app_request and try self.viewUnchanged()) return;
                 self.inspector.noteRebuild(reason, self.host.tree.root_id, self.host.frame_number);
                 try self.rebuildAndCommit();
                 return;

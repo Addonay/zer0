@@ -646,7 +646,15 @@ pub const Window = struct {
     /// What the stage keeps.
     place: ?*anyopaque = null,
 
-    arena: std.heap.ArenaAllocator,
+    /// What the view returned lives in one of these until the build after
+    /// the next: `shown` in `arenas[current]`, a new one in the other.
+    arenas: [2]std.heap.ArenaAllocator,
+    current: u1 = 0,
+    /// The tree the engine has, and what else went into it.
+    shown: ?Built = null,
+    /// A tree made to compare with `shown` that was not the same, for the
+    /// build that follows.
+    pending: ?Built = null,
     keeper: keep.Keeper,
     core: node.Core,
     looks: node.Looks = .{},
@@ -671,12 +679,12 @@ pub const Window = struct {
             .app = app,
             .root = root,
             .options = options,
-            .arena = .init(app.gpa),
+            .arenas = .{ .init(app.gpa), .init(app.gpa) },
             .keeper = .init(app.gpa),
             .core = undefined,
         };
         self.core = .{
-            .arena = self.arena.allocator(),
+            .arena = self.arenas[0].allocator(),
             .gpa = app.gpa,
             .keeper = &self.keeper,
             .looks = &self.looks,
@@ -694,7 +702,7 @@ pub const Window = struct {
         self.fonts.deinit(gpa);
         self.core.bound.deinit(gpa);
         self.keeper.deinit();
-        self.arena.deinit();
+        for (&self.arenas) |*arena| arena.deinit();
         gpa.destroy(self);
     }
 
@@ -951,24 +959,83 @@ pub const Window = struct {
         self.core.looks_version += 1;
     }
 
-    /// Run the app's view and hand the result to the engine.
-    fn build(self: *Window, v: *ui.View(Event)) !void {
-        _ = self.arena.reset(.retain_capacity);
-        for (self.scopes.items) |kept| kept.used = false;
+    /// A tree the view returned, and what else lowering it depends on.
+    const Built = struct {
+        root: node.Node,
+        looks_version: u64,
+        maximized: bool,
+        draws_frame: bool,
+        /// Some part has a theme of its own, which is not compared.
+        themed: bool,
+
+        fn sameAs(self: *const Built, other: *const Built, theme: *const Theme) bool {
+            return !self.themed and !other.themed and self.looks_version == other.looks_version and
+                self.maximized == other.maximized and self.draws_frame == other.draws_frame and
+                @import("same.zig").same(theme, self.root, other.root);
+        }
+    };
+
+    /// Run the app's view into the arena not in use.
+    fn makeTree(self: *Window) !Built {
+        const spare = &self.arenas[1 - self.current];
+        _ = spare.reset(.retain_capacity);
         self.looks.clear();
         const core = &self.core;
+        core.arena = spare.allocator();
         core.bound.clearRetainingCapacity();
         core.owners = .empty;
         core.failed = null;
         core.themed = false;
         try core.owners.append(core.arena, self.root.owner);
-
         const root = self.root.view(self.root.pointer, core);
         if (core.failed) |err| return err;
-        try lower.window(v, core, self.services(), root, self.options.transparent);
+        return .{
+            .root = root,
+            .looks_version = core.looks_version,
+            .maximized = core.maximized,
+            .draws_frame = core.draws_frame,
+            .themed = core.themed,
+        };
+    }
 
+    /// Whether the view now returns what the engine has already, in which
+    /// case there is nothing to build. Otherwise the new tree is kept for
+    /// `build`, which comes next.
+    fn viewUnchanged(self: *Window) !bool {
+        self.pending = null;
+        const made = try self.makeTree();
+        const shown = if (self.shown) |*s| s else {
+            self.pending = made;
+            return false;
+        };
+        if (!made.sameAs(shown, self.core.theme)) {
+            self.pending = made;
+            return false;
+        }
+        // What was just made goes; the engine keeps what it has.
+        self.core.arena = self.arenas[self.current].allocator();
+        try self.keepOwners();
+        return true;
+    }
+
+    /// Run the app's view and hand the result to the engine.
+    fn build(self: *Window, v: *ui.View(Event)) !void {
+        const made = if (self.pending) |p| p else try self.makeTree();
+        self.pending = null;
+        // The engine's tree is unknown from here until lowering ends well.
+        self.shown = null;
+        for (self.scopes.items) |kept| kept.used = false;
+        try lower.window(v, &self.core, self.services(), made.root, self.options.transparent);
+        self.current = 1 - self.current;
+        self.shown = made;
+        try self.keepOwners();
+    }
+
+    fn keepOwners(self: *Window) !void {
+        const core = &self.core;
         self.owners.clearRetainingCapacity();
         try self.owners.appendSlice(self.app.gpa, core.owners.items);
+        core.owners = .empty;
         self.endTimers();
         self.endWatches();
     }
@@ -1345,6 +1412,18 @@ pub const Host = struct {
 
     pub fn view(self: *Host, v: *ui.View(Event)) !void {
         try self.window.build(v);
+    }
+
+    /// Asked, after `onBeforeView`, before a build the app asked for: true
+    /// when the view returns what it did, and the build can be left out.
+    pub fn viewUnchanged(self: *Host) !bool {
+        return self.window.viewUnchanged();
+    }
+
+    /// The last build did not reach the screen, whatever the view returned.
+    pub fn onBuildFailed(self: *Host) void {
+        self.window.shown = null;
+        self.window.pending = null;
     }
 
     pub fn onAction(self: *Host, event: Event) !void {

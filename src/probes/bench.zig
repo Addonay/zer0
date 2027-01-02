@@ -110,6 +110,9 @@ const Bench = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     allocations: usize = 0,
+    /// Bytes held now, and the most held at once.
+    live: usize = 0,
+    peak: usize = 0,
     /// Only what has this in its name.
     only: []const u8 = "",
 
@@ -125,19 +128,31 @@ const Bench = struct {
     fn alloc(raw: *anyopaque, n: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
         const self: *Bench = @ptrCast(@alignCast(raw));
         self.allocations += 1;
-        return self.gpa.rawAlloc(n, a, ra);
+        const got = self.gpa.rawAlloc(n, a, ra) orelse return null;
+        self.held(n, 0);
+        return got;
     }
     fn resize(raw: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
         const self: *Bench = @ptrCast(@alignCast(raw));
-        return self.gpa.rawResize(m, a, n, ra);
+        if (!self.gpa.rawResize(m, a, n, ra)) return false;
+        self.held(n, m.len);
+        return true;
     }
     fn remap(raw: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
         const self: *Bench = @ptrCast(@alignCast(raw));
-        return self.gpa.rawRemap(m, a, n, ra);
+        const got = self.gpa.rawRemap(m, a, n, ra) orelse return null;
+        self.held(n, m.len);
+        return got;
     }
     fn free(raw: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
         const self: *Bench = @ptrCast(@alignCast(raw));
         self.gpa.rawFree(m, a, ra);
+        self.held(0, m.len);
+    }
+
+    fn held(self: *Bench, more: usize, less: usize) void {
+        self.live = self.live + more - less;
+        self.peak = @max(self.peak, self.live);
     }
 
     /// Do `step` and a frame after it, and print the middle times.
@@ -153,6 +168,7 @@ const Bench = struct {
         // Build, layout, scene, upload, events and the whole of it.
         var times: [6][rounds]u64 = undefined;
         const before = self.allocations;
+        const drawn_before = harness.rt.stats.frames_presented;
         for (0..rounds) |i| {
             var profile = Profile.init(self.io);
             harness.rt.profile = &profile;
@@ -168,7 +184,7 @@ const Bench = struct {
         }
         for (&times) |*all| std.mem.sort(u64, all, {}, std.sort.asc(u64));
         std.debug.print(
-            "{s:<28} build {d:>5}  layout {d:>5}  scene {d:>5}  upload {d:>5}  frame {d:>5} us  {d:>4} allocs\n",
+            "{s:<28} build {d:>5}  layout {d:>5}  scene {d:>5}  upload {d:>5}  frame {d:>5} us  {d:>4} allocs  {d:>3}% drawn\n",
             .{
                 name,
                 times[0][rounds / 2] / 1000,
@@ -177,8 +193,14 @@ const Bench = struct {
                 times[3][rounds / 2] / 1000,
                 times[5][rounds / 2] / 1000,
                 (self.allocations - before) / rounds,
+                (harness.rt.stats.frames_presented - drawn_before) * 100 / rounds,
             },
         );
+    }
+
+    fn memory(self: *const Bench, what: []const u8) void {
+        if (self.only.len != 0) return;
+        std.debug.print("{s:<28} {d} KB held, {d} KB at most\n", .{ what, self.live / 1024, self.peak / 1024 });
     }
 
     /// One step and the frame after it, kept apart so that a profiler can
@@ -223,6 +245,12 @@ pub fn main(init: std.process.Init) !void {
             h.rt.needs_paint = true;
         }
     }.step);
+    try bench.run("a handler, nothing changes", on_page.harness(), &app, struct {
+        fn step(a: *z.Application, _: usize) !void {
+            a.refresh();
+        }
+    }.step);
+    bench.memory("with a page of 150 rows");
 
     var long: Long = .{};
     const on_list = z.testing.user(Long, try app.open(&long, .{ .width = 900, .height = 700 }));
@@ -231,6 +259,12 @@ pub fn main(init: std.process.Init) !void {
             try h.scroll(.list, 3);
         }
     }.step);
+    try bench.run("a list, nothing changes", on_list.harness(), &app, struct {
+        fn step(a: *z.Application, _: usize) !void {
+            a.refresh();
+        }
+    }.step);
+    bench.memory("and a list");
 
     const writer = try gpa.create(Writer);
     defer gpa.destroy(writer);
@@ -246,6 +280,7 @@ pub fn main(init: std.process.Init) !void {
             try h.typeText("a");
         }
     }.step);
+    bench.memory("and 2 000 lines of text");
     try drawing(&bench, &app);
 }
 
