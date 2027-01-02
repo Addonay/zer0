@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0
 
 Faster, and lighter on memory.
 
@@ -14,9 +14,9 @@ Faster, and lighter on memory.
 - Elements that look the same share one style, and the vertex buffer starts small and grows.
 - Shaping text, placing things and finding theme colors do less work per frame.
 
-In microseconds per frame, with `zig build bench -Doptimize=ReleaseFast` on the dummy GPU, 0.14.0 and now:
+Times are microseconds per frame, with `zig build bench -Doptimize=ReleaseFast` on the dummy GPU:
 
-| | 0.14.0 | now |
+| | 0.14.0 | 0.15.0 |
 |---|---:|---:|
 | Change one row of 150 | 1,024 | 919 |
 | A handler that changes nothing | 895 | 413 |

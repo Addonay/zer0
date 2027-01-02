@@ -1140,7 +1140,7 @@ pub fn emitOverlay(
                 .background = .{ .fixed = pal.green_dot },
                 .pointer_transparent = true,
             });
-            try ver_pill.label(.hmr_ver_txt, "zer0 0.14.0", .{
+            try ver_pill.label(.hmr_ver_txt, "zer0 0.15.0", .{
                 .font_size = 12,
                 .weight = 500,
                 .color = .{ .fixed = pal.text_secondary },
