@@ -1147,6 +1147,8 @@ const Feed = struct {
     drawn: *u32,
     fails: bool = false,
     errors: u32 = 0,
+    /// Whether only the view shows it, and no picture.
+    view_only: bool = false,
     /// Whether the text of the view follows the level.
     tells: bool = false,
 
@@ -1169,8 +1171,9 @@ const Feed = struct {
         if (self.waiting == 0) return;
         self.level += self.waiting;
         self.waiting = 0;
-        self.version += 1;
         const window = self.window.?;
+        if (self.view_only) return window.refresh();
+        self.version += 1;
         const row: [4 * 4]u8 = @splat(@truncate(self.level));
         try window.updateTexture(picture, .{
             .x = 0,
@@ -1268,6 +1271,16 @@ test "design: an app works once for a picture, and it is in that picture" {
     try t.expectEqual(frames + 3, feed.frames);
     try t.expect(rt.wantsFrame() and !rt.frameHookDue());
     try user.wait(1);
+
+    // A refresh in it is enough for a picture, with nothing else new.
+    feed.view_only = true;
+    feed.take(1);
+    try rt.pump(.fromNs(now));
+    try t.expect(!rt.wantsFrame());
+    try rt.announceFrame(.fromNs(now));
+    try t.expect(rt.wantsFrame() and !rt.frameHookDue());
+    try user.wait(1);
+    try t.expectEqualStrings("12", try user.textOf(.level));
 
     feed.fails = true;
     window.refresh();
