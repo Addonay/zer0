@@ -838,7 +838,7 @@ pub fn WindowHost(comptime App: type) type {
                 // It may look just like what is there: a handler ran that changed
                 // nothing, or something out of sight moved.
                 var fingerprint = prep.fingerprint();
-                skipped = self.options.frame_limit == null and runtime.isShown(fingerprint);
+                skipped = self.options.frame_limit == null and runtime.isShown(&prep, fingerprint);
                 if (skipped) {
                     runtime.stats.frames_skipped += 1;
                     runtime.promoteCandidate();

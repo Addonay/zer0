@@ -150,31 +150,47 @@ const Bench = struct {
     ) !void {
         if (std.mem.indexOf(u8, name, self.only) == null) return;
         const Profile = std.meta.Child(std.meta.Child(@FieldType(z.testing.Harness.Runtime, "profile")));
-        // Build, scene and the whole of it.
-        var times: [3][rounds]u64 = undefined;
+        // Build, layout, scene, upload, events and the whole of it.
+        var times: [6][rounds]u64 = undefined;
         const before = self.allocations;
         for (0..rounds) |i| {
             var profile = Profile.init(self.io);
             harness.rt.profile = &profile;
             defer harness.rt.profile = null;
             const from = self.now();
-            try step(ctx, i);
-            try harness.advance(16);
-            times[2][i] = @intCast(self.now() - from);
+            try @call(.never_inline, measured, .{ harness, ctx, step, i });
+            times[5][i] = @intCast(self.now() - from);
             times[0][i] = profile.ns[1];
-            times[1][i] = profile.ns[3];
+            times[1][i] = profile.ns[2];
+            times[2][i] = profile.ns[3];
+            times[3][i] = profile.ns[4];
+            times[4][i] = profile.ns[0];
         }
         for (&times) |*all| std.mem.sort(u64, all, {}, std.sort.asc(u64));
         std.debug.print(
-            "{s:<28} build {d:>5} us  scene {d:>5} us  frame {d:>5} us  {d:>5} allocations\n",
+            "{s:<28} build {d:>5}  layout {d:>5}  scene {d:>5}  upload {d:>5}  frame {d:>5} us  {d:>4} allocs\n",
             .{
                 name,
                 times[0][rounds / 2] / 1000,
                 times[1][rounds / 2] / 1000,
                 times[2][rounds / 2] / 1000,
+                times[3][rounds / 2] / 1000,
+                times[5][rounds / 2] / 1000,
                 (self.allocations - before) / rounds,
             },
         );
+    }
+
+    /// One step and the frame after it, kept apart so that a profiler can
+    /// count only this.
+    fn measured(
+        harness: *z.testing.Harness,
+        ctx: anytype,
+        comptime step: fn (@TypeOf(ctx), usize) anyerror!void,
+        i: usize,
+    ) !void {
+        try step(ctx, i);
+        try harness.advance(16);
     }
 
     fn now(self: *Bench) i64 {

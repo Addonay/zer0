@@ -13,15 +13,36 @@ const gpu_renderer = @import("gpu_renderer.zig");
 pub const atlas_texture_id: u32 = 0x7E57_0001;
 
 pub fn hashCacheKey(k: cozmic.CacheKey) u64 {
-    var h = utils.hash.Hasher.init(utils.hash.default_seed);
-    h.writeInt(k.font_id);
-    h.writeInt(k.glyph_id);
-    h.writeInt(k.font_size_bits);
-    h.writeInt(k.font_weight);
-    h.writeInt(k.flags.bits);
-    h.writeInt(@backingInt(k.x_bin));
-    h.writeInt(@backingInt(k.y_bin));
-    return h.final();
+    // Packed into two words and mixed once: this runs for every glyph drawn.
+    const a: u64 = @as(u64, k.glyph_id) | @as(u64, k.font_size_bits) << 16 |
+        @as(u64, @backingInt(k.x_bin)) << 48 | @as(u64, @backingInt(k.y_bin)) << 56;
+    const flags: u32 = k.flags.bits;
+    const b: u64 = @as(u64, k.font_id) | @as(u64, k.font_weight) << 32 |
+        @as(u64, @as(u16, @truncate(flags ^ (flags >> 16)))) << 48;
+    return utils.hash.mix64(a ^ utils.hash.mix64(b));
+}
+
+/// How many bytes `a` and `b` have the same at their ends, at most `limit`.
+fn sameTail(a: []const u8, b: []const u8, limit: usize) usize {
+    const V = @Vector(32, u8);
+    var n: usize = 0;
+    while (n + 32 <= limit) : (n += 32) {
+        const va: V = a[a.len - n - 32 ..][0..32].*;
+        const vb: V = b[b.len - n - 32 ..][0..32].*;
+        if (!@reduce(.And, va == vb)) break;
+    }
+    while (n < limit and a[a.len - 1 - n] == b[b.len - 1 - n]) n += 1;
+    return n;
+}
+
+test sameTail {
+    try std.testing.expectEqual(@as(usize, 3), sameTail("xxabc", "yabc", 4));
+    try std.testing.expectEqual(@as(usize, 2), sameTail("abc", "abc", 2));
+    const zs: [100]u8 = @splat('z');
+    const long_a = "q" ++ zs;
+    const long_b = "w" ++ zs;
+    try std.testing.expectEqual(@as(usize, 100), sameTail(long_a, long_b, 101));
+    try std.testing.expectEqual(@as(usize, 64), sameTail(long_a, long_b, 64));
 }
 
 const AtlasPage = struct {
@@ -88,7 +109,7 @@ pub const CachedGlyph = struct {
 pub const TextEngine = struct {
     pub const supports_colrv1 = @import("build_options").bundled_fonts;
     pages: std.ArrayList(AtlasPage) = .empty,
-    glyph_lookup: std.AutoHashMapUnmanaged(u64, CachedGlyph) = .empty,
+    glyph_lookup: std.HashMapUnmanaged(u64, CachedGlyph, utils.hash.Premixed, std.hash_map.default_max_load_percentage) = .empty,
     allocator: std.mem.Allocator,
     dev: *gpu.Device,
     fsys: cozmic.FontSystem,
@@ -772,8 +793,7 @@ pub const ShapedLabel = struct {
             return .{ .lines = .{ .first = all, .old_end = all, .new_end = all } };
         };
         const shortest = @min(old.len, text.len);
-        var same_tail: usize = 0;
-        while (same_tail < shortest - @min(same_head, shortest) and old[old.len - 1 - same_tail] == text[text.len - 1 - same_tail]) same_tail += 1;
+        const same_tail = sameTail(old, text, shortest - @min(same_head, shortest));
 
         // A line stays when the byte after its break is the same too, because
         // that byte can belong to the break ("\r" and "\r\n").

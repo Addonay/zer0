@@ -127,22 +127,45 @@ pub const PreparedFrame = struct {
     ops_culled_scissor: u64,
     ops_unsupported: u64,
 
-    /// A number for everything the GPU is told, so that two frames with the
-    /// same one look the same as long as no texture changed.
+    /// A number for everything the GPU is told but the vertices, which
+    /// `GpuRenderer.isShown` compares byte by byte: that is cheaper than
+    /// hashing them, and stops at the first difference.
     pub fn fingerprint(self: *const PreparedFrame) u64 {
         var h = std.hash.Wyhash.init(0);
         hashValue(&h, self.target);
         hashValue(&h, .{ self.viewport_w, self.viewport_h, self.scale_factor, self.clear_color });
-        h.update(std.mem.sliceAsBytes(self.vertices));
+        hashValue(&h, self.vertices.len);
         hashValue(&h, self.packets);
         hashValue(&h, self.passes);
         return h.final();
     }
 };
 
-/// Field by field, as the bytes between fields can be anything.
+/// Whether all of a `T`'s bytes are its value's, with nothing between the
+/// fields, so that it can be hashed in one piece.
+fn isPlain(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| info.bits == @sizeOf(T) * 8,
+        .float => true,
+        .array => |info| isPlain(info.child),
+        .@"struct" => |info| blk: {
+            if (info.layout != .@"extern") break :blk false;
+            var size: usize = 0;
+            inline for (info.field_types) |F| {
+                if (!isPlain(F)) break :blk false;
+                size += @sizeOf(F);
+            }
+            break :blk size == @sizeOf(T);
+        },
+        else => false,
+    };
+}
+
+/// Field by field, as the bytes between fields can be anything, and in one
+/// piece where there are none.
 fn hashValue(h: *std.hash.Wyhash, value: anytype) void {
     const T = @TypeOf(value);
+    if (comptime isPlain(T)) return h.update(std.mem.asBytes(&value));
     switch (@typeInfo(T)) {
         .int, .float, .bool, .@"enum" => h.update(std.mem.asBytes(&value)),
         .void => {},
@@ -156,7 +179,7 @@ fn hashValue(h: *std.hash.Wyhash, value: anytype) void {
         },
         .pointer => {
             hashValue(h, value.len);
-            if (std.meta.Elem(T) == u8) return h.update(value);
+            if (comptime isPlain(std.meta.Elem(T))) return h.update(std.mem.sliceAsBytes(value));
             for (value) |item| hashValue(h, item);
         },
         .@"struct" => |info| inline for (info.field_names) |name| {
@@ -253,6 +276,9 @@ pub const GpuRenderer = struct {
 
     // Scratch buffers reused across frames (prepared strictly before beginPass).
     vertices: std.ArrayList(abi.UiVertex) = .empty,
+    /// The vertices of the frame in the window, kept to compare the next one
+    /// with (`isShown`). It and `vertices` trade places when a frame is shown.
+    shown_vertices: std.ArrayList(abi.UiVertex) = .empty,
     packets: std.ArrayList(DrawPacket) = .empty,
     passes: std.ArrayList(PassPlan) = .empty,
     pass_builds_pool: std.ArrayList(PassBuild) = .empty,
@@ -468,6 +494,7 @@ pub const GpuRenderer = struct {
         self.group_stack_scratch.deinit(self.allocator);
         self.passes.deinit(self.allocator);
         self.vertices.deinit(self.allocator);
+        self.shown_vertices.deinit(self.allocator);
         self.packets.deinit(self.allocator);
         if (self.sampler_linear != .invalid) self.dev.destroy(self.sampler_linear);
         if (self.sampler_nearest != .invalid) self.dev.destroy(self.sampler_nearest);
@@ -1245,6 +1272,18 @@ pub const GpuRenderer = struct {
         } else rect_px;
     }
 
+    /// Whether `frame`, just prepared, has the vertices of the frame last
+    /// given to `noteShown`. The rest is in its `fingerprint`.
+    pub fn isShown(self: *const GpuRenderer, frame: *const PreparedFrame) bool {
+        return std.mem.eql(u8, std.mem.sliceAsBytes(frame.vertices), std.mem.sliceAsBytes(self.shown_vertices.items));
+    }
+
+    /// The frame last prepared went to the window. Its vertices stay, and
+    /// `frame.vertices` stays good until the next `prepareSnapshot`.
+    pub fn noteShown(self: *GpuRenderer) void {
+        std.mem.swap(std.ArrayList(abi.UiVertex), &self.vertices, &self.shown_vertices);
+    }
+
     /// Stage 1 (fallible preparation BEFORE acquire/beginPass): resolves transforms,
     /// clips (up to six affine rounded clips), isolated opacity group passes in valid
     /// child-before-parent order, vertex data, bindings, and target-matched pipelines.
@@ -1990,6 +2029,14 @@ pub const OffscreenTarget = struct {
         };
     }
 };
+
+test isPlain {
+    try std.testing.expect(isPlain([3][4]f32));
+    try std.testing.expect(isPlain(abi.ClipUniforms));
+    try std.testing.expect(!isPlain(bool));
+    try std.testing.expect(!isPlain(DrawPacket));
+    try std.testing.expect(!isPlain(extern struct { a: u8, b: u32 }));
+}
 
 test "pure-Zig GpuRenderer batches quads, isolates opacity groups, and grows storage and rejects unbalanced groups before beginPass" {
     var dev = try gpu.Device.init(std.testing.allocator, .{

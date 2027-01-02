@@ -10,7 +10,6 @@ const TextEntry = struct {
     generation: u32 = 1,
     ref_count: u32 = 0,
     bytes: []u8 = &.{},
-    hash: u64 = 0,
     alive: bool = false,
     next_free: u32 = invalid_slot,
 
@@ -57,7 +56,6 @@ pub const TextStore = struct {
 
         const owned = try self.allocator.dupe(u8, bytes);
         errdefer self.allocator.free(owned);
-        const h = utils.hash.fnv1a64(owned);
 
         var slot: u32 = undefined;
         var generation: u32 = 1;
@@ -72,7 +70,6 @@ pub const TextStore = struct {
                 .generation = generation,
                 .ref_count = 1,
                 .bytes = owned,
-                .hash = h,
                 .alive = true,
             };
         } else {
@@ -81,7 +78,6 @@ pub const TextStore = struct {
                 .generation = 1,
                 .ref_count = 1,
                 .bytes = owned,
-                .hash = h,
                 .alive = true,
             });
         }

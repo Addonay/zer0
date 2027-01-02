@@ -993,7 +993,8 @@ pub fn emitTree(
     parent_e: scene.ids.EffectId,
     in_portal_pass: bool,
 ) !void {
-    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, paletteFor(ec, mount));
+    const palette = paletteFor(ec, mount);
+    return emitTreeWithTheme(ec, snap, mount, parent_t, parent_c, parent_e, in_portal_pass, &palette);
 }
 
 fn isDirectional(g: ui.widget.Glyph) bool {
@@ -1229,7 +1230,7 @@ fn emitTreeWithTheme(
     parent_c: scene.ids.ClipId,
     parent_e: scene.ids.EffectId,
     in_portal_pass: bool,
-    parent_palette: ThemePalette,
+    parent_palette: *const ThemePalette,
 ) !void {
     const hn = ec.tree.resolveConst(mount) orelse return;
     if (!hn.isVisible()) return;
@@ -1241,11 +1242,14 @@ fn emitTreeWithTheme(
         return;
     }
 
-    var palette = parent_palette;
+    // The parent's, copied only when this node changes it.
+    var palette: *const ThemePalette = parent_palette;
+    var own_palette: ThemePalette = undefined;
     if (ec.tree.getPropsConst(mount)) |np| {
         if (np.theme_id.isValid()) {
             if (ec.themes.get(np.theme_id)) |th| {
-                palette = ThemePalette.fromTheme(th);
+                own_palette = ThemePalette.fromTheme(th);
+                palette = &own_palette;
             }
         }
     }
@@ -2243,7 +2247,11 @@ fn emitTreeWithTheme(
     // Text and marks inside follow the container's own text colour, in
     // whatever state it is, unless they set one.
     if (sets_fg) switch (kind) {
-        .row, .column, .panel, .scroll, .virtual_list, .overlay, .layer, .stack, .portal => palette.text_primary = fg_col,
+        .row, .column, .panel, .scroll, .virtual_list, .overlay, .layer, .stack, .portal => if (!std.meta.eql(palette.text_primary, fg_col)) {
+            if (palette != &own_palette) own_palette = palette.*;
+            own_palette.text_primary = fg_col;
+            palette = &own_palette;
+        },
         else => {},
     };
 

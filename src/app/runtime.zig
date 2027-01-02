@@ -955,15 +955,16 @@ pub fn UiRuntime(comptime App: type) type {
         }
 
         /// Compare the candidate once and retain its fingerprint through presentation.
-        pub fn isShown(self: *const Self, fingerprint: u64) bool {
+        pub fn isShown(self: *const Self, frame: *const renderer_mod.gpu_renderer.PreparedFrame, fingerprint: u64) bool {
             const shown = self.shown_frame orelse return false;
             // What an external texture holds is not known here.
             if (self.textures_changed or self.external_textures != null) return false;
-            return !self.text.atlasChanged() and shown == fingerprint;
+            return !self.text.atlasChanged() and shown == fingerprint and self.renderer.isShown(frame);
         }
 
         /// Record only a successfully presented candidate.
         pub fn noteShown(self: *Self, fingerprint: u64) void {
+            self.renderer.noteShown();
             self.shown_frame = fingerprint;
             self.textures_changed = false;
             self.stats.frames_presented += 1;
@@ -988,13 +989,19 @@ pub fn UiRuntime(comptime App: type) type {
             return self.host.tree.dirty_summary.count() > 0;
         }
 
-        /// After a build: whether there is anything new to draw. Rows of
-        /// lists are built with the frame, and what a shader reads is not
-        /// compared, so a window with either gets one.
-        fn noteBuilt(self: *Self, canvases_changed: bool) void {
+        /// After a build: whether there is anything new to draw. False
+        /// when there is, or there may be; true when only the rows of lists
+        /// and grids can tell, which are then built again right after, so
+        /// that rows that come out the same draw nothing. What a shader
+        /// reads is not compared, so a window with one gets a frame.
+        fn noteBuilt(self: *Self, canvases_changed: bool) bool {
             if (!@hasDecl(App, "view_shows_all") or canvases_changed or self.treeChanged() or
-                self.virtual_host.lists.items.len > 0 or self.virtual_host.grids.items.len > 0 or
-                self.material_bindings.count() > 0) self.needs_paint = true;
+                self.material_bindings.count() > 0)
+            {
+                self.needs_paint = true;
+                return false;
+            }
+            return self.virtual_host.lists.items.len > 0 or self.virtual_host.grids.items.len > 0;
         }
 
         /// Whether the canvases of a build paint something else than before.
@@ -1611,13 +1618,19 @@ pub fn UiRuntime(comptime App: type) type {
         /// - Drag cancel action is captured before swapping `actions` and fired afterward.
         pub fn rebuildAndCommit(self: *Self) !void {
             var diag: ui.errors.Diagnostic = .{};
-            self.rebuildAndCommitWith(&diag) catch |err| {
+            const rows_after = self.rebuildAndCommitWith(&diag) catch |err| {
                 self.reportFailure(err, &diag);
                 return err;
             };
+            // Out here, as building rows uses the calls the build just kept.
+            if (rows_after) {
+                if (self.virtual_host.lists.items.len > 0) try self.syncVirtualListsWith(false);
+                if (self.virtual_host.grids.items.len > 0) try virtual_host_mod.syncGrids(self);
+            }
         }
 
-        fn rebuildAndCommitWith(self: *Self, diag: *ui.errors.Diagnostic) !void {
+        /// True when the rows of lists and grids are to be built next.
+        fn rebuildAndCommitWith(self: *Self, diag: *ui.errors.Diagnostic) !bool {
             if (@hasDecl(App, "onBeforeView")) try self.app.onBeforeView(self);
             self.reusable_vlist_pending.clearRetainingCapacity();
             var rctx: RecorderCtx = .{
@@ -1746,9 +1759,9 @@ pub fn UiRuntime(comptime App: type) type {
             try self.commands.commitBuild(&OwnerMounts{ .rt = self, .root = self.host.tree.root_id });
             self.stats.commits += 1;
             self.needs_rebuild = false;
-            self.noteBuilt(canvases_changed);
             self.last_rebuild_error = null;
             self.diagnostic_len = 0;
+            return self.noteBuilt(canvases_changed);
         }
 
         /// Flush every guest-owned reactive node, scope callback, canvas paint
@@ -1940,6 +1953,12 @@ pub fn UiRuntime(comptime App: type) type {
         /// ordinary wheel scroll, and flip `HotNode.flag_selected` narrowly with
         /// zero parent-scope rebuild or unchanged-row text reshape!
         pub fn syncVirtualLists(self: *Self) !void {
+            return self.syncVirtualListsWith(true);
+        }
+
+        /// With `tell` false the app is not told which rows are in sight:
+        /// that waits for the frame, as it can start a build of its own.
+        fn syncVirtualListsWith(self: *Self, comptime tell: bool) !void {
             var i: usize = 0;
             while (i < self.virtual_host.lists.items.len) : (i += 1) {
                 var vl = &self.virtual_host.lists.items[i];
@@ -2050,7 +2069,8 @@ pub fn UiRuntime(comptime App: type) type {
                     vl.last_end = range.end;
                     vl.last_item_count = vl.item_count;
                     vl.dirty = false;
-                    self.needs_paint = true;
+                    // Rows built again as they were change nothing on screen.
+                    if (self.treeChanged()) self.needs_paint = true;
                 }
 
                 // Narrow selection update (flips flag_selected + .paint dirty only;
@@ -2068,7 +2088,7 @@ pub fn UiRuntime(comptime App: type) type {
                     self.needs_paint = true;
                 }
                 virtual_host_mod.noteAnchor(&self.virtual_host, vl, scroll_y, max_s, insets.top);
-                try virtual_host_mod.tellVisible(self, vl, scroll_y, inner_h, insets.top);
+                if (tell) try virtual_host_mod.tellVisible(self, vl, scroll_y, inner_h, insets.top);
             }
         }
 

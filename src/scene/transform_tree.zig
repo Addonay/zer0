@@ -11,11 +11,17 @@ pub const TransformNode = struct {
     parent: ?ids.TransformId = null,
     local: geometry.Mat4 = geometry.Mat4.identity,
     world: geometry.Mat4 = geometry.Mat4.identity,
+    /// Good only while `inv_stale` is false; `screenToLocal` makes it.
     inv_homography: ?[9]f64 = null,
     revision: u64 = 1,
     parent_revision_seen: u64 = 0,
+    /// `world` and `singular` are good while this is the tree's `epoch`.
+    valid_epoch: u64 = 0,
     dirty: bool = true,
     singular: bool = false,
+    /// `local` only moves: the world is the parent's moved, and as singular.
+    translation_only: bool = false,
+    inv_stale: bool = true,
 };
 
 pub const TransformTree = struct {
@@ -23,6 +29,9 @@ pub const TransformTree = struct {
     nodes: std.ArrayList(TransformNode) = .empty,
     root_id: ids.TransformId = ids.TransformId.invalid(),
     next_rev: u64 = 1,
+    /// Goes up with every change to a node already there, so that a world
+    /// worked out since needs no walk up to the root.
+    epoch: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) !TransformTree {
         var tree: TransformTree = .{ .allocator = allocator };
@@ -41,6 +50,7 @@ pub const TransformTree = struct {
     pub fn reset(self: *TransformTree) void {
         self.nodes.clearRetainingCapacity();
         self.next_rev = 2;
+        self.epoch += 1;
         self.nodes.appendAssumeCapacity(.{
             .generation = 1,
             .parent = null,
@@ -65,6 +75,7 @@ pub const TransformTree = struct {
             .local = local,
             .revision = rev,
             .dirty = true,
+            .translation_only = parent != null and local.isTranslation() and local.m[14] == 0,
         });
         return ids.TransformId.init(slot, 1);
     }
@@ -80,6 +91,8 @@ pub const TransformTree = struct {
         n.local = local;
         n.revision = self.bumpRev();
         n.dirty = true;
+        n.translation_only = n.parent != null and local.isTranslation() and local.m[14] == 0;
+        self.epoch += 1;
     }
 
     fn resolveMut(self: *TransformTree, id: ids.TransformId) ?*TransformNode {
@@ -100,6 +113,8 @@ pub const TransformTree = struct {
         if (id.slot >= self.nodes.items.len or self.nodes.items[id.slot].generation != id.generation) {
             return error.StaleGeneration;
         }
+        // Nothing changed since its world was worked out.
+        if (self.nodes.items[id.slot].valid_epoch == self.epoch) return &self.nodes.items[id.slot];
         // Build ancestor chain iteratively on the stack (spilling to heap only
         // for trees deeper than 64 levels) so steady-state picking allocates 0 B.
         var stack_buf: [64]ids.TransformId = undefined;
@@ -120,6 +135,8 @@ pub const TransformTree = struct {
                 }
                 try heap_chain.append(self.allocator, cid);
             }
+            // Its world and those above it are good: the walk ends there.
+            if (self.nodes.items[cid.slot].valid_epoch == self.epoch) break;
             curr = self.nodes.items[cid.slot].parent;
         }
 
@@ -132,19 +149,28 @@ pub const TransformTree = struct {
             if (node.parent) |pid| {
                 const pnode = &self.nodes.items[pid.slot];
                 if (node.dirty or node.parent_revision_seen != pnode.revision) {
-                    node.world = geometry.Mat4.mul(pnode.world, node.local);
                     node.parent_revision_seen = pnode.revision;
                     node.revision = @max(node.revision, pnode.revision);
-                    node.inv_homography = node.world.inverseHomography2D();
-                    node.singular = node.inv_homography == null;
+                    if (node.translation_only) {
+                        node.world = pnode.world.translated(node.local.m[12], node.local.m[13], node.local.m[14]);
+                        node.singular = pnode.singular;
+                        node.inv_stale = true;
+                    } else {
+                        node.world = geometry.Mat4.mul(pnode.world, node.local);
+                        node.inv_homography = node.world.inverseHomography2D();
+                        node.singular = node.inv_homography == null;
+                        node.inv_stale = false;
+                    }
                     node.dirty = false;
                 }
             } else if (node.dirty) {
                 node.world = node.local;
                 node.inv_homography = node.world.inverseHomography2D();
                 node.singular = node.inv_homography == null;
+                node.inv_stale = false;
                 node.dirty = false;
             }
+            node.valid_epoch = self.epoch;
         }
         return &self.nodes.items[id.slot];
     }
@@ -154,7 +180,12 @@ pub const TransformTree = struct {
     pub fn screenToLocal(self: *TransformTree, id: ids.TransformId, sx: f64, sy: f64) ?geometry.LocalPoint2D {
         const node = self.ensureWorld(id) catch return null;
         if (node.singular) return null;
-        const inv = node.inv_homography orelse return null;
+        const n = &self.nodes.items[id.slot];
+        if (n.inv_stale) {
+            n.inv_homography = n.world.inverseHomography2D();
+            n.inv_stale = false;
+        }
+        const inv = n.inv_homography orelse return null;
         return geometry.unprojectWithHomography(inv, sx, sy);
     }
 };

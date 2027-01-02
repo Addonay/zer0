@@ -209,6 +209,22 @@ pub const Mat4 = struct {
         return out;
     }
 
+    /// Whether it only moves: the identity but for `m[12..15]`.
+    pub fn isTranslation(self: Mat4) bool {
+        const keep: @Vector(12, f64) = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+        const head: @Vector(12, f64) = self.m[0..12].*;
+        return @reduce(.And, head == keep) and self.m[15] == 1;
+    }
+
+    /// `mul(self, translation(tx, ty, tz))`, without the rest of the product.
+    pub fn translated(self: Mat4, tx: f64, ty: f64, tz: f64) Mat4 {
+        var out = self;
+        inline for (0..4) |row| {
+            out.m[12 + row] = self.m[row] * tx + self.m[4 + row] * ty + self.m[8 + row] * tz + self.m[12 + row];
+        }
+        return out;
+    }
+
     pub fn mul(a: Mat4, b: Mat4) Mat4 {
         var out: [16]f64 = @splat(0);
         for (0..4) |col| {
@@ -334,4 +350,13 @@ test "radii normalize proportionally, blur halo uses ceil(3*sigma*scale), and Ma
 
     // Singular matrix rejects inverse.
     try std.testing.expect(Mat4.scaling(0, 1, 1).inverseHomography2D() == null);
+}
+
+test "translated is the product with a translation" {
+    const a = Mat4.mul(Mat4.translation(3, -4, 2), Mat4.scaling(2, 0.5, 1));
+    const want = Mat4.mul(a, Mat4.translation(7, 9, -1));
+    const got = a.translated(7, 9, -1);
+    for (want.m, got.m) |w, g| try std.testing.expectApproxEqAbs(w, g, 1e-12);
+    try std.testing.expect(Mat4.translation(1, 2, 3).isTranslation());
+    try std.testing.expect(!Mat4.scaling(2, 1, 1).isTranslation());
 }

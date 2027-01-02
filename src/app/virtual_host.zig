@@ -507,7 +507,8 @@ pub fn syncGrids(rt: anytype) !void {
         e.last = range;
         e.dirty = false;
         rt.stats.virtual_row_builds += range.visibleCount();
-        rt.needs_paint = true;
+        // Cells built again as they were change nothing on screen.
+        if (rt.host.tree.dirty_summary.count() > 0) rt.needs_paint = true;
     }
 }
 

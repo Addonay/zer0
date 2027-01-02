@@ -174,7 +174,7 @@ pub fn Harness(comptime App: type) type {
             const black = scene.color_space.LinearPremul.black_opaque;
             const frame_ = try rt.prepareFrame(self.now(), dt_s, 1.0, sig, w, h, black);
             const fingerprint = frame_.fingerprint();
-            if (rt.isShown(fingerprint)) {
+            if (rt.isShown(&frame_, fingerprint)) {
                 rt.stats.frames_skipped += 1;
             } else {
                 // A window would not have drawn this.

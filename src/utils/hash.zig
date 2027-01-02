@@ -56,6 +56,17 @@ pub fn int(value: anytype) u64 {
     return mix64(raw);
 }
 
+/// A hash map context for keys that are hashes already: they are used as
+/// they are, with no second hash.
+pub const Premixed = struct {
+    pub fn hash(_: Premixed, key: u64) u64 {
+        return key;
+    }
+    pub fn eql(_: Premixed, a: u64, b: u64) bool {
+        return a == b;
+    }
+};
+
 /// Incremental hasher for composite keys.
 pub const Hasher = struct {
     state: u64,
