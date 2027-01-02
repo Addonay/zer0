@@ -1155,9 +1155,34 @@ test "design: part of a picture is changed" {
     try window.updateTexture(7, .{ .x = 0, .y = 0, .width = 2, .height = 1, .pixels = &white });
     try user.wait(1);
     const again = window.stats();
-    // Whole rows go, and it is shown although nothing else is new.
-    try t.expectEqual(sent.texture_bytes + 4 * 4, again.texture_bytes);
+    // The patch alone goes, and it is shown although nothing else is new.
+    try t.expectEqual(sent.texture_bytes + white.len, again.texture_bytes);
     try t.expectEqual(sent.frames + 1, again.frames);
+
+    // Two edits in different columns and rows share one bounding box.
+    const red = [_]u8{ 255, 0, 0, 255 };
+    const blue = [_]u8{ 0, 0, 255, 255 };
+    try window.updateTexture(7, .{
+        .x = 2,
+        .y = 2,
+        .width = 1,
+        .height = 1,
+        .pixels = &red,
+    });
+    try window.updateTexture(7, .{
+        .x = 1,
+        .y = 1,
+        .width = 1,
+        .height = 1,
+        .pixels = &blue,
+    });
+    try user.wait(1);
+    const merged = window.stats();
+    try t.expectEqual(again.texture_bytes + 2 * 2 * 4, merged.texture_bytes);
+    try t.expectEqual(again.frames + 1, merged.frames);
+    try t.expectEqualSlices(u8, &blue, pixels[20..24]);
+    try t.expectEqualSlices(u8, &red, pixels[40..44]);
+    try t.expectEqualSlices(u8, white[0..4], pixels[36..40]);
 
     const wrong: z.TexturePart = .{ .x = 0, .y = 0, .width = 2, .height = 2, .pixels = &white };
     try t.expectError(error.InvalidExtent, window.updateTexture(7, wrong));
@@ -1295,5 +1320,193 @@ test "design: a component of its own works in any app, and goes with its handler
         try t.expectEqual(40 * 7, rated.total);
         try user.click(.drop);
         try t.expect(!try inside.isShown(.{ .star = 3 }));
+    }
+}
+
+test "design: removing an earlier watch cannot deliver the same readiness twice" {
+    const Reader = struct {
+        app: *z.Application,
+        calls: usize = 0,
+
+        pub fn view(_: *const @This(), ui: *z.UI(@This())) z.UI(@This()).Node {
+            return ui.text(.{ .value = "Listening" });
+        }
+
+        fn cancelEarlier(self: *@This()) void {
+            self.calls += 1;
+            self.app.unwatch(self, .earlier);
+        }
+        fn earlier(_: *@This()) void {
+            unreachable;
+        }
+
+        fn replace(self: *@This()) void {
+            self.app.unwatch(self, .replacement);
+            self.app.unwatch(self, .replace);
+            self.app.watch(self, .replacement, 40, cancelEarlier) catch unreachable;
+        }
+    };
+    var app = headless(.{});
+    defer app.deinit();
+    var reader = Reader{ .app = &app };
+    const user = z.testing.user(Reader, try app.open(&reader, .{}));
+    try app.watch(&reader, .earlier, 40, Reader.earlier);
+    try app.watch(&reader, .later, 40, Reader.cancelEarlier);
+    try user.readable(40);
+    try t.expectEqual(1, reader.calls);
+    try user.readable(40);
+    try t.expectEqual(2, reader.calls);
+
+    // Replacing both watches must not reuse this readiness notification.
+    app.unwatch(&reader, .later);
+    try app.watch(&reader, .replacement, 40, Reader.earlier);
+    try app.watch(&reader, .replace, 40, Reader.replace);
+    try user.readable(40);
+    try t.expectEqual(2, reader.calls);
+    try user.readable(40);
+    try t.expectEqual(3, reader.calls);
+}
+
+/// Two parts hear of the same file descriptor, and each stops the other or
+/// starts itself again.
+const Pair = struct {
+    const UI = z.UI(Pair);
+
+    app: *z.Application,
+    reads: [2]u32 = .{ 0, 0 },
+    again: u32 = 0,
+
+    pub fn view(_: *const Pair, ui: *UI) UI.Node {
+        return ui.text(.{ .value = "Pair" });
+    }
+    fn first(self: *Pair) void {
+        self.reads[0] += 1;
+        self.app.unwatch(self, .second);
+    }
+    fn second(self: *Pair) void {
+        self.reads[1] += 1;
+        self.app.unwatch(self, .first);
+    }
+    fn restart(self: *Pair) void {
+        self.again += 1;
+        self.app.watch(self, .again, 51, restart) catch unreachable;
+    }
+};
+
+test "design: what reads may stop another, or start anew" {
+    var app = headless(.{});
+    defer app.deinit();
+    var pair: Pair = .{ .app = &app };
+    const user = z.testing.user(Pair, try app.open(&pair, .{}));
+    try app.watch(&pair, .first, 50, Pair.first);
+    try app.watch(&pair, .second, 50, Pair.second);
+    try app.watch(&pair, .again, 51, Pair.restart);
+    try user.readable(50);
+    try t.expectEqual(1, pair.reads[0] + pair.reads[1]);
+    try user.readable(51);
+    try t.expectEqual(1, pair.again);
+    try user.readable(51);
+    try t.expectEqual(2, pair.again);
+}
+
+/// Rows and cells are made later than the view, in memory of their own.
+const Dots = struct {
+    const UI = z.UI(Dots);
+    const square =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#f00"/></svg>
+    ;
+
+    kind: enum { list, table } = .list,
+    count: usize = 3,
+    version: ?u64 = 1,
+    paints: u32 = 0,
+
+    pub fn view(self: *const Dots, ui: *UI) UI.Node {
+        return switch (self.kind) {
+            .list => ui.list(.{
+                .label = "Dots",
+                .count = self.count,
+                .row_height = 30,
+                .row = one,
+                .style = s.fill(),
+            }),
+            .table => ui.table(.{
+                .columns = &.{.{ .title = "Dot" }},
+                .count = self.count,
+                .cell = cell,
+                .style = s.fill(),
+            }),
+        };
+    }
+
+    fn cell(self: *const Dots, ui: *UI, index: usize, _: usize) UI.Node {
+        return self.one(ui, index);
+    }
+
+    fn one(self: *const Dots, ui: *UI, _: usize) UI.Node {
+        return ui.row(.{ .children = &.{
+            ui.canvas(.{
+                .alt = "",
+                .style = s.size(4),
+                .version = self.version,
+                .data = @constCast(self),
+                .paint = paint,
+            }),
+            ui.image(.{ .alt = "", .src = .embed(square), .style = s.size(4) }),
+        } });
+    }
+
+    fn paint(canvas: *z.Canvas, self: *Dots) void {
+        self.paints += 1;
+        canvas.circle(.{
+            .center = .init(8, 8),
+            .radius = 4,
+            .fill = .solid(canvas.themed(.text)),
+        });
+    }
+};
+
+test "design: rows and cells have canvases and pictures" {
+    for ([_]@FieldType(Dots, "kind"){ .list, .table }) |kind| {
+        var app = headless(.{ .theme = &z.light });
+        defer app.deinit();
+        var dots: Dots = .{ .kind = kind };
+        const window = try app.open(&dots, .{});
+        const user = z.testing.user(Dots, window);
+        try user.wait(16);
+        const rt = user.harness().rt;
+        try t.expectEqual(3, rt.canvases.count());
+        try t.expectEqual(3, rt.image_bindings.count());
+        const light = dots.paints;
+        try t.expect(light >= 3);
+
+        // They stay when the window is built again, and are not painted anew.
+        app.refresh();
+        try user.wait(16);
+        try t.expectEqual(3, rt.image_bindings.count());
+        try t.expectEqual(light, dots.paints);
+
+        // Another theme has other colours.
+        app.setTheme(&z.dark);
+        try user.wait(16);
+        try t.expectEqual(light + 3, dots.paints);
+
+        // A row that goes takes its own with it.
+        dots.count = 2;
+        app.refresh();
+        try user.wait(16);
+        try user.wait(16);
+        try t.expectEqual(2, rt.canvases.count());
+        try t.expectEqual(2, rt.image_bindings.count());
+
+        // Without a version the data of each build is another, and what the
+        // rows use is never freed under them.
+        dots.version = null;
+        for (0..300) |_| {
+            app.refresh();
+            try user.wait(1);
+        }
+        try t.expect(dots.paints > 300);
+        window.close();
     }
 }

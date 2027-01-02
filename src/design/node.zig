@@ -349,6 +349,7 @@ pub const Core = struct {
             .keeper = self.keeper,
             .theme = theme,
             .looks = self.looks,
+            .looks_version = self.looks_version,
             .themed = self.themed,
             .maximized = self.maximized,
             .draws_frame = self.draws_frame,

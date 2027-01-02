@@ -837,12 +837,12 @@ pub fn WindowHost(comptime App: type) type {
                 var prep = try runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), dt, eff_scale, sig, self.physical.width, self.physical.height, self.options.clear_color);
                 // It may look just like what is there: a handler ran that changed
                 // nothing, or something out of sight moved.
-                skipped = self.options.frame_limit == null and runtime.isShown(prep);
+                var fingerprint = prep.fingerprint();
+                skipped = self.options.frame_limit == null and runtime.isShown(fingerprint);
                 if (skipped) {
                     runtime.stats.frames_skipped += 1;
                     runtime.promoteCandidate();
                 } else {
-                    if (self.paced) window.requestFrame();
                     const acquired = self.surface.acquire(self.physical.width, self.physical.height) catch |err| switch (err) {
                         error.DeviceLost => {
                             runtime.discardCandidate();
@@ -872,6 +872,8 @@ pub fn WindowHost(comptime App: type) type {
                                 self.frame_ready = true;
                                 return 0;
                             }
+                            // The retry replaced the prepared vertices and packets.
+                            fingerprint = prep.fingerprint();
                         }
                         const upload_t = profile_mod.mark(runtime.profile);
                         runtime.uploadTextures();
@@ -879,6 +881,8 @@ pub fn WindowHost(comptime App: type) type {
                         const submit_t = profile_mod.mark(runtime.profile);
                         const draws_before = runtime.renderer.stats.draws_emitted;
                         runtime.renderer.executePass(prep, .{ .swapchain = sc }, true);
+                        // Only now it is sure that a picture goes there.
+                        if (self.paced) window.requestFrame();
                         self.surface.present() catch |err| {
                             runtime.discardCandidate();
                             if (err != error.DeviceLost) return err;
@@ -887,7 +891,7 @@ pub fn WindowHost(comptime App: type) type {
                         };
                         presented = true;
                         runtime.stats.draws_emitted += (runtime.renderer.stats.draws_emitted - draws_before);
-                        runtime.noteShown(prep);
+                        runtime.noteShown(fingerprint);
                         if (self.profile) |*p| {
                             p.add(.submit, submit_t);
                             var buf: [512]u8 = undefined;

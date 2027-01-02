@@ -210,8 +210,8 @@ pub fn main(init: std.process.Init) !void {
 
     var long: Long = .{};
     const on_list = z.testing.user(Long, try app.open(&long, .{ .width = 900, .height = 700 }));
-    try bench.run("scrolling 100 000 rows", on_list.harness(), on_list.harness(), struct {
-        fn step(h: *z.testing.Harness, _: usize) !void {
+    try bench.run("scrolling 100 000 rows", on_list.harness(), on_list, struct {
+        fn step(h: @TypeOf(on_list), _: usize) !void {
             try h.scroll(.list, 3);
         }
     }.step);
@@ -230,4 +230,70 @@ pub fn main(init: std.process.Init) !void {
             try h.typeText("a");
         }
     }.step);
+    try drawing(&bench, &app);
+}
+
+/// A busy canvas with a single changing cell, as when a caret blinks.
+const Grid = struct {
+    const UI = z.UI(Grid);
+    tick: u64 = 0,
+
+    pub fn view(self: *const Grid, ui: *UI) UI.Node {
+        return ui.canvas(.{
+            .alt = "Grid",
+            .style = s.fill(),
+            .version = self.tick,
+            .data = self.tick,
+            .paint = paint,
+        });
+    }
+
+    fn paint(canvas: *z.Canvas, tick: u64) void {
+        for (0..2000) |i| {
+            const x: f32 = @floatFromInt(i % 80 * 10);
+            const y: f32 = @floatFromInt(i / 80 * 20);
+            canvas.rect(.{
+                .bounds = .init(x, y, 8, 16),
+                .fill = .solid(if (i == 0 and tick % 2 == 0) .white else .hex(0x506080)),
+            });
+        }
+    }
+};
+
+fn drawing(bench: *Bench, app: *z.Application) !void {
+    // Keep a separate window so the texture updates don't change the page cases.
+    var grid: Grid = .{};
+    const window = try app.open(&grid, .{ .width = 800, .height = 500 });
+    defer window.close();
+    const harness = z.testing.user(Grid, window).harness();
+    const Change = struct { grid: *Grid, window: *z.Window };
+    const change: Change = .{ .grid = &grid, .window = window };
+    try bench.run("canvas caret changes", harness, change, struct {
+        fn step(c: Change, _: usize) !void {
+            c.grid.tick += 1;
+            c.window.refresh();
+        }
+    }.step);
+
+    const size = 1024;
+    const pixels = try bench.gpa.alloc(u8, size * size * 4);
+    defer bench.gpa.free(pixels);
+    @memset(pixels, 0);
+    try window.setTexture(1, size, size, pixels);
+    try harness.advance(16);
+    const before = window.stats().texture_bytes;
+    try bench.run("texture 16x16 patch", harness, window, struct {
+        fn step(win: *z.Window, i: usize) !void {
+            const patch: [16 * 16 * 4]u8 = @splat(@truncate(i + 1));
+            try win.updateTexture(1, .{
+                .x = 121,
+                .y = 351,
+                .width = 16,
+                .height = 16,
+                .pixels = &patch,
+            });
+        }
+    }.step);
+    const sent = window.stats().texture_bytes - before;
+    if (sent != 0) std.debug.print("  {d} texture bytes/frame\n", .{sent / rounds});
 }

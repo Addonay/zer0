@@ -22,8 +22,10 @@ only leaves out work that had no use. Render passes of an app's own are still to
   drew a whole frame, also each move of the pointer over something that hears of it.
 - A frame that would look just like the one in the window is not shown.
 - Pixels from `setTexture` go to the graphics card once per frame, however often they were set.
+- Of a picture changed with `updateTexture` only the rectangle around the changes goes to the graphics card.
 
 ### Fixed
+- Canvases, pictures and shaders in the rows of a list or a table were not shown at all.
 - Buttons faded in when they were first shown. Now they are there at once.
 - GNOME logged "Buggy client" for a window with a blurred background, an icon or a smallest size. 0.13.3
   said so of another cause, which was not it.

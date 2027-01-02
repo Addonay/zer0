@@ -503,6 +503,7 @@ pub fn syncGrids(rt: anytype) !void {
         rt.staged_to_mount.clearRetainingCapacity();
         for (rt.host.reconciler.mounted_pairs.items) |p| rt.staged_to_mount.putAssumeCapacity(p.staged_index, p.mount);
         rt.applyPreparedScopeActions(e.mount, &rctx);
+        try rt.registerRows(st);
         e.last = range;
         e.dirty = false;
         rt.stats.virtual_row_builds += range.visibleCount();

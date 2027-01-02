@@ -180,3 +180,63 @@ test "golden: a table" {
 test {
     _ = @import("drawing_goldens.zig");
 }
+
+test "Vulkan: a packed texture patch lands at the right offset and preserves its neighbours" {
+    const Picture = struct {
+        pub const Action = enum { none };
+
+        pub fn init(_: *zer0.Graph) !@This() {
+            return .{};
+        }
+
+        pub fn view(_: *@This(), v: *zer0.View(Action)) !void {
+            try v.image(.picture, .{ .texture = 7 }, .{
+                .width = .fill,
+                .height = .fill,
+                .accessible_name = "Patch test",
+            });
+        }
+
+        pub fn onAction(_: *@This(), _: Action) !void {}
+    };
+
+    const a = std.testing.allocator;
+    var g = try Gpu.init(a);
+    defer g.deinit(a);
+    var h = try zer0.testing.Harness(Picture).initOn(
+        a,
+        std.testing.io,
+        g.dev,
+        .init(80, 60),
+        {},
+    );
+    defer h.deinit();
+
+    var pixels: [8 * 6 * 4]u8 = @splat(255);
+    try h.rt.createRgbaTexture(7, 8, 6, &pixels);
+    var before = try h.capture(a);
+    defer before.deinit(a);
+
+    const patch = [_]u8{
+        255, 0, 0,   255, 0, 255, 0, 255,
+        0,   0, 255, 255, 0, 0,   0, 255,
+    };
+    try h.rt.updateTexturePart(7, .{
+        .x = 3,
+        .y = 1,
+        .width = 2,
+        .height = 2,
+        .pixels = &patch,
+    });
+    var actual = try h.capture(a);
+    defer actual.deinit(a);
+    try std.testing.expect(!std.mem.eql(u8, before.pixels, actual.pixels));
+
+    // Compare the entire output with a full upload, including filtered edges.
+    @memcpy(pixels[44..52], patch[0..8]);
+    @memcpy(pixels[76..84], patch[8..16]);
+    try h.rt.createRgbaTexture(7, 8, 6, &pixels);
+    var expected = try h.capture(a);
+    defer expected.deinit(a);
+    try std.testing.expectEqualSlices(u8, expected.pixels, actual.pixels);
+}

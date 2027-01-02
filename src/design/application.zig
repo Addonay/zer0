@@ -70,6 +70,7 @@ pub const Application = struct {
     windows: std.ArrayList(*Window) = .empty,
     timers: std.ArrayList(Timer) = .empty,
     watches: std.ArrayList(Watch) = .empty,
+    next_watch: u64 = 0,
     /// Goes up with everything that may have changed what windows show.
     version: u64 = 1,
 
@@ -377,6 +378,7 @@ pub const Application = struct {
             if (!frame.calls.watch(frame.ctx, fd, true)) return error.OutOfMemory;
         }
         self.watches.appendAssumeCapacity(.{
+            .serial = self.next_watch,
             .owner = .of(owner),
             .key = keyHash(key),
             .window = window,
@@ -384,6 +386,7 @@ pub const Application = struct {
             .event = .of(Pointee(@TypeOf(owner)), void, owner, then),
             .shown = window.owns(.of(owner)),
         });
+        self.next_watch += 1;
     }
 
     /// Stop what `watch` started. Harmless when there is none.
@@ -396,7 +399,7 @@ pub const Application = struct {
     }
 
     fn endWatch(self: *Application, at: usize) void {
-        const gone = self.watches.swapRemove(at);
+        const gone = self.watches.orderedRemove(at);
         for (self.watches.items) |other| if (other.fd == gone.fd) return;
         if (gone.window.frame) |frame| _ = frame.calls.watch(frame.ctx, gone.fd, false);
     }
@@ -404,13 +407,20 @@ pub const Application = struct {
     /// There is something to read. Every window hears of it, and calls those
     /// that are its own. They may stop themselves or others.
     fn readable(self: *Application, window: *Window, fd: std.posix.fd_t) !void {
+        // A callback may remove earlier entries, moving itself down, or
+        // append replacements. Visit only registrations older than the one
+        // just called. orderedRemove keeps those in their original order.
+        var before = self.next_watch;
+        var handled = false;
+        defer if (handled) self.refresh();
         var i = self.watches.items.len;
         while (i > 0) {
             i -= 1;
             if (i >= self.watches.items.len) continue;
             const one = self.watches.items[i];
-            if (one.fd != fd or one.window != window) continue;
-            defer self.refresh();
+            if (one.serial >= before or one.fd != fd or one.window != window) continue;
+            before = one.serial;
+            handled = true;
             try one.event.run();
         }
     }
@@ -511,6 +521,7 @@ const Timer = struct {
 };
 
 const Watch = struct {
+    serial: u64,
     owner: Owner,
     key: u64,
     window: *Window,

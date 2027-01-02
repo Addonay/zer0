@@ -173,7 +173,8 @@ pub fn Harness(comptime App: type) type {
             const rt = self.rt;
             const black = scene.color_space.LinearPremul.black_opaque;
             const frame_ = try rt.prepareFrame(self.now(), dt_s, 1.0, sig, w, h, black);
-            if (rt.isShown(frame_)) {
+            const fingerprint = frame_.fingerprint();
+            if (rt.isShown(fingerprint)) {
                 rt.stats.frames_skipped += 1;
             } else {
                 // A window would not have drawn this.
@@ -181,7 +182,7 @@ pub fn Harness(comptime App: type) type {
                 if (missed and @hasDecl(App, "view_shows_all")) return error.ChangeNotNoticed;
                 rt.uploadTextures();
                 self.dev.commit();
-                rt.noteShown(frame_);
+                rt.noteShown(fingerprint);
             }
             rt.promoteCandidate();
         }
