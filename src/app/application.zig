@@ -822,17 +822,20 @@ pub fn WindowHost(comptime App: type) type {
 
             const logical = window.logicalSize();
             const drawable = window.isVisible() and logical.width > 0 and logical.height > 0 and self.physical.width > 0 and self.physical.height > 0;
+            const ready = !self.paced or self.frame_ready;
+            // With a number of frames to show, each of them is a picture.
+            if (self.options.frame_limit != null) runtime.needs_paint = true;
+            if (drawable and ready) try runtime.announceFrame(turn);
             const active = runtime.wantsFrame();
             var presented = false;
             var skipped = false;
-            if (drawable and (active or self.options.frame_limit != null) and (!self.paced or self.frame_ready)) {
+            if (drawable and (active or self.options.frame_limit != null) and ready) {
                 const eff_scale: f64 = @as(f64, @floatFromInt(self.physical.width)) / @as(f64, logical.width);
                 const sig: renderer_mod.gpu_renderer.TargetSignature = .{
                     .color_format = self.surface.color_format,
                     .depth_format = .depth,
                     .sample_count = 1,
                 };
-                try runtime.announceFrame();
                 // STRICT prepare-before-acquire: if prepare fails, NO swapchain image is acquired.
                 const rel_ns: i64 = @intCast(@max(0, now.nanoseconds - self.start.nanoseconds));
                 var prep = try runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), dt, eff_scale, sig, self.physical.width, self.physical.height, self.options.clear_color);
@@ -936,7 +939,7 @@ pub fn WindowHost(comptime App: type) type {
             } else runtime.host.a11y.platform_status = .in_process_only;
             access_host.flushAnnouncements(runtime, plat.accessibility(), window.id);
 
-            const still_active = runtime.wantsFrame() or self.options.frame_limit != null;
+            const still_active = runtime.wantsFrame() or runtime.frameHookDue() or self.options.frame_limit != null;
             var wait_ns: ?u64 = if (!drawable or !still_active)
                 null
             else if (self.paced and !self.frame_ready)

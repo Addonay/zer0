@@ -669,6 +669,10 @@ pub const Window = struct {
     built: u64 = 0,
     /// `refresh` was called since.
     stale: bool = false,
+    /// The view ran for something that `onFrame` has not seen.
+    frame_hook_due: bool = false,
+    /// The next view is for what `onFrame` did.
+    refreshed_by_hook: bool = false,
     /// What was last heard from the desktop.
     focused: bool = true,
     pixel_scale: f32 = 1,
@@ -1579,18 +1583,28 @@ pub const Host = struct {
     /// The first thing of a build: the screen is there from here on.
     pub fn onBeforeView(self: *Host, runtime: anytype) !void {
         try self.prepare(.of(runtime));
-        // What changed may wait for `onFrame`, out of sight of the view.
-        if (self.hasFrameHook()) runtime.needs_paint = true;
     }
 
     pub fn hasFrameHook(self: *const Host) bool {
         return self.window.root.on_frame != null;
     }
 
+    /// Something happened since `onFrame` ran.
+    pub fn frameHookDue(self: *const Host) bool {
+        return self.hasFrameHook() and self.window.frame_hook_due;
+    }
+
     /// A picture is about to be made, and it is the last moment to change it.
     pub fn onFrame(self: *Host) !void {
-        const root = self.window.root;
-        if (root.on_frame) |call| call(root.pointer);
+        const window = self.window;
+        const call = window.root.on_frame orelse return;
+        window.frame_hook_due = false;
+        const stale = window.stale;
+        const version = window.app.version;
+        window.stale = false;
+        call(window.root.pointer);
+        window.refreshed_by_hook = window.stale or window.app.version != version;
+        window.stale = window.stale or stale;
     }
 
     pub fn prepare(self: *Host, screen: Screen) !void {
@@ -1602,6 +1616,10 @@ pub const Host = struct {
             window.open();
         }
         if (window.root.on_update) |call| call(window.root.pointer);
+        // What came in may wait for `onFrame`. The view that `onFrame` itself
+        // asked for brings nothing new.
+        if (!window.refreshed_by_hook) window.frame_hook_due = true;
+        window.refreshed_by_hook = false;
         // After it, so that it may call `refresh` itself.
         window.built = window.app.version;
         window.stale = false;

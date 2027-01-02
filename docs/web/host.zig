@@ -124,8 +124,8 @@ fn frame(r: *Runtime, now_ms: f64) !f64 {
     now_ns = next;
     const now: zer0.core.time.Instant = .fromNs(now_ns);
     try r.pump(now);
+    try r.announceFrame(now);
     if (busy(r)) {
-        try r.announceFrame();
         const scale = @as(f64, @floatFromInt(pixels[0])) / size.width;
         const prepared = try r.prepareFrame(now, dt, scale, .{
             .color_format = .rgba8,

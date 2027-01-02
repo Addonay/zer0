@@ -3707,10 +3707,21 @@ pub fn UiRuntime(comptime App: type) type {
             return core.geometry.Size.zero;
         }
 
-        /// Tell the app that a picture is about to be made. What it changes
-        /// is in that picture: `prepareFrame` carries out its calls first.
-        pub fn announceFrame(self: *Self) !void {
-            if (@hasDecl(App, "onFrame")) try self.app.onFrame();
+        /// Whether the app is to be asked, before the next picture, for what it
+        /// has for it. That alone is no reason to make a picture.
+        pub fn frameHookDue(self: *Self) bool {
+            return @hasDecl(App, "frameHookDue") and self.app.frameHookDue();
+        }
+
+        /// The screen is ready for a picture: ask the app for what it has. Its
+        /// changes are in that picture. There is none when nothing came of it.
+        pub fn announceFrame(self: *Self, now: core.time.Instant) !void {
+            if (!@hasDecl(App, "onFrame")) return;
+            const wanted = self.wantsFrame();
+            if (!wanted and !self.frameHookDue()) return;
+            try self.app.onFrame();
+            // Otherwise `prepareFrame` carries out its calls.
+            if (!wanted) try self.pump(now);
         }
 
         pub fn prepareFrame(

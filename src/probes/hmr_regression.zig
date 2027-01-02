@@ -262,7 +262,7 @@ pub fn main(init: std.process.Init) !void {
     try rt.app.onOsEvent(.{ .data = .{ .moved = .{ .x = 42, .y = 7 } } });
     try renderFrame(rt, 272_000_000);
     try expectEq(i64, 42, try readNumber(rt, ".moved"));
-    try rt.announceFrame();
+    try rt.announceFrame(.fromNs(280_000_000));
     rt.needs_rebuild = true;
     try renderFrame(rt, 288_000_000);
     try expectEq(i64, 1, try readNumber(rt, ".frames"));
