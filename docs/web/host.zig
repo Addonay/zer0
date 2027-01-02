@@ -125,13 +125,14 @@ fn frame(r: *Runtime, now_ms: f64) !f64 {
     const now: zer0.core.time.Instant = .fromNs(now_ns);
     try r.pump(now);
     if (busy(r)) {
+        try r.announceFrame();
         const scale = @as(f64, @floatFromInt(pixels[0])) / size.width;
         const prepared = try r.prepareFrame(now, dt, scale, .{
             .color_format = .rgba8,
             .depth_format = .none,
             .sample_count = 1,
         }, pixels[0], pixels[1], .{ .r = 0, .g = 0, .b = 0, .a = 0 });
-        r.text.syncAtlasToGpu();
+        r.uploadTextures();
         r.renderer.executePass(prepared, .{ .swapchain = .{
             .width = pixels[0],
             .height = pixels[1],

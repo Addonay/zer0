@@ -14,13 +14,14 @@ pub fn main(init: std.process.Init) !void {
 
 const Fixture = struct {
     const UI = z.UI(Fixture);
-    pub const Key = enum { banner, count, opened, ticks, moved };
+    pub const Key = enum { banner, count, opened, ticks, moved, frames };
 
     app: *z.Application,
     count: i64 = 0,
     opened: i64 = 0,
     ticks: i64 = 0,
     moved_x: f32 = 0,
+    frames: i64 = 0,
 
     pub fn onOpen(self: *Fixture, _: *z.Window) void {
         self.opened += 1;
@@ -35,6 +36,10 @@ const Fixture = struct {
         }
     }
 
+    pub fn onFrame(self: *Fixture) void {
+        self.frames += 1;
+    }
+
     fn tick(self: *Fixture) void {
         self.ticks += 1;
     }
@@ -46,6 +51,7 @@ const Fixture = struct {
             ui.text(.{ .key = .opened, .value = ui.fmt("{d}", .{self.opened}) }),
             ui.text(.{ .key = .ticks, .value = ui.fmt("{d}", .{self.ticks}) }),
             ui.text(.{ .key = .moved, .value = ui.fmt("{d}", .{self.moved_x}) }),
+            ui.text(.{ .key = .frames, .value = ui.fmt("{d}", .{self.frames}) }),
         } });
     }
 };

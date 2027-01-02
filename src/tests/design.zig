@@ -1131,6 +1131,132 @@ test "design: one window is shown anew, and the app gets ready before" {
     try t.expectEqual(two.updates, seen[1].views);
 }
 
+/// Its data comes in at any time and is worked on once for each picture.
+const Feed = struct {
+    const UI = z.UI(Feed);
+    pub const Key = enum { level };
+
+    window: ?*z.Window = null,
+    /// What came in and waits.
+    waiting: u32 = 0,
+    level: u32 = 0,
+    version: u64 = 0,
+    frames: u32 = 0,
+    updates: u32 = 0,
+    drawn: *u32,
+    fails: bool = false,
+    errors: u32 = 0,
+    /// Whether the text of the view follows the level.
+    tells: bool = false,
+
+    const Level = struct { level: u32, drawn: *u32 };
+    const picture = 9;
+
+    pub fn onOpen(self: *Feed, window: *z.Window) !void {
+        self.window = window;
+        const black: [4 * 4 * 4]u8 = @splat(0);
+        try window.setTexture(picture, 4, 4, &black);
+    }
+
+    pub fn onUpdate(self: *Feed) void {
+        self.updates += 1;
+    }
+
+    pub fn onFrame(self: *Feed) !void {
+        self.frames += 1;
+        if (self.fails) return error.Broken;
+        if (self.waiting == 0) return;
+        self.level += self.waiting;
+        self.waiting = 0;
+        self.version += 1;
+        const window = self.window.?;
+        const row: [4 * 4]u8 = @splat(@truncate(self.level));
+        try window.updateTexture(picture, .{
+            .x = 0,
+            .y = 1,
+            .width = 4,
+            .height = 1,
+            .pixels = &row,
+        });
+        window.refresh();
+    }
+
+    pub fn onError(self: *Feed, _: anyerror) void {
+        self.errors += 1;
+    }
+
+    fn take(self: *Feed, amount: u32) void {
+        self.waiting += amount;
+        self.window.?.refresh();
+    }
+
+    pub fn view(self: *const Feed, ui: *UI) UI.Node {
+        return ui.col(.{ .children = &.{
+            ui.text(.{ .key = .level, .value = if (self.tells) ui.fmt("{d}", .{self.level}) else "" }),
+            ui.canvas(.{
+                .alt = "The level",
+                .style = z.style.wPx(100).hPx(50),
+                .version = self.version,
+                .data = Level{ .level = self.level, .drawn = self.drawn },
+                .paint = paint,
+            }),
+        } });
+    }
+
+    fn paint(canvas: *z.Canvas, data: Level) void {
+        data.drawn.* = data.level;
+        canvas.circle(.{
+            .center = .init(@floatFromInt(data.level), 20),
+            .radius = 5,
+            .fill = .solid(canvas.themed(.primary)),
+        });
+    }
+};
+
+test "design: an app works once for a picture, and it is in that picture" {
+    var app = headless(.{});
+    defer app.deinit();
+    var drawn: u32 = 0;
+    var feed: Feed = .{ .drawn = &drawn };
+    const window = try app.open(&feed, .{});
+    const user = z.testing.user(Feed, window);
+    const rt = user.harness().rt;
+    try user.wait(1);
+    try user.wait(1);
+    const before = window.stats();
+    const frames = feed.frames;
+    const updates = feed.updates;
+
+    // The loop goes round for each event while the screen is not ready.
+    for (1..5) |i| {
+        feed.take(@intCast(i));
+        try rt.pump(.fromNs(user.harness().now_ns));
+    }
+    try t.expectEqual(updates + 4, feed.updates);
+    try t.expectEqual(frames, feed.frames);
+    try t.expect(rt.wantsFrame());
+
+    // Its picture, its canvas and its view are all of the same moment.
+    feed.tells = true;
+    try user.wait(1);
+    const after = window.stats();
+    try t.expectEqual(frames + 1, feed.frames);
+    try t.expectEqual(before.frames + 1, after.frames);
+    try t.expectEqual(before.texture_bytes + 4 * 4, after.texture_bytes);
+    try t.expectEqual(10, drawn);
+    try t.expectEqualStrings("10", try user.textOf(.level));
+
+    // Nothing more comes of it, and nothing asks it again.
+    for (0..5) |_| try user.wait(16);
+    try t.expectEqual(frames + 1, feed.frames);
+    try t.expectEqual(after.frames, window.stats().frames);
+
+    feed.fails = true;
+    window.refresh();
+    try user.wait(1);
+    try t.expectEqual(1, feed.errors);
+}
+
 test "design: part of a picture is changed" {
     var app = headless(.{});
     defer app.deinit();

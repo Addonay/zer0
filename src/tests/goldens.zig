@@ -240,3 +240,43 @@ test "Vulkan: a packed texture patch lands at the right offset and preserves its
     defer expected.deinit(a);
     try std.testing.expectEqualSlices(u8, expected.pixels, actual.pixels);
 }
+
+test "Vulkan: a picture larger than the staging of a frame, and what is drawn with it" {
+    const Large = struct {
+        pub const Action = enum { none };
+
+        pub fn init(_: *zer0.Graph) !@This() {
+            return .{};
+        }
+
+        pub fn view(_: *@This(), v: *zer0.View(Action)) !void {
+            try v.image(.picture, .{ .texture = 7 }, .{
+                .width = .fill,
+                .height = .fill,
+                .accessible_name = "Large picture",
+            });
+        }
+
+        pub fn onAction(_: *@This(), _: Action) !void {}
+    };
+
+    const a = std.testing.allocator;
+    var g = try Gpu.init(a);
+    defer g.deinit(a);
+    var h = try zer0.testing.Harness(Large).initOn(a, std.testing.io, g.dev, .init(80, 60), {});
+    defer h.deinit();
+
+    // 20 MB, where a frame has 16 MiB ready.
+    const width = 2500;
+    const height = 2000;
+    const pixels = try a.alloc([4]u8, width * height);
+    defer a.free(pixels);
+    for ([_][4]u8{ .{ 255, 0, 0, 255 }, .{ 0, 0, 255, 255 } }) |color| {
+        @memset(pixels, color);
+        try h.rt.createRgbaTexture(7, width, height, @ptrCast(pixels));
+        var shown = try h.capture(a);
+        defer shown.deinit(a);
+        const middle = (30 * 80 + 40) * 4;
+        try std.testing.expectEqualSlices(u8, &color, shown.pixels[middle..][0..4]);
+    }
+}

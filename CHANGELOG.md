@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.16.0
+
+Work once for each picture, and less memory for pictures.
+
+### Added
+- `onFrame`, a function of the app that is called once before a picture of its window is made, at the pace of
+  the screen. `onUpdate` and `view` run for every event, which can be several times as often. What `onFrame`
+  changes with `updateTexture` and `setTexture`, or shows with `window.refresh()`, is in that same picture. With
+  data every 2 ms on a 60 Hz screen, 4 seconds are 1,795 calls of `onUpdate` and 235 of `onFrame`, for 235
+  pictures.
+
+### Changed
+- Letters and pictures go to the GPU through one buffer that is as large as what changed. Before, every picture
+  and every page of letters had one of its full size. An app that shows one of 2560 x 1440 takes
+  about 10 MB less.
+
+### Fixed
+- A picture of more than 16 MiB, such as 2600 x 2000, was not shown, and nothing else that was new in that
+  frame was either. This was in the `gpu` package, which is now 0.1.1.
+
 ## 0.15.1
 
 Editors complete the options of every part.

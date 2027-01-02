@@ -25,6 +25,7 @@ pub fn releaseGpu(rt: anytype) void {
     rt.discardCandidate();
     rt.renderer.releaseGpu();
     rt.text.releaseGpu();
+    rt.uploads.releaseGpu(rt.dev);
     var it = rt.owned_textures.valueIterator();
     while (it.next()) |tex| tex.releaseGpu(rt.dev);
     // App-registered bindings point at the old device; owned ones are
@@ -124,7 +125,7 @@ test "a lost device is replaced and the app keeps its state, textures and glyphs
     try std.testing.expectEqual(glyphs, rt.text.glyph_lookup.count());
     try std.testing.expect(rt.text.atlas.dirty_regions.items.len == 1);
     const uploads = rt.text.atlas_uploads;
-    rt.text.syncAtlasToGpu();
+    rt.uploadTextures();
     try std.testing.expect(rt.text.atlas_uploads > uploads);
 
     // The app still works and paints on the new device.

@@ -8,6 +8,7 @@ const core = @import("../core/root.zig");
 const utils = @import("../utils/root.zig");
 const scene = @import("../scene/root.zig");
 const atlas_mod = @import("atlas.zig");
+const Uploads = @import("uploads.zig").Uploads;
 const gpu_renderer = @import("gpu_renderer.zig");
 
 pub const atlas_texture_id: u32 = 0x7E57_0001;
@@ -47,7 +48,6 @@ test sameTail {
 
 const AtlasPage = struct {
     atlas: atlas_mod.TextureAtlas,
-    staging: gpu.Buffer,
     view: gpu.View,
 
     fn init(a: std.mem.Allocator, dev: *gpu.Device, width: u32, height: u32, bpp: u32) !AtlasPage {
@@ -60,13 +60,8 @@ const AtlasPage = struct {
             .usage = .{ .writes = .copy },
         });
         errdefer dev.destroy(atlas.gpu_image);
-        const staging = try dev.createBuffer(.{
-            .size = atlas.pixels.len,
-            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
-        });
-        errdefer dev.destroy(staging);
         const view = try dev.createView(.{ .texture = .{ .image = atlas.gpu_image } });
-        return .{ .atlas = atlas, .staging = staging, .view = view };
+        return .{ .atlas = atlas, .view = view };
     }
 
     fn deinit(self: *AtlasPage, dev: *gpu.Device) void {
@@ -76,10 +71,8 @@ const AtlasPage = struct {
 
     fn releaseGpu(self: *AtlasPage, dev: *gpu.Device) void {
         if (self.view != .invalid) dev.destroy(self.view);
-        if (self.staging != .invalid) dev.destroy(self.staging);
         if (self.atlas.gpu_image != .invalid) dev.destroy(self.atlas.gpu_image);
         self.view = .invalid;
-        self.staging = .invalid;
         self.atlas.gpu_image = .invalid;
     }
 
@@ -89,10 +82,6 @@ const AtlasPage = struct {
             .height = self.atlas.height,
             .format = if (self.atlas.bytes_per_pixel == 4) .rgba8 else .r8,
             .usage = .{ .writes = .copy },
-        });
-        self.staging = try dev.createBuffer(.{
-            .size = self.atlas.pixels.len,
-            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
         });
         self.view = try dev.createView(.{ .texture = .{ .image = self.atlas.gpu_image } });
     }
@@ -117,7 +106,6 @@ pub const TextEngine = struct {
     swash: cozmic.SwashCache,
     atlas: atlas_mod.TextureAtlas,
     atlas_img: gpu.Image,
-    atlas_staging: gpu.Buffer,
     atlas_view: gpu.View,
     atlas_sampler: gpu.Sampler,
     glyphs_rasterized: u64 = 0,
@@ -142,12 +130,6 @@ pub const TextEngine = struct {
             .label = "zer0_glyph_atlas_r8",
         });
         errdefer dev.destroy(atlas_img);
-        const atlas_staging = try dev.createBuffer(.{
-            .size = atlas.pixels.len,
-            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
-            .label = "zer0_glyph_atlas_staging",
-        });
-        errdefer dev.destroy(atlas_staging);
         const atlas_view = try dev.createView(.{ .texture = .{ .image = atlas_img } });
         errdefer dev.destroy(atlas_view);
         const atlas_sampler = try dev.createSampler(.{
@@ -168,7 +150,6 @@ pub const TextEngine = struct {
             .swash = swash,
             .atlas = atlas,
             .atlas_img = atlas_img,
-            .atlas_staging = atlas_staging,
             .atlas_view = atlas_view,
             .atlas_sampler = atlas_sampler,
         };
@@ -183,7 +164,6 @@ pub const TextEngine = struct {
         self.fsys.deinit();
         if (self.atlas_sampler != .invalid) self.dev.destroy(self.atlas_sampler);
         if (self.atlas_view != .invalid) self.dev.destroy(self.atlas_view);
-        if (self.atlas_staging != .invalid) self.dev.destroy(self.atlas_staging);
         if (self.atlas_img != .invalid) self.dev.destroy(self.atlas_img);
         self.atlas.deinit();
         self.* = undefined;
@@ -195,17 +175,15 @@ pub const TextEngine = struct {
         for (self.pages.items) |*page| page.releaseGpu(self.dev);
         if (self.atlas_sampler != .invalid) self.dev.destroy(self.atlas_sampler);
         if (self.atlas_view != .invalid) self.dev.destroy(self.atlas_view);
-        if (self.atlas_staging != .invalid) self.dev.destroy(self.atlas_staging);
         if (self.atlas_img != .invalid) self.dev.destroy(self.atlas_img);
         self.atlas_sampler = .invalid;
         self.atlas_view = .invalid;
-        self.atlas_staging = .invalid;
         self.atlas_img = .invalid;
         self.atlas.gpu_image = .invalid;
     }
 
     /// Create the atlas textures on a new device and mark every page wholly
-    /// dirty, so the next `syncAtlasToGpu` uploads all glyphs again. Cached
+    /// dirty, so the next `addUploads` takes all glyphs again. Cached
     /// glyphs keep their places and texture ids.
     pub fn adoptGpu(self: *TextEngine, dev: *gpu.Device) !void {
         self.dev = dev;
@@ -217,11 +195,6 @@ pub const TextEngine = struct {
             .label = "zer0_glyph_atlas_r8",
         });
         self.atlas.gpu_image = self.atlas_img;
-        self.atlas_staging = try dev.createBuffer(.{
-            .size = self.atlas.pixels.len,
-            .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
-            .label = "zer0_glyph_atlas_staging",
-        });
         self.atlas_view = try dev.createView(.{ .texture = .{ .image = self.atlas_img } });
         self.atlas_sampler = try dev.createSampler(.{
             .min_filter = .linear,
@@ -306,10 +279,23 @@ pub const TextEngine = struct {
         return id;
     }
 
-    /// Upload the dirty row range on each changed atlas page.
-    pub fn syncAtlasToGpu(self: *TextEngine) void {
-        self.syncPage(&self.atlas, self.atlas_staging);
-        for (self.pages.items) |*page| self.syncPage(&page.atlas, page.staging);
+    /// Add the rows that changed on each atlas page. `noteUploaded` follows
+    /// when they were sent.
+    pub fn addUploads(self: *TextEngine, uploads: *Uploads) !void {
+        try self.addPage(uploads, &self.atlas);
+        for (self.pages.items) |*page| try self.addPage(uploads, &page.atlas);
+    }
+
+    /// The GPU has all letters.
+    pub fn noteUploaded(self: *TextEngine) void {
+        self.notePage(&self.atlas);
+        for (self.pages.items) |*page| self.notePage(&page.atlas);
+    }
+
+    fn notePage(self: *TextEngine, atlas: *atlas_mod.TextureAtlas) void {
+        if (atlas.dirty_regions.items.len == 0) return;
+        atlas.dirty_regions.clearRetainingCapacity();
+        self.atlas_uploads += 1;
     }
 
     /// Letters were drawn into the atlas that the GPU does not have yet.
@@ -327,7 +313,7 @@ pub const TextEngine = struct {
         return stats.faces_added;
     }
 
-    fn syncPage(self: *TextEngine, atlas: *atlas_mod.TextureAtlas, staging: gpu.Buffer) void {
+    fn addPage(self: *TextEngine, uploads: *Uploads, atlas: *atlas_mod.TextureAtlas) !void {
         if (atlas.dirty_regions.items.len == 0) return;
         var first = atlas.height;
         var end: u32 = 0;
@@ -339,15 +325,14 @@ pub const TextEngine = struct {
         first -|= atlas.gutter;
         end = @min(atlas.height, end + atlas.gutter);
         const pitch = atlas.width * atlas.bytes_per_pixel;
-        self.dev.writeBuffer(staging, 0, atlas.pixels[first * pitch .. end * pitch]);
-        self.dev.copyBufferToImage(.{
-            .src = staging,
-            .dst = atlas.gpu_image,
-            .region = .{ .y = first, .height = end - first },
-            .layout = .{ .bytes_per_row = pitch },
+        try uploads.add(self.allocator, .{
+            .image = atlas.gpu_image,
+            .y = first,
+            .width = atlas.width,
+            .height = end - first,
+            .bytes_per_row = pitch,
+            .pixels = atlas.pixels[first * pitch .. end * pitch],
         });
-        atlas.dirty_regions.clearRetainingCapacity();
-        self.atlas_uploads += 1;
     }
 
     pub fn atlasBinding(self: *const TextEngine) gpu_renderer.TextureBinding {

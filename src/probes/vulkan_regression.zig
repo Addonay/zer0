@@ -103,7 +103,13 @@ fn renderAndReadWithTex(
         scene.color_space.LinearPremul.black_opaque,
         resolver,
     );
-    if (text_engine) |te| te.syncAtlasToGpu();
+    var uploads: renderer_mod.Uploads = .{};
+    defer uploads.deinit(allocator, dev);
+    if (text_engine) |te| {
+        try te.addUploads(&uploads);
+        try uploads.send(dev);
+        te.noteUploaded();
+    }
     renderer.executePass(prep, .{ .attachments = target.attachments() }, true);
     const pixels = try allocator.alloc(u8, @as(usize, target.width) * @as(usize, target.height) * 4);
     errdefer allocator.free(pixels);
