@@ -36,6 +36,7 @@ A struct can have these functions. All of them are optional.
 |---|---|
 | `onOpen(self, window: *z.Window) void` | once, before the first view |
 | `onUpdate(self) void` | before each `view` |
+| `onFrame(self) void` | once before a picture of the window is made |
 | `onClose(self) void` | when the window is gone |
 | `onCloseRequested(self) bool` | when someone wants to close it; `false` keeps it open |
 | `onDesktopGone(self) void` | when the desktop has ended or crashed, before the window closes |
@@ -50,6 +51,22 @@ A struct can have these functions. All of them are optional.
 Each of them can also return an error, such as `!void` or `!bool`, which then goes to `onError`.
 
 `view` only reads the app. `onUpdate` is the place to get ready what it reads, such as the lines of a terminal that came in since. It may run often, so it should do little when nothing is new.
+
+`onFrame` is for work that is worth doing once for each picture and not for each event, such as drawing the pixels of a terminal or a video. The data may come in a thousand times a second: keep it, call `window.refresh()`, and do the work in `onFrame`. It is called at the pace of the screen, and not at all while the window is hidden or nothing asked for a picture. What it changes is in the picture that follows:
+
+```zig
+fn received(self: *Player, bytes: []const u8) void {
+    self.decoder.feed(bytes);
+    self.window.refresh();
+}
+
+pub fn onFrame(self: *Player) !void {
+    const lines = self.decoder.take() orelse return;
+    try self.window.updateTexture(video_id, lines);
+}
+```
+
+When the view shows something that `onFrame` changed, such as the `version` of a canvas, call `window.refresh()` in it. The view then runs again before the same picture.
 
 `onFocus` and `onScale` tell of changes after `onOpen`. `Window.isFocused` and `Window.scale` tell how it is now, in `onOpen` too.
 

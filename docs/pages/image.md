@@ -41,6 +41,8 @@ try window.updateTexture(frame_id, .{
 });
 ```
 
+Only what changed goes to the GPU, once for each picture. An app whose pixels change more often than that makes them in [`onFrame`](windows#hooks).
+
 {{options TexturePart}}
 
 ## Options

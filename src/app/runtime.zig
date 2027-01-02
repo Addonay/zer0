@@ -101,7 +101,6 @@ pub const light_theme = types.light_theme;
 pub const OwnedTexture = struct {
     image: gpu.Image,
     view: gpu.View,
-    staging: gpu.Buffer,
     /// A copy of what was uploaded, so a lost device's textures come back.
     pixels: []u8,
     width: u32,
@@ -109,8 +108,8 @@ pub const OwnedTexture = struct {
     format: gpu.PixelFormat,
     dirty: ?Dirty = null,
 
-    // Exclusive upper bounds. Each transient staging buffer permits one
-    // write per frame, so combine all pending patches into one rectangle.
+    // Exclusive upper bounds. All that changes between two frames goes as
+    // one rectangle.
     const Dirty = struct {
         left: u32,
         top: u32,
@@ -124,10 +123,8 @@ pub const OwnedTexture = struct {
 
     pub fn releaseGpu(self: *OwnedTexture, dev: *gpu.Device) void {
         if (self.view != .invalid) dev.destroy(self.view);
-        if (self.staging != .invalid) dev.destroy(self.staging);
         if (self.image != .invalid) dev.destroy(self.image);
         self.view = .invalid;
-        self.staging = .invalid;
         self.image = .invalid;
     }
 
@@ -178,6 +175,8 @@ pub fn UiRuntime(comptime App: type) type {
         motion_host: motion_host_mod.MotionHost,
         renderer: renderer_mod.GpuRenderer,
         text: renderer_mod.TextEngine,
+        /// What letters and pictures go to the GPU through.
+        uploads: renderer_mod.Uploads,
         labels: scene_prep.LabelCache,
         fields: editing_mod.FieldRegistry,
         scroll: input_mod.ScrollController,
@@ -257,6 +256,8 @@ pub fn UiRuntime(comptime App: type) type {
         frame_due: bool = true,
         /// A texture is another than in the frame in the window.
         textures_changed: bool = false,
+        /// The last upload failed, and the next frame tries again.
+        upload_failed: bool = false,
         stats: RuntimeStats = .{},
         candidate_snap: ?scene.snapshot.SceneSnapshot = null,
         candidate_w: u32 = 0,
@@ -363,6 +364,7 @@ pub fn UiRuntime(comptime App: type) type {
             // It grows, doubling, with the first frame that needs more.
             self.renderer = try renderer_mod.GpuRenderer.init(allocator, dev, 4096);
             errdefer self.renderer.deinit();
+            self.uploads = .{};
             self.text = try renderer_mod.TextEngine.init(allocator, dev, 512, 512);
             errdefer self.text.deinit();
             self.text.bindRaster();
@@ -568,6 +570,7 @@ pub fn UiRuntime(comptime App: type) type {
             self.fields.deinit();
             self.label_selection.deinit(self.allocator);
             self.labels.deinit();
+            self.uploads.deinit(self.allocator, self.dev);
             self.text.deinit();
             self.renderer.deinit();
             self.input_host.deinit();
@@ -855,7 +858,7 @@ pub fn UiRuntime(comptime App: type) type {
             if (pixels_rgba.len < expected_len) return error.InvalidExtent;
             const copy = try self.allocator.dupe(u8, pixels_rgba[0..expected_len]);
             errdefer self.allocator.free(copy);
-            var tex: OwnedTexture = .{ .image = .invalid, .view = .invalid, .staging = .invalid, .pixels = copy, .width = width, .height = height, .format = format };
+            var tex: OwnedTexture = .{ .image = .invalid, .view = .invalid, .pixels = copy, .width = width, .height = height, .format = format };
             try self.uploadOwnedTexture(&tex);
             errdefer tex.releaseGpu(self.dev);
             try self.owned_textures.ensureUnusedCapacity(self.allocator, 1);
@@ -900,27 +903,47 @@ pub fn UiRuntime(comptime App: type) type {
 
         /// Give the GPU letters and pictures that changed, before a pass.
         pub fn uploadTextures(self: *Self) void {
-            self.text.syncAtlasToGpu();
+            const sent = self.sendTextures() catch |err| {
+                // They stay marked as changed and go with the next frame.
+                if (!self.upload_failed) {
+                    log.warn("pictures and letters did not reach the GPU: {s}", .{@errorName(err)});
+                }
+                self.upload_failed = true;
+                self.uploads.pending.clearRetainingCapacity();
+                return;
+            };
+            self.upload_failed = false;
+            self.stats.texture_bytes += sent;
+            self.text.noteUploaded();
             self.stats.atlas_uploads = self.text.atlas_uploads;
             var it = self.owned_textures.valueIterator();
-            while (it.next()) |tex| self.uploadDirty(tex);
+            while (it.next()) |tex| tex.dirty = null;
         }
 
-        fn uploadDirty(self: *Self, tex: *OwnedTexture) void {
-            var rect = tex.dirty orelse return;
+        /// How many bytes of pictures there were.
+        fn sendTextures(self: *Self) !usize {
+            var bytes: usize = 0;
+            try self.text.addUploads(&self.uploads);
+            var it = self.owned_textures.valueIterator();
+            while (it.next()) |tex| bytes += try self.addDirty(tex);
+            try self.uploads.send(self.dev);
+            return bytes;
+        }
+
+        fn addDirty(self: *Self, tex: *const OwnedTexture) !usize {
+            var rect = tex.dirty orelse return 0;
             const pitch = @as(usize, tex.width) * 4;
             const height = rect.bottom - rect.top;
             const row_bytes = @as(usize, rect.right - rect.left) * 4;
             const start = rect.top * pitch + @as(usize, rect.left) * 4;
 
             // Full rows and single-row edits already form a contiguous slice.
-            // Otherwise pack the columns before the one staging write.
+            // Otherwise the columns are packed, until the next frame.
             const arena = self.frame_arena.allocator();
             const scratch = if (height > 1 and row_bytes != pitch)
                 arena.alloc(u8, row_bytes * height) catch null
             else
                 null;
-            defer if (scratch) |buf| arena.free(buf);
 
             const bytes = if (scratch) |buf| blk: {
                 for (0..height) |y| {
@@ -938,20 +961,16 @@ pub fn UiRuntime(comptime App: type) type {
             };
 
             const width = rect.right - rect.left;
-            self.dev.writeBuffer(tex.staging, 0, bytes);
-            self.dev.copyBufferToImage(.{
-                .src = tex.staging,
-                .dst = tex.image,
-                .region = .{
-                    .x = rect.left,
-                    .y = rect.top,
-                    .width = width,
-                    .height = height,
-                },
-                .layout = .{ .bytes_per_row = width * 4 },
+            try self.uploads.add(self.allocator, .{
+                .image = tex.image,
+                .x = rect.left,
+                .y = rect.top,
+                .width = width,
+                .height = height,
+                .bytes_per_row = width * 4,
+                .pixels = bytes,
             });
-            tex.dirty = null;
-            self.stats.texture_bytes += bytes.len;
+            return bytes.len;
         }
 
         /// Whether anything in the window may have changed.
@@ -971,7 +990,7 @@ pub fn UiRuntime(comptime App: type) type {
         pub fn noteShown(self: *Self, fingerprint: u64) void {
             self.renderer.noteShown();
             self.shown_frame = fingerprint;
-            self.textures_changed = false;
+            self.textures_changed = self.upload_failed;
             self.stats.frames_presented += 1;
         }
 
@@ -1037,17 +1056,9 @@ pub fn UiRuntime(comptime App: type) type {
                 .label = "zer0_user_rgba_tex",
             });
             errdefer self.dev.destroy(img);
-            const staging = try self.dev.createBuffer(.{
-                .size = tex.pixels.len,
-                .usage = .{ .staging = true, .copy_src = true, .writes = .transient },
-                .label = "zer0_user_rgba_staging",
-            });
-            errdefer self.dev.destroy(staging);
             const view = try self.dev.createView(.{ .texture = .{ .image = img } });
-            // `uploadTextures` fills it: a buffer is written once in a frame.
             tex.markAll();
             tex.image = img;
-            tex.staging = staging;
             tex.view = view;
         }
 
@@ -2261,7 +2272,8 @@ pub fn UiRuntime(comptime App: type) type {
             self.candidate_h = 0;
             self.displayed_frame_seq += 1;
             self.stats.displayed_promotions += 1;
-            self.needs_paint = self.looks.moving or self.input_host.wantsRepick(self);
+            self.needs_paint = self.looks.moving or self.upload_failed or
+                self.input_host.wantsRepick(self);
             self.updatePortalOverlayBoundsFromDisplayed();
         }
 
@@ -3693,6 +3705,12 @@ pub fn UiRuntime(comptime App: type) type {
                 return core.geometry.Size.init(@max(w + 2.0, 4.0), @max(h, 16.0));
             }
             return core.geometry.Size.zero;
+        }
+
+        /// Tell the app that a picture is about to be made. What it changes
+        /// is in that picture: `prepareFrame` carries out its calls first.
+        pub fn announceFrame(self: *Self) !void {
+            if (@hasDecl(App, "onFrame")) try self.app.onFrame();
         }
 
         pub fn prepareFrame(

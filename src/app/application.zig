@@ -832,6 +832,7 @@ pub fn WindowHost(comptime App: type) type {
                     .depth_format = .depth,
                     .sample_count = 1,
                 };
+                try runtime.announceFrame();
                 // STRICT prepare-before-acquire: if prepare fails, NO swapchain image is acquired.
                 const rel_ns: i64 = @intCast(@max(0, now.nanoseconds - self.start.nanoseconds));
                 var prep = try runtime.prepareFrame(core.time.Instant.fromNs(rel_ns), dt, eff_scale, sig, self.physical.width, self.physical.height, self.options.clear_color);

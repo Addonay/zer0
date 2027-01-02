@@ -171,6 +171,11 @@ pub fn Harness(comptime App: type) type {
             const w: u32 = @intFromFloat(@ceil(self.size.width));
             const h: u32 = @intFromFloat(@ceil(self.size.height));
             const rt = self.rt;
+            if (@hasDecl(App, "hasFrameHook") and rt.app.hasFrameHook()) {
+                // As a window does it: the events first, then the hook.
+                try rt.pump(self.now());
+                if (rt.wantsFrame()) try rt.announceFrame();
+            }
             const black = scene.color_space.LinearPremul.black_opaque;
             const frame_ = try rt.prepareFrame(self.now(), dt_s, 1.0, sig, w, h, black);
             const fingerprint = frame_.fingerprint();

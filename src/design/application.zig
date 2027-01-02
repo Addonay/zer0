@@ -1382,6 +1382,7 @@ const Root = struct {
     on_desktop_gone: ?*const fn (*anyopaque) void,
     on_event: ?*const fn (*anyopaque, os.Event) void,
     on_update: ?*const fn (*anyopaque) void,
+    on_frame: ?*const fn (*anyopaque) void,
 
     /// How hot reload takes its state to the next library.
     const Reload = struct {
@@ -1458,6 +1459,9 @@ const Root = struct {
             fn onUpdate(raw: *anyopaque) void {
                 settle(raw, App.onUpdate(@ptrCast(@alignCast(raw))));
             }
+            fn onFrame(raw: *anyopaque) void {
+                settle(raw, App.onFrame(@ptrCast(@alignCast(raw))));
+            }
             fn onClose(raw: *anyopaque) void {
                 if (@hasDecl(App, "onClose")) App.onClose(@ptrCast(@alignCast(raw)));
             }
@@ -1478,6 +1482,7 @@ const Root = struct {
             .on_desktop_gone = if (@hasDecl(App, "onDesktopGone")) Calls.onDesktopGone else null,
             .on_event = if (@hasDecl(App, "onEvent")) Calls.onEvent else null,
             .on_update = if (@hasDecl(App, "onUpdate")) Calls.onUpdate else null,
+            .on_frame = if (@hasDecl(App, "onFrame")) Calls.onFrame else null,
         };
     }
 };
@@ -1574,6 +1579,18 @@ pub const Host = struct {
     /// The first thing of a build: the screen is there from here on.
     pub fn onBeforeView(self: *Host, runtime: anytype) !void {
         try self.prepare(.of(runtime));
+        // What changed may wait for `onFrame`, out of sight of the view.
+        if (self.hasFrameHook()) runtime.needs_paint = true;
+    }
+
+    pub fn hasFrameHook(self: *const Host) bool {
+        return self.window.root.on_frame != null;
+    }
+
+    /// A picture is about to be made, and it is the last moment to change it.
+    pub fn onFrame(self: *Host) !void {
+        const root = self.window.root;
+        if (root.on_frame) |call| call(root.pointer);
     }
 
     pub fn prepare(self: *Host, screen: Screen) !void {

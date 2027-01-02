@@ -399,6 +399,9 @@ pub const HmrHostApp = struct {
     pub fn onBeforeView(self: *HmrHostApp, runtime: *runtime_mod.UiRuntime(HmrHostApp)) !void {
         const on: screen.Screen = .of(runtime);
         if (!self.guest.vtable.prepare(self.guest_app, &on)) return error.GuestViewFailed;
+        // For the app's `onFrame`. The host does not know whether it has one,
+        // and a picture that is the same is not drawn.
+        runtime.needs_paint = true;
         self.overlay.setViewport(runtime.host.viewport.width, runtime.host.viewport.height);
         if (self.config.show_overlay and self.overlay.hasErrors()) {
             try self.overlay.ensureIconTextures(runtime);
@@ -406,6 +409,10 @@ pub const HmrHostApp = struct {
                 try self.overlay.ensureSculptedTextures(runtime, runtime.last_target_is_srgb);
             }
         }
+    }
+
+    pub fn onFrame(self: *HmrHostApp) !void {
+        self.guest.vtable.on_frame(self.guest_app);
     }
 
     /// Transactionally hot-swap the guest `.so` at `so_path` inside `runtime`.

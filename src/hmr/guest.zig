@@ -91,6 +91,7 @@ fn Guest(comptime main: anytype) type {
             .start = start,
             .set_frame = setFrame,
             .prepare = prepare,
+            .on_frame = onFrame,
             .view = view,
             .needs_rebuild = needsRebuild,
             .on_action = onAction,
@@ -221,6 +222,10 @@ fn setFrame(raw: *anyopaque, frame: *const screen.Frame) callconv(.c) void {
 fn prepare(raw: *anyopaque, on: *const screen.Screen) callconv(.c) bool {
     hostOf(raw).prepare(on.*) catch return false;
     return true;
+}
+
+fn onFrame(raw: *anyopaque) callconv(.c) void {
+    hostOf(raw).onFrame() catch {};
 }
 
 fn view(raw: *anyopaque, build: *const abi.Build, why: *abi.Failure) callconv(.c) bool {
