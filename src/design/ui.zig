@@ -66,7 +66,7 @@ pub fn UI(comptime Root: type) type {
         /// `App.Key`, or a name or number for an app without one.
         pub const Key = key_mod.KeyOf(Root);
         /// A function of the app to call when something is pressed.
-        pub const Click = Handler(void);
+        pub const Click = *const fn (*Root) void;
 
         /// A function of the app that takes what a control sends.
         pub fn Handler(comptime Value: type) type {
@@ -98,9 +98,9 @@ pub fn UI(comptime Root: type) type {
             typing: ?Typing = null,
             /// It can be dragged. Gets each step of it. With `.motion.drag`
             /// the box itself follows the pointer.
-            onDrag: ?Handler(DragEvent) = null,
+            onDrag: ?*const fn (*Root, DragEvent) void = null,
             /// The stop a `.motion.drag` came to rest at.
-            onSettle: ?Handler(u8) = null,
+            onSettle: ?*const fn (*Root, u8) void = null,
             /// What a right click offers.
             menu: []const MenuItem = &.{},
             /// Dragging it moves the window, as with a `titleBar`.
@@ -117,19 +117,19 @@ pub fn UI(comptime Root: type) type {
         /// While a button is held it gets every move, also outside of it.
         pub const Pointer = struct {
             /// A button went down on it.
-            onDown: ?Handler(PointerInfo) = null,
+            onDown: ?*const fn (*Root, PointerInfo) void = null,
             /// The pointer moved over it.
-            onMove: ?Handler(PointerInfo) = null,
+            onMove: ?*const fn (*Root, PointerInfo) void = null,
             /// The button was let go.
-            onUp: ?Handler(PointerInfo) = null,
+            onUp: ?*const fn (*Root, PointerInfo) void = null,
             /// The pointer came over it.
-            onEnter: ?Handler(PointerInfo) = null,
+            onEnter: ?*const fn (*Root, PointerInfo) void = null,
             /// The pointer left it.
-            onLeave: ?Handler(PointerInfo) = null,
+            onLeave: ?*const fn (*Root, PointerInfo) void = null,
             /// The wheel turned over it, or two fingers moved on a touchpad.
             /// What is around it does not scroll then, unless `pass_on` is
             /// set, and what scrolls inside of it comes first.
-            onWheel: ?Handler(WheelInfo) = null,
+            onWheel: ?*const fn (*Root, WheelInfo) void = null,
             /// Boxes around it get the same.
             pass_on: bool = false,
             /// Nothing else comes of it: no focus, click or scrolling.
@@ -139,9 +139,9 @@ pub fn UI(comptime Root: type) type {
         /// What a box does with keys. It can have the focus then.
         pub const Keyboard = struct {
             /// A key went down, or repeats.
-            onDown: ?Handler(KeyInfo) = null,
+            onDown: ?*const fn (*Root, KeyInfo) void = null,
             /// A key was let go.
-            onUp: ?Handler(KeyInfo) = null,
+            onUp: ?*const fn (*Root, KeyInfo) void = null,
             /// Only these. Empty is all of them.
             only: []const behaviour.KeyCode = &.{},
             /// Nothing else comes of it: no typing or moving of the focus.
@@ -157,13 +157,13 @@ pub fn UI(comptime Root: type) type {
         pub const Typing = struct {
             /// Text to put in place of the selection, or at the caret. Good
             /// until the handler returns.
-            onText: Handler([]const u8),
+            onText: *const fn (*Root, []const u8) void,
             /// An input method is still making text. Draw it at the caret
             /// until `onText` brings what came of it.
-            onCompose: ?Handler(behaviour.Composition) = null,
+            onCompose: ?*const fn (*Root, behaviour.Composition) void = null,
             /// An input method takes away text around the caret, to put
             /// something better there.
-            onDelete: ?Handler(behaviour.TextDelete) = null,
+            onDelete: ?*const fn (*Root, behaviour.TextDelete) void = null,
             /// Where the caret is, in the box's own pixels. Input methods
             /// open their list of words below it.
             caret: core_mod.geometry.Rect = .init(0, 0, 1, 16),
@@ -248,8 +248,8 @@ pub fn UI(comptime Root: type) type {
             pointer: ?Pointer = null,
             keyboard: ?Keyboard = null,
             typing: ?Typing = null,
-            drag: ?Handler(DragEvent) = null,
-            settle: ?Handler(u8) = null,
+            drag: ?*const fn (*Root, DragEvent) void = null,
+            settle: ?*const fn (*Root, u8) void = null,
             secondary: ?Click = null,
             menu: []const MenuItem = &.{},
 
@@ -634,7 +634,7 @@ pub fn UI(comptime Root: type) type {
             /// Called on a right click.
             onRightClick: ?Click = null,
             /// Gets each step of a drag. A press without one is a click.
-            onDrag: ?Handler(DragEvent) = null,
+            onDrag: ?*const fn (*Root, DragEvent) void = null,
             /// How it comes, goes and moves.
             motion: ?Motion = null,
             /// The pointer over it, besides pressing.
@@ -749,7 +749,7 @@ pub fn UI(comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with the new value, while it is dragged too.
-            onChange: ?Handler(f32) = null,
+            onChange: ?*const fn (*Root, f32) void = null,
             style: Style = .{},
         };
 
@@ -780,7 +780,7 @@ pub fn UI(comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with the new number.
-            onChange: ?Handler(f64) = null,
+            onChange: ?*const fn (*Root, f64) void = null,
             style: Style = .{},
         };
 
@@ -827,7 +827,7 @@ pub fn UI(comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with the index of the one that was chosen.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             style: Style = .{},
         };
 
@@ -862,13 +862,13 @@ pub fn UI(comptime Root: type) type {
             read_only: bool = false,
             /// Gets the whole text after each edit. Copy it: it is gone when
             /// the function returns.
-            onChange: ?Handler([]const u8) = null,
+            onChange: ?*const fn (*Root, []const u8) void = null,
             /// Enter.
             onSubmit: ?Click = null,
             /// Escape.
             onCancel: ?Click = null,
             /// The caret or the selection moved.
-            onCaret: ?Handler(data_mod.Caret) = null,
+            onCaret: ?*const fn (*Root, data_mod.Caret) void = null,
             /// The arrow keys up and down, for a list under it.
             onUp: ?Click = null,
             onDown: ?Click = null,
@@ -923,13 +923,13 @@ pub fn UI(comptime Root: type) type {
             max_bytes: ?usize = null,
             /// Gets the whole text after each edit. Copy it: it is gone when
             /// the function returns.
-            onChange: ?Handler([]const u8) = null,
+            onChange: ?*const fn (*Root, []const u8) void = null,
             /// Ctrl+Enter, or Enter with `submit_on_enter`.
             onSubmit: ?Click = null,
             /// Escape.
             onCancel: ?Click = null,
             /// The caret or the selection moved.
-            onCaret: ?Handler(data_mod.Caret) = null,
+            onCaret: ?*const fn (*Root, data_mod.Caret) void = null,
             style: Style = .{},
         };
 
@@ -1208,7 +1208,7 @@ pub fn UI(comptime Root: type) type {
             /// Kept in sight when it changes.
             selected: ?usize = null,
             /// Gets the rows in sight when those change, to load more.
-            onVisible: ?Handler(data_mod.ListRange) = null,
+            onVisible: ?*const fn (*Root, data_mod.ListRange) void = null,
             /// Makes the row at a position. Give it a key when rows can move.
             row: *const fn (*const Root, *Self, usize) Node,
             style: Style = .{},
@@ -1256,23 +1256,86 @@ pub fn UI(comptime Root: type) type {
         }
 
         // ---- from the other files, each with its options there ----
+        //
+        // Methods, not `pub const card = Surfaces.card`: for those, editors (ZLS)
+        // complete the first parameter, `ui`, in place of the options.
 
         const Controls = controls_mod.Controls(Self, Root);
-        pub const tabs = Controls.tabs;
-        pub const segmented = Controls.segmented;
-        pub const radioGroup = Controls.radioGroup;
-        pub const toggleButton = Controls.toggleButton;
-        pub const search = Controls.search;
-        pub const autocomplete = Controls.autocomplete;
-        pub const rangeSlider = Controls.rangeSlider;
-        pub const calendar = Controls.calendar;
-        pub const datePicker = Controls.datePicker;
-        pub const colorPicker = Controls.colorPicker;
-        pub const breadcrumb = Controls.breadcrumb;
-        pub const pagination = Controls.pagination;
-        pub const steps = Controls.steps;
-        pub const link = Controls.link;
-        pub const field = Controls.field;
+        /// A row of tabs with the content of the chosen one under it.
+        pub fn tabs(ui: *Self, options: TabsOptions) Node {
+            return Controls.tabs(ui, options);
+        }
+
+        /// A few options side by side, one of them chosen.
+        pub fn segmented(ui: *Self, options: SegmentedOptions) Node {
+            return Controls.segmented(ui, options);
+        }
+
+        /// Radio buttons that belong together.
+        pub fn radioGroup(ui: *Self, options: RadioGroupOptions) Node {
+            return Controls.radioGroup(ui, options);
+        }
+
+        /// A button that stays pressed until it is pressed again, such as Bold.
+        pub fn toggleButton(ui: *Self, options: ToggleButtonOptions) Node {
+            return Controls.toggleButton(ui, options);
+        }
+
+        /// A field to search with, and a button that empties it.
+        pub fn search(ui: *Self, options: SearchOptions) Node {
+            return Controls.search(ui, options);
+        }
+
+        /// A text field that offers ways to finish what is being typed.
+        pub fn autocomplete(ui: *Self, options: AutocompleteOptions) Node {
+            return Controls.autocomplete(ui, options);
+        }
+
+        /// A slider with two thumbs: a price from and to.
+        pub fn rangeSlider(ui: *Self, options: RangeSliderOptions) Node {
+            return Controls.rangeSlider(ui, options);
+        }
+
+        /// A month of days to choose from, with buttons for other months.
+        pub fn calendar(ui: *Self, options: CalendarOptions) Node {
+            return Controls.calendar(ui, options);
+        }
+
+        /// A button with the chosen day on it that opens a `calendar`.
+        pub fn datePicker(ui: *Self, options: DatePickerOptions) Node {
+            return Controls.datePicker(ui, options);
+        }
+
+        /// Sliders and a field for a colour.
+        pub fn colorPicker(ui: *Self, options: ColorPickerOptions) Node {
+            return Controls.colorPicker(ui, options);
+        }
+
+        /// Where the user is, from the top down, to go back up with.
+        pub fn breadcrumb(ui: *Self, options: BreadcrumbOptions) Node {
+            return Controls.breadcrumb(ui, options);
+        }
+
+        /// Buttons for the pages of something long.
+        pub fn pagination(ui: *Self, options: PaginationOptions) Node {
+            return Controls.pagination(ui, options);
+        }
+
+        /// How far along something with several steps is.
+        pub fn steps(ui: *Self, options: StepsOptions) Node {
+            return Controls.steps(ui, options);
+        }
+
+        /// Words that lead somewhere.
+        pub fn link(ui: *Self, options: LinkOptions) Node {
+            return Controls.link(ui, options);
+        }
+
+        /// A caption above a control, with help or what is wrong below it.
+        pub fn field(ui: *Self, options: FieldOptions) Node {
+            return Controls.field(ui, options);
+        }
+
         pub const TabsOptions = Controls.TabsOptions;
         pub const SegmentedOptions = Controls.SegmentedOptions;
         pub const RadioGroupOptions = Controls.RadioGroupOptions;
@@ -1290,20 +1353,78 @@ pub fn UI(comptime Root: type) type {
         pub const FieldOptions = Controls.FieldOptions;
 
         const Surfaces = surfaces_mod.Surfaces(Self, Root);
-        pub const card = Surfaces.card;
-        pub const badge = Surfaces.badge;
-        pub const avatar = Surfaces.avatar;
-        pub const banner = Surfaces.banner;
-        pub const emptyState = Surfaces.emptyState;
-        pub const popover = Surfaces.popover;
-        pub const confirm = Surfaces.confirm;
-        pub const sheet = Surfaces.sheet;
-        pub const split = Surfaces.split;
-        pub const progressRing = Surfaces.progressRing;
-        pub const spinner = Surfaces.spinner;
-        pub const iconButton = Surfaces.iconButton;
-        pub const disclosure = Surfaces.disclosure;
-        pub const keyHint = Surfaces.keyHint;
+        /// A raised box for things that belong together.
+        pub fn card(ui: *Self, options: CardOptions) Node {
+            return Surfaces.card(ui, options);
+        }
+
+        /// A word or number on a small coloured pill.
+        pub fn badge(ui: *Self, options: BadgeOptions) Node {
+            return Surfaces.badge(ui, options);
+        }
+
+        /// A round picture of someone, or their initials.
+        pub fn avatar(ui: *Self, options: AvatarOptions) Node {
+            return Surfaces.avatar(ui, options);
+        }
+
+        /// A message across the top of what it is about.
+        pub fn banner(ui: *Self, options: BannerOptions) Node {
+            return Surfaces.banner(ui, options);
+        }
+
+        /// What to show where there is nothing to show yet.
+        pub fn emptyState(ui: *Self, options: EmptyStateOptions) Node {
+            return Surfaces.emptyState(ui, options);
+        }
+
+        /// A box that opens beside a button. It opens and closes by itself.
+        pub fn popover(ui: *Self, options: PopoverOptions) Node {
+            return Surfaces.popover(ui, options);
+        }
+
+        /// A question over the window. Show it by putting it in the tree.
+        pub fn confirm(ui: *Self, options: ConfirmOptions) Node {
+            return Surfaces.confirm(ui, options);
+        }
+
+        /// A panel from the edge of the window. Show it by putting it in the
+        /// tree, and leave it out to close it.
+        pub fn sheet(ui: *Self, options: SheetOptions) Node {
+            return Surfaces.sheet(ui, options);
+        }
+
+        /// Two parts with a line between them to drag.
+        pub fn split(ui: *Self, options: SplitOptions) Node {
+            return Surfaces.split(ui, options);
+        }
+
+        /// How much is done, as a ring.
+        pub fn progressRing(ui: *Self, options: ProgressRingOptions) Node {
+            return Surfaces.progressRing(ui, options);
+        }
+
+        /// Something is being done.
+        pub fn spinner(ui: *Self, options: SpinnerOptions) Node {
+            return Surfaces.spinner(ui, options);
+        }
+
+        /// A square button with a mark and no words.
+        pub fn iconButton(ui: *Self, options: IconButtonOptions) Node {
+            return Surfaces.iconButton(ui, options);
+        }
+
+        /// As `accordion`, but it opens and closes by itself, for when the app
+        /// has no use for whether it is open.
+        pub fn disclosure(ui: *Self, options: DisclosureOptions) Node {
+            return Surfaces.disclosure(ui, options);
+        }
+
+        /// A key as it looks on a keyboard. `ui.keyHint("Ctrl")`.
+        pub fn keyHint(ui: *Self, name: []const u8) Node {
+            return Surfaces.keyHint(ui, name);
+        }
+
         pub const CardOptions = Surfaces.CardOptions;
         pub const BadgeOptions = Surfaces.BadgeOptions;
         pub const AvatarOptions = Surfaces.AvatarOptions;
@@ -1319,21 +1440,87 @@ pub fn UI(comptime Root: type) type {
         pub const DisclosureOptions = Surfaces.DisclosureOptions;
 
         const Many = data_mod.Data(Self, Root);
-        pub const grid = Many.grid;
-        pub const table = Many.table;
-        pub const tableRow = Many.tableRow;
-        pub const cells = Many.cells;
-        pub const listBox = Many.listBox;
-        pub const tree = Many.tree;
-        pub const toolbar = Many.toolbar;
-        pub const listItem = Many.listItem;
-        pub const treeItem = Many.treeItem;
-        pub const selectable = Many.selectable;
-        pub const dropList = Many.dropList;
-        pub const richText = Many.richText;
-        pub const adaptive = Many.adaptive;
-        pub const particles = Many.particles;
-        pub const material = Many.material;
+        /// Children in columns and rows. A child says with its style how many
+        /// it covers (`colSpan`, `rowSpan`) or where it sits (`at`).
+        pub fn grid(ui: *Self, options: GridOptions) Node {
+            return Many.grid(ui, options);
+        }
+
+        /// Rows and columns with titles, for any number of rows. Give it a
+        /// height, or `grow`.
+        pub fn table(ui: *Self, options: TableOptions) Node {
+            return Many.table(ui, options);
+        }
+
+        /// What `TableOptions.row` returns.
+        pub fn tableRow(ui: *Self, options: TableRowOptions) Node {
+            return Many.tableRow(ui, options);
+        }
+
+        /// Cells that scroll both ways, of which only those in sight are made:
+        /// a spreadsheet.
+        pub fn cells(ui: *Self, options: CellsOptions) Node {
+            return Many.cells(ui, options);
+        }
+
+        /// A short list the arrow keys and typed letters move in. Its children
+        /// are `listItem`s. For a long one see `list`.
+        pub fn listBox(ui: *Self, options: ListBoxOptions) Node {
+            return Many.listBox(ui, options);
+        }
+
+        /// Things in things. Its children are `treeItem`s.
+        pub fn tree(ui: *Self, options: ListBoxOptions) Node {
+            return Many.tree(ui, options);
+        }
+
+        /// A row of buttons the arrow keys move in, as one stop for Tab.
+        pub fn toolbar(ui: *Self, options: ListBoxOptions) Node {
+            return Many.toolbar(ui, options);
+        }
+
+        pub fn listItem(ui: *Self, options: ListItemOptions) Node {
+            return Many.listItem(ui, options);
+        }
+
+        pub fn treeItem(ui: *Self, options: TreeItemOptions) Node {
+            return Many.treeItem(ui, options);
+        }
+
+        /// Makes its content something to choose, as a `listItem` is, for
+        /// cards in a grid. The key is that of the content.
+        pub fn selectable(ui: *Self, options: SelectableOptions) Node {
+            return Many.selectable(ui, options);
+        }
+
+        /// A list whose children can be dragged to another place in it, or to
+        /// another list of the same group. Alt and the arrow keys do the same.
+        /// Give the children keys.
+        pub fn dropList(ui: *Self, options: DropListOptions) Node {
+            return Many.dropList(ui, options);
+        }
+
+        /// A paragraph of words that do not all look the same.
+        pub fn richText(ui: *Self, options: RichTextOptions) Node {
+            return Many.richText(ui, options);
+        }
+
+        /// A part that looks different in little room than in much. It goes by
+        /// the room it gets and not by the size of the window.
+        pub fn adaptive(ui: *Self, options: AdaptiveOptions) Node {
+            return Many.adaptive(ui, options);
+        }
+
+        /// Dots that fly: sparks, snow, confetti.
+        pub fn particles(ui: *Self, options: ParticlesOptions) Node {
+            return Many.particles(ui, options);
+        }
+
+        /// A box whose background is drawn by a shader.
+        pub fn material(ui: *Self, options: MaterialOptions) Node {
+            return Many.material(ui, options);
+        }
+
         pub const MaterialOptions = Many.MaterialOptions;
         pub const GridOptions = Many.GridOptions;
         pub const TableOptions = Many.TableOptions;

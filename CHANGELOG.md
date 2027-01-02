@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.15.1
+
+Editors complete the options of every part.
+
+### Fixed
+- In `ui.iconButton(.{ .` and 43 other parts of `UI`, such as `card`, `table` and `tabs`, ZLS offered the
+  fields of `ui` and not the options. The same went for `Window`, where `toastWith`, `notify`, `animate` and
+  others completed nothing of use.
+- Handlers such as `.onClick` are shown as `?*const fn (*App) void` and no longer as `?*const either type`.
+
+### Added
+- Names for options that had none: `AnnounceOptions`, `ScrollTarget` and `PlayOptions` in
+  `design/services.zig`. Calls stay as they are.
+
+Two things are up to ZLS: inside the app's own struct it completes after the first letter, not after the dot
+alone, and it does not offer the names of the app's own `Key`.
+
 ## 0.15.0
 
 Faster, and lighter on memory.

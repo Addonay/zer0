@@ -1580,3 +1580,30 @@ test "design: a view that returns what it did still shows what its rows and fiel
     try t.expectEqualStrings("Other", try user.textOf(.title));
     try t.expectEqualStrings("New", try user.textOf(.{ .row = 2 }));
 }
+
+test "the parts from other files are methods that compile, with the types of `Handler` and `Key`" {
+    const App = struct {
+        const Self = @This();
+        pub const Key = enum { save };
+
+        pub fn view(_: *const Self, ui: *z.UI(Self)) z.UI(Self).Node {
+            return ui.spacer();
+        }
+    };
+    const UI = z.UI(App);
+    // Functions are compiled when they are used: one that only hands its
+    // parameters on could be wrong for as long as nobody calls it.
+    inline for (.{ UI, z.Window }) |T| {
+        inline for (comptime std.meta.declarations(T)) |name| {
+            const Decl = @TypeOf(@field(T, name));
+            if (@typeInfo(Decl) != .@"fn" or @typeInfo(Decl).@"fn".is_generic) continue;
+            std.mem.doNotOptimizeAway(&@field(T, name));
+        }
+    }
+    // Spelled out where they are used, so that editors can show them.
+    try std.testing.expect(UI.Click == UI.Handler(void));
+    try std.testing.expect(@FieldType(UI.IconButtonOptions, "onClick") == ?UI.Handler(void));
+    try std.testing.expect(@FieldType(UI.SearchOptions, "onChange") == ?UI.Handler([]const u8));
+    try std.testing.expect(@FieldType(UI.IconButtonOptions, "key") == ?UI.Key);
+    try std.testing.expect(UI.Key == App.Key);
+}

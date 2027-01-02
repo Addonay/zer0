@@ -4,6 +4,7 @@ const std = @import("std");
 const engine = @import("../ui/widgets.zig");
 const ui_mod = @import("../ui/root.zig");
 const tracks = @import("../ui/grid.zig");
+const key_mod = @import("key.zig");
 const node = @import("node.zig");
 const lower = @import("lower.zig");
 const style_mod = @import("style.zig");
@@ -49,8 +50,9 @@ pub const Uniforms = struct {
 pub fn Data(comptime Self: type, comptime Root: type) type {
     return struct {
         const Node = node.Node;
-        const Key = Self.Key;
-        const Click = Self.Click;
+        // As in `UI`, from `Root`: editors cannot look them up in `Self`.
+        const Key = key_mod.KeyOf(Root);
+        const Click = *const fn (*Root) void;
         const Handler = Self.Handler;
 
         fn event(ui: *Self, comptime Value: type, handler: ?Handler(Value)) ?Event {
@@ -148,12 +150,12 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// The column with the arrow. The app does the sorting.
             sort: ?Sort = null,
             /// Gets the column whose title was pressed.
-            onSort: ?Handler(usize) = null,
+            onSort: ?*const fn (*Root, usize) void = null,
             /// The user made a column wider or narrower. The table remembers
             /// it by itself.
-            onResize: ?Handler(ColumnWidth) = null,
+            onResize: ?*const fn (*Root, ColumnWidth) void = null,
             /// With it, columns can be dragged to another place.
-            onMove: ?Handler(DropMove) = null,
+            onMove: ?*const fn (*Root, DropMove) void = null,
             /// Ctrl and Shift choose several rows.
             multi_select: bool = false,
             style: Style = .{},
@@ -199,7 +201,7 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// Called on a right click.
             onRightClick: ?Click = null,
             /// It was chosen, with a click or the keys. See `zer0.Selection`.
-            onSelect: ?Handler(SelectEvent) = null,
+            onSelect: ?*const fn (*Root, SelectEvent) void = null,
         };
 
         /// What `TableOptions.row` returns.
@@ -320,7 +322,7 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// It was chosen, with a click or the keys. See `zer0.Selection`.
-            onSelect: ?Handler(SelectEvent) = null,
+            onSelect: ?*const fn (*Root, SelectEvent) void = null,
             /// A click, or Enter.
             onClick: ?Click = null,
             /// Called on a right click.
@@ -363,7 +365,7 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called when it is clicked, with the keys that were held.
-            onSelect: ?Handler(SelectEvent) = null,
+            onSelect: ?*const fn (*Root, SelectEvent) void = null,
             /// A click, or Enter. Without it a click opens and closes it.
             onClick: ?Click = null,
             style: Style = .{},
@@ -391,7 +393,7 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// Something that can be pressed: a `button` or a `card`.
             content: Node,
             index: usize,
-            onSelect: Handler(SelectEvent),
+            onSelect: *const fn (*Root, SelectEvent) void,
         };
 
         /// Makes its content something to choose, as a `listItem` is, for
@@ -416,7 +418,7 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// Which way it runs.
             direction: enum { vertical, horizontal } = .vertical,
             /// The app moves the thing, see `zer0.DropMove.apply`.
-            onMove: ?Handler(DropMove) = null,
+            onMove: ?*const fn (*Root, DropMove) void = null,
             /// What is inside, in order.
             children: []const Node,
             style: Style = .{},
@@ -471,7 +473,7 @@ pub fn Data(comptime Self: type, comptime Root: type) type {
             /// The pieces, one after the other.
             spans: []const Span,
             /// Called with the `link` of the piece that was pressed.
-            onLink: ?Handler([]const u8) = null,
+            onLink: ?*const fn (*Root, []const u8) void = null,
             /// The text can be selected and copied.
             selectable: bool = false,
             /// Said in the place of the words.

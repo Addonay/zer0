@@ -4,6 +4,7 @@ const std = @import("std");
 const engine = @import("../ui/widgets.zig");
 const ui_mod = @import("../ui/root.zig");
 const floating = @import("../ui/floating.zig");
+const key_mod = @import("key.zig");
 const node = @import("node.zig");
 const lower = @import("lower.zig");
 const style_mod = @import("style.zig");
@@ -34,8 +35,9 @@ pub const Alignment = floating.Alignment;
 pub fn Surfaces(comptime Self: type, comptime Root: type) type {
     return struct {
         const Node = node.Node;
-        const Key = Self.Key;
-        const Click = Self.Click;
+        // As in `UI`, from `Root`: editors cannot look them up in `Self`.
+        const Key = key_mod.KeyOf(Root);
+        const Click = *const fn (*Root) void;
 
         fn click(ui: *Self, handler: ?Click) ?Event {
             return ui.core.eventOf(Root, void, ui.target, handler);

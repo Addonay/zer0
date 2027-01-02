@@ -5,6 +5,7 @@ const engine = @import("../ui/widgets.zig");
 const ui_mod = @import("../ui/root.zig");
 const Color = @import("../core/root.zig").color.Rgba;
 const event_mod = @import("event.zig");
+const key_mod = @import("key.zig");
 const node = @import("node.zig");
 const lower = @import("lower.zig");
 const style_mod = @import("style.zig");
@@ -20,8 +21,9 @@ pub const Range = engine.Range;
 pub fn Controls(comptime Self: type, comptime Root: type) type {
     return struct {
         const Node = node.Node;
-        const Key = Self.Key;
-        const Click = Self.Click;
+        // As in `UI`, from `Root`: editors cannot look them up in `Self`.
+        const Key = key_mod.KeyOf(Root);
+        const Click = *const fn (*Root) void;
         const Handler = Self.Handler;
 
         fn event(ui: *Self, comptime Value: type, handler: ?Handler(Value)) ?Event {
@@ -55,7 +57,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// a tab takes long to show.
             follow_focus: bool = true,
             /// Called with the index of the one that was chosen.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             /// What the chosen tab shows.
             content: Node = .empty,
             style: Style = .{},
@@ -86,7 +88,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with the index of the one that was chosen.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             style: Style = .{},
         };
 
@@ -114,7 +116,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with the index of the one that was chosen.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             style: Style = .{},
         };
 
@@ -170,7 +172,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// The text in the field.
             value: []const u8,
             /// Called with the whole text after each edit.
-            onChange: ?Handler([]const u8) = null,
+            onChange: ?*const fn (*Root, []const u8) void = null,
             /// Enter.
             onSubmit: ?Click = null,
             /// Escape.
@@ -205,9 +207,9 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Gets the text after each edit.
-            onChange: ?Handler([]const u8) = null,
+            onChange: ?*const fn (*Root, []const u8) void = null,
             /// Gets the place of the option that was chosen.
-            onChoose: ?Handler(usize) = null,
+            onChoose: ?*const fn (*Root, usize) void = null,
             /// Enter, when no option is marked.
             onSubmit: ?Click = null,
             style: Style = .{},
@@ -250,7 +252,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with both ends, while one is dragged too.
-            onChange: ?Handler(Range) = null,
+            onChange: ?*const fn (*Root, Range) void = null,
             style: Style = .{},
         };
 
@@ -284,7 +286,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// 0 starts the week on Monday, 6 on Sunday.
             first_weekday: u8 = 0,
             /// Called with the day that was chosen.
-            onChange: ?Handler(Date) = null,
+            onChange: ?*const fn (*Root, Date) void = null,
             style: Style = .{},
         };
 
@@ -323,7 +325,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Off: it is greyed out and cannot be used.
             enabled: bool = true,
             /// Called with the day that was chosen.
-            onChange: ?Handler(Date) = null,
+            onChange: ?*const fn (*Root, Date) void = null,
             style: Style = .{},
         };
 
@@ -353,7 +355,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Colours to choose with one press.
             swatches: []const Color = &.{},
             /// Called with the new colour, while it is dragged too.
-            onChange: ?Handler(Color) = null,
+            onChange: ?*const fn (*Root, Color) void = null,
             style: Style = .{},
         };
 
@@ -374,7 +376,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// From the top down. The last is where the user is.
             items: []const []const u8,
             /// Called with the index of the one that was pressed.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             style: Style = .{},
         };
 
@@ -397,7 +399,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// How many pages to show on each side of this one.
             around: usize = 1,
             /// Called with the page that was chosen.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             style: Style = .{},
         };
 
@@ -423,7 +425,7 @@ pub fn Controls(comptime Self: type, comptime Root: type) type {
             /// Which way it runs.
             direction: enum { horizontal, vertical } = .horizontal,
             /// With it, steps that are done can be gone back to.
-            onChange: ?Handler(usize) = null,
+            onChange: ?*const fn (*Root, usize) void = null,
             style: Style = .{},
         };
 

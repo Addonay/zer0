@@ -19,6 +19,7 @@ const types = @import("../app/types.zig");
 const os = @import("../os/types.zig");
 const core_mod = @import("../core/root.zig");
 const canvas = @import("canvas.zig");
+const behaviour = @import("behaviour.zig");
 const event_mod = @import("event.zig");
 const key_mod = @import("key.zig");
 const keep = @import("keep.zig");
@@ -301,7 +302,7 @@ pub const Application = struct {
         owner: anytype,
         key: anytype,
         ms: u64,
-        then: *const event_mod.Function(Pointee(@TypeOf(owner)), void),
+        then: *const fn (*Pointee(@TypeOf(owner))) void,
     ) void {
         self.start(owner, key, ms, false, then);
     }
@@ -312,7 +313,7 @@ pub const Application = struct {
         owner: anytype,
         key: anytype,
         ms: u64,
-        then: *const event_mod.Function(Pointee(@TypeOf(owner)), void),
+        then: *const fn (*Pointee(@TypeOf(owner))) void,
     ) void {
         self.start(owner, key, ms, true, then);
     }
@@ -323,7 +324,7 @@ pub const Application = struct {
         key: anytype,
         ms: u64,
         repeats: bool,
-        then: *const event_mod.Function(Pointee(@TypeOf(owner)), void),
+        then: *const fn (*Pointee(@TypeOf(owner))) void,
     ) void {
         self.cancel(owner, key);
         const window = self.windowOf(.of(owner)) orelse
@@ -369,7 +370,7 @@ pub const Application = struct {
         owner: anytype,
         key: anytype,
         fd: std.posix.fd_t,
-        then: *const event_mod.Function(Pointee(@TypeOf(owner)), void),
+        then: *const fn (*Pointee(@TypeOf(owner))) void,
     ) !void {
         self.unwatch(owner, key);
         const window = self.windowOf(.of(owner)) orelse return error.NoWindow;
@@ -544,7 +545,7 @@ pub const Clipboard = struct {
     pub fn readText(
         self: *Clipboard,
         owner: anytype,
-        done: *const event_mod.Function(Pointee(@TypeOf(owner)), ?[]const u8),
+        done: *const fn (*Pointee(@TypeOf(owner)), ?[]const u8) void,
     ) !void {
         const app: *Application = @alignCast(@fieldParentPtr("clipboard", self));
         const window = app.openWindow() orelse return error.NoWindow;
@@ -876,40 +877,223 @@ pub const Window = struct {
         if (self.handle) |handle| handle.setDirection(direction);
     }
 
+    // Methods, not `pub const toast = Services.toast`, for completion in editors:
+    // see the same in `UI`.
     const Services = services_mod.Services(Window);
-    pub const toast = Services.toast;
-    pub const toastWith = Services.toastWith;
-    pub const closeToasts = Services.closeToasts;
-    pub const announce = Services.announce;
-    pub const focus = Services.focus;
-    pub const focusNext = Services.focusNext;
-    pub const focusPrevious = Services.focusPrevious;
-    pub const reveal = Services.reveal;
-    pub const scrollTo = Services.scrollTo;
-    pub const scrollToRow = Services.scrollToRow;
-    pub const setOpen = Services.setOpen;
-    pub const closeMenus = Services.closeMenus;
-    pub const selectText = Services.selectText;
-    pub const undoText = Services.undoText;
-    pub const redoText = Services.redoText;
-    pub const loadText = Services.loadText;
-    pub const animate = Services.animate;
-    pub const animateColor = Services.animateColor;
-    pub const release = Services.release;
-    pub const play = Services.play;
-    pub const stop = Services.stop;
-    pub const burst = Services.burst;
-    pub const setTexture = Services.setTexture;
-    pub const updateTexture = Services.updateTexture;
-    pub const removeTexture = Services.removeTexture;
-    pub const askForFile = Services.askForFile;
-    pub const openUri = Services.openUri;
-    pub const openPath = Services.openPath;
-    pub const showInFolder = Services.showInFolder;
-    pub const notify = Services.notify;
-    pub const notifyWith = Services.notifyWith;
-    pub const closeNotification = Services.closeNotification;
-    pub const inhibit = Services.inhibit;
+
+    /// A short message in the corner, which goes away by itself.
+    pub fn toast(self: *Window, message: []const u8) void {
+        return Services.toast(self, message);
+    }
+
+    /// As `toast`, with a mark, more words, or buttons that call a
+    /// function of `owner`:
+    ///
+    /// ```zig
+    /// window.toastWith(self, .{
+    ///     .title = "Note deleted",
+    ///     .action = "Undo",
+    ///     .onAction = undo,
+    /// });
+    /// ```
+    pub fn toastWith(self: *Window, owner: anytype, options: services_mod.Toast(Pointee(@TypeOf(owner)))) void {
+        return Services.toastWith(self, owner, options);
+    }
+
+    /// Close all of them.
+    pub fn closeToasts(self: *Window) void {
+        return Services.closeToasts(self);
+    }
+
+    /// Have screen readers say something that is not on the screen.
+    pub fn announce(self: *Window, text: []const u8, options: services_mod.AnnounceOptions) void {
+        return Services.announce(self, text, options);
+    }
+
+    /// Give a control the keyboard.
+    pub fn focus(self: *Window, key: anytype) void {
+        return Services.focus(self, key);
+    }
+
+    /// As Tab does.
+    pub fn focusNext(self: *Window) void {
+        return Services.focusNext(self);
+    }
+
+    /// As Shift+Tab does.
+    pub fn focusPrevious(self: *Window) void {
+        return Services.focusPrevious(self);
+    }
+
+    /// Scroll until something is in sight.
+    pub fn reveal(self: *Window, key: anytype) void {
+        return Services.reveal(self, key);
+    }
+
+    /// Scroll to a place, in pixels. Null leaves that way as it is.
+    pub fn scrollTo(self: *Window, key: anytype, to: services_mod.ScrollTarget) void {
+        return Services.scrollTo(self, key, to);
+    }
+
+    /// Scroll a `UI.list` to one of its rows.
+    pub fn scrollToRow(self: *Window, key: anytype, row: usize, where: services_mod.ScrollAlign) void {
+        return Services.scrollToRow(self, key, row, where);
+    }
+
+    /// Open or close a menu, popover, `disclosure` or `treeItem`.
+    pub fn setOpen(self: *Window, key: anytype, is_open: bool) void {
+        return Services.setOpen(self, key, is_open);
+    }
+
+    /// Close every menu and popover.
+    pub fn closeMenus(self: *Window) void {
+        return Services.closeMenus(self);
+    }
+
+    /// Select a part of the text in a field, in bytes.
+    pub fn selectText(self: *Window, key: anytype, first: usize, last: usize) void {
+        return Services.selectText(self, key, first, last);
+    }
+
+    /// Undo in the text field with this key.
+    pub fn undoText(self: *Window, key: anytype) void {
+        return Services.undoText(self, key);
+    }
+
+    /// Redo in the text field with this key.
+    pub fn redoText(self: *Window, key: anytype) void {
+        return Services.redoText(self, key);
+    }
+
+    /// Put another text in a field and forget its undo steps, for when it
+    /// shows another document.
+    pub fn loadText(self: *Window, key: anytype, text: []const u8) void {
+        return Services.loadText(self, key, text);
+    }
+
+    /// Move something, whatever the view says, until `release`.
+    pub fn animate(self: *Window, key: anytype, channel: services_mod.Channel, to: f32, curve: behaviour.Curve) void {
+        return Services.animate(self, key, channel, to, curve);
+    }
+
+    /// As `animate`, for a colour.
+    pub fn animateColor(
+        self: *Window,
+        key: anytype,
+        channel: services_mod.Channel,
+        to: services_mod.Color,
+        curve: behaviour.Curve,
+    ) void {
+        return Services.animateColor(self, key, channel, to, curve);
+    }
+
+    /// Let something go back to where the view has it.
+    pub fn release(self: *Window, key: anytype, channel: services_mod.Channel, curve: behaviour.Curve) void {
+        return Services.release(self, key, channel, curve);
+    }
+
+    /// Play movements one after the other or together. Things stay where
+    /// they end up, as with `animate`. `owner` is the one whose keys these
+    /// are and whose function is called at the end.
+    pub fn play(
+        self: *Window,
+        owner: anytype,
+        steps: []const services_mod.Step(key_mod.KeyOf(Pointee(@TypeOf(owner)))),
+        options: services_mod.PlayOptions(Pointee(@TypeOf(owner))),
+    ) services_mod.TimelineId {
+        return Services.play(self, owner, steps, options);
+    }
+
+    /// Stop a `play` where it is.
+    pub fn stop(self: *Window, timeline: services_mod.TimelineId) void {
+        return Services.stop(self, timeline);
+    }
+
+    /// That many dots at once from a `UI.particles`.
+    pub fn burst(self: *Window, key: anytype, count: u16) void {
+        return Services.burst(self, key, count);
+    }
+
+    /// Pixels to show with `Source{ .texture = id }`, row by row from the
+    /// top, four bytes each: red, green and blue, already multiplied by
+    /// alpha, and alpha. Setting them again changes the picture wherever
+    /// it is shown.
+    pub fn setTexture(self: *Window, id: u32, width: u32, height: u32, rgba: []const u8) !void {
+        return Services.setTexture(self, id, width, height, rgba);
+    }
+
+    /// Change only a part of it, such as the line of a terminal that got
+    /// new text. Less goes to the graphics card than with `setTexture`.
+    pub fn updateTexture(self: *Window, id: u32, part: services_mod.TexturePart) !void {
+        return Services.updateTexture(self, id, part);
+    }
+
+    /// Free what `setTexture` was given.
+    pub fn removeTexture(self: *Window, id: u32) void {
+        return Services.removeTexture(self, id);
+    }
+
+    /// Ask for a file, several, a folder, or where to save, with the
+    /// desktop's own dialog:
+    ///
+    /// ```zig
+    /// window.askForFile(self, .{ .title = "Open image" }, picked);
+    ///
+    /// fn picked(self: *Editor, result: zer0.FileResult) void {
+    ///     if (result.status != .accepted) return;
+    ///     for (result.paths) |path| self.open(path);
+    /// }
+    /// ```
+    pub fn askForFile(
+        self: *Window,
+        owner: anytype,
+        options: services_mod.FileDialog,
+        done: *const fn (*Pointee(@TypeOf(owner)), services_mod.FileResult) void,
+    ) void {
+        return Services.askForFile(self, owner, options, done);
+    }
+
+    /// Open a link in the browser, or whatever opens it.
+    pub fn openUri(self: *Window, uri: []const u8) void {
+        return Services.openUri(self, uri);
+    }
+
+    /// Open a file or folder with the app it belongs to.
+    pub fn openPath(self: *Window, path: []const u8) void {
+        return Services.openPath(self, path);
+    }
+
+    /// Show a file in the file manager.
+    pub fn showInFolder(self: *Window, path: []const u8) void {
+        return Services.showInFolder(self, path);
+    }
+
+    /// A notification of the desktop, which is there when the window is
+    /// not. A click on it raises the window.
+    pub fn notify(self: *Window, notification: services_mod.Notification) services_mod.NotificationId {
+        return Services.notify(self, notification);
+    }
+
+    /// As `notify`, and `done` hears of clicks and of its closing.
+    pub fn notifyWith(
+        self: *Window,
+        owner: anytype,
+        notification: services_mod.Notification,
+        done: *const fn (*Pointee(@TypeOf(owner)), services_mod.NotificationResult) void,
+    ) services_mod.NotificationId {
+        return Services.notifyWith(self, owner, notification, done);
+    }
+
+    /// Take a notification of `notifyWith` back.
+    pub fn closeNotification(self: *Window, id: services_mod.NotificationId) void {
+        return Services.closeNotification(self, id);
+    }
+
+    /// Keep the computer from sleeping or blanking the screen while the
+    /// window is open, and say why. `.{}` lets go again.
+    pub fn inhibit(self: *Window, what: services_mod.Inhibit, reason: []const u8) void {
+        return Services.inhibit(self, what, reason);
+    }
 
     fn owns(self: *const Window, owner: Owner) bool {
         for (self.owners.items) |o| if (std.meta.eql(o, owner)) return true;

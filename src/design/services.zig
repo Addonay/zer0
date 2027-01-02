@@ -15,7 +15,7 @@ const surfaces = @import("surfaces.zig");
 
 const Event = event_mod.Event;
 const Handle = engine.Ui(Event);
-const Color = core_mod.color.Rgba;
+pub const Color = core_mod.color.Rgba;
 
 pub const Channel = engine.Channel;
 pub const Keyframe = engine.Keyframe;
@@ -58,7 +58,7 @@ pub fn Step(comptime Key: type) type {
 }
 
 pub fn Toast(comptime Owner: type) type {
-    const Click = *const event_mod.Function(Owner, void);
+    const Click = *const fn (*Owner) void;
     return struct {
         /// The first line.
         title: []const u8,
@@ -79,7 +79,26 @@ pub fn Toast(comptime Owner: type) type {
     };
 }
 
-/// The functions of `Window`, in a file of their own.
+/// How `Window.announce` says it.
+pub const AnnounceOptions = struct {
+    /// Before what is being said.
+    urgent: bool = false,
+};
+
+/// Where `Window.scrollTo` goes, in pixels. Null stays where it is.
+pub const ScrollTarget = struct { x: ?f32 = null, y: ?f32 = null };
+
+/// What `Window.play` calls when it is over.
+pub fn PlayOptions(comptime Owner: type) type {
+    return struct {
+        onDone: ?*const fn (*Owner) void = null,
+        /// One of them went away, or `stop` was called.
+        onCancel: ?*const fn (*Owner) void = null,
+    };
+}
+
+/// The functions of `Window`, in a file of their own. `Window` has a method for
+/// each, see there.
 pub fn Services(comptime Window: type) type {
     return struct {
         /// A short message in the corner, which goes away by itself.
@@ -123,10 +142,7 @@ pub fn Services(comptime Window: type) type {
         }
 
         /// Have screen readers say something that is not on the screen.
-        pub fn announce(self: *Window, text: []const u8, options: struct {
-            /// Before what is being said.
-            urgent: bool = false,
-        }) void {
+        pub fn announce(self: *Window, text: []const u8, options: AnnounceOptions) void {
             if (self.handle) |handle| handle.announce(text, options.urgent);
         }
 
@@ -158,7 +174,7 @@ pub fn Services(comptime Window: type) type {
         pub fn scrollTo(
             self: *Window,
             key: anytype,
-            to: struct { x: ?f32 = null, y: ?f32 = null },
+            to: ScrollTarget,
         ) void {
             var name: Name = undefined;
             const handle = self.handle orelse return;
@@ -251,11 +267,7 @@ pub fn Services(comptime Window: type) type {
             self: *Window,
             owner: anytype,
             steps: []const Step(key_mod.KeyOf(Pointee(@TypeOf(owner)))),
-            options: struct {
-                onDone: ?*const event_mod.Function(Pointee(@TypeOf(owner)), void) = null,
-                /// One of them went away, or `stop` was called.
-                onCancel: ?*const event_mod.Function(Pointee(@TypeOf(owner)), void) = null,
-            },
+            options: PlayOptions(Pointee(@TypeOf(owner))),
         ) TimelineId {
             const Owner = Pointee(@TypeOf(owner));
             const handle = self.handle orelse return .none;
@@ -331,7 +343,7 @@ pub fn Services(comptime Window: type) type {
             self: *Window,
             owner: anytype,
             options: FileDialog,
-            done: *const event_mod.Function(Pointee(@TypeOf(owner)), FileResult),
+            done: *const fn (*Pointee(@TypeOf(owner)), FileResult) void,
         ) void {
             const handle = self.handle orelse return;
             handle.showFileDialog(options, sends(FileResult, owner, done));
@@ -364,7 +376,7 @@ pub fn Services(comptime Window: type) type {
             self: *Window,
             owner: anytype,
             notification: Notification,
-            done: *const event_mod.Function(Pointee(@TypeOf(owner)), NotificationResult),
+            done: *const fn (*Pointee(@TypeOf(owner)), NotificationResult) void,
         ) NotificationId {
             const handle = self.handle orelse return .none;
             return handle.notify(notification, .{
