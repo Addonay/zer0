@@ -65,7 +65,16 @@ fn numbered(id: u64) ids.Key {
 fn format(arena: std.mem.Allocator, tag: []const u8, value: anytype) ![]const u8 {
     const T = @TypeOf(value);
     return switch (@typeInfo(T)) {
-        .int => std.fmt.allocPrint(arena, "{s}:{d}", .{ tag, value }),
+        .int => {
+            // Every row of a list has one, each time the view runs.
+            var digits: [48]u8 = undefined;
+            const count = std.fmt.printInt(&digits, value, 10, .lower, .{});
+            const out = try arena.alloc(u8, tag.len + 1 + count);
+            @memcpy(out[0..tag.len], tag);
+            out[tag.len] = ':';
+            @memcpy(out[tag.len + 1 ..], digits[0..count]);
+            return out;
+        },
         .@"enum" => std.fmt.allocPrint(arena, "{s}:{s}", .{ tag, @tagName(value) }),
         .bool => std.fmt.allocPrint(arena, "{s}:{}", .{ tag, value }),
         .pointer => std.fmt.allocPrint(arena, "{s}:{s}", .{ tag, value }),
@@ -88,6 +97,9 @@ test "keys become names" {
     const Key = union(enum) { save, row: u64, cell: struct { x: u8, y: u8 } };
     try std.testing.expect((try encode(a, Key.save)).eql(.name(".save")));
     try std.testing.expect((try encode(a, Key{ .row = 7 })).eql(.name(".row:7")));
+    try std.testing.expect((try encode(a, Key{ .row = 1234567890 })).eql(.name(".row:1234567890")));
+    const Signed = union(enum) { at: i32 };
+    try std.testing.expect((try encode(a, Signed{ .at = -12 })).eql(.name(".at:-12")));
     const cell = try encode(a, Key{ .cell = .{ .x = 1, .y = 2 } });
     try std.testing.expect(cell.eql(.name(".cell:1:2")));
     try std.testing.expect((try encode(a, AnyKey.item(4))).eql(.item(4)) == false);
