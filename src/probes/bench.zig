@@ -231,7 +231,13 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
 
     var page: Page = .{};
+    const opening = bench.now();
     const on_page = z.testing.user(Page, try app.open(&page, .{ .width = 900, .height = 700 }));
+    const opened = bench.now();
+    var other: Page = .{};
+    const second = try app.open(&other, .{ .width = 900, .height = 700 });
+    std.debug.print("{s:<28} first {d} us, another {d} us\n", .{ "opening a window", @divTrunc(opened - opening, 1000), @divTrunc(bench.now() - opened, 1000) });
+    second.close();
     const Change = struct { app: *z.Application, page: *Page };
     const change: Change = .{ .app = &app, .page = &page };
     try bench.run("a row of 150 changes", on_page.harness(), change, struct {
