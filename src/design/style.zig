@@ -283,6 +283,9 @@ pub const Style = struct {
 
     pub const FromTheme = *const fn (*const Theme) Style;
 
+    /// Nothing set.
+    pub const none: Style = .{};
+
     /// A style that is asked for where it is used, with the theme there.
     pub fn fromTheme(from: FromTheme) Style {
         return .{ .from = .{ from, null, null, null } };

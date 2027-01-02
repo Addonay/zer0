@@ -986,6 +986,7 @@ pub const Window = struct {
         core.owners = .empty;
         core.failed = null;
         core.themed = false;
+        core.recent = @splat(null);
         try core.owners.append(core.arena, self.root.owner);
         const root = self.root.view(self.root.pointer, core);
         if (core.failed) |err| return err;

@@ -264,10 +264,28 @@ pub const TextEngine = struct {
         return self.registerFont("", bytes, opts);
     }
 
+    /// The file is mapped, not read: its pages are shared with every window
+    /// and program that uses the same file, and only the tables used are
+    /// loaded, when they are first used.
     pub fn loadFontFileWithOptions(self: *TextEngine, io: std.Io, path: []const u8, opts: FontLoadOptions) !u32 {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(32 * 1024 * 1024));
-        defer self.allocator.free(bytes);
-        return self.registerFont(path, bytes, opts);
+        // A missing file fails here, as it did when it was read at once.
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        if (stat.kind != .file) return error.IsDir;
+        const id = try self.fsys.dbMut().addFace(
+            path,
+            0,
+            &.{opts.family},
+            opts.family,
+            opts.weight,
+            .normal,
+            sameTag(cozmic.font_system.Style, opts.style),
+            opts.mono,
+        );
+        try self.fsys.addFontSource(id, path, 0, opts.style != .normal, opts.mono, null);
+        try self.raster.addFromFontSystem(&self.fsys, &.{id});
+        self.bindRaster();
+        self.fonts_loaded += 1;
+        return id;
     }
 
     fn registerFont(self: *TextEngine, path: []const u8, bytes: []const u8, opts: FontLoadOptions) !u32 {

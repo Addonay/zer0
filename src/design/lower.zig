@@ -153,8 +153,10 @@ pub fn window(
 pub fn listRow(v: *View, scene: Scene, row: Node, index: usize, height: ?f32) !void {
     var element = (row.element orelse return).*;
     if (element.key == null) element.key = .item(index);
+    var tall: style_mod.Style = undefined;
     if (height) |h| if (element.style.layout.height == null) {
-        element.style = element.style.hPx(h);
+        tall = element.style.hPx(h);
+        element.style = &tall;
     };
     try lower(v, scene, &element, element.key.?);
 }
@@ -207,10 +209,12 @@ fn lower(v: *View, outer: Scene, element: *Element, key: ui.Key) anyerror!void {
     if (!outer.core.themed) {
         // One theme for all: nobody needs the style as it was before. The
         // next tree is resolved the same way when it is compared with this.
-        element.style.resolve(outer.theme);
-        return lowerKind(v, outer, element, key, &element.style);
+        // The style is in the build's memory, or `Style.none`, which has
+        // nothing to resolve.
+        @constCast(element.style).resolve(outer.theme);
+        return lowerKind(v, outer, element, key, element.style);
     }
-    var look = element.style;
+    var look = element.style.*;
     const wanted = element.theme orelse {
         look.resolve(outer.theme);
         return lowerKind(v, outer, element, key, &look);

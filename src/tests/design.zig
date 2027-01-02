@@ -1510,3 +1510,73 @@ test "design: rows and cells have canvases and pictures" {
         window.close();
     }
 }
+
+/// Rows read words the app keeps, and a handler may change them in place.
+const Names = struct {
+    const UI = z.UI(Names);
+    pub const Key = union(enum) { all, row: usize, title, name, same };
+
+    names: [40][]const u8 = @splat("Old"),
+    title: []const u8 = "Title",
+    name: z.TextBuffer(16) = .{},
+
+    pub fn view(self: *const Names, ui: *UI) UI.Node {
+        return ui.col(.{ .style = s.fill().gap(1), .children = &.{
+            ui.text(.{ .key = .title, .value = self.title }),
+            ui.input(.{ .key = .name, .label = "Name", .value = self.name.text(), .onChange = rename }),
+            ui.button(.{ .key = .same, .label = "Same", .onClick = same }),
+            ui.list(.{
+                .key = .all,
+                .label = "Names",
+                .count = self.names.len,
+                .row_height = 24,
+                .row = one,
+                .style = s.grow(),
+            }),
+        } });
+    }
+
+    fn one(self: *const Names, ui: *UI, index: usize) UI.Node {
+        return ui.text(.{ .key = .{ .row = index }, .value = self.names[index] });
+    }
+
+    fn rename(self: *Names, text: []const u8) void {
+        self.name.set(text);
+    }
+    fn same(_: *Names) void {}
+};
+
+test "design: a view that returns what it did still shows what its rows and fields changed" {
+    var app = headless(.{});
+    defer app.deinit();
+    var names: Names = .{};
+    const window = try app.open(&names, .{ .height = 400 });
+    const user = z.testing.user(Names, window);
+    try t.expectEqualStrings("Old", try user.textOf(.{ .row = 2 }));
+
+    // Nothing the view returns changes, but a row reads new words.
+    names.names[2] = "New";
+    app.refresh();
+    try user.wait(1);
+    try t.expectEqualStrings("New", try user.textOf(.{ .row = 2 }));
+    try t.expectEqualStrings("Old", try user.textOf(.{ .row = 3 }));
+
+    // What was typed stays through handlers that change nothing.
+    try user.click(.name);
+    try user.write("Ada");
+    try user.click(.same);
+    app.refresh();
+    try user.wait(1);
+    try t.expectEqualStrings("Ada", names.name.text());
+    try t.expectEqualStrings("Ada", try user.textOf(.name));
+    try user.click(.name);
+    try user.write("!");
+    try t.expectEqualStrings("Ada!", names.name.text());
+
+    // Words of the view itself change too, and the rows stay as they are.
+    names.title = "Other";
+    app.refresh();
+    try user.wait(1);
+    try t.expectEqualStrings("Other", try user.textOf(.title));
+    try t.expectEqualStrings("New", try user.textOf(.{ .row = 2 }));
+}

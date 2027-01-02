@@ -1398,21 +1398,21 @@ pub fn UI(comptime Root: type) type {
             kept.* = options.theme.*;
             element.theme = kept;
             ui.core.themed = true;
-            return ui.core.make(element);
+            return ui.core.again(element);
         }
 
         /// The same node under another key, for a row of a list.
         pub fn keyed(ui: *Self, key: Key, child: Node) Node {
             var element = (child.element orelse return child).*;
             element.key = ui.keyOf(key);
-            return ui.core.make(element);
+            return ui.core.again(element);
         }
 
         /// Words shown when the pointer rests on `child`.
         pub fn tip(ui: *Self, words: []const u8, child: Node) Node {
             var element = (child.element orelse return child).*;
             element.tip = ui.core.copy(words);
-            return ui.core.make(element);
+            return ui.core.again(element);
         }
 
         /// A handler with its first values filled in, for when several controls

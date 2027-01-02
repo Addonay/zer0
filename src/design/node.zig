@@ -49,9 +49,20 @@ pub const MenuEntry = struct {
     items: []const MenuEntry = &.{},
 };
 
-pub const Element = struct {
+/// What `Core.make` makes an element of.
+pub const Spec = struct {
     key: ?ids.Key = null,
     style: style.Style = .{},
+    tip: []const u8 = "",
+    theme: ?*const Theme = null,
+    kind: Kind,
+};
+
+pub const Element = struct {
+    key: ?ids.Key = null,
+    /// Shared by the elements of one build that look the same: a style is
+    /// large, and most are alike.
+    style: *const style.Style = &style.Style.none,
     tip: []const u8 = "",
     /// For it and all inside, in place of the window's.
     theme: ?*const Theme = null,
@@ -342,6 +353,8 @@ pub const Core = struct {
     themed: bool = false,
     /// The first thing that went wrong. The build is dropped then.
     failed: ?anyerror = null,
+    /// The styles kept last, newest first, for `styleOf`.
+    recent: [4]?*style.Style = @splat(null),
 
     /// The same for a part that is made later, with memory of its own.
     pub fn within(self: *const Core, arena: std.mem.Allocator, theme: *const Theme) Core {
@@ -364,14 +377,38 @@ pub const Core = struct {
         if (self.failed == null) self.failed = err;
     }
 
-    pub inline fn make(self: *Core, element: Element) Node {
+    pub inline fn make(self: *Core, spec: Spec) Node {
         const kept = self.room(Element) orelse return .empty;
-        kept.key = element.key;
-        kept.style = element.style;
-        kept.tip = element.tip;
-        kept.theme = element.theme;
-        kept.kind = element.kind;
+        kept.* = .{
+            .key = spec.key,
+            .style = self.styleOf(&spec.style) orelse return .empty,
+            .tip = spec.tip,
+            .theme = spec.theme,
+            .kind = spec.kind,
+        };
         return .{ .element = kept };
+    }
+
+    /// A copy of an element of this build, changed.
+    pub fn again(self: *Core, element: Element) Node {
+        const kept = self.room(Element) orelse return .empty;
+        kept.* = element;
+        return .{ .element = kept };
+    }
+
+    /// `look` in this build's memory, the same copy as the elements made
+    /// just before got when it is the same as theirs, as siblings tend to be.
+    fn styleOf(self: *Core, look: *const style.Style) ?*const style.Style {
+        const bytes = std.mem.asBytes(look);
+        for (self.recent) |maybe| {
+            const seen = maybe orelse break;
+            if (std.mem.eql(u8, std.mem.asBytes(seen), bytes)) return seen;
+        }
+        const kept = self.room(style.Style) orelse return null;
+        kept.* = look.*;
+        std.mem.copyBackwards(?*style.Style, self.recent[1..], self.recent[0 .. self.recent.len - 1]);
+        self.recent[0] = kept;
+        return kept;
     }
 
     pub fn room(self: *Core, comptime T: type) ?*T {

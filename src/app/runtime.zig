@@ -360,7 +360,8 @@ pub fn UiRuntime(comptime App: type) type {
             errdefer self.motions.deinit();
             self.motion_host = motion_host_mod.MotionHost.init(allocator);
             errdefer self.motion_host.deinit();
-            self.renderer = try renderer_mod.GpuRenderer.init(allocator, dev, 65536);
+            // It grows, doubling, with the first frame that needs more.
+            self.renderer = try renderer_mod.GpuRenderer.init(allocator, dev, 4096);
             errdefer self.renderer.deinit();
             self.text = try renderer_mod.TextEngine.init(allocator, dev, 512, 512);
             errdefer self.text.deinit();
